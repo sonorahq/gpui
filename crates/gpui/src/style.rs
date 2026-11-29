@@ -527,6 +527,9 @@ pub struct LayerFilter {
     /// `(0, 0)` is its top left corner, `(1, 1)` its bottom right. Defaults to
     /// the centre.
     pub scale_origin: Option<Point<f32>>,
+    /// Clip the layer to the element's bounds and its rounded corners. An element without
+    /// rounded corners paints as it would without the layer.
+    pub clip_corners: bool,
 }
 
 impl LayerFilter {
@@ -537,6 +540,7 @@ impl LayerFilter {
             && self.fade_bottom.is_none()
             && self.fade_left.is_none()
             && self.fade_right.is_none()
+            && !self.clip_corners
             && self.scale.is_none_or(|scale| scale == 1.0)
             && self
                 .translate
@@ -819,9 +823,21 @@ impl Style {
             return self.paint_sharp(bounds, window, cx, continuation);
         }
 
-        window.with_filter(bounds, self.filter, self.shadow_reach(), |window| {
-            self.paint_sharp(bounds, window, cx, continuation)
-        });
+        let corners = match self.filter.clip_corners {
+            true => self
+                .corner_radii
+                .to_pixels(window.rem_size())
+                .clamp_radii_for_quad_size(bounds.size),
+            false => Corners::default(),
+        };
+        window.with_clipped_filter(
+            bounds,
+            self.filter,
+            corners,
+            self.corner_smoothing.clamp(0., 1.),
+            self.shadow_reach(),
+            |window| self.paint_sharp(bounds, window, cx, continuation),
+        );
     }
 
     /// How far this element's drop shadows reach past its bounds, the gaussian tail included,

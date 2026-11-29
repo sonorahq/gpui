@@ -1579,6 +1579,10 @@ struct FilterParams {
     float2 translation;
     // How many texels of the texture a blur pass reads hold the frame.
     float2 extent;
+    // The bounds a layer is clipped to in source coordinates, rounded by `corners`.
+    Bounds clip;
+    Corners corners;
+    float corner_smoothing;
 };
 
 struct FilterVertexOutput {
@@ -1770,6 +1774,14 @@ float4 mask_fragment(FilterFragmentInput input): SV_Target {
     if (params.fade_right > 0.0) {
         float right = params.fade_bounds.origin.x + params.fade_bounds.size.x - source_point.x;
         fade = min(fade, smoothstep(0.0, params.fade_right, right));
+    }
+    // A layer clipped to rounded corners covers each pixel as far as it lies inside them,
+    // measured in frame pixels so the curve antialiases over one pixel at any scale.
+    Corners corners = params.corners;
+    if (corners.top_left > 0.0 || corners.top_right > 0.0 || corners.bottom_right > 0.0 ||
+        corners.bottom_left > 0.0) {
+        float outside = quad_sdf(source_point, params.clip, corners, params.corner_smoothing);
+        fade *= saturate(0.5 - outside * params.scale);
     }
 
     // The sample stays half a texel inside the texels the layer covers and inside the frame, so

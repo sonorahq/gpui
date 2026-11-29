@@ -5711,6 +5711,23 @@ impl Window {
         reach: Pixels,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
+        self.with_clipped_filter(bounds, filter, Corners::default(), 0., reach, f)
+    }
+
+    /// [`Window::with_filter`] that also clips the layer to `bounds` rounded by `corners` and
+    /// smoothed by `corner_smoothing`, when the filter asks for it with `clip_corners`. A clipped
+    /// layer keeps no room past `bounds`.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn with_clipped_filter<R>(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        filter: LayerFilter,
+        corners: Corners<Pixels>,
+        corner_smoothing: f32,
+        reach: Pixels,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
@@ -5727,7 +5744,21 @@ impl Window {
             );
         }
         let grows_from = filter.scale_origin;
+        let element_bounds = bounds.scale(scale_factor);
+        // An unclipped layer leaves its clip empty, so siblings with the same effects still
+        // compare equal and share one composite.
+        let (clip, corners, corner_smoothing) = match filter.clip_corners {
+            true => (
+                element_bounds,
+                corners.scale(scale_factor),
+                corner_smoothing,
+            ),
+            false => (Bounds::default(), Corners::default(), 0.),
+        };
         let filter = Filter {
+            clip,
+            corners,
+            corner_smoothing,
             blur: filter.blur.map_or(0., |blur| blur.0 * scale_factor),
             fade_top: filter.fade_top.map_or(0., |fade| fade.0 * scale_factor),
             fade_bottom: filter.fade_bottom.map_or(0., |fade| fade.0 * scale_factor),
@@ -5742,7 +5773,6 @@ impl Window {
             return f(self);
         }
 
-        let element_bounds = bounds.scale(scale_factor);
         let transform_origin = match grows_from {
             Some(origin) => {
                 element_bounds.origin
@@ -5754,7 +5784,7 @@ impl Window {
             None => element_bounds.center(),
         };
         let fades = filter.fade_top + filter.fade_bottom + filter.fade_left + filter.fade_right;
-        let reach = match fades > 0. {
+        let reach = match fades > 0. || filter.rounds() {
             true => 0.,
             false => reach.0.max(0.) * scale_factor,
         };

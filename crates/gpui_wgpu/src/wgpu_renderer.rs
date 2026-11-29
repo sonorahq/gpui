@@ -274,6 +274,13 @@ struct MaskParams {
     fade_left: f32,
     fade_right: f32,
     pad: f32,
+    /// The bounds the layer is clipped to in source coordinates, rounded by `corners`.
+    clip: [f32; 4],
+    /// The corner radii of `clip` from the top left clockwise. All zero leaves the layer
+    /// unclipped.
+    corners: [f32; 4],
+    /// How far the corners of `clip` are smoothed towards a squircle.
+    corner_smoothing: f32,
 }
 
 #[repr(C)]
@@ -3951,7 +3958,7 @@ enum Composite {
 
 impl Composite {
     fn of(layer: LayerEffect) -> Self {
-        match layer.filter.fades() {
+        match layer.filter.masks() {
             true => Self::Masked,
             false => Self::Plain,
         }
@@ -3986,6 +3993,19 @@ fn mask_params(layer: LayerEffect, destination_span: Bounds<ScaledPixels>) -> Ma
         fade_left: layer.filter.fade_left,
         fade_right: layer.filter.fade_right,
         pad: 0.0,
+        clip: [
+            layer.filter.clip.origin.x.0,
+            layer.filter.clip.origin.y.0,
+            layer.filter.clip.size.width.0,
+            layer.filter.clip.size.height.0,
+        ],
+        corners: [
+            layer.filter.corners.top_left.0,
+            layer.filter.corners.top_right.0,
+            layer.filter.corners.bottom_right.0,
+            layer.filter.corners.bottom_left.0,
+        ],
+        corner_smoothing: layer.filter.corner_smoothing,
     }
 }
 
@@ -4389,7 +4409,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
-        assert_eq!(std::mem::size_of::<MaskParams>(), 18 * 4);
+        assert_eq!(std::mem::size_of::<MaskParams>(), 28 * 4);
         assert_eq!(std::mem::align_of::<MaskParams>(), 8);
         assert_eq!(std::mem::offset_of!(MaskParams, source_bounds), 0);
         assert_eq!(std::mem::offset_of!(MaskParams, fade_bounds), 16);
@@ -4401,6 +4421,9 @@ mod tests {
         assert_eq!(std::mem::offset_of!(MaskParams, fade_left), 60);
         assert_eq!(std::mem::offset_of!(MaskParams, fade_right), 64);
         assert_eq!(std::mem::offset_of!(MaskParams, pad), 68);
+        assert_eq!(std::mem::offset_of!(MaskParams, clip), 72);
+        assert_eq!(std::mem::offset_of!(MaskParams, corners), 88);
+        assert_eq!(std::mem::offset_of!(MaskParams, corner_smoothing), 104);
     }
 
     #[test]

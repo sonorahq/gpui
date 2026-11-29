@@ -1817,6 +1817,10 @@ struct Mask {
     fade_left: f32,
     fade_right: f32,
     pad: f32,
+    // The bounds the layer is clipped to in source coordinates, rounded by `corners`.
+    clip: Bounds,
+    corners: Corners,
+    corner_smoothing: f32,
 }
 
 @fragment
@@ -1945,6 +1949,14 @@ fn mask_coverage(mask: Mask, destination_point: vec2<f32>, source_point: vec2<f3
     if (mask.fade_right > 0.0) {
         let right = mask.fade_bounds.origin.x + mask.fade_bounds.size.x - source_point.x;
         fade = min(fade, smoothstep(0.0, mask.fade_right, right));
+    }
+    // A layer clipped to rounded corners covers each pixel as far as it lies inside them,
+    // measured in frame pixels so the curve antialiases over one pixel at any scale.
+    let corners = mask.corners;
+    if (corners.top_left > 0.0 || corners.top_right > 0.0 || corners.bottom_right > 0.0
+        || corners.bottom_left > 0.0) {
+        let outside = quad_sdf(source_point, mask.clip, corners, mask.corner_smoothing);
+        fade *= saturate(0.5 - outside * mask.scale);
     }
 
     return coverage * fade;
