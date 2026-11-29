@@ -1693,6 +1693,13 @@ fragment float4 mask_fragment(
     float right = params->fade_bounds.origin.x + params->fade_bounds.size.width - source_point.x;
     fade = min(fade, smoothstep(0.0, params->fade_right, right));
   }
+  // A layer clipped to rounded corners covers each pixel as far as it lies inside them, measured
+  // in frame pixels so the curve antialiases over one pixel at any scale.
+  Corners_ScaledPixels corners = params->corners;
+  if (corners.top_left > 0.0 || corners.top_right > 0.0 || corners.bottom_right > 0.0 ||
+      corners.bottom_left > 0.0) {
+    fade *= saturate(0.5 - quad_sdf(source_point, params->clip, corners, 0.0) * params->scale);
+  }
 
   // The sample stays half a texel inside the texels the layer covers and inside the frame, so a
   // stretched edge repeats the layer's last texels rather than blending them with whatever lies

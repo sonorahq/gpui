@@ -3,9 +3,9 @@ use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use collections::FxHashMap;
 use gpui::{
-    AtlasTextureId, BLUR_LEVELS, BlurPasses, Bounds, ContentMask, DEPTH_PREPASS, DevicePixels,
-    GAUSSIAN_REACH, LayerEffect, PaintSurface, PaintedPath, PrimitiveBatch, Pyramid, ScaledPixels,
-    Scene, ShaderId, Size, point, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, BLUR_LEVELS, BlurPasses, Bounds, ContentMask, Corners, DEPTH_PREPASS,
+    DevicePixels, GAUSSIAN_REACH, LayerEffect, PaintSurface, PaintedPath, PrimitiveBatch, Pyramid,
+    ScaledPixels, Scene, ShaderId, Size, point, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -1655,7 +1655,7 @@ impl MetalRenderer {
         else {
             return;
         };
-        let masked = layer.filter.fades();
+        let masked = layer.filter.masks();
         encoder.setRenderPipelineState(match masked {
             true => &self.masked_pipeline_state,
             false => &self.composite_pipeline_state,
@@ -2659,10 +2659,14 @@ pub struct MaskParams {
     pub fade_left: f32,
     pub fade_right: f32,
     pub pad: f32,
+    /// The bounds the layer is clipped to in source coordinates, rounded by `corners`.
+    pub clip: Bounds<ScaledPixels>,
+    /// The corner radii of `clip`. All zero leaves the layer unclipped.
+    pub corners: Corners<ScaledPixels>,
 }
 
 const _: () = {
-    assert!(mem::size_of::<MaskParams>() == 18 * mem::size_of::<f32>());
+    assert!(mem::size_of::<MaskParams>() == 26 * mem::size_of::<f32>());
     assert!(mem::offset_of!(MaskParams, source_bounds) == 0);
     assert!(mem::offset_of!(MaskParams, fade_bounds) == 16);
     assert!(mem::offset_of!(MaskParams, transform_origin) == 32);
@@ -2673,6 +2677,8 @@ const _: () = {
     assert!(mem::offset_of!(MaskParams, fade_left) == 60);
     assert!(mem::offset_of!(MaskParams, fade_right) == 64);
     assert!(mem::offset_of!(MaskParams, pad) == 68);
+    assert!(mem::offset_of!(MaskParams, clip) == 72);
+    assert!(mem::offset_of!(MaskParams, corners) == 88);
 };
 
 #[repr(C)]
@@ -2705,6 +2711,8 @@ fn mask_params(layer: LayerEffect, destination_clip: Bounds<ScaledPixels>) -> Ma
         fade_left: layer.filter.fade_left,
         fade_right: layer.filter.fade_right,
         pad: 0.0,
+        clip: layer.filter.clip,
+        corners: layer.filter.corners,
     }
 }
 

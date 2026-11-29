@@ -1083,7 +1083,7 @@ impl LayerEffect {
     pub fn can_merge_with(&self, next: &Self) -> bool {
         self.filter == next.filter
             && self.parent == next.parent
-            && !next.filter.fades()
+            && !next.filter.masks()
             && !self.filter.transforms()
     }
 }
@@ -1105,6 +1105,11 @@ pub struct Filter {
     pub scale: f32,
     /// Compositor translation in scaled pixels.
     pub translate: Point<ScaledPixels>,
+    /// The element bounds the contents are clipped to when `corners` rounds any corner, in
+    /// scaled pixels and before the layer's transform.
+    pub clip: Bounds<ScaledPixels>,
+    /// The radius of each corner of `clip`. All zero leaves the layer unclipped.
+    pub corners: Corners<ScaledPixels>,
 }
 
 /// The widest blur, as a standard deviation in scaled pixels, that runs as a gaussian at full
@@ -1253,6 +1258,8 @@ impl Default for Filter {
             fade_right: 0.0,
             scale: 1.0,
             translate: Point::default(),
+            clip: Bounds::default(),
+            corners: Corners::default(),
         }
     }
 }
@@ -1260,7 +1267,20 @@ impl Default for Filter {
 impl Filter {
     /// Whether the layer changes its contents at all.
     pub fn is_noop(&self) -> bool {
-        self.blur <= 0. && !self.fades() && !self.transforms()
+        self.blur <= 0. && !self.masks() && !self.transforms()
+    }
+
+    /// Whether the layer is clipped to rounded corners on its way back.
+    pub fn rounds(&self) -> bool {
+        self.corners.top_left.0 > 0.
+            || self.corners.top_right.0 > 0.
+            || self.corners.bottom_right.0 > 0.
+            || self.corners.bottom_left.0 > 0.
+    }
+
+    /// Whether the layer goes back through a mask, for an edge fade or rounded corners.
+    pub fn masks(&self) -> bool {
+        self.fades() || self.rounds()
     }
 
     /// Whether the layer has to go through the blur passes.

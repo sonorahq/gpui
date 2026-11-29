@@ -560,6 +560,15 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Clips this element and its subtree to its rounded corners by painting them into an
+    /// offscreen layer. A content mask only clips to a rectangle, so this is what lets a picture
+    /// or a blur inside follow the element's curve. The element's own drop shadows are clipped
+    /// too.
+    fn clip_corners(mut self) -> Self {
+        self.style().filter.get_or_insert_default().clip_corners = true;
+        self
+    }
+
     /// Uniformly scales this element and its subtree as one composited image around the center of
     /// the element's original bounds.
     ///

@@ -262,5 +262,6 @@ fn load_blur(instance_id: u32) -> Blur {
 // Layer filters are not drawn on the WebGL path; this keeps the module complete.
 fn load_mask(instance_id: u32) -> Mask {
     let empty = Bounds(vec2<f32>(0.0), vec2<f32>(0.0));
-    return Mask(empty, empty, vec2<f32>(0.0), vec2<f32>(0.0), 1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    return Mask(empty, empty, vec2<f32>(0.0), vec2<f32>(0.0), 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, empty,
+        Corners(0.0, 0.0, 0.0, 0.0));
 }

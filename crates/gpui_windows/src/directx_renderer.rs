@@ -251,10 +251,14 @@ struct FilterParams {
     /// How many texels of the texture a blur pass reads hold the frame. A blur level rounds its
     /// size up, so its last texel can hang past the frame's edge.
     extent: [f32; 2],
+    /// The bounds a layer is clipped to in source coordinates, rounded by `corners`.
+    clip: Bounds<ScaledPixels>,
+    /// The corner radii of `clip`. All zero leaves the layer unclipped.
+    corners: Corners<ScaledPixels>,
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<FilterParams>() == 22 * std::mem::size_of::<f32>());
+    assert!(std::mem::size_of::<FilterParams>() == 30 * std::mem::size_of::<f32>());
     assert!(std::mem::offset_of!(FilterParams, source_bounds) == 0);
     assert!(std::mem::offset_of!(FilterParams, fade_bounds) == 16);
     assert!(std::mem::offset_of!(FilterParams, direction) == 32);
@@ -267,6 +271,8 @@ const _: () = {
     assert!(std::mem::offset_of!(FilterParams, fade_right) == 68);
     assert!(std::mem::offset_of!(FilterParams, translation) == 72);
     assert!(std::mem::offset_of!(FilterParams, extent) == 80);
+    assert!(std::mem::offset_of!(FilterParams, clip) == 88);
+    assert!(std::mem::offset_of!(FilterParams, corners) == 104);
 };
 
 #[derive(Clone, Copy)]
@@ -608,11 +614,13 @@ impl DirectXRenderer {
             fade_bottom: layer.filter.fade_bottom,
             fade_left: layer.filter.fade_left,
             fade_right: layer.filter.fade_right,
+            clip: layer.filter.clip,
+            corners: layer.filter.corners,
             ..Default::default()
         }];
 
         self.set_scissor(within);
-        let pipeline = match layer.filter.fades() {
+        let pipeline = match layer.filter.masks() {
             true => &mut self.pipelines.mask_pipeline,
             false => &mut self.pipelines.composite_pipeline,
         };
