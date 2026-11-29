@@ -255,10 +255,12 @@ struct FilterParams {
     clip: Bounds<ScaledPixels>,
     /// The corner radii of `clip`. All zero leaves the layer unclipped.
     corners: Corners<ScaledPixels>,
+    /// How far the corners of `clip` are smoothed towards a squircle.
+    corner_smoothing: f32,
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<FilterParams>() == 30 * std::mem::size_of::<f32>());
+    assert!(std::mem::size_of::<FilterParams>() == 31 * std::mem::size_of::<f32>());
     assert!(std::mem::offset_of!(FilterParams, source_bounds) == 0);
     assert!(std::mem::offset_of!(FilterParams, fade_bounds) == 16);
     assert!(std::mem::offset_of!(FilterParams, direction) == 32);
@@ -273,6 +275,7 @@ const _: () = {
     assert!(std::mem::offset_of!(FilterParams, extent) == 80);
     assert!(std::mem::offset_of!(FilterParams, clip) == 88);
     assert!(std::mem::offset_of!(FilterParams, corners) == 104);
+    assert!(std::mem::offset_of!(FilterParams, corner_smoothing) == 120);
 };
 
 #[derive(Clone, Copy)]
@@ -616,6 +619,7 @@ impl DirectXRenderer {
             fade_right: layer.filter.fade_right,
             clip: layer.filter.clip,
             corners: layer.filter.corners,
+            corner_smoothing: layer.filter.corner_smoothing,
             ..Default::default()
         }];
 

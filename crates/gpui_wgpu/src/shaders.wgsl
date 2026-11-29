@@ -1820,6 +1820,7 @@ struct Mask {
     // The bounds the layer is clipped to in source coordinates, rounded by `corners`.
     clip: Bounds,
     corners: Corners,
+    corner_smoothing: f32,
 }
 
 @fragment
@@ -1954,7 +1955,8 @@ fn mask_coverage(mask: Mask, destination_point: vec2<f32>, source_point: vec2<f3
     let corners = mask.corners;
     if (corners.top_left > 0.0 || corners.top_right > 0.0 || corners.bottom_right > 0.0
         || corners.bottom_left > 0.0) {
-        fade *= saturate(0.5 - quad_sdf(source_point, mask.clip, corners, 0.0) * mask.scale);
+        let outside = quad_sdf(source_point, mask.clip, corners, mask.corner_smoothing);
+        fade *= saturate(0.5 - outside * mask.scale);
     }
 
     return coverage * fade;

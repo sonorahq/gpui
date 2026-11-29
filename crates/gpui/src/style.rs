@@ -834,6 +834,7 @@ impl Style {
             bounds,
             self.filter,
             corners,
+            self.corner_smoothing.clamp(0., 1.),
             self.shadow_reach(),
             |window| self.paint_sharp(bounds, window, cx, continuation),
         );

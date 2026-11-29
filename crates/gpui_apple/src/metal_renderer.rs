@@ -2663,10 +2663,12 @@ pub struct MaskParams {
     pub clip: Bounds<ScaledPixels>,
     /// The corner radii of `clip`. All zero leaves the layer unclipped.
     pub corners: Corners<ScaledPixels>,
+    /// How far the corners of `clip` are smoothed towards a squircle.
+    pub corner_smoothing: f32,
 }
 
 const _: () = {
-    assert!(mem::size_of::<MaskParams>() == 26 * mem::size_of::<f32>());
+    assert!(mem::size_of::<MaskParams>() == 27 * mem::size_of::<f32>());
     assert!(mem::offset_of!(MaskParams, source_bounds) == 0);
     assert!(mem::offset_of!(MaskParams, fade_bounds) == 16);
     assert!(mem::offset_of!(MaskParams, transform_origin) == 32);
@@ -2679,6 +2681,7 @@ const _: () = {
     assert!(mem::offset_of!(MaskParams, pad) == 68);
     assert!(mem::offset_of!(MaskParams, clip) == 72);
     assert!(mem::offset_of!(MaskParams, corners) == 88);
+    assert!(mem::offset_of!(MaskParams, corner_smoothing) == 104);
 };
 
 #[repr(C)]
@@ -2713,6 +2716,7 @@ fn mask_params(layer: LayerEffect, destination_clip: Bounds<ScaledPixels>) -> Ma
         pad: 0.0,
         clip: layer.filter.clip,
         corners: layer.filter.corners,
+        corner_smoothing: layer.filter.corner_smoothing,
     }
 }
 

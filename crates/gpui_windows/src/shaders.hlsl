@@ -1582,6 +1582,7 @@ struct FilterParams {
     // The bounds a layer is clipped to in source coordinates, rounded by `corners`.
     Bounds clip;
     Corners corners;
+    float corner_smoothing;
 };
 
 struct FilterVertexOutput {
@@ -1779,7 +1780,8 @@ float4 mask_fragment(FilterFragmentInput input): SV_Target {
     Corners corners = params.corners;
     if (corners.top_left > 0.0 || corners.top_right > 0.0 || corners.bottom_right > 0.0 ||
         corners.bottom_left > 0.0) {
-        fade *= saturate(0.5 - quad_sdf(source_point, params.clip, corners, 0.0) * params.scale);
+        float outside = quad_sdf(source_point, params.clip, corners, params.corner_smoothing);
+        fade *= saturate(0.5 - outside * params.scale);
     }
 
     // The sample stays half a texel inside the texels the layer covers and inside the frame, so

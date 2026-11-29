@@ -1110,6 +1110,8 @@ pub struct Filter {
     pub clip: Bounds<ScaledPixels>,
     /// The radius of each corner of `clip`. All zero leaves the layer unclipped.
     pub corners: Corners<ScaledPixels>,
+    /// How far the corners of `clip` are smoothed towards a squircle, from 0 to 1, as on a quad.
+    pub corner_smoothing: f32,
 }
 
 /// The widest blur, as a standard deviation in scaled pixels, that runs as a gaussian at full
@@ -1260,6 +1262,7 @@ impl Default for Filter {
             translate: Point::default(),
             clip: Bounds::default(),
             corners: Corners::default(),
+            corner_smoothing: 0.0,
         }
     }
 }
