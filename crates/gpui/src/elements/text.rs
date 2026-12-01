@@ -1280,9 +1280,9 @@ impl Element for InteractiveText {
                         window.on_mouse_event(
                             move |event: &MouseUpEvent, phase, window: &mut Window, cx| {
                                 if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                                    if let Ok(mouse_up_index) =
-                                        text_layout.index_for_position(event.position)
-                                    {
+                                    if let Ok(mouse_up_index) = text_layout.index_for_position(
+                                        as_recorded(event.position, &hitbox, window),
+                                    ) {
                                         click_listener(
                                             &clickable_ranges,
                                             InteractiveTextClickEvent {
@@ -1304,8 +1304,9 @@ impl Element for InteractiveText {
                         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
                             if phase == DispatchPhase::Bubble
                                 && hitbox.is_hovered(window)
-                                && let Ok(mouse_down_index) =
-                                    text_layout.index_for_position(event.position)
+                                && let Ok(mouse_down_index) = text_layout.index_for_position(
+                                    as_recorded(event.position, &hitbox, window),
+                                )
                             {
                                 mouse_down.set(Some(mouse_down_index));
                                 window.refresh();
@@ -1322,7 +1323,9 @@ impl Element for InteractiveText {
                     move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
                             let current = hovered_index.get();
-                            let updated = text_layout.index_for_position(event.position).ok();
+                            let updated = text_layout
+                                .index_for_position(as_recorded(event.position, &hitbox, window))
+                                .ok();
                             if current != updated {
                                 hovered_index.set(updated);
                                 if let Some(hover_listener) = hover_listener.as_ref() {
@@ -1339,9 +1342,14 @@ impl Element for InteractiveText {
                     let build_tooltip = Rc::new({
                         let tooltip_is_hoverable = false;
                         let text_layout = text_layout.clone();
+                        let hitbox = hitbox.clone();
                         move |window: &mut Window, cx: &mut App| {
                             text_layout
-                                .index_for_position(window.mouse_position())
+                                .index_for_position(as_recorded(
+                                    window.mouse_position(),
+                                    &hitbox,
+                                    window,
+                                ))
                                 .ok()
                                 .and_then(|position| tooltip_builder(position, window, cx))
                                 .map(|view| (view, tooltip_is_hoverable))
@@ -1350,14 +1358,20 @@ impl Element for InteractiveText {
 
                     // Use bounds instead of testing hitbox since this is called during prepaint.
                     let check_is_hovered_during_prepaint = Rc::new({
-                        let source_bounds = hitbox.bounds;
+                        let hitbox = hitbox.clone();
                         let text_layout = text_layout.clone();
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
                             text_layout
-                                .index_for_position(window.mouse_position())
+                                .index_for_position(as_recorded(
+                                    window.mouse_position(),
+                                    &hitbox,
+                                    window,
+                                ))
                                 .is_ok()
-                                && source_bounds.contains(&window.mouse_position())
+                                && window
+                                    .hitbox_bounds(&hitbox)
+                                    .contains(&window.mouse_position())
                                 && pending_mouse_down.get().is_none()
                         }
                     });
@@ -1368,7 +1382,11 @@ impl Element for InteractiveText {
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
                             text_layout
-                                .index_for_position(window.mouse_position())
+                                .index_for_position(as_recorded(
+                                    window.mouse_position(),
+                                    &hitbox,
+                                    window,
+                                ))
                                 .is_ok()
                                 && hitbox.is_hovered(window)
                                 && pending_mouse_down.get().is_none()
@@ -1394,6 +1412,12 @@ impl Element for InteractiveText {
             },
         );
     }
+}
+
+/// `position` as it falls in the frame `hitbox` was inserted in, which is where the text layout
+/// last measured its lines. The two differ once a cached view replays the text moved.
+fn as_recorded(position: Point<Pixels>, hitbox: &Hitbox, window: &Window) -> Point<Pixels> {
+    position - (window.hitbox_bounds(hitbox).origin - hitbox.origin)
 }
 
 #[cfg(test)]

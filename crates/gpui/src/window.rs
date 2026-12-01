@@ -31,6 +31,7 @@ use crate::{
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, ScrollCoast, TouchGestureRecognizer};
 use crate::interactive::TouchEvent;
+use crate::scene::{Footprint, Shift};
 
 /// A gaussian is cut off after three standard deviations.
 const BLUR_REACH: f32 = 3.;
@@ -266,7 +267,6 @@ impl WindowInvalidator {
         self.inner.borrow_mut().draw_phase = phase
     }
 
-    #[cfg(feature = "profiler")]
     pub fn phase(&self) -> DrawPhase {
         self.inner.borrow().draw_phase
     }
@@ -1092,6 +1092,10 @@ pub(crate) struct Frame {
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
+    /// The cached views this frame replayed somewhere other than where they rendered, with
+    /// where they stand now. Their listeners still hold the places they rendered at, so the
+    /// pointer arriving over one makes it render again.
+    pub(crate) moved_views: Vec<(EntityId, Bounds<Pixels>)>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -1115,7 +1119,7 @@ pub(crate) struct PrepaintStateIndex {
 
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
-    scene_index: usize,
+    pub(crate) scene_index: usize,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds_index: usize,
     mouse_listeners_index: usize,
@@ -1149,6 +1153,7 @@ impl Frame {
             input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
             cursor_styles: Vec::new(),
+            moved_views: Vec::new(),
 
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: FxHashMap::default(),
@@ -1173,6 +1178,7 @@ impl Frame {
         self.input_handlers.clear();
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
+        self.moved_views.clear();
         self.hitboxes.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
@@ -4689,7 +4695,7 @@ impl Window {
                             .iter()
                             .copied(),
                     );
-                    self.reuse_prepaint(prepaint_range);
+                    self.reuse_prepaint(prepaint_range, None);
                 }
                 let prepaint_end = self.prepaint_index();
                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
@@ -4735,7 +4741,7 @@ impl Window {
                 });
                 deferred_draw.accessed_entities.extend(accessed_entities);
             } else {
-                self.reuse_paint(deferred_draw.paint_range.clone());
+                self.reuse_paint(deferred_draw.paint_range.clone(), None);
             }
             let paint_end = self.paint_index();
             deferred_draw.paint_range = paint_start..paint_end;
@@ -4762,12 +4768,23 @@ impl Window {
         }
     }
 
-    pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
-        self.next_frame.hitboxes.extend(
-            self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
-                .iter()
-                .cloned(),
-        );
+    /// Records again what a cached view prepainted last frame, moved by `shift` when the view
+    /// moved since. A moved view holds no tooltips and no deferred draws, which
+    /// [`Window::view_shift`] makes sure of.
+    pub(crate) fn reuse_prepaint(
+        &mut self,
+        range: Range<PrepaintStateIndex>,
+        shift: Option<&Shift>,
+    ) {
+        let hitboxes =
+            &self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index];
+        match shift {
+            None => self.next_frame.hitboxes.extend(hitboxes.iter().cloned()),
+            Some(shift) => self
+                .next_frame
+                .hitboxes
+                .extend(hitboxes.iter().map(|hitbox| moved_hitbox(hitbox, shift))),
+        }
         self.next_frame.tooltip_requests.extend(
             self.rendered_frame.tooltip_requests
                 [range.start.tooltips_index..range.end.tooltips_index]
@@ -4832,14 +4849,19 @@ impl Window {
         }
     }
 
-    pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+    /// Paints again what a cached view painted last frame, moved by `shift` when the view moved
+    /// since. A moved view holds no input handlers, which [`Window::view_shift`] makes sure of.
+    pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>, shift: Option<&Shift>) {
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
             [range.start.debug_bounds_index..range.end.debug_bounds_index]
         {
-            self.next_frame
-                .record_debug_bounds(selector.clone(), *bounds);
+            let offset = shift.map_or_else(Point::default, |shift| shift.logical);
+            self.next_frame.record_debug_bounds(
+                selector.clone(),
+                Bounds::new(bounds.origin + offset, bounds.size),
+            );
         }
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
@@ -4851,7 +4873,10 @@ impl Window {
             self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
                 ..range.end.window_control_hitboxes_index]
                 .iter()
-                .cloned(),
+                .map(|(area, hitbox)| match shift {
+                    None => (*area, hitbox.clone()),
+                    Some(shift) => (*area, moved_hitbox(hitbox, shift)),
+                }),
         );
         self.next_frame.input_handlers.extend(
             self.rendered_frame.input_handlers
@@ -4878,10 +4903,209 @@ impl Window {
 
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
-        self.next_frame.scene.replay(
-            range.start.scene_index..range.end.scene_index,
-            &self.rendered_frame.scene,
+        let scene_range = range.start.scene_index..range.end.scene_index;
+        match shift {
+            None => self
+                .next_frame
+                .scene
+                .replay(scene_range, &self.rendered_frame.scene),
+            Some(shift) => {
+                self.next_frame
+                    .scene
+                    .replay_moved(scene_range, &self.rendered_frame.scene, shift)
+            }
+        }
+    }
+
+    /// The device mask a primitive painted here gets.
+    pub(crate) fn primitive_mask(&self) -> Bounds<ScaledPixels> {
+        self.cover_bounds(self.content_mask().bounds)
+    }
+
+    /// How a cached view that recorded its output at `was` inside the mask `was_mask` can replay
+    /// it at `now` inside the current mask, or `None` when it has to render. The view has to
+    /// keep its size and move a whole number of device pixels, so snapped edges and glyph
+    /// positions land where a render would put them. It renders when its output reads where it
+    /// stands or could change by moving: a tooltip, a deferred draw or an input handler,
+    /// something its clip left out, a mask it set that the clip around it could cut
+    /// differently now, a window edge, or the pointer over it before or after, whose hover a
+    /// render would show.
+    pub(crate) fn view_shift(
+        &self,
+        was: Bounds<Pixels>,
+        was_mask: &ContentMask<Pixels>,
+        now: Bounds<Pixels>,
+        prepaint: &Range<PrepaintStateIndex>,
+        paint: &Range<PaintIndex>,
+        footprint: &Footprint,
+    ) -> Option<Shift> {
+        if was.size != now.size || footprint.fixed {
+            return None;
+        }
+        if prepaint.end.tooltips_index != prepaint.start.tooltips_index
+            || prepaint.end.deferred_draws_index != prepaint.start.deferred_draws_index
+            || paint.end.input_handlers_index != paint.start.input_handlers_index
+        {
+            return None;
+        }
+
+        let scale_factor = self.scale_factor();
+        let logical = now.origin - was.origin;
+        let whole = |value: Pixels| {
+            let device = value.0 * scale_factor;
+            ((device - device.round()).abs() < 1e-3).then(|| ScaledPixels(device.round()))
+        };
+        let device = point(whole(logical.x)?, whole(logical.y)?);
+        let moved = |bounds: Bounds<ScaledPixels>| Bounds::new(bounds.origin + device, bounds.size);
+
+        // Masks are compared on the device pixels primitives carry, since rounding them out
+        // can land a pixel apart from the bounds they came from.
+        let from = self.cover_bounds(was_mask.bounds);
+        let to = self.primitive_mask();
+        let span = |bounds: Bounds<ScaledPixels>, axis: usize| match axis {
+            0 => (bounds.left().0, bounds.right().0),
+            _ => (bounds.top().0, bounds.bottom().0),
+        };
+        // Along an axis where the mask around the view moved exactly as far as the view, as a
+        // row's own clip does, every mask inside moves along. Along any other, the mask around
+        // it may now cut a mask the view set differently, unless that mask lies strictly
+        // inside it before and after the move, so the view's own clip decides alone.
+        let rigid = [0, 1].map(|axis| span(moved(from), axis) == span(to, axis));
+        // A view holding the whole clip around it may hold an element clipping to bounds wider
+        // than that clip, whose mask came out as the outer one but has to be cut anew.
+        let holds = |bounds: Bounds<Pixels>, outer: Bounds<ScaledPixels>| {
+            let bounds = self.cover_bounds(bounds);
+            bounds.origin.x <= outer.origin.x
+                && bounds.origin.y <= outer.origin.y
+                && bounds.right() >= outer.right()
+                && bounds.bottom() >= outer.bottom()
+        };
+        if !(rigid[0] && rigid[1]) && (holds(was, from) || holds(now, to)) {
+            return None;
+        }
+        let strictly = |inner: Bounds<ScaledPixels>, outer: Bounds<ScaledPixels>, axis: usize| {
+            let ((start, end), (outer_start, outer_end)) = (span(inner, axis), span(outer, axis));
+            start > outer_start && end < outer_end
+        };
+        if let Some(inner) = footprint.inner
+            && (0..2).any(|axis| {
+                !rigid[axis] && !(strictly(inner, from, axis) && strictly(moved(inner), to, axis))
+            })
+        {
+            return None;
+        }
+
+        // Hitboxes are clipped to the window on every side, and past the right and bottom
+        // edges the frame goes on into the overscan, where a clip reaching an edge grows and a
+        // quad ending at one gets strips. So along an axis the view moves along, its masks stay
+        // inside the window, and nothing it draws reaches those edges while there is overscan.
+        let width = (self.viewport_size.width.0 * scale_factor).round();
+        let height = (self.viewport_size.height.0 * scale_factor).round();
+        let overscan = self.backdrop_overscan_pixels();
+        let axes = [
+            (device.x.0 != 0., !overscan.width.is_zero(), width),
+            (device.y.0 != 0., !overscan.height.is_zero(), height),
+        ];
+        let clear = |bounds: Bounds<ScaledPixels>, mask: bool| {
+            axes.iter()
+                .enumerate()
+                .all(|(axis, &(moves, overscanned, edge))| {
+                    let (start, end) = span(bounds, axis);
+                    !moves
+                        || ((!overscanned || end < edge - 0.5)
+                            && (!mask || (start >= 0. && end <= edge)))
+                })
+        };
+        let clear_both = |bounds: Bounds<ScaledPixels>, mask: bool| {
+            clear(bounds, mask) && clear(moved(bounds), mask)
+        };
+        if footprint
+            .extent
+            .is_some_and(|extent| !clear_both(extent, false))
+            || footprint
+                .inner
+                .is_some_and(|inner| !clear_both(inner, true))
+        {
+            return None;
+        }
+
+        // A hitbox clipped by an element inside the view carries that clip, which the mask
+        // around the view may now cut differently. Hitboxes clip on logical pixels, so the
+        // rules of an inner mask are checked there, against the masks clipped to the window.
+        let hitboxes = &self.rendered_frame.hitboxes
+            [prepaint.start.hitboxes_index..prepaint.end.hitboxes_index];
+        let visible = Bounds::new(Point::default(), self.viewport_size);
+        let hitbox_from = was_mask.bounds.intersect(&visible);
+        let hitbox_to = self.content_mask().bounds.intersect(&visible);
+        let logical_span = |bounds: Bounds<Pixels>, axis: usize| match axis {
+            0 => (bounds.left().0, bounds.right().0),
+            _ => (bounds.top().0, bounds.bottom().0),
+        };
+        let logical_moved =
+            |bounds: Bounds<Pixels>| Bounds::new(bounds.origin + logical, bounds.size);
+        let hitbox_rigid = [0, 1].map(|axis| {
+            logical_span(logical_moved(hitbox_from), axis) == logical_span(hitbox_to, axis)
+        });
+        let logical_strictly = |inner: Bounds<Pixels>, outer: Bounds<Pixels>, axis: usize| {
+            let ((start, end), (outer_start, outer_end)) =
+                (logical_span(inner, axis), logical_span(outer, axis));
+            start > outer_start && end < outer_end
+        };
+        if hitboxes.iter().any(|hitbox| {
+            let mask = hitbox.content_mask.bounds;
+            mask != hitbox_from
+                && (0..2).any(|axis| {
+                    !hitbox_rigid[axis]
+                        && !(logical_strictly(mask, hitbox_from, axis)
+                            && logical_strictly(logical_moved(mask), hitbox_to, axis))
+                })
+        }) {
+            return None;
+        }
+
+        let pointer = self.mouse_position();
+        let under = |bounds: Bounds<Pixels>| {
+            bounds.contains(&pointer)
+                || Bounds::new(bounds.origin + logical, bounds.size).contains(&pointer)
+        };
+        if under(was)
+            || hitboxes
+                .iter()
+                .any(|hitbox| under(hitbox.bounds) || self.captured_hitbox == Some(hitbox.id))
+        {
+            return None;
+        }
+
+        Some(Shift {
+            logical,
+            device,
+            outer: (from, to),
+            hitbox_outer: (hitbox_from, hitbox_to),
+        })
+    }
+
+    /// Where `hitbox` stands in the frame drawn last, or in the one being drawn while it
+    /// prepaints or paints. A cached view replayed in a new place moves its hitboxes but keeps
+    /// the ones its listeners captured where it rendered, so a listener that measures against
+    /// its hitbox asks here. Falls back to the captured bounds once the hitbox is gone.
+    pub fn hitbox_bounds(&self, hitbox: &Hitbox) -> Bounds<Pixels> {
+        let drawing = matches!(
+            self.invalidator.phase(),
+            DrawPhase::Prepaint | DrawPhase::Paint
         );
+        let find = |frame: &Frame| {
+            frame
+                .hitboxes
+                .iter()
+                .rev()
+                .find(|found| found.id == hitbox.id)
+                .map(|found| found.bounds)
+        };
+        drawing
+            .then(|| find(&self.next_frame))
+            .flatten()
+            .or_else(|| find(&self.rendered_frame))
+            .unwrap_or(hitbox.bounds)
     }
 
     /// Push a text style onto the stack, and call a function with that style active.
@@ -7514,6 +7738,19 @@ impl Window {
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
 
+        // A view replayed in a new place renders again once the pointer reaches it, so the
+        // listeners after this event measure against where it stands.
+        if !self.rendered_frame.moved_views.is_empty() {
+            let pointer = self.mouse_position();
+            self.rendered_frame.moved_views.retain(|(view, bounds)| {
+                let reached = bounds.contains(&pointer);
+                if reached {
+                    cx.notify(*view);
+                }
+                !reached
+            });
+        }
+
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
             self.reset_cursor_style(cx);
@@ -9502,6 +9739,25 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
         Ok(())
     } else {
         ELEMENT_ARENA.try_with(|arena| callback(&mut arena.borrow_mut()))
+    }
+}
+
+/// `hitbox` moved along by `shift`. A mask the view it belongs to was drawn inside alone
+/// becomes the one around the view now, and any other moves with the view.
+fn moved_hitbox(hitbox: &Hitbox, shift: &Shift) -> Hitbox {
+    let (from, to) = shift.hitbox_outer;
+    let mask = hitbox.content_mask.bounds;
+    let content_mask = ContentMask {
+        bounds: match mask == from {
+            true => to,
+            false => Bounds::new(mask.origin + shift.logical, mask.size),
+        },
+    };
+    Hitbox {
+        id: hitbox.id,
+        bounds: Bounds::new(hitbox.bounds.origin + shift.logical, hitbox.bounds.size),
+        content_mask,
+        behavior: hitbox.behavior,
     }
 }
 
