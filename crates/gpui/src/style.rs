@@ -797,7 +797,13 @@ impl Style {
                         point(min.x, bounds.origin.y),
                         point(max.x, bounds.bottom_right().y),
                     ),
-                    // x hidden, y visible
+                    // x hidden, y visible: only the width clips, as truncated text needs, so
+                    // glyphs reaching past a tight line height still draw whole
+                    (false, true) if self.overflow.x == Overflow::Hidden => Bounds::from_corners(
+                        point(min.x, Pixels::MIN / 2.),
+                        point(max.x, Pixels::MAX / 2.),
+                    ),
+                    // x scrolls, y visible
                     (false, true) => Bounds::from_corners(
                         point(bounds.origin.x, min.y),
                         point(bounds.bottom_right().x, max.y),
