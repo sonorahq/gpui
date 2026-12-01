@@ -355,6 +355,9 @@ struct ViewElementState {
     /// What a replay that moves the view has to know about what it painted, `None` unless the
     /// view is movable and painted.
     footprint: Option<Footprint>,
+    /// Whether the view's paint left out something clipped away whole, which a replay leaves
+    /// out too and has to count again for the views around it.
+    clipped: bool,
     /// Whether the view was replayed somewhere other than where it last rendered, so its
     /// listeners hold places it no longer stands at.
     moved: bool,
@@ -680,6 +683,7 @@ fn prepaint_view(
                         frame: window.drawn_frames,
                         painted: None,
                         footprint: None,
+                        clipped: false,
                         moved: false,
                         shift: None,
                         cache_key: ViewElementCacheKey {
@@ -746,6 +750,9 @@ fn paint_view(
                     } else {
                         let shift = element_state.shift.take();
                         window.reuse_paint(element_state.paint_range.clone(), shift.as_ref());
+                        if element_state.clipped {
+                            window.next_frame.scene.note_clipped_away();
+                        }
                         if let Some(shift) = shift {
                             element_state.footprint = element_state
                                 .footprint
@@ -765,7 +772,8 @@ fn paint_view(
                     }
                     // Something clipped away whole is missing from the output, and a move
                     // could bring it into view.
-                    if window.next_frame.scene.clipped_away() != clipped_away
+                    element_state.clipped = window.next_frame.scene.clipped_away() != clipped_away;
+                    if element_state.clipped
                         && let Some(footprint) = &mut element_state.footprint
                     {
                         footprint.fixed = true;

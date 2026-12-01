@@ -5030,20 +5030,34 @@ impl Window {
         }
 
         // A hitbox clipped by an element inside the view carries that clip, which the mask
-        // around the view may now cut differently, so it follows the rules of an inner mask.
+        // around the view may now cut differently. Hitboxes clip on logical pixels, so the
+        // rules of an inner mask are checked there, against the masks clipped to the window.
         let hitboxes = &self.rendered_frame.hitboxes
             [prepaint.start.hitboxes_index..prepaint.end.hitboxes_index];
         let visible = Bounds::new(Point::default(), self.viewport_size);
         let hitbox_from = was_mask.bounds.intersect(&visible);
+        let hitbox_to = self.content_mask().bounds.intersect(&visible);
+        let logical_span = |bounds: Bounds<Pixels>, axis: usize| match axis {
+            0 => (bounds.left().0, bounds.right().0),
+            _ => (bounds.top().0, bounds.bottom().0),
+        };
+        let logical_moved =
+            |bounds: Bounds<Pixels>| Bounds::new(bounds.origin + logical, bounds.size);
+        let hitbox_rigid = [0, 1].map(|axis| {
+            logical_span(logical_moved(hitbox_from), axis) == logical_span(hitbox_to, axis)
+        });
+        let logical_strictly = |inner: Bounds<Pixels>, outer: Bounds<Pixels>, axis: usize| {
+            let ((start, end), (outer_start, outer_end)) =
+                (logical_span(inner, axis), logical_span(outer, axis));
+            start > outer_start && end < outer_end
+        };
         if hitboxes.iter().any(|hitbox| {
             let mask = hitbox.content_mask.bounds;
-            if mask == hitbox_from {
-                return false;
-            }
-            let mask = self.cover_bounds(mask);
-            !clear_both(mask, true)
-                || (0..2).any(|axis| {
-                    !rigid[axis] && !(strictly(mask, from, axis) && strictly(moved(mask), to, axis))
+            mask != hitbox_from
+                && (0..2).any(|axis| {
+                    !hitbox_rigid[axis]
+                        && !(logical_strictly(mask, hitbox_from, axis)
+                            && logical_strictly(logical_moved(mask), hitbox_to, axis))
                 })
         }) {
             return None;
@@ -5066,7 +5080,7 @@ impl Window {
             logical,
             device,
             outer: (from, to),
-            hitbox_outer: (hitbox_from, self.content_mask().bounds.intersect(&visible)),
+            hitbox_outer: (hitbox_from, hitbox_to),
         })
     }
 
