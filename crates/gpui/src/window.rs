@@ -5066,10 +5066,7 @@ impl Window {
             logical,
             device,
             outer: (from, to),
-            hitbox_outer: (
-                hitbox_from,
-                self.content_mask().bounds.intersect(&visible),
-            ),
+            hitbox_outer: (hitbox_from, self.content_mask().bounds.intersect(&visible)),
         })
     }
 
