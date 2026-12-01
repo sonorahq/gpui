@@ -108,6 +108,173 @@ pub(crate) struct LayerKey {
     max_shared_kind: PrimitiveKind,
 }
 
+/// How far a cached view moved since it painted what a replay paints again, and the clip it was
+/// painted inside, which stayed where it was.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shift {
+    /// The move in logical pixels.
+    pub(crate) logical: Point<Pixels>,
+    /// The same move in device pixels, a whole number of them along each axis, so everything
+    /// snapped to the pixel grid stays on it.
+    pub(crate) device: Point<ScaledPixels>,
+    /// The device mask around the view where it recorded its output, and the one around it
+    /// now. A primitive clipped by the first alone takes the second, and one clipped inside the
+    /// view moves with the view.
+    pub(crate) outer: (Bounds<ScaledPixels>, Bounds<ScaledPixels>),
+    /// The same two masks as hitboxes take them, in logical pixels and cut to the window.
+    pub(crate) hitbox_outer: (Bounds<Pixels>, Bounds<Pixels>),
+}
+
+/// What a replay that moves a run of paint operations has to know about them, gathered once
+/// when they are painted and moved along with them after that.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Footprint {
+    /// Everything the run draws, before clipping, in device pixels.
+    pub(crate) extent: Option<Bounds<ScaledPixels>>,
+    /// The masks narrower than the one around the run, joined.
+    pub(crate) inner: Option<Bounds<ScaledPixels>>,
+    /// Whether the run holds something a move cannot carry: a path, whose tiles are binned on
+    /// the grid where it was painted, a surface or a native view.
+    pub(crate) fixed: bool,
+}
+
+impl Shift {
+    /// `bounds` moved along.
+    #[inline]
+    pub(crate) fn bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        Bounds::new(bounds.origin + self.device, bounds.size)
+    }
+
+    /// The mask a primitive moved along clips to.
+    #[inline]
+    pub(crate) fn mask(&self, mask: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        match mask == self.outer.0 {
+            true => self.outer.1,
+            false => self.bounds(mask),
+        }
+    }
+
+    fn content_mask(&self, mask: ContentMask<ScaledPixels>) -> ContentMask<ScaledPixels> {
+        ContentMask {
+            bounds: self.mask(mask.bounds),
+        }
+    }
+
+    /// A transformation that does to the moved sprite what `matrix` did where it was. It turns
+    /// the sprite about the same point of it, so the translation takes up what the rotation and
+    /// scale make of the move.
+    fn transformation(&self, matrix: TransformationMatrix) -> TransformationMatrix {
+        if matrix == TransformationMatrix::unit() {
+            return matrix;
+        }
+        let [[xx, xy], [yx, yy]] = matrix.rotation_scale;
+        let (x, y) = (self.device.x.0, self.device.y.0);
+        TransformationMatrix {
+            rotation_scale: matrix.rotation_scale,
+            translation: [
+                matrix.translation[0] + x - (xx * x + xy * y),
+                matrix.translation[1] + y - (yx * x + yy * y),
+            ],
+        }
+    }
+
+    pub(crate) fn sprite(&self, sprite: MonochromeSprite) -> MonochromeSprite {
+        MonochromeSprite {
+            bounds: self.bounds(sprite.bounds),
+            content_mask: self.content_mask(sprite.content_mask),
+            transformation: self.transformation(sprite.transformation),
+            ..sprite
+        }
+    }
+
+    pub(crate) fn filter(&self, filter: Filter) -> Filter {
+        Filter {
+            clip: match filter.clip.is_empty() {
+                true => filter.clip,
+                false => self.bounds(filter.clip),
+            },
+            ..filter
+        }
+    }
+
+    /// `primitive` moved along. A path, a surface and a native view come back as they were,
+    /// since a [`Footprint`] holding one is never moved.
+    pub(crate) fn primitive(&self, primitive: Primitive) -> Primitive {
+        match primitive {
+            Primitive::Shadow(shadow) => Primitive::Shadow(Shadow {
+                bounds: self.bounds(shadow.bounds),
+                content_mask: self.content_mask(shadow.content_mask),
+                shape_bounds: self.bounds(shadow.shape_bounds),
+                element_bounds: self.bounds(shadow.element_bounds),
+                ..shadow
+            }),
+            Primitive::Backdrop(backdrop) => Primitive::Backdrop(Backdrop {
+                bounds: self.bounds(backdrop.bounds),
+                content_mask: self.content_mask(backdrop.content_mask),
+                ..backdrop
+            }),
+            Primitive::Quad(quad) => Primitive::Quad(Quad {
+                bounds: self.bounds(quad.bounds),
+                content_mask: self.content_mask(quad.content_mask),
+                ..quad
+            }),
+            Primitive::Shader(shader) => Primitive::Shader(ShaderQuad {
+                bounds: self.bounds(shader.bounds),
+                content_mask: self.content_mask(shader.content_mask),
+                ..shader
+            }),
+            Primitive::Underline(underline) => Primitive::Underline(Underline {
+                bounds: self.bounds(underline.bounds),
+                content_mask: self.content_mask(underline.content_mask),
+                ..underline
+            }),
+            Primitive::MonochromeSprite(sprite) => Primitive::MonochromeSprite(self.sprite(sprite)),
+            Primitive::SubpixelSprite(sprite) => Primitive::SubpixelSprite(SubpixelSprite {
+                bounds: self.bounds(sprite.bounds),
+                content_mask: self.content_mask(sprite.content_mask),
+                transformation: self.transformation(sprite.transformation),
+                ..sprite
+            }),
+            Primitive::PolychromeSprite(sprite) => Primitive::PolychromeSprite(PolychromeSprite {
+                bounds: self.bounds(sprite.bounds),
+                content_mask: self.content_mask(sprite.content_mask),
+                ..sprite
+            }),
+            Primitive::Path(_) | Primitive::Surface(_) | Primitive::NativeView(_) => {
+                debug_assert!(false, "a fixed primitive was moved");
+                primitive
+            }
+        }
+    }
+}
+
+impl Footprint {
+    /// The footprint of the same run moved by `device` pixels.
+    pub(crate) fn moved(self, device: Point<ScaledPixels>) -> Self {
+        let shift = |bounds: Bounds<ScaledPixels>| Bounds::new(bounds.origin + device, bounds.size);
+        Self {
+            extent: self.extent.map(shift),
+            inner: self.inner.map(shift),
+            fixed: self.fixed,
+        }
+    }
+
+    fn include(
+        &mut self,
+        bounds: Bounds<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
+        outer: Bounds<ScaledPixels>,
+    ) {
+        let join = |into: &mut Option<Bounds<ScaledPixels>>, bounds: Bounds<ScaledPixels>| {
+            *into = Some(into.map_or(bounds, |joined| joined.join(&bounds)));
+        };
+        join(&mut self.extent, bounds);
+        if mask != outer {
+            join(&mut self.inner, mask);
+        }
+    }
+}
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
@@ -142,6 +309,8 @@ pub struct Scene {
     /// renderer draws the frame this much larger and shows only the window's part of it.
     pub overscan: Size<DevicePixels>,
     animations: Vec<SpriteAnimation>,
+    /// How many primitives this frame were clipped away whole and left out of the scene.
+    clipped_away: usize,
 }
 
 #[expect(missing_docs)]
@@ -170,6 +339,7 @@ impl Scene {
         self.native_views.clear();
         self.overscan = Size::default();
         self.animations.clear();
+        self.clipped_away = 0;
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -243,6 +413,49 @@ impl Scene {
 
     pub fn len(&self) -> usize {
         self.paint_operations.len()
+    }
+
+    /// How many primitives this frame were clipped away whole, which a run that dropped one
+    /// cannot be moved into view without.
+    pub(crate) fn clipped_away(&self) -> usize {
+        self.clipped_away
+    }
+
+    /// Counts something an element left out because it lay outside its clip, as text does
+    /// with glyphs, among the primitives clipped away.
+    pub(crate) fn note_clipped_away(&mut self) {
+        self.clipped_away += 1;
+    }
+
+    /// What a replay that moves the paint operations `range` has to know about them, with
+    /// `outer` the device mask they were painted inside.
+    pub(crate) fn footprint(&self, range: Range<usize>, outer: Bounds<ScaledPixels>) -> Footprint {
+        let mut footprint = Footprint::default();
+        for operation in &self.paint_operations[range] {
+            match operation {
+                PaintOperation::Primitive(primitive) => match primitive {
+                    Primitive::Path(_) | Primitive::Surface(_) | Primitive::NativeView(_) => {
+                        footprint.fixed = true;
+                    }
+                    primitive => footprint.include(
+                        primitive
+                            .transformation()
+                            .transform_bounds(*primitive.bounds()),
+                        primitive.content_mask().bounds,
+                        outer,
+                    ),
+                },
+                PaintOperation::StartFilter(bounds, _, content_mask, _) => {
+                    footprint.include(*bounds, *content_mask, outer)
+                }
+                PaintOperation::StartLayer(_)
+                | PaintOperation::EndLayer
+                | PaintOperation::EndFilter
+                | PaintOperation::StartSpan(..)
+                | PaintOperation::EndSpan => {}
+            }
+        }
+        footprint
     }
 
     /// Notes the history at the current paint operation index, so a later frame can replay
@@ -580,6 +793,7 @@ impl Scene {
     fn try_insert_primitive(&mut self, mut primitive: Primitive) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
+            self.clipped_away += 1;
             return false;
         }
 
@@ -720,12 +934,23 @@ impl Scene {
     /// there, which is the order a fresh insert would give it, and the bounds tree skips its
     /// searches. The history covers open filters and layers too, so a match holds inside them.
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+        self.replay_with(range, prev_scene, None);
+    }
+
+    /// Paints the operations `range` of `prev_scene` again, moved by `shift`. Moved primitives
+    /// land in new places of the bounds tree, so none of them keeps its order.
+    pub(crate) fn replay_moved(&mut self, range: Range<usize>, prev_scene: &Scene, shift: &Shift) {
+        self.replay_with(range, prev_scene, Some(shift));
+    }
+
+    fn replay_with(&mut self, range: Range<usize>, prev_scene: &Scene, shift: Option<&Shift>) {
         let first_mark = prev_scene
             .marks
             .partition_point(|(index, _)| *index < range.start);
         // Inside an open paint layer every primitive takes the layer's order when it closes,
         // which the history does not foresee, so nothing there keeps its order.
-        let keep = self.layer_stack.is_empty()
+        let keep = shift.is_none()
+            && self.layer_stack.is_empty()
             && prev_scene.marks.get(first_mark) == Some(&(range.start, self.history));
         // A paint layer gets its order when the outermost one closes, so a layer keeps its
         // order only when the replay opens every layer around it and closes it again.
@@ -746,14 +971,21 @@ impl Scene {
                     if has_animations
                         && let Some((sprite, animation)) = prev_scene.animated_sprite(primitive)
                     {
-                        match keep {
-                            true => self.keep_animated_sprite(sprite, animation),
-                            false => self.insert_animated_sprite(sprite, animation),
+                        match (keep, shift) {
+                            (true, _) => self.keep_animated_sprite(sprite, animation),
+                            (false, None) => self.insert_animated_sprite(sprite, animation),
+                            (false, Some(shift)) => self.insert_animated_sprite(
+                                shift.sprite(sprite),
+                                animation.moved(shift.logical),
+                            ),
                         }
                     } else {
-                        match keep {
-                            true => self.keep_primitive(primitive.clone()),
-                            false => self.insert_primitive(primitive.clone()),
+                        match (keep, shift) {
+                            (true, _) => self.keep_primitive(primitive.clone()),
+                            (false, None) => self.insert_primitive(primitive.clone()),
+                            (false, Some(shift)) => {
+                                self.insert_primitive(shift.primitive(primitive.clone()))
+                            }
                         }
                     }
                 }
@@ -763,10 +995,25 @@ impl Scene {
                 },
                 PaintOperation::EndLayer => self.pop_layer(),
                 PaintOperation::StartFilter(bounds, transform_origin, content_mask, filter) => {
-                    self.push_filter(*bounds, *transform_origin, *content_mask, *filter)
+                    match shift {
+                        None => {
+                            self.push_filter(*bounds, *transform_origin, *content_mask, *filter)
+                        }
+                        Some(shift) => self.push_filter(
+                            shift.bounds(*bounds),
+                            *transform_origin + shift.device,
+                            shift.mask(*content_mask),
+                            shift.filter(*filter),
+                        ),
+                    }
                 }
                 PaintOperation::EndFilter => self.pop_filter(),
-                PaintOperation::StartSpan(id, bounds) => self.push_span(*id, *bounds),
+                PaintOperation::StartSpan(id, bounds) => match shift {
+                    None => self.push_span(*id, *bounds),
+                    Some(shift) => {
+                        self.push_span(*id, Bounds::new(bounds.origin + shift.logical, bounds.size))
+                    }
+                },
                 PaintOperation::EndSpan => self.pop_span(),
             }
         }
@@ -2951,6 +3198,14 @@ pub(crate) struct SpriteAnimation {
 }
 
 impl SpriteAnimation {
+    /// The same animation of a sprite moved by `offset`.
+    fn moved(self, offset: Point<Pixels>) -> Self {
+        Self {
+            center: self.center + offset,
+            ..self
+        }
+    }
+
     pub(crate) fn new(
         transformation: TimedTransformation,
         center: Point<Pixels>,

@@ -4,7 +4,11 @@ use crate::{
     LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size, Style,
     StyleRefinement, TextStyle, WeakEntity,
 };
-use crate::{Empty, Window, taffy::Unrounded};
+use crate::{
+    Empty, Window,
+    scene::{Footprint, Shift},
+    taffy::Unrounded,
+};
 use anyhow::Result;
 use collections::FxHashSet;
 use refineable::Refineable;
@@ -266,6 +270,8 @@ pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
     cached_style: Option<StyleRefinement>,
+    /// Whether the cache may replay the view moved, see [`ViewElement::movable`].
+    movable: bool,
     /// The node the view took in its parent's layout, from [`Element::request_layout`].
     layout_id: Option<LayoutId>,
     #[cfg(feature = "profiler")]
@@ -290,6 +296,7 @@ impl<V: View> ViewElement<V> {
         ViewElement {
             entity_id,
             cached_style: None,
+            movable: false,
             layout_id: None,
             #[cfg(feature = "profiler")]
             view_type_name,
@@ -312,6 +319,22 @@ impl<V: View> ViewElement<V> {
         self.cached_style = Some(style);
         self
     }
+
+    /// Lets a cached view that only moved since last frame, as rows of a scrolled list do,
+    /// replay last frame's output moved along instead of rendering again. It still renders
+    /// whenever a render could come out differently, such as under the pointer or where its
+    /// clip left something out, see [`Window::view_shift`].
+    ///
+    /// The view promises that nothing it renders decides what to draw from where it stands,
+    /// as a virtual list does from its clip, and that nothing keeps its bounds past the frame
+    /// other than through gpui's elements. An `Rc` a canvas fills with its bounds, or a
+    /// listener that measures against bounds it captured, still holds where the view rendered
+    /// until the pointer reaches the view and it renders again. gpui's own listeners measure
+    /// against [`Window::hitbox_bounds`] instead.
+    pub fn movable(mut self) -> Self {
+        self.movable = true;
+        self
+    }
 }
 
 struct ViewElementState {
@@ -329,6 +352,14 @@ struct ViewElementState {
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
+    /// What a replay that moves the view has to know about what it painted, `None` unless the
+    /// view is movable and painted.
+    footprint: Option<Footprint>,
+    /// Whether the view was replayed somewhere other than where it last rendered, so its
+    /// listeners hold places it no longer stands at.
+    moved: bool,
+    /// The move prepaint replayed the view with, which its paint replays with too.
+    shift: Option<Shift>,
 }
 
 struct ViewElementCacheKey {
@@ -427,6 +458,7 @@ impl<V: View> Element for ViewElement<V> {
             let start = window.window_profiler.begin_view();
             let prepainted = prepaint_view(
                 entity_id,
+                self.movable,
                 global_id,
                 self.layout_id
                     .expect("a view requests its layout before it prepaints"),
@@ -466,6 +498,7 @@ impl<V: View> Element for ViewElement<V> {
             paint_view(
                 entity_id,
                 self.cached_style.is_some(),
+                self.movable,
                 global_id,
                 element,
                 window,
@@ -536,6 +569,7 @@ fn request_layout_component(
 #[inline(never)]
 fn prepaint_view(
     entity_id: EntityId,
+    movable: bool,
     global_id: Option<&GlobalElementId>,
     layout_id: LayoutId,
     bounds: Bounds<Pixels>,
@@ -567,8 +601,6 @@ fn prepaint_view(
                 // would lose the view. Opacity is compared by bits so that a NaN opacity still
                 // matches itself and the view keeps using its cache.
                 if let Some(mut element_state) = element_state
-                    && element_state.cache_key.bounds == bounds
-                    && element_state.cache_key.content_mask == content_mask
                     && element_state.cache_key.text_style == text_style
                     && element_state.cache_key.rem_size == rem_size
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
@@ -578,15 +610,43 @@ fn prepaint_view(
                     && !window.a11y.is_active()
                     && last_frame(element_state.frame)
                     && element_state.painted.is_some_and(last_frame)
+                    && let Some(shift) = match element_state.cache_key.bounds == bounds {
+                        true => {
+                            (element_state.cache_key.content_mask == content_mask).then_some(None)
+                        }
+                        false => element_state
+                            .footprint
+                            .filter(|_| movable)
+                            .and_then(|footprint| {
+                                window.view_shift(
+                                    element_state.cache_key.bounds,
+                                    &element_state.cache_key.content_mask,
+                                    bounds,
+                                    &element_state.prepaint_range,
+                                    &element_state.paint_range,
+                                    &footprint,
+                                )
+                            })
+                            .map(Some),
+                    }
                 {
                     let prepaint_start = window.prepaint_index();
                     window.note_view_cache(true);
-                    window.reuse_prepaint(element_state.prepaint_range.clone());
+                    window.reuse_prepaint(element_state.prepaint_range.clone(), shift.as_ref());
                     cx.entities
                         .extend_accessed(element_state.accessed_entities.iter().copied());
                     let prepaint_end = window.prepaint_index();
                     element_state.prepaint_range = prepaint_start..prepaint_end;
                     element_state.frame = window.drawn_frames;
+                    if shift.is_some() {
+                        element_state.cache_key.bounds = bounds;
+                        element_state.cache_key.content_mask = content_mask;
+                        element_state.moved = true;
+                    }
+                    element_state.shift = shift;
+                    if element_state.moved {
+                        window.next_frame.moved_views.push((entity_id, bounds));
+                    }
 
                     return (None, element_state);
                 }
@@ -619,6 +679,9 @@ fn prepaint_view(
                         paint_range: PaintIndex::default()..PaintIndex::default(),
                         frame: window.drawn_frames,
                         painted: None,
+                        footprint: None,
+                        moved: false,
+                        shift: None,
                         cache_key: ViewElementCacheKey {
                             bounds,
                             content_mask,
@@ -651,6 +714,7 @@ fn prepaint_component(
 fn paint_view(
     entity_id: EntityId,
     cached: bool,
+    movable: bool,
     global_id: Option<&GlobalElementId>,
     element: &mut Option<AnyElement>,
     window: &mut Window,
@@ -666,25 +730,46 @@ fn paint_view(
 
                     let paint_start = window.paint_index();
                     let opacity = window.element_opacity();
+                    let clipped_away = window.next_frame.scene.clipped_away();
 
                     // Prepaint can only predict the opacity paint applies: an ancestor's
                     // hover or drag-over style depends on this frame's hit test, which
                     // isn't known until prepaint finishes. The key records what was
                     // actually painted, and output replayed under a different opacity is
                     // redrawn on the next frame.
+                    let rendered = element.is_some();
                     if let Some(element) = element {
                         let ((), accessed_entities) =
                             cx.detect_accessed_entities(|cx| element.paint(window, cx));
                         element_state.accessed_entities.extend(accessed_entities);
                         element_state.cache_key.opacity = opacity;
                     } else {
-                        window.reuse_paint(element_state.paint_range.clone());
+                        let shift = element_state.shift.take();
+                        window.reuse_paint(element_state.paint_range.clone(), shift.as_ref());
+                        if let Some(shift) = shift {
+                            element_state.footprint = element_state
+                                .footprint
+                                .map(|footprint| footprint.moved(shift.device));
+                        }
                         if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
                             window.request_animation_frame();
                         }
                     }
 
                     let paint_end = window.paint_index();
+                    if movable && rendered {
+                        element_state.footprint = Some(window.next_frame.scene.footprint(
+                            paint_start.scene_index..paint_end.scene_index,
+                            window.primitive_mask(),
+                        ));
+                    }
+                    // Something clipped away whole is missing from the output, and a move
+                    // could bring it into view.
+                    if window.next_frame.scene.clipped_away() != clipped_away
+                        && let Some(footprint) = &mut element_state.footprint
+                    {
+                        footprint.fixed = true;
+                    }
                     element_state.paint_range = paint_start..paint_end;
                     element_state.painted = Some(window.drawn_frames);
 
@@ -713,9 +798,9 @@ fn paint_component(
 mod tests {
     use super::*;
     use crate::{
-        AnyWindowHandle, AppContext as _, Hsla, InspectorElementId, ParentElement as _,
-        Styled as _, TestAppContext, WindowHandle, blue, div, green, px, red, relative, rems, size,
-        util::FluentBuilder as _,
+        AnyWindowHandle, AppContext as _, Hsla, InspectorElementId, InteractiveElement as _,
+        ParentElement as _, StatefulInteractiveElement as _, Styled as _, TestAppContext,
+        WindowHandle, blue, div, green, px, red, relative, rems, size, util::FluentBuilder as _,
     };
     use std::{cell::Cell, rc::Rc};
 
@@ -1334,5 +1419,169 @@ mod tests {
             inline,
             "both cached"
         );
+    }
+
+    /// A row of a scrolled list: a box with a hitbox, a stripe along its top, which the list's
+    /// clip cuts away whole while part of the box still shows, and a bar clipped by a box of
+    /// its own, whose mask moves with the row.
+    struct Row {
+        color: Hsla,
+        renders: usize,
+    }
+
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            div()
+                .id("row")
+                .size_full()
+                .bg(self.color)
+                .on_mouse_down(crate::MouseButton::Left, |_, _, _| {})
+                .child(div().w(px(10.)).h(px(2.)).bg(red()))
+                .child(
+                    div()
+                        .id("clip")
+                        .mt(px(6.))
+                        .w(px(40.))
+                        .h(px(10.))
+                        .overflow_hidden()
+                        .on_mouse_down(crate::MouseButton::Left, |_, _, _| {})
+                        .child(div().w(px(60.)).h(px(4.)).bg(blue())),
+                )
+        }
+    }
+
+    /// Six 30 px movable rows in a list 100 px tall, 20 px below the window's top, scrolled by
+    /// its handle. A `wrapped` row is 150 px wide, in a box as wide as the list that clips to
+    /// it, as a virtual list lays out a row of cards. The mask around such a row moves with it
+    /// while the list's clip leaves the box whole, and the list's clip cuts it at its edges.
+    struct List {
+        rows: Vec<Entity<Row>>,
+        scroll: crate::ScrollHandle,
+        wrapped: bool,
+    }
+
+    impl Render for List {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().pt(px(20.)).child(
+                div()
+                    .id("list")
+                    .h(px(100.))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(self.rows.iter().map(|row| {
+                        match self.wrapped {
+                            true => div()
+                                .flex_none()
+                                .w_full()
+                                .h(px(30.))
+                                .overflow_hidden()
+                                .child(
+                                    row.clone()
+                                        .cached(StyleRefinement::default().w(px(150.)).h_full())
+                                        .movable(),
+                                )
+                                .into_any_element(),
+                            false => row
+                                .clone()
+                                .cached(StyleRefinement::default().w_full().h(px(30.)).flex_none())
+                                .movable()
+                                .into_any_element(),
+                        }
+                    })),
+            )
+        }
+    }
+
+    #[crate::test]
+    fn a_movable_cached_view_replays_moved_as_it_would_render(cx: &mut TestAppContext) {
+        scroll_a_list(false, cx);
+    }
+
+    #[crate::test]
+    fn a_movable_cached_view_replays_moved_with_the_clip_around_it(cx: &mut TestAppContext) {
+        scroll_a_list(true, cx);
+    }
+
+    /// Scrolls a [`List`] through pairs of moves and checks every frame against a render.
+    fn scroll_a_list(wrapped: bool, cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(200.), px(200.)), |_, cx| List {
+            rows: [red(), green(), blue(), red(), green(), blue()]
+                .into_iter()
+                .map(|color| cx.new(|_| Row { color, renders: 0 }))
+                .collect(),
+            scroll: crate::ScrollHandle::new(),
+            wrapped,
+        });
+        let list = window.root(cx).expect("the window has a root");
+        let rows = list.read_with(cx, |list, _| list.rows.clone());
+        let renders = |cx: &mut TestAppContext| -> Vec<usize> {
+            rows.iter()
+                .map(|row| row.read_with(cx, |row, _| row.renders))
+                .collect()
+        };
+        let scroll = |offset: f32, cx: &mut TestAppContext| {
+            list.update(cx, |list, cx| {
+                list.scroll.set_offset(crate::point(px(0.), px(offset)));
+                cx.notify();
+            });
+        };
+        // Every quad and hitbox of the frame drawn last, in the order they were recorded.
+        let drawn = |cx: &mut TestAppContext| -> Vec<String> {
+            cx.update_window(window.into(), |_, window, _| {
+                let frame = &window.rendered_frame;
+                frame
+                    .scene
+                    .quads
+                    .iter()
+                    .map(|quad| {
+                        format!(
+                            "{:?} {:?} {:?}",
+                            quad.bounds, quad.content_mask, quad.background
+                        )
+                    })
+                    .chain(
+                        frame
+                            .hitboxes
+                            .iter()
+                            .map(|hitbox| format!("{:?} {:?}", hitbox.bounds, hitbox.content_mask)),
+                    )
+                    .collect()
+            })
+            .expect("the window is open")
+        };
+        let refreshed = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("the window is open");
+            drawn(cx)
+        };
+
+        // Each pair of moves replays twice in a row before a render to compare with, and the
+        // row named with it stays inside the clip from where the last pair left it through
+        // both. A row standing out above the clip cut its stripe away, and has to render to
+        // show it again.
+        for (first, second, inside) in [
+            (-7., -15., 1),
+            (-40., -3., 2),
+            (0., -11., 1),
+            (-50., -30., 2),
+        ] {
+            let before = renders(cx);
+            scroll(first, cx);
+            scroll(second, cx);
+            assert_eq!(
+                renders(cx)[inside],
+                before[inside],
+                "row {inside} replays through moves {first} and {second}"
+            );
+            let moved = drawn(cx);
+            assert_eq!(moved, refreshed(cx), "moves {first} and {second}");
+        }
     }
 }
