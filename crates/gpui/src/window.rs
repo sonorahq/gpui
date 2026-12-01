@@ -8933,9 +8933,13 @@ impl Window {
             let Some(mut listener) = listener.take() else {
                 continue;
             };
+            let drawn = self.drawn_frames;
             listener(extra_data, self, cx);
             matched = true;
-            if let Some((_, _, slot @ None)) = self.rendered_frame.a11y.action_listeners.get_mut(ix)
+            // A frame drawn while the listener ran replaced the list, so its slot is gone.
+            if self.drawn_frames == drawn
+                && let Some((_, _, slot @ None)) =
+                    self.rendered_frame.a11y.action_listeners.get_mut(ix)
             {
                 *slot = Some(listener);
             }
