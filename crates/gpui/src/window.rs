@@ -4974,7 +4974,7 @@ impl Window {
         // A view holding the whole clip around it may hold an element clipping to bounds wider
         // than that clip, whose mask came out as the outer one but has to be cut anew.
         let holds = |bounds: Bounds<Pixels>, outer: Bounds<ScaledPixels>| {
-            let bounds = bounds.scale(scale_factor);
+            let bounds = self.cover_bounds(bounds);
             bounds.origin.x <= outer.origin.x
                 && bounds.origin.y <= outer.origin.y
                 && bounds.right() >= outer.right()
@@ -5029,9 +5029,27 @@ impl Window {
             return None;
         }
 
-        let pointer = self.mouse_position();
+        // A hitbox clipped by an element inside the view carries that clip, which the mask
+        // around the view may now cut differently, so it follows the rules of an inner mask.
         let hitboxes = &self.rendered_frame.hitboxes
             [prepaint.start.hitboxes_index..prepaint.end.hitboxes_index];
+        let visible = Bounds::new(Point::default(), self.viewport_size);
+        let hitbox_from = was_mask.bounds.intersect(&visible);
+        if hitboxes.iter().any(|hitbox| {
+            let mask = hitbox.content_mask.bounds;
+            if mask == hitbox_from {
+                return false;
+            }
+            let mask = self.cover_bounds(mask);
+            !clear_both(mask, true)
+                || (0..2).any(|axis| {
+                    !rigid[axis] && !(strictly(mask, from, axis) && strictly(moved(mask), to, axis))
+                })
+        }) {
+            return None;
+        }
+
+        let pointer = self.mouse_position();
         let under = |bounds: Bounds<Pixels>| {
             bounds.contains(&pointer)
                 || Bounds::new(bounds.origin + logical, bounds.size).contains(&pointer)
@@ -5044,13 +5062,12 @@ impl Window {
             return None;
         }
 
-        let visible = Bounds::new(Point::default(), self.viewport_size);
         Some(Shift {
             logical,
             device,
             outer: (from, to),
             hitbox_outer: (
-                was_mask.bounds.intersect(&visible),
+                hitbox_from,
                 self.content_mask().bounds.intersect(&visible),
             ),
         })
