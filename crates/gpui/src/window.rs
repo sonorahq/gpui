@@ -7116,10 +7116,12 @@ impl Window {
         let update_count_before = self.invalidator.update_count();
         // Track input modality for focus-visible styling and hover suppression.
         // Hover is suppressed during keyboard modality so that keyboard navigation
-        // doesn't show hover highlights on the item under the mouse cursor.
+        // doesn't show hover highlights on the item under the mouse cursor. A key's auto-repeat
+        // leaves the modality alone, since the press already set it, and a repeat arriving
+        // between a mouse down and up would otherwise drop the click.
         let old_modality = self.last_input_modality;
         self.last_input_modality = match &event {
-            PlatformInput::KeyDown(_) => InputModality::Keyboard,
+            PlatformInput::KeyDown(key_down) if !key_down.is_held => InputModality::Keyboard,
             PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
             PlatformInput::Touch(_) => InputModality::Touch,
             _ => self.last_input_modality,
