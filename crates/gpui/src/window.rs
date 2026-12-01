@@ -4796,13 +4796,11 @@ impl Window {
     ) {
         if self.a11y.is_active() {
             debug_assert!(self.rendered_frame.a11y.built);
-            let scale_factor = self.scale_factor();
             self.a11y.replay(
                 &self.rendered_frame.a11y,
                 range.start.a11y_nodes_index..range.end.a11y_nodes_index,
                 range.start.a11y_focus_index..range.end.a11y_focus_index,
                 shift,
-                scale_factor,
             );
             self.reuse_a11y_action_listeners(
                 range.start.a11y_action_listeners_index..range.end.a11y_action_listeners_index,

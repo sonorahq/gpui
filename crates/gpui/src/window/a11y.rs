@@ -383,7 +383,6 @@ impl A11y {
         nodes: Range<usize>,
         focus: Range<usize>,
         shift: Option<&Shift>,
-        scale: f32,
     ) {
         let records = &rendered.nodes[nodes];
         // A view's last node is one of its outermost, since a node finishes after everything
@@ -396,23 +395,20 @@ impl A11y {
             }
             let mut node = record.node.clone();
             let mut bounds = record.bounds;
+            // The node's own rectangle moves rather than being made anew from the element's
+            // bounds, since an element may have set it to something else as it wrote its node.
             if let Some(shift) = shift {
-                match bounds.as_mut() {
-                    Some(bounds) => {
-                        bounds.origin += shift.logical;
-                        node.set_bounds(device_rect(*bounds, scale));
-                    }
-                    None => {
-                        if let Some(rect) = node.bounds() {
-                            let (dx, dy) = (shift.device.x.0 as f64, shift.device.y.0 as f64);
-                            node.set_bounds(accesskit::Rect {
-                                x0: rect.x0 + dx,
-                                y0: rect.y0 + dy,
-                                x1: rect.x1 + dx,
-                                y1: rect.y1 + dy,
-                            });
-                        }
-                    }
+                if let Some(bounds) = bounds.as_mut() {
+                    bounds.origin += shift.logical;
+                }
+                if let Some(rect) = node.bounds() {
+                    let (dx, dy) = (shift.device.x.0 as f64, shift.device.y.0 as f64);
+                    node.set_bounds(accesskit::Rect {
+                        x0: rect.x0 + dx,
+                        y0: rect.y0 + dy,
+                        x1: rect.x1 + dx,
+                        y1: rect.y1 + dy,
+                    });
                 }
             }
             if let Some(bounds) = bounds {
