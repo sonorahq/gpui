@@ -599,10 +599,8 @@ fn prepaint_view(
                 let unrounded = window.layout_unrounded(layout_id);
                 let last_frame = |frame: u64| frame + 1 == window.drawn_frames;
 
-                // A replay does not restore the accessibility nodes the view's elements push
-                // while they prepaint, and the tree is built anew each frame, so a screen reader
-                // would lose the view. Opacity is compared by bits so that a NaN opacity still
-                // matches itself and the view keeps using its cache.
+                // Opacity is compared by bits so that a NaN opacity still matches itself and the
+                // view keeps using its cache.
                 if let Some(mut element_state) = element_state
                     && element_state.cache_key.text_style == text_style
                     && element_state.cache_key.rem_size == rem_size
@@ -610,7 +608,7 @@ fn prepaint_view(
                     && element_state.cache_key.unrounded == unrounded
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
-                    && !window.a11y.is_active()
+                    && window.can_replay_a11y()
                     && last_frame(element_state.frame)
                     && element_state.painted.is_some_and(last_frame)
                     && let Some(shift) = match element_state.cache_key.bounds == bounds {
@@ -807,8 +805,9 @@ mod tests {
     use super::*;
     use crate::{
         AnyWindowHandle, AppContext as _, Hsla, InspectorElementId, InteractiveElement as _,
-        ParentElement as _, StatefulInteractiveElement as _, Styled as _, TestAppContext,
-        WindowHandle, blue, div, green, px, red, relative, rems, size, util::FluentBuilder as _,
+        ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+        TestAppContext, WindowHandle, blue, div, green, px, red, relative, rems, size,
+        util::FluentBuilder as _,
     };
     use std::{cell::Cell, rc::Rc};
 
@@ -1591,5 +1590,285 @@ mod tests {
             let moved = drawn(cx);
             assert_eq!(moved, refreshed(cx), "moves {first} and {second}");
         }
+    }
+
+    /// A list row as a screen reader sees it: a labelled list item that can take focus, with a
+    /// labelled cell, an action of its own, a click handler and a synthetic child. The `chosen`
+    /// row claims the active descendant, on its cell while it holds focus itself and on the row
+    /// otherwise, so the claim needs a focused list around it.
+    struct A11yRow {
+        label: SharedString,
+        focus: crate::FocusHandle,
+        chosen: bool,
+        renders: usize,
+        expanded: Rc<Cell<usize>>,
+        clicked: Rc<Cell<usize>>,
+    }
+
+    impl Render for A11yRow {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let expanded = self.expanded.clone();
+            let clicked = self.clicked.clone();
+            let focused = self.focus.is_focused(window);
+            div()
+                .id("row")
+                .size_full()
+                .role(accesskit::Role::ListItem)
+                .aria_label(self.label.clone())
+                .track_focus(&self.focus)
+                .when(self.chosen && !focused, |this| {
+                    this.aria_active_descendant()
+                })
+                .on_a11y_action(accesskit::Action::Expand, move |_, _, _| {
+                    expanded.set(expanded.get() + 1)
+                })
+                .on_click(move |_, _, _| clicked.set(clicked.get() + 1))
+                .a11y_synthetic_children(|builder| {
+                    let id = builder.synthetic_node_id("run");
+                    builder.push_child(id, accesskit::Node::new(accesskit::Role::TextRun));
+                })
+                .child(
+                    div()
+                        .id("cell")
+                        .mt(px(6.))
+                        .w(px(40.))
+                        .h(px(10.))
+                        .role(accesskit::Role::Label)
+                        .aria_label(format!("{} cell", self.label))
+                        .when(self.chosen && focused, |this| this.aria_active_descendant()),
+                )
+        }
+    }
+
+    /// Six 30 px movable [`A11yRow`]s in a focusable list 100 px tall, 20 px below the
+    /// window's top, scrolled by its handle.
+    struct A11yList {
+        rows: Vec<Entity<A11yRow>>,
+        focus: crate::FocusHandle,
+        scroll: crate::ScrollHandle,
+    }
+
+    impl Render for A11yList {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().pt(px(20.)).child(
+                div()
+                    .id("list")
+                    .role(accesskit::Role::List)
+                    .aria_label("list")
+                    .track_focus(&self.focus)
+                    .h(px(100.))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(self.rows.iter().map(|row| {
+                        row.clone()
+                            .cached(StyleRefinement::default().w_full().h(px(30.)).flex_none())
+                            .movable()
+                    })),
+            )
+        }
+    }
+
+    #[crate::test]
+    fn a_cached_view_replays_its_accessibility_nodes_as_it_would_render(cx: &mut TestAppContext) {
+        accessible_list(false, cx);
+    }
+
+    #[crate::test]
+    fn a_cached_view_holding_focus_replays_its_accessibility_nodes(cx: &mut TestAppContext) {
+        accessible_list(true, cx);
+    }
+
+    /// Replays an [`A11yList`] in place and moved with a screen reader active, and checks every
+    /// tree against the one a render builds. With `row_focused` the chosen row holds focus,
+    /// otherwise the list does.
+    fn accessible_list(row_focused: bool, cx: &mut TestAppContext) {
+        let chosen = 2;
+        let window = cx.open_window(size(px(200.), px(200.)), |_, cx| A11yList {
+            rows: (0..6)
+                .map(|ix| {
+                    cx.new(|cx| A11yRow {
+                        label: format!("row {ix}").into(),
+                        focus: cx.focus_handle(),
+                        chosen: ix == chosen,
+                        renders: 0,
+                        expanded: Rc::default(),
+                        clicked: Rc::default(),
+                    })
+                })
+                .collect(),
+            focus: cx.focus_handle(),
+            scroll: crate::ScrollHandle::new(),
+        });
+        let list = window.root(cx).expect("the window has a root");
+        let rows = list.read_with(cx, |list, _| list.rows.clone());
+        let focus = match row_focused {
+            true => rows[chosen].read_with(cx, |row, _| row.focus.clone()),
+            false => list.read_with(cx, |list, _| list.focus.clone()),
+        };
+        cx.update_window(window.into(), |_, window, cx| {
+            window.a11y.set_active_for_test(true);
+            window.focus(&focus, cx);
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .expect("the window is open");
+
+        let renders = |cx: &mut TestAppContext| -> Vec<usize> {
+            rows.iter()
+                .map(|row| row.read_with(cx, |row, _| row.renders))
+                .collect()
+        };
+        let scroll = |offset: f32, cx: &mut TestAppContext| {
+            list.update(cx, |list, cx| {
+                list.scroll.set_offset(crate::point(px(0.), px(offset)));
+                cx.notify();
+            });
+        };
+        // The tree the frame drawn last sent, with what an action on it reaches: the bounds a
+        // click lands in, the focus handles and the action listeners of every node.
+        let tree = |cx: &mut TestAppContext| -> Vec<String> {
+            cx.update_window(window.into(), |_, window, _| {
+                let update = window
+                    .a11y
+                    .last_tree_update()
+                    .expect("a screen reader is active");
+                let mut tree = update
+                    .nodes
+                    .iter()
+                    .map(|(id, node)| format!("{id:?} {node:?}"))
+                    .chain(
+                        window
+                            .a11y
+                            .node_bounds
+                            .iter()
+                            .map(|(id, bounds)| format!("{id:?} at {bounds:?}")),
+                    )
+                    .chain(
+                        window
+                            .a11y
+                            .focus_ids
+                            .iter()
+                            .map(|(id, focus)| format!("{id:?} focuses {focus:?}")),
+                    )
+                    .chain(
+                        window
+                            .rendered_frame
+                            .a11y
+                            .action_listeners
+                            .iter()
+                            .filter(|(_, _, listener)| listener.is_some())
+                            .map(|(id, action, _)| format!("{id:?} listens for {action:?}")),
+                    )
+                    .collect::<Vec<_>>();
+                tree.sort();
+                tree.push(format!("focus {:?}", update.focus));
+                tree
+            })
+            .expect("the window is open")
+        };
+        let refreshed = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("the window is open");
+            tree(cx)
+        };
+        let node_of = |label: &str, cx: &mut TestAppContext| -> accesskit::NodeId {
+            cx.update_window(window.into(), |_, window, _| {
+                let update = window
+                    .a11y
+                    .last_tree_update()
+                    .expect("a screen reader is active");
+                update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .map(|(id, _)| *id)
+                    .expect("the row is in the tree")
+            })
+            .expect("the window is open")
+        };
+        let act = |action: accesskit::Action, label: &str, cx: &mut TestAppContext| {
+            let target_node = node_of(label, cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.handle_a11y_action(
+                    accesskit::ActionRequest {
+                        action,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node,
+                        data: None,
+                    },
+                    cx,
+                )
+            })
+            .expect("the window is open");
+        };
+
+        let claimed = match row_focused {
+            true => "row 2 cell",
+            false => "row 2",
+        };
+        let claimed = node_of(claimed, cx);
+        let focus = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, _| {
+                window.a11y.last_tree_update().map(|update| update.focus)
+            })
+            .expect("the window is open")
+        };
+        assert_eq!(focus(cx), Some(claimed), "the chosen row's claim holds");
+
+        let fresh = tree(cx);
+        let before = renders(cx);
+        list.update(cx, |_, cx| cx.notify());
+        assert_eq!(renders(cx), before, "every row replays in place");
+        assert_eq!(tree(cx), fresh, "in place");
+
+        // As in `scroll_a_list`, the row named with each pair of moves replays through both.
+        for (first, second, inside) in [
+            (-7., -15., 1),
+            (-40., -3., 2),
+            (0., -11., 1),
+            (-50., -30., 2),
+        ] {
+            let before = renders(cx);
+            scroll(first, cx);
+            scroll(second, cx);
+            assert_eq!(
+                renders(cx)[inside],
+                before[inside],
+                "row {inside} replays through moves {first} and {second}"
+            );
+            let moved = tree(cx);
+            assert_eq!(focus(cx), Some(claimed), "the claim holds after a replay");
+            let label = format!("row {inside}");
+            let expanded = rows[inside].read_with(cx, |row, _| row.expanded.clone());
+            act(accesskit::Action::Expand, &label, cx);
+            assert_eq!(expanded.get(), 1, "{label} hears its action after a replay");
+            expanded.set(0);
+            assert_eq!(moved, refreshed(cx), "moves {first} and {second}");
+        }
+
+        // A click on a row that replayed moved lands where the row stands now, not where it
+        // rendered, which was over the row above.
+        let before = renders(cx);
+        scroll(0., cx);
+        assert_eq!(
+            renders(cx)[chosen],
+            before[chosen],
+            "row {chosen} replays moved"
+        );
+        act(accesskit::Action::Click, &format!("row {chosen}"), cx);
+        let clicked = rows
+            .iter()
+            .map(|row| row.read_with(cx, |row, _| row.clicked.get()))
+            .collect::<Vec<_>>();
+        let mut expected = vec![0; rows.len()];
+        expected[chosen] = 1;
+        assert_eq!(clicked, expected);
     }
 }
