@@ -8,8 +8,9 @@
 //!
 //! All hooks run on the thread that drives frames. Phase times nest as follows: `tick` covers the
 //! whole frame request, `draw` covers render, prepaint, layout, paint and finish, and `present`
-//! covers acquire, encode, queue_present and present_wait. `layout` is taffy's `compute_layout`,
-//! which runs inside prepaint, so the recorded prepaint excludes it.
+//! covers acquire, encode, queue_present and the renderer's wait for a present before it takes
+//! the next swapchain image. `layout` is taffy's `compute_layout`, which runs inside prepaint, so
+//! the recorded prepaint excludes it.
 //!
 //! A renderer that presents on a thread of its own, as gpui_wgpu does on a software adapter,
 //! spends no time in queue_present. It records how long the frame driving thread waited for the
@@ -61,9 +62,12 @@ pub enum Phase {
     PresentWait,
     /// `Queue::present` run on another thread, recorded into the tick that waited for it.
     ThreadPresent,
+    /// The part of `PresentWait` spent inside `Present`, which `present_other` leaves out. A
+    /// platform also waits outside it, so the two differ. It has no column of its own.
+    PresentWaitInPresent,
 }
 
-const PHASES: usize = 13;
+const PHASES: usize = 14;
 
 /// Column names of an `F` line, in order. New columns go at the end, so readers that pick columns
 /// by position keep working.
@@ -262,7 +266,7 @@ impl Recorder {
             us(Phase::Acquire)
                 + us(Phase::Encode)
                 + us(Phase::QueuePresent)
-                + us(Phase::PresentWait),
+                + us(Phase::PresentWaitInPresent),
         );
         let gap = frame.gap.map_or(0, |gap| gap.as_micros() as u64);
         let _ = writeln!(

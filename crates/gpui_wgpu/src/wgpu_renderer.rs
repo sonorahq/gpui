@@ -2071,7 +2071,9 @@ impl WgpuRenderer {
     fn render(&mut self, scene: &Scene) -> Option<wgpu::SurfaceTexture> {
         // The surface hands out one image at a time, and the frame in flight still holds it.
         // Waiting first also lets this frame see an error that present ran into.
+        let wait_start = gpui::frame_stats::start();
         self.finish_present();
+        gpui::frame_stats::record(gpui::frame_stats::Phase::PresentWaitInPresent, wait_start);
 
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
