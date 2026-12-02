@@ -995,6 +995,8 @@ impl WaylandWindowStatePtr {
 
         let mut callbacks = self.callbacks.borrow_mut();
         let Some(request_frame_callback) = callbacks.request_frame.as_mut() else {
+            drop(callbacks);
+            self.finish_present();
             self.frame_loop.set(FrameLoop::Parked);
             return;
         };
@@ -1006,6 +1008,8 @@ impl WaylandWindowStatePtr {
         });
         self.update_ime_enabled();
         drop(callbacks);
+
+        self.finish_present();
 
         // A commit in this tick, or before it, guarantees the callback that drives the next one.
         // Demand left over from a tick that drew nothing waits for it, since an immediate tick
@@ -1019,6 +1023,17 @@ impl WaylandWindowStatePtr {
             self.frame_loop.set(FrameLoop::AwaitingCallback);
         }
         self.complete_frame();
+    }
+
+    /// Waits for a frame the renderer still presents on its present thread. On a software
+    /// adapter the frame presented at the start of a tick may still be on its way at its end,
+    /// as the tick built the next frame meanwhile. Waiting before the event loop runs again keeps
+    /// surface state set by the events it handles out of that frame's commit, and window methods
+    /// that set such state during a tick wait first for the same reason.
+    fn finish_present(&self) {
+        if let Some(renderer) = self.state.borrow_mut().renderer.as_mut() {
+            renderer.finish_present();
+        }
     }
 
     fn complete_frame(&self) {
@@ -1875,6 +1890,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
+        self.0.finish_present();
         let state = self.borrow();
         let state_ptr = self.0.clone();
 
@@ -2278,6 +2294,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_exclusive_zone(&self, zone: Pixels) {
+        self.0.finish_present();
         let state = self.borrow();
         if state
             .surface_state
@@ -2290,6 +2307,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_exclusive_edge(&self, edge: Anchor) {
+        self.0.finish_present();
         let state = self.borrow();
         if state.surface_state.set_exclusive_edge(edge) {
             // Commit to apply it immediately, otherwise it only takes effect
@@ -2299,6 +2317,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        self.0.finish_present();
         let state = self.borrow();
         match region {
             // No region means the whole surface receives input.
@@ -2594,6 +2613,8 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
     let opaque = !state.is_transparent();
 
     if let Some(renderer) = &mut state.renderer {
+        // The surface state set below must not ride along with a frame still being presented.
+        renderer.finish_present();
         renderer.update_transparency(!opaque);
     }
 

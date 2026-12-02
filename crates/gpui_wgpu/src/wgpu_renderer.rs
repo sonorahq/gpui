@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+use crate::present_thread::PresentThread;
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -493,6 +495,10 @@ pub struct WgpuRenderer {
     /// Compositor GPU hint for adapter selection (unused on WASM).
     #[allow(dead_code)]
     compositor_gpu: Option<CompositorGpuHint>,
+    /// Presents frames off the calling thread on a software adapter. It is declared before
+    /// `state` so it finishes the frame in flight before the surface goes.
+    #[cfg(not(target_family = "wasm"))]
+    present_thread: Option<PresentThread>,
     /// A frame that `draw_held` rendered and submitted but has not presented. It is declared
     /// before `state` so it drops before the surface it came from.
     held_frame: Option<wgpu::SurfaceTexture>,
@@ -749,6 +755,8 @@ impl WgpuRenderer {
         Ok(Self {
             context: gpu_context,
             compositor_gpu,
+            #[cfg(not(target_family = "wasm"))]
+            present_thread: PresentThread::for_adapter(&context.adapter.get_info()),
             held_frame: None,
             state: RendererState::Ready { surface, core },
             surface_config,
@@ -1976,6 +1984,9 @@ impl WgpuRenderer {
 
     /// Renders the scene and presents it at once. Returns false when no frame reached the
     /// surface, in which case the caller should try again later.
+    ///
+    /// On a software adapter the present may still be running on the present thread when this
+    /// returns. See [`Self::finish_present`].
     pub fn draw(&mut self, scene: &Scene) -> bool {
         self.held_frame = None;
         let Some(frame) = self.render(scene) else {
@@ -2003,6 +2014,7 @@ impl WgpuRenderer {
     }
 
     /// Presents the frame that [`Self::draw_held`] kept back. Returns false when there was none.
+    /// Like [`Self::draw`], it may return before the present is done.
     pub fn present_held(&mut self) -> bool {
         let Some(frame) = self.held_frame.take() else {
             return false;
@@ -2012,16 +2024,41 @@ impl WgpuRenderer {
     }
 
     /// Drops a held frame unpresented, because the surface is about to change under it. The
-    /// next [`Self::needs_redraw`] then asks for a new one.
+    /// next [`Self::needs_redraw`] then asks for a new one. A frame already handed to the present
+    /// thread cannot be taken back, so this waits for it instead.
     fn discard_held_frame(&mut self) {
+        self.finish_present();
         if self.held_frame.take().is_some() {
             self.needs_redraw = true;
+        }
+    }
+
+    /// Waits until the frame handed to the present thread, if any, has reached the compositor.
+    /// The renderer does this itself before it takes the next swapchain image or changes the
+    /// surface. A platform calls it before changing state that the compositor applies together
+    /// with a frame, such as a Wayland surface's double-buffered state, so the change cannot
+    /// ride along with the frame still being presented.
+    pub fn finish_present(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(present_thread) = &mut self.present_thread {
+            present_thread.finish();
         }
     }
 
     fn present(&mut self, frame: wgpu::SurfaceTexture) {
         let RendererState::Ready { core, .. } = &self.state else {
             return;
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let frame = match &mut self.present_thread {
+            Some(present_thread) => match present_thread.present(&core.resources.queue, frame) {
+                Ok(()) => {
+                    gpui::frame_stats::mark_presented();
+                    return;
+                }
+                Err(frame) => frame,
+            },
+            None => frame,
         };
         let present_start = gpui::frame_stats::start();
         core.resources.queue.present(frame);
@@ -2032,6 +2069,12 @@ impl WgpuRenderer {
     /// Acquires a surface texture, renders the scene into it and submits the work. Returns
     /// None when the surface could not give a texture or the frame failed.
     fn render(&mut self, scene: &Scene) -> Option<wgpu::SurfaceTexture> {
+        // The surface hands out one image at a time, and the frame in flight still holds it.
+        // Waiting first also lets this frame see an error that present ran into.
+        let wait_start = gpui::frame_stats::start();
+        self.finish_present();
+        gpui::frame_stats::record(gpui::frame_stats::Phase::PresentWaitInPresent, wait_start);
+
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
             if matches!(self.state, RendererState::Ready { .. }) {
@@ -3512,6 +3555,8 @@ impl WgpuRenderer {
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
 
+        // The frame in flight was taken from the surface this replaces.
+        self.finish_present();
         let surface = create_surface(instance, window_handle.as_raw())?;
         self.discard_held_frame();
 
@@ -3557,6 +3602,7 @@ impl WgpuRenderer {
     /// Frees offscreen targets that no frame has drawn through for `IDLE_RELEASE`. Every frame
     /// checks this itself, so a caller only needs it for a window that has stopped drawing.
     pub fn release_idle_targets(&mut self) {
+        self.finish_present();
         let Some(core) = self.core_mut() else {
             return;
         };
@@ -3571,6 +3617,7 @@ impl WgpuRenderer {
     }
 
     pub fn destroy(&mut self) {
+        self.finish_present();
         self.held_frame = None;
         // Release surface-bound GPU resources eagerly so the underlying native
         // window can be destroyed before the renderer itself is dropped.
@@ -3600,6 +3647,7 @@ impl WgpuRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
+        self.finish_present();
         self.held_frame = None;
         let gpu_context = self.context.as_ref().expect("recover requires gpu_context");
 
