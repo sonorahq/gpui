@@ -466,6 +466,10 @@ struct WgpuRendererCore {
     dual_source_blending: bool,
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
+    /// Whether the adapter rasterises on the CPU. Such an adapter copies a frame drawn offscreen
+    /// into the window rather than drawing it there texel by texel, which cost it about as much
+    /// as the backdrop blur that sent the frame offscreen.
+    software: bool,
     depth_texture: Option<DepthTexture>,
     /// The format of the frame, which the offscreen filter targets share.
     target_format: wgpu::TextureFormat,
@@ -712,8 +716,15 @@ impl WgpuRenderer {
             );
         }
 
+        // A software adapter copies a frame it drew offscreen into the window; see
+        // `WgpuRendererCore::software`.
+        let copied = adapter.get_info().device_type == wgpu::DeviceType::Cpu
+            && surface_caps.usages.contains(wgpu::TextureUsages::COPY_DST);
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: match copied {
+                true => wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+                false => wgpu::TextureUsages::RENDER_ATTACHMENT,
+            },
             format: surface_format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width.max(1),
@@ -1849,6 +1860,15 @@ impl WgpuRendererCore {
     /// no frame has drawn through it since it was last released.
     fn filter_view(&mut self, target: FilterTarget) -> wgpu::TextureView {
         let format = self.target_format;
+        let usage = match (target, self.software) {
+            // A software adapter copies the frame into the window; see `software`.
+            (FilterTarget::Frame, true) => {
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+            }
+            _ => wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        };
         let size = shrunk(
             (self.frame_size.0.max(1), self.frame_size.1.max(1)),
             target.shrink(),
@@ -1860,15 +1880,7 @@ impl WgpuRendererCore {
             .filter_targets
             .slot(target)
             .get_or_insert_with(|| {
-                Scratch::new(
-                    device,
-                    &target.label(),
-                    format,
-                    size,
-                    1,
-                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                    now,
-                )
+                Scratch::new(device, &target.label(), format, size, 1, usage, now)
             })
             .touch(now)
     }
@@ -2150,7 +2162,13 @@ impl WgpuRenderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let encode_start = gpui::frame_stats::start();
-        if let Err(error) = core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT) {
+        if let Err(error) = core.render_frame(
+            scene,
+            &frame.texture,
+            &frame_view,
+            size,
+            wgpu::Color::TRANSPARENT,
+        ) {
             log::error!("{error:#}");
             return None;
         }
@@ -2172,6 +2190,8 @@ impl WgpuRendererCore {
         let rendering_params = RenderingParameters::new();
         let uses_texture_instance_data = context.uses_texture_instance_data();
         let dual_source_blending = context.supports_dual_source_blending();
+        let adapter_info = context.adapter.get_info();
+        let software = adapter_info.device_type == wgpu::DeviceType::Cpu;
         let bind_group_layouts =
             Self::create_bind_group_layouts(&device, uses_texture_instance_data);
         let pipelines = Self::create_pipelines(
@@ -2307,7 +2327,8 @@ impl WgpuRendererCore {
             is_bgr: false,
             dual_source_blending,
             transient_attachments: context.supports_transient_attachments(),
-            adapter_info: context.adapter.get_info(),
+            adapter_info,
+            software,
             depth_texture: None,
             target_format,
             max_texture_size,
@@ -2340,6 +2361,7 @@ impl WgpuRendererCore {
     fn render_frame(
         &mut self,
         scene: &Scene,
+        target: &wgpu::Texture,
         target_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
@@ -2401,7 +2423,7 @@ impl WgpuRendererCore {
         );
 
         let overscanned = overscan != (0, 0);
-        self.record_frame(scene, target_view, clear_color, overscanned)
+        self.record_frame(scene, target, target_view, clear_color, overscanned)
             .inspect_err(|_| {
                 // Queue writes are staged before encoding; flush them even if the frame fails.
                 self.resources.queue.submit(std::iter::empty());
@@ -2411,6 +2433,7 @@ impl WgpuRendererCore {
     fn record_frame(
         &mut self,
         scene: &Scene,
+        frame: &wgpu::Texture,
         frame_view: &wgpu::TextureView,
         clear_color: wgpu::Color,
         overscanned: bool,
@@ -2802,7 +2825,24 @@ impl WgpuRendererCore {
             }
         }
 
-        if mirrored {
+        // A software adapter shades a pass texel by texel on its threads, which over the whole
+        // window cost it about as much as the blur that mirrored the frame, where a copy is a
+        // plain memcpy. Only the window's part goes over, as with the blit.
+        let copied = match (
+            mirrored && self.software,
+            &self.resources.filter_targets.frame,
+        ) {
+            (true, Some(mirror)) if frame.usage().contains(wgpu::TextureUsages::COPY_DST) => {
+                encoder.copy_texture_to_texture(
+                    mirror.texture.as_image_copy(),
+                    frame.as_image_copy(),
+                    frame.size(),
+                );
+                true
+            }
+            _ => false,
+        };
+        if mirrored && !copied {
             let plain = self.write_instance_binding(
                 "frame_blit_bind_group",
                 &mut instance_offset,
@@ -3772,6 +3812,15 @@ impl WgpuHeadlessRenderer {
         Self::with_alpha_mode(wgpu::CompositeAlphaMode::PreMultiplied)
     }
 
+    /// A renderer that takes a software adapter's paths, or a hardware one's, whichever adapter
+    /// the tests run on, so both stay covered.
+    #[cfg(all(test, target_os = "linux"))]
+    fn with_software(alpha_mode: wgpu::CompositeAlphaMode, software: bool) -> anyhow::Result<Self> {
+        let mut renderer = Self::with_alpha_mode(alpha_mode)?;
+        renderer.core.software = software;
+        Ok(renderer)
+    }
+
     fn with_alpha_mode(alpha_mode: wgpu::CompositeAlphaMode) -> anyhow::Result<Self> {
         let (context, target_format) = WgpuContext::new_headless()?;
         // The device may be shared with earlier renderers; observe only errors raised from
@@ -3822,7 +3871,15 @@ impl WgpuHeadlessRenderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.core.target_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                // A software adapter copies a mirrored frame in rather than drawing it.
+                usage: match self.core.software {
+                    true => {
+                        wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::COPY_SRC
+                            | wgpu::TextureUsages::COPY_DST
+                    }
+                    false => wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                },
                 view_formats: &[],
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -3848,14 +3905,13 @@ impl WgpuHeadlessRenderer {
     fn render(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<()> {
         self.check_gpu_errors()?;
         self.ensure_render_target(size)?;
-        let view = self
+        let target = self
             .render_target
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?
-            .view
-            .clone();
+            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
+        let (texture, view) = (target.texture.clone(), target.view.clone());
         self.core
-            .render_frame(scene, &view, size, wgpu::Color::BLACK)?;
+            .render_frame(scene, &texture, &view, size, wgpu::Color::BLACK)?;
         Ok(())
     }
 
@@ -4605,14 +4661,20 @@ mod render_fixture;
 #[test]
 fn render_fixture_cases() -> anyhow::Result<()> {
     use gpui::PlatformHeadlessRenderer as _;
-    let mut renderer = crate::WgpuHeadlessRenderer::new()?;
-    render_fixture::run("", &[], |scene, size| {
-        renderer.render_scene_to_image(scene, size)
-    })?;
-    let mut renderer = crate::WgpuHeadlessRenderer::new_premultiplied()?;
-    render_fixture::run(".premultiplied", &[], |scene, size| {
-        renderer.render_scene_to_image(scene, size)
-    })
+    // A software adapter shows a mirrored frame its own way, so each case runs both ways
+    // whichever adapter the tests get.
+    for (alpha_mode, suffix) in [
+        (wgpu::CompositeAlphaMode::Opaque, ""),
+        (wgpu::CompositeAlphaMode::PreMultiplied, ".premultiplied"),
+    ] {
+        for (software, variant) in [(false, ""), (true, ".software")] {
+            let mut renderer = crate::WgpuHeadlessRenderer::with_software(alpha_mode, software)?;
+            render_fixture::run(&format!("{suffix}{variant}"), &[], |scene, size| {
+                renderer.render_scene_to_image(scene, size)
+            })?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(test, target_os = "linux"))]
