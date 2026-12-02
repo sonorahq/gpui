@@ -1635,6 +1635,9 @@ fragment float4 blit_fragment(
   return source.read(uint2(input.position.xy));
 }
 
+// The most bilinear taps a shrunk layer averages along each axis for one destination pixel.
+constant uint SHRINK_TAPS = 8;
+
 fragment float4 mask_fragment(
     FilterFragmentInput input [[stage_in]],
     constant MaskParams *params [[buffer(FilterInputIndex_Params)]],
@@ -1707,8 +1710,26 @@ fragment float4 mask_fragment(
   // past it. A pixel centre of an untransformed layer is already inside and does not move.
   float2 low = max(floor(source_origin), float2(0.0)) + 0.5;
   float2 high = min(ceil(source_end), extent) - 0.5;
-  float2 texel = clamp(source_point, low, max(low, high));
-  return source.sample(source_sampler, texel / extent) * coverage * fade;
+  // A layer drawn at half its size or more takes one bilinear sample. One shrunk further averages
+  // a grid of bilinear taps spread over the pixel's footprint, no more than two texels apart, so
+  // a large image scaled down keeps its detail smooth instead of skipping texels.
+  float footprint = 1.0 / params->scale;
+  uint taps = uint(clamp(ceil(footprint * 0.5), 1.0, float(SHRINK_TAPS)));
+  if (taps == 1) {
+    float2 texel = clamp(source_point, low, max(low, high));
+    return source.sample(source_sampler, texel / extent, level(0.0)) * coverage * fade;
+  }
+  float spacing = footprint / float(taps);
+  float2 first = source_point - 0.5 * footprint + 0.5 * spacing;
+  float4 total = float4(0.0);
+  for (uint row = 0; row < taps; row++) {
+    for (uint column = 0; column < taps; column++) {
+      float2 tap = first + float2(float(column), float(row)) * spacing;
+      float2 texel = clamp(tap, low, max(low, high));
+      total += source.sample(source_sampler, texel / extent, level(0.0));
+    }
+  }
+  return total / float(taps * taps) * coverage * fade;
 }
 
 bool has_rounded_corners(Corners_ScaledPixels corner_radii) {

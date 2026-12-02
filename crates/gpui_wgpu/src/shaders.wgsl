@@ -1831,8 +1831,34 @@ fn fs_mask(input: BlurVarying) -> @location(0) vec4<f32> {
     if (coverage <= 0.0) {
         return vec4<f32>(0.0);
     }
-    let uv = mask_texel(mask, source_point) / globals.viewport_size;
-    return textureSample(t_sprite, s_sprite, uv) * coverage;
+    return mask_sample(mask, source_point) * coverage;
+}
+
+// The most bilinear taps a shrunk layer averages along each axis for one destination pixel.
+const SHRINK_TAPS: u32 = 8u;
+
+// What a destination pixel of a layer shows of its source around `source_point`. A layer drawn
+// at half its size or more takes one bilinear sample. One shrunk further averages a grid of
+// bilinear taps spread over the pixel's footprint, no more than two texels apart, so a large
+// image scaled down keeps its detail smooth instead of skipping texels the way one sample would.
+fn mask_sample(mask: Mask, source_point: vec2<f32>) -> vec4<f32> {
+    let footprint = 1.0 / mask.scale;
+    let taps = u32(clamp(ceil(footprint * 0.5), 1.0, f32(SHRINK_TAPS)));
+    if (taps == 1u) {
+        let uv = mask_texel(mask, source_point) / globals.viewport_size;
+        return textureSampleLevel(t_sprite, s_sprite, uv, 0.0);
+    }
+    let spacing = footprint / f32(taps);
+    let first = source_point - 0.5 * footprint + 0.5 * spacing;
+    var total = vec4<f32>(0.0);
+    for (var row = 0u; row < taps; row += 1u) {
+        for (var column = 0u; column < taps; column += 1u) {
+            let tap = first + vec2<f32>(f32(column), f32(row)) * spacing;
+            let uv = mask_texel(mask, tap) / globals.viewport_size;
+            total += textureSampleLevel(t_sprite, s_sprite, uv, 0.0);
+        }
+    }
+    return total / f32(taps * taps);
 }
 
 // `fs_mask` for a layer the gaussian has only blurred across, which runs the pass down on the

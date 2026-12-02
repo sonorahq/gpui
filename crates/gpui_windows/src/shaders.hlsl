@@ -1729,6 +1729,9 @@ float2 mask_destination(FilterParams params, float2 source_point) {
         + params.translation;
 }
 
+// The most bilinear taps a shrunk layer averages along each axis for one destination pixel.
+static const uint SHRINK_TAPS = 8;
+
 float4 mask_fragment(FilterFragmentInput input): SV_Target {
     FilterParams params = filter_params[batch_start_index];
     float2 destination_point = input.position.xy;
@@ -1789,6 +1792,24 @@ float4 mask_fragment(FilterFragmentInput input): SV_Target {
     // lies past it. A pixel centre of an untransformed layer is already inside and does not move.
     float2 low = max(floor(source_start), float2(0.0, 0.0)) + 0.5;
     float2 high = min(ceil(source_end), global_viewport_size) - 0.5;
-    float2 texel = clamp(source_point, low, max(low, high));
-    return t_sprite.Sample(s_sprite, texel / global_viewport_size) * coverage * fade;
+    // A layer drawn at half its size or more takes one bilinear sample. One shrunk further
+    // averages a grid of bilinear taps spread over the pixel's footprint, no more than two texels
+    // apart, so a large image scaled down keeps its detail smooth instead of skipping texels.
+    float footprint = 1.0 / params.scale;
+    uint taps = (uint)clamp(ceil(footprint * 0.5), 1.0, (float)SHRINK_TAPS);
+    if (taps == 1) {
+        float2 texel = clamp(source_point, low, max(low, high));
+        return t_sprite.SampleLevel(s_sprite, texel / global_viewport_size, 0.0) * coverage * fade;
+    }
+    float spacing = footprint / (float)taps;
+    float2 first = source_point - 0.5 * footprint + 0.5 * spacing;
+    float4 total = float4(0.0, 0.0, 0.0, 0.0);
+    for (uint row = 0; row < taps; row++) {
+        for (uint column = 0; column < taps; column++) {
+            float2 tap = first + float2((float)column, (float)row) * spacing;
+            float2 texel = clamp(tap, low, max(low, high));
+            total += t_sprite.SampleLevel(s_sprite, texel / global_viewport_size, 0.0);
+        }
+    }
+    return total / (float)(taps * taps) * coverage * fade;
 }
