@@ -1379,7 +1379,7 @@ const PYRAMID_SPREAD: f32 = 2.;
 
 /// The variance a pass down adds, in squared texels of the level it reads: four bilinear taps,
 /// one on each corner around the texel it writes, average the four by four texels under it.
-const DOWN_VARIANCE: f32 = 1.25;
+pub const DOWN_VARIANCE: f32 = 1.25;
 
 /// The variance a pass up adds, in squared texels of the level it reads: four bilinear taps half
 /// a texel out on each diagonal, a box of one texel on top of the bilinear tent.

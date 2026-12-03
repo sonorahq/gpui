@@ -5,9 +5,9 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use collections::FxHashMap;
 use gpui::{
-    AtlasTextureId, BLUR_LEVELS, BlurPasses, Bounds, DEPTH_PREPASS, DevicePixels, GAUSSIAN_REACH,
-    GpuSpecs, LayerEffect, PaintedPath, PrimitiveBatch, Pyramid, ScaledPixels, Scene, ShaderId,
-    Size, get_gamma_correction_ratios, point, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, BLUR_LEVELS, BlurPasses, Bounds, DEPTH_PREPASS, DOWN_VARIANCE, DevicePixels,
+    GAUSSIAN_REACH, GpuSpecs, LayerEffect, PaintedPath, PrimitiveBatch, Pyramid, ScaledPixels,
+    Scene, ShaderId, Size, get_gamma_correction_ratios, point, quad_depth, quad_depth_scale, size,
 };
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
@@ -157,6 +157,8 @@ struct WgpuPipelines {
     gaussian: wgpu::RenderPipeline,
     pyramid_down: wgpu::RenderPipeline,
     pyramid_up: wgpu::RenderPipeline,
+    /// The backdrop draw over a [`SoftBlur`], made only for a software adapter.
+    soft_backdrops: Option<wgpu::RenderPipeline>,
     blit: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
     masked: wgpu::RenderPipeline,
@@ -386,6 +388,81 @@ impl FilterTarget {
     }
 }
 
+/// The widest gaussian a [`SoftBlur`] runs at its deepest level, in that level's texels, the same
+/// cap a pyramid keeps for a radius past its deepest level.
+const SOFT_SIGMA_MOST: f32 = 4.;
+
+/// How a software adapter blurs a backdrop too wide for a plain gaussian: a [`Pyramid`]'s passes
+/// down and its gaussian at the deepest level, but none of its passes back up. The backdrop draw
+/// samples the deepest level through a cubic B-spline instead. A software rasteriser shades
+/// texel by texel and splits a pass among its threads by tiles of the target, so the passes up,
+/// which write the most texels into the largest targets, cost it most of the blur, where the
+/// B-spline reads the level only under the backdrop itself. A bilinear sample of that level
+/// draws a tent between its texels and shows them as a grid of soft squares; the B-spline runs
+/// smoothly across them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SoftBlur {
+    /// How many times the frame is halved, as many as a pyramid for the radius.
+    levels: usize,
+    /// The standard deviation of the gaussian at the deepest level, in its texels.
+    sigma: f32,
+}
+
+impl SoftBlur {
+    /// The blur that spreads a point as far as a gaussian of standard deviation `sigma`, in
+    /// scaled pixels, or `None` for one narrow enough to run as a gaussian at full size.
+    fn for_sigma(sigma: f32) -> Option<Self> {
+        let BlurPasses::Pyramid(pyramid) = BlurPasses::for_sigma(sigma) else {
+            return None;
+        };
+        let levels = pyramid.levels;
+        // Every pass down adds its variance, scaled by the size of the texels it reads, and the
+        // B-spline a third of a texel of the deepest level squared. What they add the gaussian
+        // does not have to spread itself.
+        let down: f32 = (1..=levels)
+            .map(|level| DOWN_VARIANCE * texel(level - 1).powi(2))
+            .sum();
+        let sampled = texel(levels).powi(2) / 3.;
+        let rest = (sigma * sigma - down - sampled).max(0.);
+        Some(Self {
+            levels,
+            sigma: (rest.sqrt() / texel(levels)).min(SOFT_SIGMA_MOST),
+        })
+    }
+
+    /// How far the gaussian reads past a texel, in texels of the deepest level.
+    fn spread(self) -> f32 {
+        (self.sigma * GAUSSIAN_REACH).ceil() + 1.
+    }
+
+    /// How far around the clip, in scaled pixels of the frame, the pass down the deepest level,
+    /// the second half of the gaussian, has to write: the B-spline reads two texels past the one
+    /// a pixel falls in, and a third covers the rounding.
+    fn along_margin(self) -> f32 {
+        3. * texel(self.levels)
+    }
+
+    /// How far around the clip the pass across the deepest level, the first half of the
+    /// gaussian, has to write.
+    fn across_margin(self) -> f32 {
+        self.along_margin() + self.spread() * texel(self.levels)
+    }
+
+    /// How far around the clip the pass down into `level` has to write. The deepest level feeds
+    /// the gaussian, and every shallower one the pass down below it, which reads two of its
+    /// texels past the corner it writes.
+    fn down_margin(self, level: usize) -> f32 {
+        let below: f32 = (level + 1..=self.levels).map(texel).sum();
+        self.across_margin() + self.spread() * texel(self.levels) + below
+    }
+
+    /// How far around the clip the source has to hold what lies under it, which is what the
+    /// first pass down reads.
+    fn source_margin(self) -> f32 {
+        self.down_margin(0)
+    }
+}
+
 /// Offscreen targets used to blur and mask what has already been drawn. Each one is allocated
 /// the first time a frame draws through it, so a frame with one shallow blur pays for the
 /// targets it touches rather than for every depth and level.
@@ -466,6 +543,10 @@ struct WgpuRendererCore {
     dual_source_blending: bool,
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
+    /// Whether the adapter rasterises on the CPU. Such an adapter blurs wide backdrops through
+    /// [`SoftBlur`] and copies a frame drawn offscreen into the window rather than drawing it
+    /// there texel by texel, which cost it as much as the blur.
+    software: bool,
     depth_texture: Option<DepthTexture>,
     /// The format of the frame, which the offscreen filter targets share.
     target_format: wgpu::TextureFormat,
@@ -712,8 +793,15 @@ impl WgpuRenderer {
             );
         }
 
+        // A software adapter copies a frame it drew offscreen into the window; see
+        // `WgpuRendererCore::software`.
+        let copied = adapter.get_info().device_type == wgpu::DeviceType::Cpu
+            && surface_caps.usages.contains(wgpu::TextureUsages::COPY_DST);
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: match copied {
+                true => wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+                false => wgpu::TextureUsages::RENDER_ATTACHMENT,
+            },
             format: surface_format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width.max(1),
@@ -992,6 +1080,7 @@ impl WgpuRendererCore {
         alpha_mode: wgpu::CompositeAlphaMode,
         dual_source_blending: bool,
         uses_texture_instance_data: bool,
+        software: bool,
     ) -> WgpuPipelines {
         // Diagnostic guard: verify the device actually has
         // DUAL_SOURCE_BLENDING. We have a crash report (ZED-5G1) where a
@@ -1169,7 +1258,7 @@ impl WgpuRendererCore {
             &layouts.instances,
             Some(&layouts.texture),
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(backdrop_target)],
+            &[Some(backdrop_target.clone())],
             false,
             &shader_module,
         );
@@ -1218,6 +1307,21 @@ impl WgpuRendererCore {
             false,
             &shader_module,
         );
+
+        let soft_backdrops = software.then(|| {
+            create_pipeline(
+                "backdrops_soft",
+                "vs_backdrop_soft",
+                "fs_backdrop_soft",
+                &layouts.globals,
+                &layouts.instances,
+                Some(&layouts.texture),
+                wgpu::PrimitiveTopology::TriangleStrip,
+                &[Some(backdrop_target)],
+                false,
+                &shader_module,
+            )
+        });
 
         let blit = create_pipeline(
             "blit",
@@ -1434,6 +1538,7 @@ impl WgpuRendererCore {
             gaussian,
             pyramid_down,
             pyramid_up,
+            soft_backdrops,
             blit,
             composite,
             masked,
@@ -1784,6 +1889,82 @@ impl WgpuRendererCore {
         Ok(levels[0].clone())
     }
 
+    /// Blurs a backdrop's source with a [`SoftBlur`] and returns its deepest level, which the soft
+    /// backdrop pipeline samples.
+    fn soft_blur(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::TextureView,
+        soft: SoftBlur,
+        clip: Option<Bounds<ScaledPixels>>,
+        instance_offset: &mut u64,
+    ) -> Result<wgpu::TextureView> {
+        let deepest = soft.levels;
+        let mut params = |label: &str, level: usize, direction: [f32; 2], radius: f32| {
+            self.write_instance_binding(
+                label,
+                instance_offset,
+                &[BlurParams {
+                    direction,
+                    radius,
+                    level: level as u32,
+                }],
+            )
+        };
+        // A pass down names the level it reads.
+        let reads = (0..deepest)
+            .map(|level| params("soft_down", level, [0., 0.], 0.))
+            .collect::<Result<Vec<_>>>()?;
+        let across = params("soft_across", deepest, [1., 0.], soft.sigma)?;
+        let along = params("soft_along", deepest, [0., 1.], soft.sigma)?;
+        let levels: Vec<wgpu::TextureView> = (1..=deepest)
+            .map(|level| self.filter_view(FilterTarget::Level(level)))
+            .collect();
+        let spread = self.filter_view(FilterTarget::Spread(deepest));
+        let resources = self.resources();
+        let down = resources.pipelines.pyramid_down.clone();
+        let gaussian = resources.pipelines.gaussian.clone();
+        let blurred = levels.last().context("a pyramid halves at least once")?;
+
+        // As in a pyramid, the targets are never cleared, so each pass writes the clip grown by
+        // everything the passes after it read.
+        let within = |level: usize, margin: f32| {
+            clip.map(|clip| self.scissor(clip.dilate(ScaledPixels(margin)), 1 << level))
+        };
+        let mut from = source;
+        for ((level, read), target) in (1..=deepest).zip(&reads).zip(&levels) {
+            self.fullscreen_pass(
+                encoder,
+                "soft_down",
+                &down,
+                from,
+                target,
+                read,
+                within(level, soft.down_margin(level)),
+            );
+            from = target;
+        }
+        self.fullscreen_pass(
+            encoder,
+            "soft_across",
+            &gaussian,
+            blurred,
+            &spread,
+            &across,
+            within(deepest, soft.across_margin()),
+        );
+        self.fullscreen_pass(
+            encoder,
+            "soft_along",
+            &gaussian,
+            &spread,
+            blurred,
+            &along,
+            within(deepest, soft.along_margin()),
+        );
+        Ok(blurred.clone())
+    }
+
     /// Draws one full-screen pass from `source` into `target`, within `within` when it is given.
     /// The target is loaded rather than cleared, since the pass writes every texel it covers.
     fn fullscreen_pass(
@@ -1822,10 +2003,13 @@ impl WgpuRendererCore {
         pass.draw(0..4, instances.first_instance..instances.first_instance + 1);
     }
 
+    /// Draws a run of backdrops over what they cover with `blurred`: the blur at full size, or
+    /// with `soft` the level a [`SoftBlur`] stopped at.
     fn draw_backdrops(
         &self,
         binding: &InstanceBinding,
         blurred: &wgpu::TextureView,
+        soft: bool,
         range: Range<u32>,
         pass: &mut wgpu::RenderPass<'_>,
     ) {
@@ -1834,14 +2018,19 @@ impl WgpuRendererCore {
         }
         let texture = self.create_texture_bind_group("backdrop_blurred_bind_group", blurred);
         let instances = binding.first_instance + range.start..binding.first_instance + range.end;
+        let pipelines = &self.resources().pipelines;
+        let copy = match (soft, &pipelines.soft_backdrops) {
+            (true, Some(soft)) => soft,
+            _ => &pipelines.backdrops,
+        };
         pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
         pass.set_bind_group(1, &binding.bind_group, &[]);
         pass.set_bind_group(2, &texture, &[]);
         // The hole first, the blurred copy into it second: together they are
         // `dst = mix(dst, blurred, k)`, which leaves a see-through window as clear as it was.
-        pass.set_pipeline(&self.resources().pipelines.backdrop_punch);
+        pass.set_pipeline(&pipelines.backdrop_punch);
         pass.draw(0..4, instances.clone());
-        pass.set_pipeline(&self.resources().pipelines.backdrops);
+        pass.set_pipeline(copy);
         pass.draw(0..4, instances);
     }
 
@@ -1849,6 +2038,15 @@ impl WgpuRendererCore {
     /// no frame has drawn through it since it was last released.
     fn filter_view(&mut self, target: FilterTarget) -> wgpu::TextureView {
         let format = self.target_format;
+        let usage = match (target, self.software) {
+            // A software adapter copies the frame into the window; see `software`.
+            (FilterTarget::Frame, true) => {
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+            }
+            _ => wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        };
         let size = shrunk(
             (self.frame_size.0.max(1), self.frame_size.1.max(1)),
             target.shrink(),
@@ -1860,15 +2058,7 @@ impl WgpuRendererCore {
             .filter_targets
             .slot(target)
             .get_or_insert_with(|| {
-                Scratch::new(
-                    device,
-                    &target.label(),
-                    format,
-                    size,
-                    1,
-                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                    now,
-                )
+                Scratch::new(device, &target.label(), format, size, 1, usage, now)
             })
             .touch(now)
     }
@@ -2150,7 +2340,13 @@ impl WgpuRenderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let encode_start = gpui::frame_stats::start();
-        if let Err(error) = core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT) {
+        if let Err(error) = core.render_frame(
+            scene,
+            &frame.texture,
+            &frame_view,
+            size,
+            wgpu::Color::TRANSPARENT,
+        ) {
             log::error!("{error:#}");
             return None;
         }
@@ -2172,6 +2368,8 @@ impl WgpuRendererCore {
         let rendering_params = RenderingParameters::new();
         let uses_texture_instance_data = context.uses_texture_instance_data();
         let dual_source_blending = context.supports_dual_source_blending();
+        let adapter_info = context.adapter.get_info();
+        let software = adapter_info.device_type == wgpu::DeviceType::Cpu;
         let bind_group_layouts =
             Self::create_bind_group_layouts(&device, uses_texture_instance_data);
         let pipelines = Self::create_pipelines(
@@ -2181,6 +2379,7 @@ impl WgpuRendererCore {
             alpha_mode,
             dual_source_blending,
             uses_texture_instance_data,
+            software,
         );
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas_sampler"),
@@ -2307,7 +2506,8 @@ impl WgpuRendererCore {
             is_bgr: false,
             dual_source_blending,
             transient_attachments: context.supports_transient_attachments(),
-            adapter_info: context.adapter.get_info(),
+            adapter_info,
+            software,
             depth_texture: None,
             target_format,
             max_texture_size,
@@ -2330,6 +2530,7 @@ impl WgpuRendererCore {
             alpha_mode,
             self.dual_source_blending,
             self.uses_texture_instance_data,
+            self.software,
         );
     }
 
@@ -2340,6 +2541,7 @@ impl WgpuRendererCore {
     fn render_frame(
         &mut self,
         scene: &Scene,
+        target: &wgpu::Texture,
         target_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
@@ -2401,7 +2603,7 @@ impl WgpuRendererCore {
         );
 
         let overscanned = overscan != (0, 0);
-        self.record_frame(scene, target_view, clear_color, overscanned)
+        self.record_frame(scene, target, target_view, clear_color, overscanned)
             .inspect_err(|_| {
                 // Queue writes are staged before encoding; flush them even if the frame fails.
                 self.resources.queue.submit(std::iter::empty());
@@ -2411,6 +2613,7 @@ impl WgpuRendererCore {
     fn record_frame(
         &mut self,
         scene: &Scene,
+        frame: &wgpu::Texture,
         frame_view: &wgpu::TextureView,
         clear_color: wgpu::Color,
         overscanned: bool,
@@ -2730,24 +2933,36 @@ impl WgpuRendererCore {
                             .iter()
                             .map(|backdrop| backdrop.bounds)
                             .reduce(|union, bounds| union.union(&bounds));
+                        let soft = self.software.then(|| SoftBlur::for_sigma(sigma)).flatten();
+                        let margin = match soft {
+                            Some(soft) => ScaledPixels(soft.source_margin()),
+                            None => BlurPasses::for_sigma(sigma).source_margin(),
+                        };
                         drop(pass);
                         let source = self.backdrop_source(
                             &mut encoder,
                             &main_view,
                             stack.len(),
-                            clip.map(|clip| {
-                                clip.dilate(BlurPasses::for_sigma(sigma).source_margin())
-                            }),
+                            clip.map(|clip| clip.dilate(margin)),
                             &mut instance_offset,
                         )?;
-                        let blurred = self.blur_source(
-                            &mut encoder,
-                            &source,
-                            false,
-                            sigma,
-                            clip,
-                            &mut instance_offset,
-                        )?;
+                        let blurred = match soft {
+                            Some(soft) => self.soft_blur(
+                                &mut encoder,
+                                &source,
+                                soft,
+                                clip,
+                                &mut instance_offset,
+                            )?,
+                            None => self.blur_source(
+                                &mut encoder,
+                                &source,
+                                false,
+                                sigma,
+                                clip,
+                                &mut instance_offset,
+                            )?,
+                        };
                         pass = Self::resume_pass(
                             &mut encoder,
                             "main_pass_continued",
@@ -2759,6 +2974,7 @@ impl WgpuRendererCore {
                         self.draw_backdrops(
                             &instance_bindings.backdrops,
                             &blurred,
+                            soft.is_some(),
                             instance_range(range),
                             &mut pass,
                         );
@@ -2802,7 +3018,24 @@ impl WgpuRendererCore {
             }
         }
 
-        if mirrored {
+        // A software adapter shades a pass texel by texel on its threads, which over the whole
+        // window cost it about as much as the blur that mirrored the frame, where a copy is a
+        // plain memcpy. Only the window's part goes over, as with the blit.
+        let copied = match (
+            mirrored && self.software,
+            &self.resources.filter_targets.frame,
+        ) {
+            (true, Some(mirror)) if frame.usage().contains(wgpu::TextureUsages::COPY_DST) => {
+                encoder.copy_texture_to_texture(
+                    mirror.texture.as_image_copy(),
+                    frame.as_image_copy(),
+                    frame.size(),
+                );
+                true
+            }
+            _ => false,
+        };
+        if mirrored && !copied {
             let plain = self.write_instance_binding(
                 "frame_blit_bind_group",
                 &mut instance_offset,
@@ -3772,6 +4005,18 @@ impl WgpuHeadlessRenderer {
         Self::with_alpha_mode(wgpu::CompositeAlphaMode::PreMultiplied)
     }
 
+    /// A renderer that takes a software adapter's paths, or a hardware one's, whichever adapter
+    /// the tests run on, so both stay covered.
+    #[cfg(all(test, target_os = "linux"))]
+    fn with_software(alpha_mode: wgpu::CompositeAlphaMode, software: bool) -> anyhow::Result<Self> {
+        let mut renderer = Self::with_alpha_mode(alpha_mode)?;
+        renderer.core.software = software;
+        renderer
+            .core
+            .rebuild_pipelines(renderer.core.target_format, alpha_mode);
+        Ok(renderer)
+    }
+
     fn with_alpha_mode(alpha_mode: wgpu::CompositeAlphaMode) -> anyhow::Result<Self> {
         let (context, target_format) = WgpuContext::new_headless()?;
         // The device may be shared with earlier renderers; observe only errors raised from
@@ -3822,7 +4067,15 @@ impl WgpuHeadlessRenderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.core.target_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                // A software adapter copies a mirrored frame in rather than drawing it.
+                usage: match self.core.software {
+                    true => {
+                        wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::COPY_SRC
+                            | wgpu::TextureUsages::COPY_DST
+                    }
+                    false => wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                },
                 view_formats: &[],
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -3848,14 +4101,13 @@ impl WgpuHeadlessRenderer {
     fn render(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<()> {
         self.check_gpu_errors()?;
         self.ensure_render_target(size)?;
-        let view = self
+        let target = self
             .render_target
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?
-            .view
-            .clone();
+            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
+        let (texture, view) = (target.texture.clone(), target.view.clone());
         self.core
-            .render_frame(scene, &view, size, wgpu::Color::BLACK)?;
+            .render_frame(scene, &texture, &view, size, wgpu::Color::BLACK)?;
         Ok(())
     }
 
@@ -4058,6 +4310,11 @@ fn mask_params(layer: LayerEffect, destination_span: Bounds<ScaledPixels>) -> Ma
 }
 
 /// A frame size divided by `shrink` and rounded up, so a blur level covers the whole frame.
+/// The side of a texel of a blur level, in pixels of the frame.
+fn texel(level: usize) -> f32 {
+    (1u32 << level) as f32
+}
+
 fn shrunk(size: (u32, u32), shrink: u32) -> (u32, u32) {
     (size.0.div_ceil(shrink), size.1.div_ceil(shrink))
 }
@@ -4605,14 +4862,20 @@ mod render_fixture;
 #[test]
 fn render_fixture_cases() -> anyhow::Result<()> {
     use gpui::PlatformHeadlessRenderer as _;
-    let mut renderer = crate::WgpuHeadlessRenderer::new()?;
-    render_fixture::run("", &[], |scene, size| {
-        renderer.render_scene_to_image(scene, size)
-    })?;
-    let mut renderer = crate::WgpuHeadlessRenderer::new_premultiplied()?;
-    render_fixture::run(".premultiplied", &[], |scene, size| {
-        renderer.render_scene_to_image(scene, size)
-    })
+    // A software adapter blurs wide backdrops and shows a mirrored frame its own way, so each
+    // case runs both ways whichever adapter the tests get.
+    for (alpha_mode, suffix) in [
+        (wgpu::CompositeAlphaMode::Opaque, ""),
+        (wgpu::CompositeAlphaMode::PreMultiplied, ".premultiplied"),
+    ] {
+        for (software, variant) in [(false, ""), (true, ".software")] {
+            let mut renderer = crate::WgpuHeadlessRenderer::with_software(alpha_mode, software)?;
+            render_fixture::run(&format!("{suffix}{variant}"), &[], |scene, size| {
+                renderer.render_scene_to_image(scene, size)
+            })?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(test, target_os = "linux"))]

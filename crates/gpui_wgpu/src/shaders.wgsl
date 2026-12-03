@@ -1646,6 +1646,12 @@ fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
     let backdrop = load_backdrop(input.backdrop_id);
     let position = input.position.xy;
     let sampled = textureSample(t_sprite, s_sprite, position / globals.viewport_size);
+    return backdrop_shade(backdrop, position, sampled);
+}
+
+// The blurred copy `sampled` at `position`, tinted, saturated and scaled by coverage and opacity
+// for the additive half of the mix.
+fn backdrop_shade(backdrop: Backdrop, position: vec2<f32>, sampled: vec4<f32>) -> vec4<f32> {
     let distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
     let coverage = saturate(0.5 - distance);
     let luma = dot(sampled.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -1795,6 +1801,76 @@ fn fs_pyramid_down(input: BlurVarying) -> @location(0) vec4<f32> {
 fn fs_pyramid_up(input: BlurVarying) -> @location(0) vec4<f32> {
     let blur = load_blur(0u);
     return pyramid_taps(input.position.xy * 0.5, vec2<f32>(0.5), blur_extent(blur.level));
+}
+
+// A software rasteriser blurs a wide backdrop without a pyramid's passes back up: it runs the
+// passes down and the gaussian, and `fs_backdrop_soft` samples the deepest level with a cubic
+// B-spline. The passes up write the most texels of the blur into the frame's largest targets,
+// and the B-spline at the composite reads that level only under the backdrop itself.
+
+// How many times smaller than the frame a blur level is on each side, found from its size: the
+// frame halved, rounding up, until it matches, at most `BLUR_LEVELS` times.
+fn blur_shrink_of(dimensions: vec2<u32>) -> f32 {
+    let frame = vec2<u32>(globals.viewport_size);
+    var level = 0u;
+    while (level < 6u && any(((frame + vec2<u32>((1u << level) - 1u)) >> vec2<u32>(level)) != dimensions)) {
+        level += 1u;
+    }
+    return f32(1u << level);
+}
+
+// Samples the texture at `at`, in its texels, through a cubic B-spline: four bilinear taps placed
+// so their weights add up to the spline's sixteen. A bilinear tap alone draws a tent between
+// texel centres, whose kinks show a shallow level's texels as a grid of soft squares; the spline
+// runs smoothly through them.
+fn sample_bspline(at: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(t_sprite));
+    let shifted = at - 0.5;
+    let base = floor(shifted);
+    let f = shifted - base;
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+    let w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    let w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+    let w3 = f3 / 6.0;
+    let near = w0 + w1;
+    let far = w2 + w3;
+    let near_at = (base - 0.5 + w1 / near) / size;
+    let far_at = (base + 1.5 + w3 / far) / size;
+    return near.x * near.y * textureSample(t_sprite, s_sprite, near_at)
+        + far.x * near.y * textureSample(t_sprite, s_sprite, vec2<f32>(far_at.x, near_at.y))
+        + near.x * far.y * textureSample(t_sprite, s_sprite, vec2<f32>(near_at.x, far_at.y))
+        + far.x * far.y * textureSample(t_sprite, s_sprite, far_at);
+}
+
+struct SoftBackdropVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) backdrop_id: u32,
+    @location(1) @interpolate(flat) shrink: f32,
+}
+
+// `vs_backdrop`, along with how many times smaller than the frame the bound blur level is.
+@vertex
+fn vs_backdrop_soft(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> SoftBackdropVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let backdrop = load_backdrop(instance_id);
+
+    var out = SoftBackdropVarying();
+    let clipped = clip_to_mask(unit_vertex, backdrop.bounds, backdrop.content_mask);
+    out.position = to_device_position_impl(clipped.position);
+    out.backdrop_id = instance_id;
+    out.shrink = blur_shrink_of(textureDimensions(t_sprite));
+    return out;
+}
+
+// `fs_backdrop` over the deepest level of a blur that never grew back to full size, sampled
+// through the B-spline.
+@fragment
+fn fs_backdrop_soft(input: SoftBackdropVarying) -> @location(0) vec4<f32> {
+    let backdrop = load_backdrop(input.backdrop_id);
+    let sampled = sample_bspline(input.position.xy / input.shrink);
+    return backdrop_shade(backdrop, input.position.xy, sampled);
 }
 
 // Copies the frame into the window texel for texel. The frame can be larger than the window by
