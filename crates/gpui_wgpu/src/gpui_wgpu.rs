@@ -1,6 +1,7 @@
 mod cosmic_text_system;
 #[cfg(not(target_family = "wasm"))]
 mod present_thread;
+mod system_fonts;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;
