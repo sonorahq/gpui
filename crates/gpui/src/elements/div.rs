@@ -3878,6 +3878,99 @@ pub(crate) fn clear_active_tooltip_if_not_hoverable(
     }
 }
 
+/// The tooltip of a custom element, kept in its element state across frames. It follows the
+/// same show delay and hide rules as a div's `tooltip`, for an element that only learns at
+/// prepaint whether it wants a tooltip, such as text that turned out cut short. An element that
+/// stops wanting its tooltip drops this handle, for example by leaving the element state that
+/// holds it unvisited, and starts from a new one when it wants a tooltip again.
+#[derive(Clone, Default)]
+pub struct ElementTooltip {
+    active: Rc<RefCell<Option<ActiveTooltip>>>,
+    long_press: Rc<Cell<bool>>,
+    /// The hitbox of the frame drawn last. A show timer started by a listener of an earlier
+    /// frame reads it, since that frame's hitbox is gone once the element draws again.
+    hitbox: Rc<RefCell<Option<Hitbox>>>,
+}
+
+impl ElementTooltip {
+    /// Records this frame's `hitbox` and puts the tooltip on the window while it shows. Call it
+    /// during prepaint, after inserting the hitbox, and hand the returned id to [`Self::paint`].
+    pub fn prepaint(&self, hitbox: &Hitbox, window: &mut Window) -> Option<TooltipId> {
+        self.hitbox.replace(Some(hitbox.clone()));
+        set_tooltip_on_window(&self.active, window)
+    }
+
+    /// Shows the view `build` returns once the pointer has rested on `hitbox` for `delay`, or
+    /// for the default delay when it is `None`. `build` gets the bounds of the hitbox drawn last
+    /// as they stand when the tooltip shows, which differ from the painted ones in a moved cached
+    /// view. Call it during paint in every frame that called [`Self::prepaint`].
+    pub fn paint(
+        &self,
+        tooltip_id: Option<TooltipId>,
+        hitbox: &Hitbox,
+        delay: Option<Duration>,
+        build: impl Fn(Bounds<Pixels>, &mut Window, &mut App) -> AnyView + 'static,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // Bounds alone cannot tell that something now covers the element, so a tooltip shown
+        // before that would stay up under a resting pointer. Drop it here, as a div does.
+        let covered =
+            hitbox.bounds.contains(&window.mouse_position()) && !hitbox.is_hovered(window);
+        let stale = matches!(
+            self.active.borrow().as_ref(),
+            Some(ActiveTooltip::Visible {
+                is_hoverable: false,
+                ..
+            })
+        );
+        if covered && stale {
+            self.active.borrow_mut().take();
+            window.defer(cx, |window, _| window.refresh());
+        }
+
+        let painted = self.hitbox.clone();
+        let build_tooltip = Rc::new({
+            let painted = painted.clone();
+            let fallback = hitbox.bounds;
+            move |window: &mut Window, cx: &mut App| {
+                let bounds = painted
+                    .borrow()
+                    .as_ref()
+                    .map_or(fallback, |hitbox| window.hitbox_bounds(hitbox));
+                Some((build(bounds, window, cx), false))
+            }
+        });
+        let check_is_hovered_during_prepaint = Rc::new({
+            let painted = painted.clone();
+            move |window: &Window| {
+                !window.last_input_was_keyboard()
+                    && painted.borrow().as_ref().is_some_and(|hitbox| {
+                        window
+                            .hitbox_bounds(hitbox)
+                            .contains(&window.mouse_position())
+                    })
+            }
+        });
+        let check_is_hovered = Rc::new(move |window: &Window| {
+            painted
+                .borrow()
+                .as_ref()
+                .is_some_and(|hitbox| hitbox.is_hovered(window))
+        });
+        register_tooltip_mouse_handlers(
+            &self.active,
+            tooltip_id,
+            build_tooltip,
+            check_is_hovered,
+            check_is_hovered_during_prepaint,
+            self.long_press.clone(),
+            delay,
+            window,
+        );
+    }
+}
+
 pub(crate) fn set_tooltip_on_window(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
     window: &mut Window,
