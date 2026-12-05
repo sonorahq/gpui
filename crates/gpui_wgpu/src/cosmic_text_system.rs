@@ -73,8 +73,7 @@ struct CosmicTextSystemState {
     fallback_ids_by_family_cache: HashMap<FontKey, SmallVec<[FontId; 4]>>,
     system_font_fallback: String,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
-    /// The installed fonts `font_system` does not hold yet, or `None` when it holds every font
-    /// it may draw with from the start.
+    /// The installed fonts not yet in `font_system`, or `None` when it holds every font it may use.
     system_fonts: Option<SystemFonts>,
 }
 
@@ -172,24 +171,21 @@ impl CosmicTextSystem {
     }
 
     pub fn new(system_font_fallback: &str) -> Self {
-        // cosmic-text keeps every face it tries mapped, and tries every face in its database
-        // for a character none of the requested fonts has. So on Linux the installed fonts wait
-        // in `SystemFonts` and enter the database once something draws with them.
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        let (font_system, system_fonts) = {
-            let (locale, installed) = FontSystem::new().into_locale_and_db();
-            let font_system =
-                FontSystem::new_with_locale_and_db(locale, cosmic_text::fontdb::Database::new());
-            (font_system, Some(SystemFonts::new(installed)))
-        };
-        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-        let (font_system, system_fonts) = (FontSystem::new(), None);
+        let (font_system, system_fonts) = SystemFonts::split();
 
-        Self(RwLock::new(CosmicTextSystemState::new(
+        Self(RwLock::new(CosmicTextSystemState {
             font_system,
-            system_font_fallback,
-            system_fonts,
-        )))
+            scratch: ShapeBuffer::default(),
+            swash_scale_context: ScaleContext::new(),
+            pending_glyph_images: HashMap::default(),
+            loaded_fonts: Vec::new(),
+            loaded_font_ids_by_key: HashMap::default(),
+            font_ids_by_family_cache: HashMap::default(),
+            fallback_ids_by_family_cache: HashMap::default(),
+            system_font_fallback: system_font_fallback.to_string(),
+            missing_glyph_sink: None,
+            system_fonts: Some(system_fonts),
+        }))
     }
 
     pub fn new_without_system_fonts(system_font_fallback: &str) -> Self {
@@ -198,11 +194,19 @@ impl CosmicTextSystem {
             cosmic_text::fontdb::Database::new(),
         );
 
-        Self(RwLock::new(CosmicTextSystemState::new(
+        Self(RwLock::new(CosmicTextSystemState {
             font_system,
-            system_font_fallback,
-            None,
-        )))
+            scratch: ShapeBuffer::default(),
+            swash_scale_context: ScaleContext::new(),
+            pending_glyph_images: HashMap::default(),
+            loaded_fonts: Vec::new(),
+            loaded_font_ids_by_key: HashMap::default(),
+            font_ids_by_family_cache: HashMap::default(),
+            fallback_ids_by_family_cache: HashMap::default(),
+            system_font_fallback: system_font_fallback.to_string(),
+            missing_glyph_sink: None,
+            system_fonts: None,
+        }))
     }
 }
 
@@ -221,14 +225,13 @@ impl PlatformTextSystem for CosmicTextSystem {
             .font_system
             .db()
             .faces()
-            .filter_map(|face| face.families.first().map(|family| family.0.as_str()))
             .chain(
                 state
                     .system_fonts
                     .iter()
-                    .flat_map(SystemFonts::family_names),
+                    .flat_map(|fonts| fonts.catalog.faces()),
             )
-            .map(str::to_owned)
+            .filter_map(|face| face.families.first().map(|family| family.0.clone()))
             .collect_vec();
         result.sort_unstable();
         result.dedup();
@@ -342,26 +345,6 @@ impl PlatformTextSystem for CosmicTextSystem {
 }
 
 impl CosmicTextSystemState {
-    fn new(
-        font_system: FontSystem,
-        system_font_fallback: &str,
-        system_fonts: Option<SystemFonts>,
-    ) -> Self {
-        Self {
-            font_system,
-            scratch: ShapeBuffer::default(),
-            swash_scale_context: ScaleContext::new(),
-            pending_glyph_images: HashMap::default(),
-            loaded_fonts: Vec::new(),
-            loaded_font_ids_by_key: HashMap::default(),
-            font_ids_by_family_cache: HashMap::default(),
-            fallback_ids_by_family_cache: HashMap::default(),
-            system_font_fallback: system_font_fallback.to_string(),
-            missing_glyph_sink: None,
-            system_fonts,
-        }
-    }
-
     fn loaded_font(&self, font_id: FontId) -> &LoadedFont {
         &self.loaded_fonts[font_id.0]
     }
@@ -411,9 +394,6 @@ impl CosmicTextSystemState {
         let db = self.font_system.db_mut();
         for bytes in fonts {
             db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
-        }
-        if let Some(system_fonts) = &mut self.system_fonts {
-            system_fonts.forget_missing();
         }
         Ok(())
     }
@@ -909,27 +889,20 @@ impl CosmicTextSystemState {
         layout.descent = layout.descent.max(segment.descent);
     }
 
-    /// Brings in the installed fonts that draw the characters of `text` no loaded font has,
-    /// before cosmic-text looks for them among every face it holds.
-    fn cover(&mut self, text: &str) {
-        let Some(system_fonts) = &mut self.system_fonts else {
-            return;
-        };
-        let loaded_fonts = &self.loaded_fonts;
-        system_fonts.cover(text, &mut self.font_system, |ch| {
-            loaded_fonts
-                .iter()
-                .any(|loaded| loaded.font.as_swash().charmap().map(ch) != 0)
-        });
-    }
-
     fn layout_line_no_separators(
         &mut self,
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
     ) -> LineLayout {
-        self.cover(text);
+        if let Some(system_fonts) = &mut self.system_fonts {
+            let loaded_fonts = &self.loaded_fonts;
+            system_fonts.cover(text, &mut self.font_system, |ch| {
+                loaded_fonts
+                    .iter()
+                    .any(|loaded| loaded.font.as_swash().charmap().map(ch) != 0)
+            });
+        }
         let mut attrs_list = AttrsList::new(&Attrs::new());
         let mut offs = 0;
         for run in font_runs {
