@@ -1882,6 +1882,9 @@ fn fs_blit(input: BlurVarying) -> @location(0) vec4<f32> {
 
 // --- layer masks --- //
 
+// The most taps a side `mask_sample` takes across one pixel of a shrunk layer.
+const MASK_TAPS: f32 = 8.0;
+
 struct Mask {
     source_bounds: Bounds,
     fade_bounds: Bounds,
@@ -1907,8 +1910,7 @@ fn fs_mask(input: BlurVarying) -> @location(0) vec4<f32> {
     if (coverage <= 0.0) {
         return vec4<f32>(0.0);
     }
-    let uv = mask_texel(mask, source_point) / globals.viewport_size;
-    return textureSample(t_sprite, s_sprite, uv) * coverage;
+    return mask_sample(mask, source_point) * coverage;
 }
 
 // `fs_mask` for a layer the gaussian has only blurred across, which runs the pass down on the
@@ -1972,6 +1974,29 @@ fn mask_texel(mask: Mask, source_point: vec2<f32>) -> vec2<f32> {
         globals.viewport_size,
     ) - 0.5;
     return clamp(source_point, low, max(low, high));
+}
+
+// A layer's source averaged over what one destination pixel covers of it. A layer drawn at less
+// than half its size covers more than the two by two texels one bilinear tap reads, so it takes a
+// grid of taps at most two texels apart, as a mipmap level would, rather than skip most of the
+// picture and shimmer as it shrinks. Past `MASK_TAPS` a side the taps spread further apart.
+fn mask_sample(mask: Mask, source_point: vec2<f32>) -> vec4<f32> {
+    let footprint = 1.0 / mask.scale;
+    let taps = clamp(ceil(footprint * 0.5), 1.0, MASK_TAPS);
+    if (taps <= 1.0) {
+        let uv = mask_texel(mask, source_point) / globals.viewport_size;
+        return textureSampleLevel(t_sprite, s_sprite, uv, 0.0);
+    }
+    let spacing = footprint / taps;
+    var total = vec4<f32>(0.0);
+    for (var row = 0.0; row < taps; row += 1.0) {
+        for (var column = 0.0; column < taps; column += 1.0) {
+            let offset = (vec2<f32>(column, row) + 0.5 - taps * 0.5) * spacing;
+            let uv = mask_texel(mask, source_point + offset) / globals.viewport_size;
+            total += textureSampleLevel(t_sprite, s_sprite, uv, 0.0);
+        }
+    }
+    return total / (taps * taps);
 }
 
 // How much of a destination pixel a layer covers, counting only the part of its source inside
