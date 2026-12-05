@@ -2816,6 +2816,12 @@ pub struct WindowOptions {
     /// Leave this `false` for windows that rely on AppKit's native titlebar dragging.
     pub app_owns_titlebar_drag: bool,
 
+    /// The minimum frame interval at all times, for an app-wide frame rate cap.
+    ///
+    /// Defaults to `None`, no limit.
+    /// The longest applicable interval wins; mandatory platform presentations bypass all limits.
+    pub frame_interval: Option<Duration>,
+
     /// The minimum frame interval while inactive without sustained high-rate input.
     ///
     /// Defaults to approximately 30 fps. Set to `None` to disable this limit.
@@ -2985,6 +2991,7 @@ impl Default for WindowOptions {
             kind: WindowKind::Normal,
             is_movable: true,
             app_owns_titlebar_drag: false,
+            frame_interval: None,
             inactive_frame_interval: Some(Duration::from_micros(33_333)),
             low_power_frame_interval: Some(Duration::from_micros(33_333)),
             thermal_frame_interval: Some(Duration::from_micros(16_667)),

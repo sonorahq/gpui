@@ -1719,6 +1719,7 @@ impl Window {
             kind,
             is_movable,
             app_owns_titlebar_drag,
+            frame_interval,
             inactive_frame_interval,
             low_power_frame_interval,
             thermal_frame_interval,
@@ -2069,7 +2070,8 @@ impl Window {
                     thermal_frame_interval,
                     thermal_state,
                     power_mode,
-                );
+                )
+                .max(frame_interval.filter(|_| should_throttle));
                 let animation_frame_interval = scene_animation_interval
                     .get()
                     .filter(|interval| !has_demand_besides_animation && !interval.is_zero());
@@ -2112,6 +2114,8 @@ impl Window {
                             && animation_frame_interval == min_frame_interval
                         {
                             profiler::journal::FrameSkipReason::AnimationFrameRateLimit
+                        } else if frame_interval == min_frame_interval {
+                            profiler::journal::FrameSkipReason::FrameRateLimit
                         } else if inactive_without_high_rate_input
                             && inactive_frame_interval == min_frame_interval
                         {
