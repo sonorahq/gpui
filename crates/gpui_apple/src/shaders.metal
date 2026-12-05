@@ -1635,14 +1635,41 @@ fragment float4 blit_fragment(
   return source.read(uint2(input.position.xy));
 }
 
+// The most taps a side `mask_sample` takes across one pixel of a shrunk layer.
+constant float MASK_TAPS = 8.0;
+
+// A layer's source averaged over what one destination pixel covers of it, each tap held between
+// `low` and `high`. A layer drawn at less than half its size covers more than the two by two
+// texels one bilinear tap reads, so it takes a grid of taps at most two texels apart, as a mipmap
+// level would, rather than skip most of the picture and shimmer as it shrinks. Past `MASK_TAPS`
+// a side the taps spread further apart.
+float4 mask_sample(texture2d<float> source, float2 source_point, float scale, float2 low,
+                   float2 high, float2 extent) {
+  constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
+                                   address::clamp_to_edge);
+  float footprint = 1.0 / scale;
+  float taps = clamp(ceil(footprint * 0.5), 1.0, MASK_TAPS);
+  if (taps <= 1.0) {
+    return source.sample(source_sampler, clamp(source_point, low, high) / extent, level(0.0));
+  }
+  float spacing = footprint / taps;
+  float4 total = float4(0.0);
+  for (float row = 0.0; row < taps; row += 1.0) {
+    for (float column = 0.0; column < taps; column += 1.0) {
+      float2 offset = (float2(column, row) + 0.5 - taps * 0.5) * spacing;
+      total += source.sample(source_sampler, clamp(source_point + offset, low, high) / extent,
+                           level(0.0));
+    }
+  }
+  return total / (taps * taps);
+}
+
 fragment float4 mask_fragment(
     FilterFragmentInput input [[stage_in]],
     constant MaskParams *params [[buffer(FilterInputIndex_Params)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(FilterInputIndex_ViewportSize)]],
     texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
-  constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
-                                   address::clamp_to_edge);
   float2 extent = float2(float(viewport_size->width), float(viewport_size->height));
   float2 destination_point = input.position.xy;
   float2 origin = float2(params->transform_origin[0], params->transform_origin[1]);
@@ -1707,8 +1734,8 @@ fragment float4 mask_fragment(
   // past it. A pixel centre of an untransformed layer is already inside and does not move.
   float2 low = max(floor(source_origin), float2(0.0)) + 0.5;
   float2 high = min(ceil(source_end), extent) - 0.5;
-  float2 texel = clamp(source_point, low, max(low, high));
-  return source.sample(source_sampler, texel / extent) * coverage * fade;
+  return mask_sample(source, source_point, params->scale, low, max(low, high), extent) *
+         coverage * fade;
 }
 
 bool has_rounded_corners(Corners_ScaledPixels corner_radii) {
