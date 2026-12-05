@@ -2816,7 +2816,7 @@ pub struct WindowOptions {
     /// Leave this `false` for windows that rely on AppKit's native titlebar dragging.
     pub app_owns_titlebar_drag: bool,
 
-    /// The minimum frame interval at all times, for an app-wide frame rate cap.
+    /// The minimum frame interval at all times, a frame rate cap for this window only.
     ///
     /// Defaults to `None`, no limit.
     /// The longest applicable interval wins; mandatory platform presentations bypass all limits.
