@@ -594,6 +594,8 @@ struct TextLayoutInner {
     line_height: Pixels,
     wrap_width: Option<Pixels>,
     truncate_width: Option<Pixels>,
+    /// Whether the text overflow style cut the text short, so the lines hold less than it.
+    truncated: bool,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
 }
@@ -707,7 +709,7 @@ impl TextMeasure {
             return size;
         }
 
-        let (text, runs) = if let Some(truncate_width) = truncate_width {
+        let (clipped, runs) = if let Some(truncate_width) = truncate_width {
             if let Some(max_lines) = text_style.line_clamp
                 && let Some(wrap_width) = wrap_width
             {
@@ -752,6 +754,8 @@ impl TextMeasure {
         } else {
             (text.clone(), Cow::Borrowed(runs.as_slice()))
         };
+        let truncated = truncate_width.is_some() && clipped != *text;
+        let text = clipped;
         let len = text.len();
 
         // Text that fails to shape is measured as empty.
@@ -781,6 +785,7 @@ impl TextMeasure {
                 line_height,
                 wrap_width,
                 truncate_width,
+                truncated,
                 size: Some(size),
                 bounds: None,
             });
@@ -805,6 +810,7 @@ impl TextLayoutInner {
             line_height: self.line_height,
             wrap_width: self.wrap_width,
             truncate_width: self.truncate_width,
+            truncated: self.truncated,
             size: self.size,
             bounds: None,
         }
@@ -1063,6 +1069,15 @@ impl TextLayout {
     /// The UTF-8 length of the underlying text.
     pub fn len(&self) -> usize {
         self.0.borrow().as_ref().unwrap().len
+    }
+
+    /// Whether the text overflow style cut the text short, such as a line that ends in an
+    /// ellipsis. False before the text is measured.
+    pub fn truncated(&self) -> bool {
+        self.0
+            .borrow()
+            .as_ref()
+            .is_some_and(|inner| inner.truncated)
     }
 
     /// The text for this layout.
