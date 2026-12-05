@@ -2414,6 +2414,7 @@ dependencies = [
  "web-sys",
  "web-time",
  "wgpu",
+ "yeslogic-fontconfig-sys",
  "zed-font-kit",
 ]
 

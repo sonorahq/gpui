@@ -541,6 +541,7 @@ windows-registry = "0.6.0"
 xkbcommon = { version = "0.8", default-features = false }
 yaml-rust2 = { version = "0.8", default-features = false }
 yawc = { version = "0.4", default-features = false }
+yeslogic-fontconfig-sys = "6.0"
 zeroize = "1.8"
 zstd = { version = "0.13", default-features = false, features = ["legacy", "arrays"] }
 

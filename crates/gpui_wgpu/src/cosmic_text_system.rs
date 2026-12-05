@@ -1,3 +1,4 @@
+use crate::system_fonts::SystemFonts;
 use anyhow::{Context as _, Ok, Result};
 use collections::HashMap;
 use cosmic_text::{
@@ -72,6 +73,8 @@ struct CosmicTextSystemState {
     fallback_ids_by_family_cache: HashMap<FontKey, SmallVec<[FontId; 4]>>,
     system_font_fallback: String,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
+    /// The installed fonts not yet in `font_system`, or `None` when it holds every font it may use.
+    system_fonts: Option<SystemFonts>,
 }
 
 struct LoadedFont {
@@ -168,7 +171,7 @@ impl CosmicTextSystem {
     }
 
     pub fn new(system_font_fallback: &str) -> Self {
-        let font_system = FontSystem::new();
+        let (font_system, system_fonts) = SystemFonts::split();
 
         Self(RwLock::new(CosmicTextSystemState {
             font_system,
@@ -181,6 +184,7 @@ impl CosmicTextSystem {
             fallback_ids_by_family_cache: HashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
+            system_fonts: Some(system_fonts),
         }))
     }
 
@@ -201,6 +205,7 @@ impl CosmicTextSystem {
             fallback_ids_by_family_cache: HashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
+            system_fonts: None,
         }))
     }
 }
@@ -215,12 +220,17 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn all_font_names(&self) -> Vec<String> {
-        let mut result = self
-            .0
-            .read()
+        let state = self.0.read();
+        let mut result = state
             .font_system
             .db()
             .faces()
+            .chain(
+                state
+                    .system_fonts
+                    .iter()
+                    .flat_map(|fonts| fonts.catalog.faces()),
+            )
             .filter_map(|face| face.families.first().map(|family| family.0.clone()))
             .collect_vec();
         result.sort_unstable();
@@ -485,6 +495,9 @@ impl CosmicTextSystemState {
             SmallVec::new();
 
         let name = gpui::font_name_with_fallbacks(name, &self.system_font_fallback);
+        if let Some(system_fonts) = &mut self.system_fonts {
+            system_fonts.activate_family(name, &mut self.font_system);
+        }
 
         let families = self
             .font_system
@@ -882,6 +895,14 @@ impl CosmicTextSystemState {
         font_size: Pixels,
         font_runs: &[FontRun],
     ) -> LineLayout {
+        if let Some(system_fonts) = &mut self.system_fonts {
+            let loaded_fonts = &self.loaded_fonts;
+            system_fonts.cover(text, &mut self.font_system, |ch| {
+                loaded_fonts
+                    .iter()
+                    .any(|loaded| loaded.font.as_swash().charmap().map(ch) != 0)
+            });
+        }
         let mut attrs_list = AttrsList::new(&Attrs::new());
         let mut offs = 0;
         for run in font_runs {
