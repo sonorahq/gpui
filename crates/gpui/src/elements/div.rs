@@ -3880,27 +3880,30 @@ pub(crate) fn clear_active_tooltip_if_not_hoverable(
 
 /// The tooltip of a custom element, kept in its element state across frames. It follows the
 /// same show delay and hide rules as a div's `tooltip`, for an element that only learns at
-/// prepaint whether it wants a tooltip, such as text that turned out cut short.
+/// prepaint whether it wants a tooltip, such as text that turned out cut short. An element that
+/// stops wanting its tooltip drops this handle, for example by leaving the element state that
+/// holds it unvisited, and starts from a new one when it wants a tooltip again.
 #[derive(Clone, Default)]
 pub struct ElementTooltip {
     active: Rc<RefCell<Option<ActiveTooltip>>>,
     long_press: Rc<Cell<bool>>,
-    /// The hitbox painted last. A show timer started by a listener of an earlier frame reads it,
-    /// since that frame's hitbox is gone once the element paints again.
+    /// The hitbox of the frame drawn last. A show timer started by a listener of an earlier
+    /// frame reads it, since that frame's hitbox is gone once the element draws again.
     hitbox: Rc<RefCell<Option<Hitbox>>>,
 }
 
 impl ElementTooltip {
-    /// Puts the tooltip on the window while it shows. Call it during prepaint and hand the
-    /// returned id to [`Self::paint`].
-    pub fn prepaint(&self, window: &mut Window) -> Option<TooltipId> {
+    /// Records this frame's `hitbox` and puts the tooltip on the window while it shows. Call it
+    /// during prepaint, after inserting the hitbox, and hand the returned id to [`Self::paint`].
+    pub fn prepaint(&self, hitbox: &Hitbox, window: &mut Window) -> Option<TooltipId> {
+        self.hitbox.replace(Some(hitbox.clone()));
         set_tooltip_on_window(&self.active, window)
     }
 
     /// Shows the view `build` returns once the pointer has rested on `hitbox` for `delay`, or
-    /// for the default delay when it is `None`. `build` gets the bounds of the hitbox painted
-    /// last as they stand when the tooltip shows, which differ from the painted ones in a moved
-    /// cached view. Call it during paint in every frame the element wants its tooltip.
+    /// for the default delay when it is `None`. `build` gets the bounds of the hitbox drawn last
+    /// as they stand when the tooltip shows, which differ from the painted ones in a moved cached
+    /// view. Call it during paint in every frame that called [`Self::prepaint`].
     pub fn paint(
         &self,
         tooltip_id: Option<TooltipId>,
@@ -3926,7 +3929,6 @@ impl ElementTooltip {
             window.defer(cx, |window, _| window.refresh());
         }
 
-        self.hitbox.replace(Some(hitbox.clone()));
         let painted = self.hitbox.clone();
         let build_tooltip = Rc::new({
             let painted = painted.clone();
