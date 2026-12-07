@@ -161,6 +161,8 @@ pub struct PlatformSignal {
 pub enum FrameSkipReason {
     /// The callback completed without needing a new render.
     NoRenderNeeded,
+    /// The window's own frame rate cap deferred drawing.
+    FrameRateLimit,
     /// An inactive window deferred drawing.
     InactiveFrameRateLimit,
     /// Thermal throttling deferred drawing.
