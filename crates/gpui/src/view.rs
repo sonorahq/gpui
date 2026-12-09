@@ -6,7 +6,7 @@ use crate::{
 };
 use crate::{
     Empty, Window,
-    scene::{Footprint, Shift},
+    scene::{Culled, Footprint, Shift},
     taffy::Unrounded,
 };
 use anyhow::Result;
@@ -355,9 +355,9 @@ struct ViewElementState {
     /// What a replay that moves the view has to know about what it painted, `None` unless the
     /// view is movable and painted.
     footprint: Option<Footprint>,
-    /// Whether the view's paint left out something clipped away whole, which a replay leaves
-    /// out too and has to count again for the views around it.
-    clipped: bool,
+    /// What the view's paint left out whole because it lay outside its clip, which a replay
+    /// leaves out too and has to note again for the views around it.
+    culled: Vec<Culled>,
     /// Whether the view was replayed somewhere other than where it last rendered, so its
     /// listeners hold places it no longer stands at.
     moved: bool,
@@ -681,7 +681,7 @@ fn prepaint_view(
                         frame: window.drawn_frames,
                         painted: None,
                         footprint: None,
-                        clipped: false,
+                        culled: Vec::new(),
                         moved: false,
                         shift: None,
                         cache_key: ViewElementCacheKey {
@@ -732,7 +732,7 @@ fn paint_view(
 
                     let paint_start = window.paint_index();
                     let opacity = window.element_opacity();
-                    let clipped_away = window.next_frame.scene.clipped_away();
+                    let culled_start = window.next_frame.scene.clipped_away();
 
                     // Prepaint can only predict the opacity paint applies: an ancestor's
                     // hover or drag-over style depends on this frame's hit test, which
@@ -747,14 +747,28 @@ fn paint_view(
                         element_state.cache_key.opacity = opacity;
                     } else {
                         let shift = element_state.shift.take();
-                        window.reuse_paint(element_state.paint_range.clone(), shift.as_ref());
-                        if element_state.clipped {
-                            window.next_frame.scene.note_clipped_away();
+                        // What the view left out stays out, moved along with it, and goes
+                        // first so whatever the replay itself leaves out follows it.
+                        for culled in &element_state.culled {
+                            let culled = Culled {
+                                mask: shift.map_or(culled.mask, |shift| shift.mask(culled.mask)),
+                                ..*culled
+                            };
+                            window.next_frame.scene.note_clipped_away(culled);
                         }
+                        let kept = element_state.culled.len();
+                        window.reuse_paint(element_state.paint_range.clone(), shift.as_ref());
                         if let Some(shift) = shift {
-                            element_state.footprint = element_state
-                                .footprint
-                                .map(|footprint| footprint.moved(shift.device));
+                            let outer = window.primitive_mask();
+                            element_state.footprint = element_state.footprint.map(|footprint| {
+                                let mut footprint = footprint.moved(shift.device);
+                                for culled in
+                                    window.next_frame.scene.culled_since(culled_start + kept)
+                                {
+                                    footprint.cull(culled, outer);
+                                }
+                                footprint
+                            });
                         }
                         if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
                             window.request_animation_frame();
@@ -762,20 +776,16 @@ fn paint_view(
                     }
 
                     let paint_end = window.paint_index();
+                    let culled = window.next_frame.scene.culled_since(culled_start);
                     if movable && rendered {
                         element_state.footprint = Some(window.next_frame.scene.footprint(
                             paint_start.scene_index..paint_end.scene_index,
+                            culled,
                             window.primitive_mask(),
                         ));
                     }
-                    // Something clipped away whole is missing from the output, and a move
-                    // could bring it into view.
-                    element_state.clipped = window.next_frame.scene.clipped_away() != clipped_away;
-                    if element_state.clipped
-                        && let Some(footprint) = &mut element_state.footprint
-                    {
-                        footprint.fixed = true;
-                    }
+                    element_state.culled.clear();
+                    element_state.culled.extend_from_slice(culled);
                     element_state.paint_range = paint_start..paint_end;
                     element_state.painted = Some(window.drawn_frames);
 
@@ -1430,9 +1440,12 @@ mod tests {
 
     /// A row of a scrolled list: a box with a hitbox, a stripe along its top, which the list's
     /// clip cuts away whole while part of the box still shows, and a bar clipped by a box of
-    /// its own, whose mask moves with the row.
+    /// its own, whose mask moves with the row. A row clipped `across` also holds a cell that
+    /// clips only its width, as truncated text does, with a hitbox, a bar it cuts short and a
+    /// bar it leaves out whole, so its mask takes the list's clip along y.
     struct Row {
         color: Hsla,
+        across: bool,
         renders: usize,
     }
 
@@ -1455,6 +1468,20 @@ mod tests {
                         .on_mouse_down(crate::MouseButton::Left, |_, _, _| {})
                         .child(div().w(px(60.)).h(px(4.)).bg(blue())),
                 )
+                .when(self.across, |this| {
+                    this.child(
+                        div()
+                            .id("across")
+                            .ml(px(50.))
+                            .w(px(40.))
+                            .h(px(10.))
+                            .flex()
+                            .overflow_x_hidden()
+                            .on_mouse_down(crate::MouseButton::Left, |_, _, _| {})
+                            .child(div().flex_none().w(px(60.)).h(px(4.)).bg(green()))
+                            .child(div().flex_none().w(px(20.)).h(px(4.)).bg(red())),
+                    )
+                })
         }
     }
 
@@ -1505,20 +1532,33 @@ mod tests {
 
     #[crate::test]
     fn a_movable_cached_view_replays_moved_as_it_would_render(cx: &mut TestAppContext) {
-        scroll_a_list(false, cx);
+        scroll_a_list(false, false, cx);
     }
 
     #[crate::test]
     fn a_movable_cached_view_replays_moved_with_the_clip_around_it(cx: &mut TestAppContext) {
-        scroll_a_list(true, cx);
+        scroll_a_list(true, false, cx);
     }
 
-    /// Scrolls a [`List`] through pairs of moves and checks every frame against a render.
-    fn scroll_a_list(wrapped: bool, cx: &mut TestAppContext) {
+    #[crate::test]
+    fn a_movable_cached_view_replays_moved_with_a_clip_across_it(cx: &mut TestAppContext) {
+        scroll_a_list(false, true, cx);
+        scroll_a_list(true, true, cx);
+    }
+
+    /// Scrolls a [`List`] of rows clipped `across` or not through pairs of moves and checks
+    /// every frame against a render.
+    fn scroll_a_list(wrapped: bool, across: bool, cx: &mut TestAppContext) {
         let window = cx.open_window(size(px(200.), px(200.)), |_, cx| List {
             rows: [red(), green(), blue(), red(), green(), blue()]
                 .into_iter()
-                .map(|color| cx.new(|_| Row { color, renders: 0 }))
+                .map(|color| {
+                    cx.new(|_| Row {
+                        color,
+                        across,
+                        renders: 0,
+                    })
+                })
                 .collect(),
             scroll: crate::ScrollHandle::new(),
             wrapped,

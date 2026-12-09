@@ -5392,9 +5392,11 @@ impl Window {
     /// keep its size and move a whole number of device pixels, so snapped edges and glyph
     /// positions land where a render would put them. It renders when its output reads where it
     /// stands or could change by moving: a tooltip, a deferred draw or an input handler,
-    /// something its clip left out, a mask it set that the clip around it could cut
-    /// differently now, a window edge, or the pointer over it before or after, whose hover a
-    /// render would show.
+    /// something the clip around it left out that the move could bring into view, a mask it
+    /// set that the clip around it could cut differently now, a window edge, or the pointer
+    /// over it before or after, whose hover a render would show. Masks are weighed along each
+    /// axis on its own, so a clip that cuts only across, as truncated text does, follows the
+    /// clip around the view along the other axis.
     pub(crate) fn view_shift(
         &self,
         was: Bounds<Pixels>,
@@ -5434,7 +5436,8 @@ impl Window {
         // Along an axis where the mask around the view moved exactly as far as the view, as a
         // row's own clip does, every mask inside moves along. Along any other, the mask around
         // it may now cut a mask the view set differently, unless that mask lies strictly
-        // inside it before and after the move, so the view's own clip decides alone.
+        // inside it before and after the move, so the view's own clip decides alone, or takes
+        // the span of the mask around it there, which it then takes again.
         let rigid = [0, 1].map(|axis| span(moved(from), axis) == span(to, axis));
         // A view holding the whole clip around it may hold an element clipping to bounds wider
         // than that clip, whose mask came out as the outer one but has to be cut anew.
@@ -5448,15 +5451,39 @@ impl Window {
         if !(rigid[0] && rigid[1]) && (holds(was, from) || holds(now, to)) {
             return None;
         }
-        let strictly = |inner: Bounds<ScaledPixels>, outer: Bounds<ScaledPixels>, axis: usize| {
-            let ((start, end), (outer_start, outer_end)) = (span(inner, axis), span(outer, axis));
+        // The same goes along one axis for a mask that took the outer span only there.
+        let holds_along = |bounds: Bounds<Pixels>, outer: Bounds<ScaledPixels>, axis: usize| {
+            let ((start, end), (outer_start, outer_end)) =
+                (span(self.cover_bounds(bounds), axis), span(outer, axis));
+            start <= outer_start && end >= outer_end
+        };
+        if (0..2).any(|axis| {
+            !rigid[axis]
+                && footprint.partial[axis]
+                && (holds_along(was, from, axis) || holds_along(now, to, axis))
+        }) {
+            return None;
+        }
+        // Something the mask around the view left out whole could come into view along an
+        // axis the view moves across it.
+        if (0..2).any(|axis| !rigid[axis] && footprint.exposed[axis]) {
+            return None;
+        }
+        let offset = [device.x.0, device.y.0];
+        let inner = |axis: usize| {
+            footprint.inner[axis]
+                .map(|(start, end)| [(start, end), (start + offset[axis], end + offset[axis])])
+        };
+        let strictly = |(start, end): (f32, f32), outer: Bounds<ScaledPixels>, axis: usize| {
+            let (outer_start, outer_end) = span(outer, axis);
             start > outer_start && end < outer_end
         };
-        if let Some(inner) = footprint.inner
-            && (0..2).any(|axis| {
-                !rigid[axis] && !(strictly(inner, from, axis) && strictly(moved(inner), to, axis))
-            })
-        {
+        if (0..2).any(|axis| {
+            !rigid[axis]
+                && inner(axis).is_some_and(|[before, after]| {
+                    !(strictly(before, from, axis) && strictly(after, to, axis))
+                })
+        }) {
             return None;
         }
 
@@ -5471,26 +5498,21 @@ impl Window {
             (device.x.0 != 0., !overscan.width.is_zero(), width),
             (device.y.0 != 0., !overscan.height.is_zero(), height),
         ];
-        let clear = |bounds: Bounds<ScaledPixels>, mask: bool| {
-            axes.iter()
-                .enumerate()
-                .all(|(axis, &(moves, overscanned, edge))| {
-                    let (start, end) = span(bounds, axis);
-                    !moves
-                        || ((!overscanned || end < edge - 0.5)
-                            && (!mask || (start >= 0. && end <= edge)))
-                })
+        let clear = |axis: usize, (start, end): (f32, f32), mask: bool| {
+            let (moves, overscanned, edge) = axes[axis];
+            !moves
+                || ((!overscanned || end < edge - 0.5) && (!mask || (start >= 0. && end <= edge)))
         };
-        let clear_both = |bounds: Bounds<ScaledPixels>, mask: bool| {
-            clear(bounds, mask) && clear(moved(bounds), mask)
-        };
-        if footprint
-            .extent
-            .is_some_and(|extent| !clear_both(extent, false))
-            || footprint
-                .inner
-                .is_some_and(|inner| !clear_both(inner, true))
-        {
+        let extent_clear = footprint.extent.is_none_or(|extent| {
+            (0..2).all(|axis| {
+                clear(axis, span(extent, axis), false)
+                    && clear(axis, span(moved(extent), axis), false)
+            })
+        });
+        let masks_clear = (0..2).all(|axis| {
+            inner(axis).is_none_or(|spans| spans.iter().all(|&span| clear(axis, span, true)))
+        });
+        if !extent_clear || !masks_clear {
             return None;
         }
 
@@ -5516,13 +5538,26 @@ impl Window {
                 (logical_span(inner, axis), logical_span(outer, axis));
             start > outer_start && end < outer_end
         };
+        let logical_holds = |bounds: Bounds<Pixels>, outer: Bounds<Pixels>, axis: usize| {
+            let ((start, end), (outer_start, outer_end)) =
+                (logical_span(bounds, axis), logical_span(outer, axis));
+            start <= outer_start && end >= outer_end
+        };
         if hitboxes.iter().any(|hitbox| {
             let mask = hitbox.content_mask.bounds;
             mask != hitbox_from
                 && (0..2).any(|axis| {
                     !hitbox_rigid[axis]
-                        && !(logical_strictly(mask, hitbox_from, axis)
-                            && logical_strictly(logical_moved(mask), hitbox_to, axis))
+                        && match crate::scene::same_along(&mask, &hitbox_from)[axis] {
+                            true => {
+                                logical_holds(was, hitbox_from, axis)
+                                    || logical_holds(now, hitbox_to, axis)
+                            }
+                            false => {
+                                !(logical_strictly(mask, hitbox_from, axis)
+                                    && logical_strictly(logical_moved(mask), hitbox_to, axis))
+                            }
+                        }
                 })
         }) {
             return None;
@@ -10303,16 +10338,16 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
     }
 }
 
-/// `hitbox` moved along by `shift`. A mask the view it belongs to was drawn inside alone
-/// becomes the one around the view now, and any other moves with the view.
+/// `hitbox` moved along by `shift`. Along each axis where its mask took the span of the one the
+/// view it belongs to was drawn inside, it takes the span of the one around the view now, and
+/// along any other it moves with the view.
 fn moved_hitbox(hitbox: &Hitbox, shift: &Shift) -> Hitbox {
-    let (from, to) = shift.hitbox_outer;
-    let mask = hitbox.content_mask.bounds;
     let content_mask = ContentMask {
-        bounds: match mask == from {
-            true => to,
-            false => Bounds::new(mask.origin + shift.logical, mask.size),
-        },
+        bounds: crate::scene::remask(
+            hitbox.content_mask.bounds,
+            shift.hitbox_outer,
+            shift.logical,
+        ),
     };
     Hitbox {
         id: hitbox.id,

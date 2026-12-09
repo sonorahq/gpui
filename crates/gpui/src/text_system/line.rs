@@ -1,3 +1,4 @@
+use crate::scene::Culled;
 use crate::{
     App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, Point, RenderGlyphParams, Result,
     SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window, WrapBoundary,
@@ -776,7 +777,12 @@ fn paint_line(
                 let content_mask = window.content_mask();
                 let shown = max_glyph_bounds.intersects(&content_mask.bounds);
                 if !shown {
-                    window.next_frame.scene.note_clipped_away();
+                    let culled = Culled::new(
+                        max_glyph_bounds,
+                        window.primitive_mask(),
+                        content_mask.bounds,
+                    );
+                    window.next_frame.scene.note_clipped_away(culled);
                 }
                 if shown {
                     let vertical_offset = point(px(0.0), glyph.position.y);
@@ -1123,8 +1129,10 @@ fn paint_bidi_line(
                     origin: glyph_origin,
                     size: text_system.bounding_box(run.font_id, layout.font_size).size,
                 };
-                if !max_glyph_bounds.intersects(&window.content_mask().bounds) {
-                    window.next_frame.scene.note_clipped_away();
+                let clip = window.content_mask().bounds;
+                if !max_glyph_bounds.intersects(&clip) {
+                    let culled = Culled::new(max_glyph_bounds, window.primitive_mask(), clip);
+                    window.next_frame.scene.note_clipped_away(culled);
                     continue;
                 }
                 let at = glyph_origin + baseline + point(px(0.), glyph.position.y);
