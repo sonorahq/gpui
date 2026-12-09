@@ -33,7 +33,7 @@ enum TreeEvent {
     /// with, which together decide the order they get.
     Insert(PrimitiveKind, PrimitiveKind),
     /// How far around the bounds of the insert before it the primitive reads, which raises
-    /// its order over whatever lies there.
+    /// its order over whatever lies there and holds what lands there later after it.
     Reach,
     PushLayer,
     PopLayer,
@@ -869,9 +869,12 @@ impl Scene {
         let kind = primitive.kind();
         let order = primitive.order();
         if !self.add_to_layer(clipped_bounds, kind) {
-            self.record_insert(&primitive, clipped_bounds);
+            let reach = self.record_insert(&primitive, clipped_bounds);
             self.primitive_bounds
                 .insert_known(clipped_bounds, order, kind);
+            if let Some(reach) = reach {
+                self.primitive_bounds.insert_read(reach, order);
+            }
             self.push_primitive(primitive.clone(), order);
         }
         self.paint_operations
@@ -2311,6 +2314,53 @@ mod layer_filter_tests {
         };
         // A wider blur reaches more, so what is painted after it may order differently.
         assert_ne!(history(2.0), history(8.0));
+    }
+
+    #[test]
+    fn what_is_painted_beside_a_backdrop_after_it_stays_out_of_its_blur() {
+        // A page, a card over a line on it, and a strip over the page alone whose blur reaches
+        // the card, painted live or replayed from `prev`. A bar is then painted on the card
+        // beside the strip, at an order the card alone would leave below the strip's.
+        let paint = |scene: &mut Scene, prev: Option<(&Scene, Range<usize>)>| {
+            scene.mark();
+            let start = scene.len();
+            match prev {
+                Some((prev, range)) => scene.replay(range, prev),
+                None => {
+                    scene.insert_primitive(quad(rect(0.0, 0.0, 200.0, 200.0)));
+                    scene.insert_primitive(underline(rect(0.0, 100.0, 200.0, 100.0)));
+                    scene.insert_primitive(quad(rect(0.0, 100.0, 200.0, 100.0)));
+                    scene.insert_primitive(Backdrop {
+                        blur: 4.0,
+                        opacity: 1.0,
+                        bounds: rect(0.0, 90.0, 200.0, 10.0),
+                        content_mask: ContentMask {
+                            bounds: rect(0.0, 0.0, 500.0, 500.0),
+                        },
+                        ..Default::default()
+                    });
+                }
+            }
+            let range = start..scene.len();
+            scene.mark();
+            scene.insert_primitive(quad(rect(50.0, 101.0, 100.0, 9.0)));
+            scene.mark();
+            range
+        };
+        let mut painted = Scene::default();
+        let range = paint(&mut painted, None);
+        let [.., strip, bar] = orders(&painted)[..] else {
+            unreachable!()
+        };
+        assert!(
+            bar >= strip,
+            "the bar at {bar} draws before the strip at {strip}"
+        );
+
+        let mut replayed = Scene::default();
+        paint(&mut replayed, Some((&painted, range)));
+        assert_eq!(replayed.primitive_bounds.known_inserts, 4);
+        assert_eq!(orders(&replayed), orders(&painted));
     }
 
     #[test]

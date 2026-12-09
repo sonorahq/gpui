@@ -303,7 +303,8 @@ where
     /// Inserts bounds that read what lies around them, as a backdrop's blur reads `reach`, and
     /// returns their ordering, above everything `reach` meets. Bounds of a kind of at most
     /// `max_shared_reach` that meet `reach` but not `new_bounds` may share the ordering, as
-    /// [`BoundsTree::insert`] lets bounds share with what they cover.
+    /// [`BoundsTree::insert`] lets bounds share with what they cover. `reach` is then marked
+    /// with [`BoundsTree::insert_read`].
     pub fn insert_reaching(
         &mut self,
         new_bounds: Bounds<U>,
@@ -315,7 +316,22 @@ where
         let new_bounds = NodeBounds::from_bounds(&new_bounds);
         let covered = self.ordering_over(&new_bounds, max_shared_kind);
         let reached = self.ordering_over(&NodeBounds::from_bounds(&reach), max_shared_reach);
-        self.insert_at(new_bounds, covered.max(reached), kind)
+        let ordering = self.insert_at(new_bounds, covered.max(reached), kind);
+        self.insert_read(reach, ordering);
+        ordering
+    }
+
+    /// Marks `reach` as read by bounds just inserted at `ordering`, so whatever lands there
+    /// later takes at least that ordering and draws after them rather than in what they read.
+    /// The mark sorts with shadows, so nothing goes above it, and a backdrop that only meets it
+    /// shares the ordering and blurs in the same batch.
+    pub fn insert_read(&mut self, reach: Bounds<U>, ordering: u32) {
+        // The bounds at `ordering` sort above the mark, so the highest leaf stays the highest.
+        let key = Key {
+            ordering,
+            kind: PrimitiveKind::Shadow,
+        };
+        self.insert_leaf(NodeBounds::from_bounds(&reach), key);
     }
 
     /// The ordering bounds over `query` take: the same as the highest bounds there when its kind
