@@ -3,7 +3,7 @@
 
 use gpui::{
     AtlasTextureId, Bounds, DrawOrder, LayerEffect, MonochromeSprite, PolychromeSprite, Quad,
-    ScaledPixels, Scene, Shadow, Size, SpriteAnimationId, SubpixelSprite, Underline,
+    ScaledPixels, Scene, Shadow, Size, SpriteAnimationId, SubpixelSprite, Underline, point,
 };
 use gpui_util::collections::{FxHashMap, FxHashSet, FxHasher};
 use smallvec::{SmallVec, smallvec};
@@ -24,8 +24,9 @@ pub(crate) enum Plan {
         key: Vec<u8>,
         region: [u32; 4],
     },
-    /// Skips drawing and blurring the group and composites the copy kept under this key.
-    Reuse { hash: u64 },
+    /// Skips drawing and blurring the group and composites the copy kept under this key, which
+    /// this frame places with its top left corner at `origin`.
+    Reuse { hash: u64, origin: [u32; 2] },
 }
 
 /// The copy of one group's blurred result.
@@ -67,16 +68,26 @@ impl LayerCache {
 
     /// Decides what the frame does with a group whose key is `key`, its composite reading
     /// `region` of the frame. A copy is kept only while all copies together hold no more than
-    /// `budget_px` pixels.
-    pub(crate) fn plan(&mut self, key: &[u8], region: [u32; 4], budget_px: u64) -> Plan {
+    /// `budget_px` pixels. A group whose key `rises` holds its vertical places relative to its
+    /// region, so its copy serves it moved up or down by whole pixels as well.
+    pub(crate) fn plan(
+        &mut self,
+        key: &[u8],
+        region: [u32; 4],
+        rises: bool,
+        budget_px: u64,
+    ) -> Plan {
         let hash = hash(key);
         self.seen_now.insert(hash);
         if let Some(entry) = self.entries.get_mut(&hash)
             && entry.key == key
-            && entry.region == region
+            && same_place(entry.region, region, rises)
         {
             entry.used = true;
-            return Plan::Reuse { hash };
+            return Plan::Reuse {
+                hash,
+                origin: [region[0], region[1]],
+            };
         }
         let area = region[2] as u64 * region[3] as u64;
         match self.seen.contains(&hash) && area > 0 && self.held_px + area <= budget_px {
@@ -95,12 +106,12 @@ impl LayerCache {
         self.entries.len()
     }
 
-    /// The bind group that samples the copy kept under `hash`, and the part of the frame it
-    /// holds.
-    pub(crate) fn entry(&self, hash: u64) -> Option<(&wgpu::BindGroup, [u32; 4])> {
+    /// The bind group that samples the copy kept under `hash`, and the size of the part of the
+    /// frame it holds.
+    pub(crate) fn entry(&self, hash: u64) -> Option<(&wgpu::BindGroup, [u32; 2])> {
         self.entries
             .get(&hash)
-            .map(|entry| (&entry.bind_group, entry.region))
+            .map(|entry| (&entry.bind_group, [entry.region[2], entry.region[3]]))
     }
 
     /// Keeps `texture` as the copy of the group recorded under `hash`.
@@ -222,15 +233,17 @@ pub(crate) fn group_clip(scene: &Scene, group: &[usize]) -> Bounds<ScaledPixels>
 /// Writes into `key` everything a group's blurred result follows from: the area `blurred` the
 /// blur covers, the blur and orders of the group's layers, every layer nested in them in full,
 /// and every primitive they hold, with orders taken from where the group starts. What only its
-/// composite uses, such as an edge fade or rounded corners, is left out, since the composite
-/// runs every frame. Collects the atlas textures its sprites sample into `textures`, whose
-/// generations the caller adds. Returns false for a group that cannot be kept: one that does not
-/// blur, is transformed, or holds something drawn from more than its instance data (backdrops,
-/// custom shaders, paths, surfaces and native views).
+/// composite uses, such as an edge fade, rounded corners or a translation, is left out, since the
+/// composite runs every frame. Every vertical place is written less `rise`, so a group the caller
+/// lets rise is keyed apart from where it stands. Collects the atlas textures its sprites sample
+/// into `textures`, whose generations the caller adds. Returns false for a group that cannot be
+/// kept: one that does not blur, is scaled, or holds something drawn from more than its instance
+/// data (backdrops, custom shaders, paths, surfaces and native views).
 pub(crate) fn write_key(
     scene: &Scene,
     group: &[usize],
     blurred: Bounds<ScaledPixels>,
+    rise: f32,
     textures: &mut SmallVec<[AtlasTextureId; 4]>,
     key: &mut Vec<u8>,
 ) -> bool {
@@ -241,7 +254,7 @@ pub(crate) fn write_key(
     };
     let first = scene.effects[*first];
     let (start, end) = (first.start, scene.effects[*last].end);
-    if !first.filter.blurs() || first.filter.transforms() || end <= start {
+    if !first.filter.blurs() || first.filter.scales() || end <= start {
         return false;
     }
     let within = |order: DrawOrder| (start..end).contains(&order);
@@ -254,7 +267,11 @@ pub(crate) fn write_key(
         return false;
     }
 
-    push_bounds(key, blurred);
+    let lift = |bounds: Bounds<ScaledPixels>| Bounds {
+        origin: point(bounds.origin.x, ScaledPixels(bounds.origin.y.0 - rise)),
+        size: bounds.size,
+    };
+    push_bounds(key, lift(blurred));
     push(key, &first.filter.blur.to_bits());
     push(key, &(group.len() as u32));
     let layers = scene.effects.partition_point(|layer| layer.start < start);
@@ -268,7 +285,7 @@ pub(crate) fn write_key(
                 push(key, &(layer.start - start));
                 push(key, &(layer.end.saturating_sub(start)));
             }
-            false => push_layer(key, layer, start),
+            false => push_layer(key, layer, start, rise),
         }
     }
 
@@ -282,10 +299,10 @@ pub(crate) fn write_key(
         plain.shape_bounds = Bounds::default();
         plain.element_bounds = Bounds::default();
         push(key, &plain);
-        push_bounds(key, shadow.bounds);
-        push_mask(key, shadow.content_mask.bounds, shadow.bounds);
-        push_bounds(key, shadow.shape_bounds);
-        push_bounds(key, shadow.element_bounds);
+        push_bounds(key, lift(shadow.bounds));
+        push_mask(key, lift(shadow.content_mask.bounds), lift(shadow.bounds));
+        push_bounds(key, lift(shadow.shape_bounds));
+        push_bounds(key, lift(shadow.element_bounds));
     }
     let quads = within_range(&scene.quads, |item| item.order, start, end);
     push(key, &(quads.len() as u32));
@@ -295,8 +312,8 @@ pub(crate) fn write_key(
         plain.bounds = Bounds::default();
         plain.content_mask = Default::default();
         push(key, &plain);
-        push_bounds(key, quad.bounds);
-        push_mask(key, quad.content_mask.bounds, quad.bounds);
+        push_bounds(key, lift(quad.bounds));
+        push_mask(key, lift(quad.content_mask.bounds), lift(quad.bounds));
     }
     let underlines = within_range(&scene.underlines, |item| item.order, start, end);
     push(key, &(underlines.len() as u32));
@@ -306,8 +323,12 @@ pub(crate) fn write_key(
         plain.bounds = Bounds::default();
         plain.content_mask = Default::default();
         push(key, &plain);
-        push_bounds(key, underline.bounds);
-        push_mask(key, underline.content_mask.bounds, underline.bounds);
+        push_bounds(key, lift(underline.bounds));
+        push_mask(
+            key,
+            lift(underline.content_mask.bounds),
+            lift(underline.bounds),
+        );
     }
     let sprites = within_range(&scene.monochrome_sprites, |item| item.order, start, end);
     push(key, &(sprites.len() as u32));
@@ -319,8 +340,8 @@ pub(crate) fn write_key(
         plain.bounds = Bounds::default();
         plain.content_mask = Default::default();
         push(key, &plain);
-        push_bounds(key, sprite.bounds);
-        push_mask(key, sprite.content_mask.bounds, sprite.bounds);
+        push_bounds(key, lift(sprite.bounds));
+        push_mask(key, lift(sprite.content_mask.bounds), lift(sprite.bounds));
         note_texture(textures, sprite.tile.texture_id);
     }
     let sprites = within_range(&scene.subpixel_sprites, |item| item.order, start, end);
@@ -331,8 +352,8 @@ pub(crate) fn write_key(
         plain.bounds = Bounds::default();
         plain.content_mask = Default::default();
         push(key, &plain);
-        push_bounds(key, sprite.bounds);
-        push_mask(key, sprite.content_mask.bounds, sprite.bounds);
+        push_bounds(key, lift(sprite.bounds));
+        push_mask(key, lift(sprite.content_mask.bounds), lift(sprite.bounds));
         note_texture(textures, sprite.tile.texture_id);
     }
     let sprites = within_range(&scene.polychrome_sprites, |item| item.order, start, end);
@@ -343,11 +364,50 @@ pub(crate) fn write_key(
         plain.bounds = Bounds::default();
         plain.content_mask = Default::default();
         push(key, &plain);
-        push_bounds(key, sprite.bounds);
-        push_mask(key, sprite.content_mask.bounds, sprite.bounds);
+        push_bounds(key, lift(sprite.bounds));
+        push_mask(key, lift(sprite.content_mask.bounds), lift(sprite.bounds));
         note_texture(textures, sprite.tile.texture_id);
     }
     true
+}
+
+/// Whether a group's blurred result is the same however far it moves up or down by whole pixels:
+/// a gaussian the composite finishes, whose pass across runs along the rows, over a group that
+/// holds only glyphs and plain quads, none of which reads where it lands on the frame.
+pub(crate) fn rises(scene: &Scene, group: &[usize], folded: bool) -> bool {
+    let (Some(first), Some(last)) = (group.first(), group.last()) else {
+        return false;
+    };
+    let (start, end) = (scene.effects[*first].start, scene.effects[*last].end);
+    let layers = scene.effects.partition_point(|layer| layer.start < start);
+    let nested = scene.effects[layers..]
+        .iter()
+        .enumerate()
+        .take_while(|(_, layer)| (start..end).contains(&layer.start))
+        .any(|(index, _)| !group.contains(&(layers + index)));
+    folded
+        && !nested
+        && within_range(&scene.shadows, |item| item.order, start, end).is_empty()
+        && within_range(&scene.underlines, |item| item.order, start, end).is_empty()
+        && within_range(&scene.polychrome_sprites, |item| item.order, start, end).is_empty()
+        && within_range(&scene.quads, |item| item.order, start, end)
+            .iter()
+            .all(|quad| quad.background.as_solid().is_some())
+        && within_range(&scene.monochrome_sprites, |item| item.order, start, end)
+            .iter()
+            .all(|sprite| sprite.transformation == Default::default())
+        && within_range(&scene.subpixel_sprites, |item| item.order, start, end)
+            .iter()
+            .all(|sprite| sprite.transformation == Default::default())
+}
+
+/// Whether a copy kept of `kept` serves a group reading `region`: the same part of the frame, or
+/// for a group that `rises`, the same columns and size at any height.
+fn same_place(kept: [u32; 4], region: [u32; 4], rises: bool) -> bool {
+    match rises {
+        true => kept[0] == region[0] && kept[2] == region[2] && kept[3] == region[3],
+        false => kept == region,
+    }
 }
 
 /// Appends a value of the scene's plain data to a key as its bytes.
@@ -365,7 +425,7 @@ fn hash(key: &[u8]) -> u64 {
     hasher.finish()
 }
 
-fn push_layer(key: &mut Vec<u8>, layer: &LayerEffect, start: DrawOrder) {
+fn push_layer(key: &mut Vec<u8>, layer: &LayerEffect, start: DrawOrder, rise: f32) {
     push(key, &(layer.start - start));
     push(key, &(layer.end.saturating_sub(start)));
     for bounds in [
@@ -374,12 +434,18 @@ fn push_layer(key: &mut Vec<u8>, layer: &LayerEffect, start: DrawOrder) {
         layer.content_mask,
         layer.filter.clip,
     ] {
-        push_bounds(key, bounds);
+        push_bounds(
+            key,
+            Bounds {
+                origin: point(bounds.origin.x, ScaledPixels(bounds.origin.y.0 - rise)),
+                size: bounds.size,
+            },
+        );
     }
     let filter = layer.filter;
     for value in [
         layer.transform_origin.x.0,
-        layer.transform_origin.y.0,
+        layer.transform_origin.y.0 - rise,
         filter.blur,
         filter.fade_top,
         filter.fade_bottom,

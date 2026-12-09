@@ -3057,10 +3057,12 @@ impl WgpuRendererCore {
                     }
                     if reused == Some(stack.len()) {
                         reused = None;
-                        if let Some(Plan::Reuse { hash }) = group.and_then(|group| plans.get(group))
+                        if let Some(Plan::Reuse { hash, origin }) =
+                            group.and_then(|group| plans.get(group))
                         {
                             self.composite_kept(
                                 *hash,
+                                *origin,
                                 layer,
                                 clip,
                                 reach,
@@ -3334,9 +3336,12 @@ impl WgpuRendererCore {
                 }
                 if reused == Some(stack.len()) {
                     reused = None;
-                    if let Some(Plan::Reuse { hash }) = group.and_then(|group| plans.get(group)) {
+                    if let Some(Plan::Reuse { hash, origin }) =
+                        group.and_then(|group| plans.get(group))
+                    {
                         self.composite_kept(
                             *hash,
+                            *origin,
                             layer,
                             clip,
                             reach,
@@ -3580,11 +3585,12 @@ impl WgpuRendererCore {
 
     /// Composites the copy of a layer's blurred result kept under `hash` into the pass in hand,
     /// which draws into the layer's parent, in place of drawing, blurring and compositing the
-    /// layer. The copy holds only part of the frame, so the composite samples it offset by where
-    /// that part starts.
+    /// layer. The copy holds only part of the frame, so the composite samples it offset by
+    /// `origin`, where that part starts in this frame.
     fn composite_kept(
         &mut self,
         hash: u64,
+        origin: [u32; 2],
         layer: LayerEffect,
         clip: Bounds<ScaledPixels>,
         reach: Bounds<ScaledPixels>,
@@ -3597,7 +3603,8 @@ impl WgpuRendererCore {
             .entry(hash)
             .context("a reused layer is in the cache")?;
         let texture = texture.clone();
-        let [left, top, width, height] = region;
+        let [left, top] = origin;
+        let [width, height] = region;
         let mut mask = mask_params(layer, clip, self.frame_size);
         mask.texture_origin = [left as f32, top as f32];
         mask.texture_size = [width as f32, height as f32];
@@ -3624,6 +3631,7 @@ impl WgpuRendererCore {
     /// of `groups`.
     fn plan_layers(&mut self, scene: &Scene, groups: &mut Vec<Group>, plans: &mut Vec<Plan>) {
         let extent = self.frame_extent();
+        let whole = self.whole_frame();
         layer_cache::plan_groups(scene, LAYER_DEPTH, extent, groups);
         self.resources.layer_cache.begin();
         // The copies together hold at most a frame's worth of pixels.
@@ -3631,18 +3639,28 @@ impl WgpuRendererCore {
         let mut key = std::mem::take(&mut self.layer_key);
         let mut textures = SmallVec::new();
         for group in groups.iter() {
-            let Some(last) = group.last() else {
+            let (Some(first), Some(last)) = (group.first(), group.last()) else {
                 plans.push(Plan::Draw);
                 continue;
             };
             let layer = scene.effects[*last];
             let blurred = layer.blur_bounds(layer_cache::group_clip(scene, group));
-            if !layer_cache::write_key(scene, group, blurred, &mut textures, &mut key) {
+            // Merged layers share the reach of the first, which decides how far the blur reads.
+            let reach = scene.effects[*first].blur_reach(extent);
+            let region = self.cache_region(layer, blurred, reach);
+            let folded = folded_sigma(layer, reach, whole).is_some();
+            let rises = layer_cache::rises(scene, group, folded);
+            let rise = match rises {
+                true => region[1] as f32,
+                false => 0.,
+            };
+            if !layer_cache::write_key(scene, group, blurred, rise, &mut textures, &mut key) {
                 plans.push(Plan::Draw);
                 continue;
             }
-            // Merged layers share the reach of the first, which decides how far the blur reads.
-            let reach = scene.effects[group[0]].blur_reach(extent);
+            layer_cache::push(&mut key, &u32::from(rises));
+            // A group that rises folds its blur, which only a blur reading the whole frame does,
+            // so its reach never moves with it.
             layer_cache::push(
                 &mut key,
                 &[
@@ -3663,8 +3681,7 @@ impl WgpuRendererCore {
             for generation in &generations {
                 layer_cache::push(&mut key, generation);
             }
-            let region = self.cache_region(layer, blurred, reach);
-            plans.push(self.resources.layer_cache.plan(&key, region, budget));
+            plans.push(self.resources.layer_cache.plan(&key, region, rises, budget));
         }
         self.layer_key = key;
     }
@@ -5644,6 +5661,39 @@ mod tests {
         Ok(())
     }
 
+    /// A scene of a white frame with a red square in a layer the composite finishes blurring, at
+    /// `red` and translated by `drift`, and a blue one in a layer wide enough for a pyramid, at
+    /// `blue`.
+    #[cfg(target_os = "linux")]
+    fn blurred_squares(red: Point<f32>, drift: Point<f32>, blue: Point<f32>) -> Scene {
+        let frame = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: gpui::size(ScaledPixels(96.), ScaledPixels(64.)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 96.0, 64.0, gpui::white()));
+        for (at, translate, blur, color) in [
+            (red, drift, 2.0, gpui::red()),
+            (blue, Point::default(), 9.0, gpui::blue()),
+        ] {
+            let square = Bounds {
+                origin: point(ScaledPixels(at.x), ScaledPixels(at.y)),
+                size: gpui::size(ScaledPixels(24.), ScaledPixels(24.)),
+            };
+            let source = square.dilate(ScaledPixels(blur * 3.));
+            let filter = gpui::Filter {
+                blur,
+                translate: point(ScaledPixels(translate.x), ScaledPixels(translate.y)),
+                ..Default::default()
+            };
+            scene.push_filter(source, source.center(), frame, filter);
+            scene.insert_primitive(solid_quad(at.x, at.y, 24.0, 24.0, color));
+            scene.pop_filter();
+        }
+        scene.finish();
+        scene
+    }
+
     /// A frame that composites blurred layers from the copies earlier frames kept matches the
     /// frame that drew and blurred them, and a layer whose contents moved is drawn again next to
     /// one still reused.
@@ -5651,38 +5701,8 @@ mod tests {
     #[test]
     fn headless_renderer_reuses_unchanged_blurred_layers() -> anyhow::Result<()> {
         let size = device_size(96, 64);
-        // The red square sits at `red` in a layer the composite finishes blurring, the blue one in
-        // a layer wide enough for a pyramid.
-        let scene = |red: Point<f32>| {
-            let frame = Bounds {
-                origin: point(ScaledPixels(0.), ScaledPixels(0.)),
-                size: gpui::size(ScaledPixels(96.), ScaledPixels(64.)),
-            };
-            let mut scene = Scene::default();
-            scene.insert_primitive(solid_quad(0.0, 0.0, 96.0, 64.0, gpui::white()));
-            for (at, blur, color) in [
-                (red, 2.0, gpui::red()),
-                (point(52., 20.), 9.0, gpui::blue()),
-            ] {
-                let square = Bounds {
-                    origin: point(ScaledPixels(at.x), ScaledPixels(at.y)),
-                    size: gpui::size(ScaledPixels(24.), ScaledPixels(24.)),
-                };
-                let source = square.dilate(ScaledPixels(blur * 3.));
-                let filter = gpui::Filter {
-                    blur,
-                    ..Default::default()
-                };
-                scene.push_filter(source, source.center(), frame, filter);
-                scene.insert_primitive(solid_quad(at.x, at.y, 24.0, 24.0, color));
-                scene.pop_filter();
-            }
-            scene.finish();
-            scene
-        };
-
         let mut renderer = WgpuHeadlessRenderer::new()?;
-        let still = scene(point(12., 20.));
+        let still = blurred_squares(point(12., 20.), Point::default(), point(52., 20.));
         let drawn = renderer.render_scene_to_image(&still, size)?;
         let kept = renderer.render_scene_to_image(&still, size)?;
         assert_eq!(renderer.core.resources.layer_cache.len(), 2);
@@ -5696,7 +5716,7 @@ mod tests {
             "a frame that reuses its layers draws them as before"
         );
 
-        let moved = scene(point(12., 23.));
+        let moved = blurred_squares(point(12., 20.), Point::default(), point(52., 23.));
         let drawn = renderer.render_scene_to_image(&moved, size)?;
         let fresh = WgpuHeadlessRenderer::new()?.render_scene_to_image(&moved, size)?;
         assert!(
@@ -5704,6 +5724,78 @@ mod tests {
             "a moved layer is drawn again beside a reused one"
         );
         assert_eq!(renderer.core.resources.layer_cache.len(), 1);
+        Ok(())
+    }
+
+    /// A blurred layer a clip cuts, whose blur stops at the clip, is drawn the same when a frame
+    /// composites it from the copy an earlier frame kept.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_reuses_a_blurred_layer_a_clip_cuts() -> anyhow::Result<()> {
+        let size = device_size(96, 64);
+        let clip = Bounds {
+            origin: point(ScaledPixels(8.), ScaledPixels(10.)),
+            size: gpui::size(ScaledPixels(40.), ScaledPixels(30.)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 96.0, 64.0, gpui::white()));
+        let square = Bounds {
+            origin: point(ScaledPixels(12.), ScaledPixels(14.)),
+            size: gpui::size(ScaledPixels(30.), ScaledPixels(30.)),
+        };
+        let source = square.dilate(ScaledPixels(18.));
+        let filter = gpui::Filter {
+            blur: 6.0,
+            ..Default::default()
+        };
+        scene.push_filter(source, source.center(), clip, filter);
+        scene.insert_primitive(solid_quad(12.0, 14.0, 30.0, 30.0, gpui::red()));
+        scene.pop_filter();
+        scene.finish();
+
+        let fresh = WgpuHeadlessRenderer::new()?.render_scene_to_image(&scene, size)?;
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        for frame in 0..3 {
+            let drawn = renderer.render_scene_to_image(&scene, size)?;
+            assert!(
+                drawn == fresh,
+                "frame {frame} draws the cut blur as a fresh one"
+            );
+        }
+        assert_eq!(renderer.core.resources.layer_cache.len(), 1);
+        Ok(())
+    }
+
+    /// A layer the composite finishes blurring, moved up or down by whole pixels or translated by
+    /// a fraction of one, is composited from the copy kept where it stood, exactly as a renderer
+    /// that never saw it draws it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_reuses_blurred_layers_that_rise() -> anyhow::Result<()> {
+        let size = device_size(96, 64);
+        let blue = point(52., 20.);
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        for scene in [
+            blurred_squares(point(12., 20.), point(0., 0.4), blue),
+            blurred_squares(point(12., 20.), point(0., 0.7), blue),
+        ] {
+            renderer.render_scene_to_image(&scene, size)?;
+        }
+        assert_eq!(renderer.core.resources.layer_cache.len(), 2);
+        for (red, drift) in [
+            (point(12., 20.), point(0., -0.3)),
+            (point(12., 23.), point(0., 0.25)),
+            (point(12., 17.), point(0., 0.5)),
+        ] {
+            let scene = blurred_squares(red, drift, blue);
+            let reused = renderer.render_scene_to_image(&scene, size)?;
+            let fresh = WgpuHeadlessRenderer::new()?.render_scene_to_image(&scene, size)?;
+            assert_eq!(renderer.core.resources.layer_cache.len(), 2);
+            assert!(
+                reused == fresh,
+                "a layer at {red:?} translated by {drift:?} is composited from the kept copy as drawn"
+            );
+        }
         Ok(())
     }
 
