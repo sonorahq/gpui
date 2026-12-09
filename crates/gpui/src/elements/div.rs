@@ -3031,22 +3031,35 @@ impl Interactivity {
 
                 // Layout reads the stored group state too, so a group covered under a resting
                 // pointer, as by a menu's shield, would keep its hover layout while painting
-                // without it. Only a stale hover clears here, for the same reason as above.
+                // without it. A group that moved under a resting pointer, as the next row does
+                // when a list drops the one above it, would likewise keep its layout without the
+                // hover. It enters once per resting pointer, so a hover layout that moves the
+                // group off the pointer settles instead of flipping.
                 if let Some(hover_state) = &hover_state {
-                    if hover_state.borrow().group && !group_hitbox_id.is_hovered(window) {
-                        hover_state.borrow_mut().group = false;
+                    let group_hovered = group_hitbox_id.is_hovered(window);
+                    let mut state = hover_state.borrow_mut();
+                    if state.group != group_hovered
+                        && (!group_hovered
+                            || !state.group_entered_at_rest
+                                && !cx.has_active_drag()
+                                && !window.last_input_was_touch())
+                    {
+                        state.group = group_hovered;
+                        state.group_entered_at_rest |= group_hovered;
                         window.defer(cx, move |_, cx| cx.notify(current_view));
                     }
                 }
 
                 window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
                     let group_hovered = group_hitbox_id.is_hovered(window);
-                    let was_group_hovered = hover_state
-                        .as_ref()
-                        .is_some_and(|state| state.borrow().group);
-                    if phase == DispatchPhase::Capture && group_hovered != was_group_hovered {
-                        if let Some(hover_state) = &hover_state {
-                            hover_state.borrow_mut().group = group_hovered;
+                    if let Some(hover_state) = &hover_state {
+                        let mut state = hover_state.borrow_mut();
+                        state.group_entered_at_rest = false;
+                        if state.group != group_hovered {
+                            state.group = group_hovered;
                             cx.notify(current_view);
                         }
                     }
@@ -3832,6 +3845,9 @@ pub struct ElementHoverState {
 
     /// True if this element is hovered, false otherwise
     pub element: bool,
+
+    /// Whether the group hover was entered on paint, under a pointer that has not moved since.
+    group_entered_at_rest: bool,
 }
 
 pub(crate) enum ActiveTooltip {
@@ -4809,6 +4825,121 @@ mod tests {
         assert_eq!(render_count.get(), initial_render_count + 2);
         assert_eq!(anonymous_paint_count.get(), 1);
         assert_eq!(stateful_width.get(), px(10.));
+    }
+
+    struct GroupHoverMoveTestView {
+        group_left: Pixels,
+        target_width: Rc<Cell<Pixels>>,
+    }
+
+    impl Render for GroupHoverMoveTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let target_width = self.target_width.clone();
+            div().size_full().child(
+                div()
+                    .ml(self.group_left)
+                    .size(px(20.))
+                    .relative()
+                    .group("moving-group")
+                    .child(
+                        div()
+                            .id("group-hover-target")
+                            .absolute()
+                            .size(px(10.))
+                            .group_hover("moving-group", |style| style.w(px(20.)))
+                            .child(canvas(
+                                move |bounds, _, _| target_width.set(bounds.size.width),
+                                |_, _, _, _| {},
+                            )),
+                    ),
+            )
+        }
+    }
+
+    /// A right-aligned group whose hover shrinks it off a pointer near its left edge.
+    struct GroupHoverShrinkTestView;
+
+    impl Render for GroupHoverShrinkTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(100.)).h(px(20.)).flex().justify_end().child(
+                div().flex_none().h(px(20.)).group("shrinking-group").child(
+                    div()
+                        .id("group-hover-shrinker")
+                        .h(px(20.))
+                        .w(px(20.))
+                        .group_hover("shrinking-group", |style| style.w(px(4.))),
+                ),
+            )
+        }
+    }
+
+    fn draw_until_settled(cx: &mut TestAppContext, window: AnyWindowHandle) -> usize {
+        let mut draws = 0;
+        while draws < 8 {
+            let dirty = cx
+                .update_window(window, |_, window, _| window.invalidator.is_dirty())
+                .unwrap();
+            if draws > 0 && !dirty {
+                break;
+            }
+            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            cx.run_until_parked();
+            draws += 1;
+        }
+        draws
+    }
+
+    #[gpui::test]
+    fn group_hover_layout_follows_a_group_moved_under_a_resting_pointer(cx: &mut TestAppContext) {
+        let target_width = Rc::new(Cell::new(px(0.)));
+        let window = cx.add_window({
+            let target_width = target_width.clone();
+            move |_, _| GroupHoverMoveTestView {
+                group_left: px(40.),
+                target_width,
+            }
+        });
+        let any_window = AnyWindowHandle::from(window);
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_mouse_move(point(px(5.), px(5.)), cx);
+        })
+        .unwrap();
+        draw_until_settled(cx, any_window);
+        assert_eq!(target_width.get(), px(10.));
+
+        window
+            .update(cx, |view, _, cx| {
+                view.group_left = px(0.);
+                cx.notify();
+            })
+            .unwrap();
+        draw_until_settled(cx, any_window);
+        assert_eq!(target_width.get(), px(20.));
+
+        window
+            .update(cx, |view, _, cx| {
+                view.group_left = px(40.);
+                cx.notify();
+            })
+            .unwrap();
+        draw_until_settled(cx, any_window);
+        assert_eq!(target_width.get(), px(10.));
+    }
+
+    #[gpui::test]
+    fn group_hover_that_moves_its_group_off_a_resting_pointer_settles(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| GroupHoverShrinkTestView);
+        let any_window = AnyWindowHandle::from(window);
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_mouse_move(point(px(82.), px(5.)), cx);
+        })
+        .unwrap();
+        assert!(draw_until_settled(cx, any_window) < 8);
     }
 
     struct HoverListenerLayoutTestView {
