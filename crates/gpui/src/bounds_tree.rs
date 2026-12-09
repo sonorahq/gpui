@@ -295,15 +295,45 @@ where
         kind: PrimitiveKind,
         max_shared_kind: PrimitiveKind,
     ) -> u32 {
-        // Nothing at or below an open layer's floor counts, and nothing shares the floor.
         let new_bounds = NodeBounds::from_bounds(&new_bounds);
-        let ordering = match self.find_max_key(&new_bounds) {
+        let ordering = self.ordering_over(&new_bounds, max_shared_kind);
+        self.insert_at(new_bounds, ordering, kind)
+    }
+
+    /// Inserts bounds that read what lies around them, as a backdrop's blur reads `reach`, and
+    /// returns their ordering, above everything `reach` meets. Bounds of a kind of at most
+    /// `max_shared_reach` that meet `reach` but not `new_bounds` may share the ordering, as
+    /// [`BoundsTree::insert`] lets bounds share with what they cover.
+    pub fn insert_reaching(
+        &mut self,
+        new_bounds: Bounds<U>,
+        reach: Bounds<U>,
+        kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+        max_shared_reach: PrimitiveKind,
+    ) -> u32 {
+        let new_bounds = NodeBounds::from_bounds(&new_bounds);
+        let covered = self.ordering_over(&new_bounds, max_shared_kind);
+        let reached = self.ordering_over(&NodeBounds::from_bounds(&reach), max_shared_reach);
+        self.insert_at(new_bounds, covered.max(reached), kind)
+    }
+
+    /// The ordering bounds over `query` take: the same as the highest bounds there when its kind
+    /// is at most `max_shared_kind`, or one above it.
+    fn ordering_over(&mut self, query: &NodeBounds<U>, max_shared_kind: PrimitiveKind) -> u32 {
+        // Nothing at or below an open layer's floor counts, and nothing shares the floor.
+        match self.find_max_key(query) {
             Some(max_key) if max_key.ordering > self.floor && max_key.kind <= max_shared_kind => {
                 max_key.ordering
             }
             Some(max_key) if max_key.ordering > self.floor => max_key.ordering + 1,
             _ => self.floor + 1,
-        };
+        }
+    }
+
+    /// Inserts bounds at `ordering`, lifted past any closed layer it lands in, and returns the
+    /// ordering they got.
+    fn insert_at(&mut self, new_bounds: NodeBounds<U>, ordering: u32, kind: PrimitiveKind) -> u32 {
         let ordering = self.lifted(ordering);
         let key = Key { ordering, kind };
 
