@@ -693,6 +693,19 @@ impl DirectXRenderer {
         Ok((start, [end[0].max(start[0]), end[1].max(start[1])]))
     }
 
+    /// The texels of a texture shrunk by `shrink` that a pass reading `start..end` of the frame
+    /// may read, grown out to whole texels. A texel the span only partly covers already holds
+    /// what lies inside it, as a level is made from taps that stay inside, so it counts whole,
+    /// and a span narrower than a texel still keeps the texel it lies in.
+    fn blur_texels(start: [f32; 2], end: [f32; 2], shrink: f32) -> ([f32; 2], [f32; 2]) {
+        let low = [(start[0] / shrink).floor(), (start[1] / shrink).floor()];
+        let high = [
+            (end[0] / shrink).ceil().max(low[0] + 1.),
+            (end[1] / shrink).ceil().max(low[1] + 1.),
+        ];
+        (low, high)
+    }
+
     /// Blurs a source across into the scratch target and down into level zero, or back into the
     /// `spare` layer it came from, both at full size. The pass across covers the clip grown by
     /// the kernel, since the pass down reads that far above and below it.
@@ -705,6 +718,7 @@ impl DirectXRenderer {
         reach: Option<Bounds<ScaledPixels>>,
     ) -> Result<Option<ID3D11ShaderResourceView>> {
         let (start, end) = self.blur_span(reach)?;
+        let (start, end) = Self::blur_texels(start, end, 1.);
         let across = FilterParams {
             direction: [1., 0.],
             radius: sigma,
@@ -759,12 +773,12 @@ impl DirectXRenderer {
         // A pass reads a level of its own, so each gets its own parameters, which carry how
         // much of that level it may read.
         let params = |level: usize, direction: [f32; 2], radius: f32| {
-            let shrink = (1u32 << level) as f32;
+            let (start, end) = Self::blur_texels(start, end, (1u32 << level) as f32);
             FilterParams {
                 direction,
                 radius,
-                start: [start[0] / shrink, start[1] / shrink],
-                end: [end[0] / shrink, end[1] / shrink],
+                start,
+                end,
                 ..Default::default()
             }
         };
@@ -1273,11 +1287,13 @@ impl DirectXRenderer {
                 {
                     let next = scene.effects[wanted[shared]];
                     let layer = scene.effects[*open];
-                    if layer.can_merge_with(&next) {
+                    // A neighbour shares the target only when its blur reads as far as the open
+                    // layer's, since one blur runs for both.
+                    if layer.can_merge_with(&next) && span.reach == next.blur_reach(extent) {
                         *open = wanted[shared];
                         *span = Span {
                             clip: span.clip.union(&next.destination_clip()),
-                            reach: span.reach.union(&next.blur_reach(extent)),
+                            ..*span
                         };
                         merged = true;
                         break;

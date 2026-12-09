@@ -2798,11 +2798,13 @@ impl WgpuRendererCore {
                     {
                         let next = scene.effects[wanted[shared]];
                         let held = scene.effects[*open];
-                        if held.can_merge_with(&next) {
+                        // A neighbour shares the target only when its blur reads as far as the
+                        // open layer's, since one blur runs for both.
+                        if held.can_merge_with(&next) && span.reach == next.blur_reach(extent) {
                             *open = wanted[shared];
                             *span = Span {
                                 clip: span.clip.union(&next.destination_clip()),
-                                reach: span.reach.union(&next.blur_reach(extent)),
+                                ..*span
                             };
                             merged = true;
                             break;

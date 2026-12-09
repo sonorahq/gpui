@@ -1643,6 +1643,13 @@ float blur_along(float at, float start, float end) {
     return saturate(min(at + 0.5, end) - max(at - 0.5, start));
 }
 
+// Where a bilinear fetch at `at`, in texels, lands so it blends only texels within `start..end`.
+// A tap that straddles the edge reads the edge texel alone, as the sampler's clamp does at the
+// edge of the texture.
+float2 blur_fetch(float2 at, float2 start, float2 end) {
+    return clamp(at, start + 0.5, end - 0.5);
+}
+
 // A narrow blur runs `gaussian_fragment` across and then down at full resolution, with `radius`
 // as its standard deviation, and a wide one runs it across and down the deepest level of a
 // pyramid. It pairs neighbouring taps into one bilinear fetch placed between them by their
@@ -1700,7 +1707,7 @@ float4 pyramid_taps(float2 centre, float2 offset, float2 start, float2 end) {
         float2 corner = float2((i & 1) ? 1.0 : -1.0, (i & 2) ? 1.0 : -1.0);
         float2 at = centre + offset * corner;
         float tap = blur_inside(at, start, end);
-        total += tap * t_sprite.Sample(s_sprite, at / size);
+        total += tap * t_sprite.Sample(s_sprite, blur_fetch(at, start, end) / size);
         weight += tap;
     }
     return total / max(weight, 0.0001);

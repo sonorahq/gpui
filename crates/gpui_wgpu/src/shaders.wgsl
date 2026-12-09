@@ -1710,13 +1710,23 @@ fn vs_blur(@builtin(vertex_index) vertex_id: u32) -> BlurVarying {
 }
 
 // The texels of a texture halved `blur.level` times that a pass reads, as the corners of the
-// blur's reach within the frame. A level rounds its size up, so its last texel can hang past the
-// frame's edge.
+// blur's reach within the frame, grown out to whole texels. A texel the reach only partly covers
+// already holds what lies inside it, as a level is made from taps that stay inside, so it counts
+// whole, and a reach narrower than a texel still keeps the texel it lies in. A level rounds its
+// size up, so its last texel can hang past the frame's edge.
 fn blur_extent(blur: Blur) -> vec4<f32> {
     let shrink = f32(1u << blur.level);
     let start = max(blur.reach.xy, vec2<f32>(0.0));
-    let end = min(blur.reach.zw, globals.viewport_size);
-    return vec4<f32>(start, max(start, end)) / shrink;
+    let end = max(start, min(blur.reach.zw, globals.viewport_size));
+    let low = floor(start / shrink);
+    return vec4<f32>(low, max(low + 1.0, ceil(end / shrink)));
+}
+
+// Where a bilinear fetch at `at`, in texels, lands so it blends only texels within `extent`. A
+// tap that straddles the extent's edge reads the edge texel alone, as the sampler's clamp does
+// at the edge of the texture.
+fn blur_fetch(at: vec2<f32>, extent: vec4<f32>) -> vec2<f32> {
+    return clamp(at, extent.xy + 0.5, extent.zw - 0.5);
 }
 
 // How much of a texel wide footprint centred at `at`, in texels, lies within `extent` on both
@@ -1787,7 +1797,7 @@ fn pyramid_taps(centre: vec2<f32>, offset: vec2<f32>, extent: vec4<f32>) -> vec4
         let corner = vec2<f32>(select(-1.0, 1.0, (i & 1u) != 0u), select(-1.0, 1.0, (i & 2u) != 0u));
         let at = centre + offset * corner;
         let tap = blur_inside(at, extent);
-        total += tap * textureSample(t_sprite, s_sprite, at / size);
+        total += tap * textureSample(t_sprite, s_sprite, blur_fetch(at, extent) / size);
         weight += tap;
     }
     return total / max(weight, 0.0001);

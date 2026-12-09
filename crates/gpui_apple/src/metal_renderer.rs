@@ -1099,7 +1099,10 @@ impl MetalRenderer {
                 {
                     let next = scene.effects[wanted[shared]];
                     let layer = scene.effects[*open];
+                    // A neighbour shares the target only when its blur reads as far as the open
+                    // layer's, since one blur runs for both.
                     if layer.can_merge_with(&next)
+                        && span.reach == next.blur_reach(extent)
                         && wiped
                             .last()
                             .is_some_and(|wiped| covers(*wiped, layer_wipe(next)))
@@ -1107,7 +1110,7 @@ impl MetalRenderer {
                         *open = wanted[shared];
                         *span = Span {
                             clip: span.clip.union(&next.destination_clip()),
-                            reach: span.reach.union(&next.blur_reach(extent)),
+                            ..*span
                         };
                         merged = true;
                         break;
@@ -2668,8 +2671,8 @@ fn whole_frame(viewport_size: Size<DevicePixels>) -> Bounds<ScaledPixels> {
 pub struct BlurParams {
     pub direction: [f32; 2],
     /// The texels of the texture the pass reads that it may read, from `start` to `end`: the
-    /// frame, or the part of it a clip leaves a layer. A blur level rounds its size up, so its
-    /// last texel can hang past the frame's edge.
+    /// frame, or the part of it a clip leaves a layer, grown out to whole texels. A blur level
+    /// rounds its size up, so its last texel can hang past the frame's edge.
     pub start: [f32; 2],
     pub end: [f32; 2],
     pub radius: f32,
@@ -2679,7 +2682,9 @@ pub struct BlurParams {
 impl BlurParams {
     /// A pass along `direction` with `radius` as its standard deviation, reading `reach` of the
     /// frame from a texture halved `level` times. Past the frame's edges there is nothing to
-    /// read either.
+    /// read either. A texel the reach only partly covers already holds what lies inside it, as
+    /// a level is made from taps that stay inside, so it counts whole, and a reach narrower than
+    /// a texel still keeps the texel it lies in.
     fn new(
         direction: [f32; 2],
         radius: f32,
@@ -2697,10 +2702,14 @@ impl BlurParams {
             reach.right().0.min(frame[0]).max(start[0]),
             reach.bottom().0.min(frame[1]).max(start[1]),
         ];
+        let low = [(start[0] / shrink).floor(), (start[1] / shrink).floor()];
         Self {
             direction,
-            start: [start[0] / shrink, start[1] / shrink],
-            end: [end[0] / shrink, end[1] / shrink],
+            start: low,
+            end: [
+                (end[0] / shrink).ceil().max(low[0] + 1.),
+                (end[1] / shrink).ceil().max(low[1] + 1.),
+            ],
             radius,
             pad: 0.,
         }
