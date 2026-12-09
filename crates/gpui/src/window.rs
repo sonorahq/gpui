@@ -1101,6 +1101,9 @@ pub(crate) struct Frame {
     /// What the frame's accessibility tree took from its elements, and its action listeners.
     pub(crate) a11y: A11yFrame,
     pub(crate) painted_images: Vec<RenderImageParams>,
+    /// The island views this frame drew or carried through a replay, with what drawing one
+    /// alone on the next frame needs. See [`crate::ViewElement::island`].
+    pub(crate) islands: FxHashMap<EntityId, crate::view::IslandRecord>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -1141,6 +1144,183 @@ pub(crate) struct PaintIndex {
     painted_images_index: usize,
 }
 
+impl PrepaintStateIndex {
+    /// Whether `inner` lies within `outer` in every list it indexes.
+    pub(crate) fn within(inner: &Range<Self>, outer: &Range<Self>) -> bool {
+        let fields = |index: &Self| {
+            [
+                index.hitboxes_index,
+                index.tooltips_index,
+                index.deferred_draws_index,
+                index.dispatch_tree_index,
+                index.accessed_element_states_index,
+                index.a11y_nodes_index,
+                index.a11y_focus_index,
+                index.a11y_action_listeners_index,
+            ]
+        };
+        let (a, b, c, d) = (
+            fields(&outer.start),
+            fields(&inner.start),
+            fields(&inner.end),
+            fields(&outer.end),
+        );
+        (0..a.len()).all(|i| a[i] <= b[i] && b[i] <= c[i] && c[i] <= d[i])
+            && LineLayoutIndex::within(
+                &(inner.start.line_layout_index.clone()..inner.end.line_layout_index.clone()),
+                &(outer.start.line_layout_index.clone()..outer.end.line_layout_index.clone()),
+            )
+    }
+
+    /// This index moved along with a run that started at `from` last frame and starts at `to`
+    /// in this one.
+    pub(crate) fn moved(&self, from: &Self, to: &Self) -> Self {
+        let at = |own: usize, from: usize, to: usize| own - from + to;
+        Self {
+            hitboxes_index: at(self.hitboxes_index, from.hitboxes_index, to.hitboxes_index),
+            tooltips_index: at(self.tooltips_index, from.tooltips_index, to.tooltips_index),
+            deferred_draws_index: at(
+                self.deferred_draws_index,
+                from.deferred_draws_index,
+                to.deferred_draws_index,
+            ),
+            dispatch_tree_index: at(
+                self.dispatch_tree_index,
+                from.dispatch_tree_index,
+                to.dispatch_tree_index,
+            ),
+            accessed_element_states_index: at(
+                self.accessed_element_states_index,
+                from.accessed_element_states_index,
+                to.accessed_element_states_index,
+            ),
+            line_layout_index: self
+                .line_layout_index
+                .moved(&from.line_layout_index, &to.line_layout_index),
+            a11y_nodes_index: at(
+                self.a11y_nodes_index,
+                from.a11y_nodes_index,
+                to.a11y_nodes_index,
+            ),
+            a11y_focus_index: at(
+                self.a11y_focus_index,
+                from.a11y_focus_index,
+                to.a11y_focus_index,
+            ),
+            a11y_action_listeners_index: at(
+                self.a11y_action_listeners_index,
+                from.a11y_action_listeners_index,
+                to.a11y_action_listeners_index,
+            ),
+        }
+    }
+
+    /// Whether a run from `self` in the last frame to `to` in this one kept its line layouts.
+    pub(crate) fn same_generation(&self, to: &Self) -> bool {
+        self.line_layout_index
+            .same_generation(&to.line_layout_index)
+    }
+
+    /// Where the dispatch tree stands, which orders the views a frame prepainted.
+    pub(crate) fn dispatch_tree_index(&self) -> usize {
+        self.dispatch_tree_index
+    }
+}
+
+impl PaintIndex {
+    /// Whether `inner` lies within `outer` in every list it indexes.
+    pub(crate) fn within(inner: &Range<Self>, outer: &Range<Self>) -> bool {
+        let fields = |index: &Self| {
+            [
+                index.scene_index,
+                index.mouse_listeners_index,
+                index.input_handlers_index,
+                index.cursor_styles_index,
+                index.window_control_hitboxes_index,
+                index.accessed_element_states_index,
+                index.tab_handle_index,
+                index.a11y_action_listeners_index,
+                index.painted_images_index,
+            ]
+        };
+        let (a, b, c, d) = (
+            fields(&outer.start),
+            fields(&inner.start),
+            fields(&inner.end),
+            fields(&outer.end),
+        );
+        (0..a.len()).all(|i| a[i] <= b[i] && b[i] <= c[i] && c[i] <= d[i])
+            && LineLayoutIndex::within(
+                &(inner.start.line_layout_index.clone()..inner.end.line_layout_index.clone()),
+                &(outer.start.line_layout_index.clone()..outer.end.line_layout_index.clone()),
+            )
+    }
+
+    /// This index moved along with a run that started at `from` last frame and starts at `to`
+    /// in this one.
+    pub(crate) fn moved(&self, from: &Self, to: &Self) -> Self {
+        let at = |own: usize, from: usize, to: usize| own - from + to;
+        Self {
+            scene_index: at(self.scene_index, from.scene_index, to.scene_index),
+            #[cfg(any(test, feature = "test-support"))]
+            debug_bounds_index: at(
+                self.debug_bounds_index,
+                from.debug_bounds_index,
+                to.debug_bounds_index,
+            ),
+            mouse_listeners_index: at(
+                self.mouse_listeners_index,
+                from.mouse_listeners_index,
+                to.mouse_listeners_index,
+            ),
+            input_handlers_index: at(
+                self.input_handlers_index,
+                from.input_handlers_index,
+                to.input_handlers_index,
+            ),
+            cursor_styles_index: at(
+                self.cursor_styles_index,
+                from.cursor_styles_index,
+                to.cursor_styles_index,
+            ),
+            window_control_hitboxes_index: at(
+                self.window_control_hitboxes_index,
+                from.window_control_hitboxes_index,
+                to.window_control_hitboxes_index,
+            ),
+            accessed_element_states_index: at(
+                self.accessed_element_states_index,
+                from.accessed_element_states_index,
+                to.accessed_element_states_index,
+            ),
+            tab_handle_index: at(
+                self.tab_handle_index,
+                from.tab_handle_index,
+                to.tab_handle_index,
+            ),
+            line_layout_index: self
+                .line_layout_index
+                .moved(&from.line_layout_index, &to.line_layout_index),
+            a11y_action_listeners_index: at(
+                self.a11y_action_listeners_index,
+                from.a11y_action_listeners_index,
+                to.a11y_action_listeners_index,
+            ),
+            painted_images_index: at(
+                self.painted_images_index,
+                from.painted_images_index,
+                to.painted_images_index,
+            ),
+        }
+    }
+
+    /// Whether a run from `self` in the last frame to `to` in this one kept its line layouts.
+    pub(crate) fn same_generation(&self, to: &Self) -> bool {
+        self.line_layout_index
+            .same_generation(&to.line_layout_index)
+    }
+}
+
 impl Frame {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn record_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
@@ -1166,6 +1346,7 @@ impl Frame {
             moved_views: Vec::new(),
             a11y: A11yFrame::default(),
             painted_images: Vec::new(),
+            islands: FxHashMap::default(),
 
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: FxHashMap::default(),
@@ -1193,6 +1374,7 @@ impl Frame {
         self.moved_views.clear();
         self.a11y.clear();
         self.painted_images.clear();
+        self.islands.clear();
         self.hitboxes.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
@@ -1594,11 +1776,11 @@ pub struct Window {
     ///
     /// This is used by `with_rem_size` to allow rendering an element tree with
     /// a given rem size.
-    rem_size_override_stack: SmallVec<[Pixels; 8]>,
+    pub(crate) rem_size_override_stack: SmallVec<[Pixels; 8]>,
     pub(crate) viewport_size: Size<Pixels>,
     /// How far past the right and bottom edges the frame is drawn, in device pixels, so a
     /// backdrop blur near them reads what lies there. See [`Scene::overscan`].
-    backdrop_overscan: Size<DevicePixels>,
+    pub(crate) backdrop_overscan: Size<DevicePixels>,
     /// Frames left before a wider overscan than the last frame needed shrinks.
     overscan_hold_frames: u8,
     /// Where the glyph painted last landed in device pixels, `None` when it drew nothing, so
@@ -1606,7 +1788,7 @@ pub struct Window {
     pub(crate) last_glyph: Option<Bounds<ScaledPixels>>,
     /// How many scaled layers are open. Nothing inside one is drawn past the edges, since the
     /// scale could carry it back into the window.
-    overscan_suppressed: usize,
+    pub(crate) overscan_suppressed: usize,
     layout_engine: Option<TaffyLayoutEngine>,
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
@@ -1651,6 +1833,20 @@ pub struct Window {
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
+    /// The cached views that are not dirty themselves but hold a dirty island, which replay
+    /// around it rather than render. See [`crate::ViewElement::island`].
+    pub(crate) holding_views: FxHashSet<EntityId>,
+    /// The cached views of the last frame's islands and the cached views around them, by their
+    /// global ids. A replay that carries one along moves its recorded ranges with it.
+    pub(crate) island_chains: Vec<(EntityId, GlobalElementId)>,
+    /// The cached views being rendered, outermost first, which an island records as the views
+    /// around it.
+    pub(crate) island_path: Vec<(EntityId, GlobalElementId)>,
+    /// Above zero while drawing where an island cannot be drawn alone: inside a movable view or
+    /// a deferred draw.
+    pub(crate) island_blocked: usize,
+    /// The islands rendered alone this frame, kept from prepaint until their paint.
+    pub(crate) island_elements: FxHashMap<EntityId, AnyElement>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -2908,6 +3104,11 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
+            holding_views: FxHashSet::default(),
+            island_chains: Vec::new(),
+            island_path: Vec::new(),
+            island_blocked: 0,
+            island_elements: FxHashMap::default(),
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -3012,15 +3213,25 @@ impl Window {
         #[cfg(feature = "profiler")]
         self.debug_frame_overlay.note_notified(view_id);
         // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
-        // should already be dirty.
+        // should already be dirty, or hold it. The views around an island the last frame drew
+        // only hold it, and replay around it if they can.
+        let mut held = false;
         for view_id in self
             .rendered_frame
             .dispatch_tree
             .view_path_reversed(view_id)
         {
+            if held {
+                if !self.dirty_views.contains(&view_id) {
+                    self.holding_views.insert(view_id);
+                }
+                continue;
+            }
             if !self.dirty_views.insert(view_id) {
                 break;
             }
+            self.holding_views.remove(&view_id);
+            held = self.rendered_frame.islands.contains_key(&view_id);
         }
     }
 
@@ -4407,6 +4618,7 @@ impl Window {
             self.refresh();
         }
         self.invalidate_entities();
+        crate::view::island::collect_chains(self);
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
@@ -4479,6 +4691,8 @@ impl Window {
             }
         }
         self.dirty_views.clear();
+        self.holding_views.clear();
+        self.island_elements.clear();
         self.next_frame.window_active = self.active.get();
 
         // Register requested input handler with the platform window.
@@ -5053,7 +5267,12 @@ impl Window {
 
     fn prepaint_deferred_draws(&mut self, cx: &mut App) {
         assert_eq!(self.element_id_stack.len(), 0);
+        self.island_blocked += 1;
+        self.prepaint_deferred_rounds(cx);
+        self.island_blocked -= 1;
+    }
 
+    fn prepaint_deferred_rounds(&mut self, cx: &mut App) {
         // Process deferred draws in multiple rounds to support nesting.
         // Each round processes all current deferred draws, which may push new ones.
         //
@@ -5266,6 +5485,61 @@ impl Window {
                 .map(|deferred_draw| DeferredDraw {
                     current_view: deferred_draw.current_view,
                     parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
+                    element_id_stack: deferred_draw.element_id_stack.clone(),
+                    text_style_stack: deferred_draw.text_style_stack.clone(),
+                    content_mask: deferred_draw.content_mask,
+                    rem_size: deferred_draw.rem_size,
+                    priority: deferred_draw.priority,
+                    element: None,
+                    absolute_offset: deferred_draw.absolute_offset,
+                    prepaint_range: deferred_draw.prepaint_range.clone(),
+                    paint_range: deferred_draw.paint_range.clone(),
+                    accessed_entities: deferred_draw.accessed_entities.clone(),
+                }),
+        );
+    }
+
+    /// Records again what last frame prepainted in `range`, as one run of a replay with holes,
+    /// leaving the dispatch nodes the run opens open for what follows it. A run never moves and
+    /// is never part of a frame with an active accessibility client.
+    pub(crate) fn reuse_prepaint_run(
+        &mut self,
+        range: Range<PrepaintStateIndex>,
+        reuse: &mut crate::key_dispatch::SplicedReuse,
+    ) {
+        debug_assert!(!self.a11y.is_active());
+        self.next_frame.hitboxes.extend(
+            self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
+                .iter()
+                .cloned(),
+        );
+        self.next_frame.tooltip_requests.extend(
+            self.rendered_frame.tooltip_requests
+                [range.start.tooltips_index..range.end.tooltips_index]
+                .iter_mut()
+                .map(|request| request.take()),
+        );
+        self.next_frame.accessed_element_states.extend(
+            self.rendered_frame.accessed_element_states[range.start.accessed_element_states_index
+                ..range.end.accessed_element_states_index]
+                .iter()
+                .map(|(id, type_id)| (id.clone(), *type_id)),
+        );
+        self.text_system
+            .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
+        self.next_frame.dispatch_tree.reuse_run(
+            reuse,
+            range.start.dispatch_tree_index..range.end.dispatch_tree_index,
+            &mut self.rendered_frame.dispatch_tree,
+            self.focus,
+        );
+        self.next_frame.deferred_draws.extend(
+            self.rendered_frame.deferred_draws
+                [range.start.deferred_draws_index..range.end.deferred_draws_index]
+                .iter()
+                .map(|deferred_draw| DeferredDraw {
+                    current_view: deferred_draw.current_view,
+                    parent_node: reuse.refresh_node_id(deferred_draw.parent_node),
                     element_id_stack: deferred_draw.element_id_stack.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
                     content_mask: deferred_draw.content_mask,
@@ -7628,6 +7902,21 @@ impl Window {
         if let Some(engine) = self.layout_engine.as_mut() {
             engine.keep_scopes(scopes);
         }
+    }
+
+    /// Where a laid out node stands this frame, for laying a root out in its place on a later
+    /// frame. `None` until its bounds are read this frame.
+    pub(crate) fn layout_place(&self, layout_id: LayoutId) -> Option<crate::taffy::Place> {
+        self.layout_engine.as_ref()?.place(layout_id)
+    }
+
+    /// Lays `root` out in place of a node that stood at `place` on an earlier frame, so its edges
+    /// round where they would have inside it.
+    pub(crate) fn stand_in_place(&mut self, root: LayoutId, place: &crate::taffy::Place) {
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .stand_in_place(root, place);
     }
 
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by

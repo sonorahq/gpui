@@ -6,6 +6,7 @@ use crate::{
 };
 use crate::{
     Empty, Window,
+    key_dispatch::SplicedReuse,
     scene::{Culled, Footprint, Shift, Shown},
     taffy::{ScopeRun, Unrounded},
 };
@@ -17,6 +18,10 @@ use std::{
     fmt,
     ops::Range,
 };
+
+pub(crate) mod island;
+
+pub(crate) use island::IslandRecord;
 
 /// A dynamically-typed view handle that can be downcast to a specific `Entity<V>`.
 ///
@@ -272,6 +277,8 @@ pub struct ViewElement<V: View> {
     cached_style: Option<StyleRefinement>,
     /// Whether the cache may replay the view moved, see [`ViewElement::movable`].
     movable: bool,
+    /// The view as an island, see [`ViewElement::island`].
+    island: Option<AnyView>,
     /// The node the view took in its parent's layout, from [`Element::request_layout`].
     layout_id: Option<LayoutId>,
     #[cfg(feature = "profiler")]
@@ -297,6 +304,7 @@ impl<V: View> ViewElement<V> {
             entity_id,
             cached_style: None,
             movable: false,
+            island: None,
             layout_id: None,
             #[cfg(feature = "profiler")]
             view_type_name,
@@ -337,6 +345,30 @@ impl<V: View> ViewElement<V> {
     }
 }
 
+impl<T: Render> ViewElement<Entity<T>> {
+    /// Lets this cached view draw alone when it is notified. The cached views around it are not
+    /// dirtied by it: they replay what they drew last frame with this view rendered again in
+    /// its place, and render only where that cannot work, such as on the first frame after
+    /// they replayed whole or while an accessibility client is active.
+    ///
+    /// The views around it promise that nothing they draw comes from this view's state, since
+    /// they do not render when it changes. One that does read it, as a button reading whether
+    /// the island scrolled away, has to be notified itself when that changes. An island inside
+    /// a movable view or a deferred draw is drawn as any cached view is.
+    pub fn island(mut self) -> Self {
+        self.island = self.view.clone().map(AnyView::from);
+        self
+    }
+}
+
+impl ViewElement<AnyView> {
+    /// See [`ViewElement::<Entity<T>>::island`].
+    pub fn island(mut self) -> Self {
+        self.island = self.view.clone();
+        self
+    }
+}
+
 struct ViewElementState {
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
@@ -369,6 +401,9 @@ struct ViewElementState {
     /// The layout scopes the view's last render requested, kept while it replays so a render
     /// after it lays out from what it left.
     layout_scopes: Vec<ScopeRun>,
+    /// How prepaint replayed the view around the dirty islands inside it, which its paint
+    /// replays the same way.
+    splice: Option<island::Splice>,
 }
 
 struct ViewElementCacheKey {
@@ -468,6 +503,7 @@ impl<V: View> Element for ViewElement<V> {
             let prepainted = prepaint_view(
                 entity_id,
                 self.movable,
+                self.island.as_ref(),
                 global_id,
                 self.layout_id
                     .expect("a view requests its layout before it prepaints"),
@@ -508,6 +544,7 @@ impl<V: View> Element for ViewElement<V> {
                 entity_id,
                 self.cached_style.is_some(),
                 self.movable,
+                self.island.is_some(),
                 global_id,
                 element,
                 window,
@@ -579,6 +616,7 @@ fn request_layout_component(
 fn prepaint_view(
     entity_id: EntityId,
     movable: bool,
+    island: Option<&AnyView>,
     global_id: Option<&GlobalElementId>,
     layout_id: LayoutId,
     bounds: Bounds<Pixels>,
@@ -607,41 +645,81 @@ fn prepaint_view(
 
                 // Opacity is compared by bits so that a NaN opacity still matches itself and the
                 // view keeps using its cache.
-                if let Some(mut element_state) = element_state
-                    && element_state.cache_key.text_style == text_style
-                    && element_state.cache_key.rem_size == rem_size
-                    && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
-                    && lands_alike(element_state.cache_key.unrounded, unrounded)
-                    && !window.dirty_views.contains(&entity_id)
-                    && !window.refreshing
-                    && window.can_replay_a11y()
-                    && last_frame(element_state.frame)
-                    && element_state.painted.is_some_and(last_frame)
-                    && let Some(shift) = match element_state.cache_key.bounds == bounds {
-                        true => {
-                            (element_state.cache_key.content_mask == content_mask).then_some(None)
-                        }
-                        false => element_state
-                            .footprint
-                            .filter(|_| movable)
-                            .and_then(|footprint| {
-                                window.view_shift(
-                                    element_state.cache_key.bounds,
-                                    &element_state.cache_key.content_mask,
-                                    bounds,
-                                    &element_state.prepaint_range,
-                                    &element_state.paint_range,
-                                    &footprint,
-                                    &element_state.shown,
-                                )
-                            })
-                            .map(Some),
+                let replay = match element_state {
+                    Some(element_state)
+                        if element_state.cache_key.text_style == text_style
+                            && element_state.cache_key.rem_size == rem_size
+                            && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
+                            && lands_alike(element_state.cache_key.unrounded, unrounded)
+                            && !window.dirty_views.contains(&entity_id)
+                            && !window.refreshing
+                            && window.can_replay_a11y()
+                            && last_frame(element_state.frame)
+                            && element_state.painted.is_some_and(last_frame) =>
+                    {
+                        let shift = match element_state.cache_key.bounds == bounds {
+                            true => (element_state.cache_key.content_mask == content_mask)
+                                .then_some(None),
+                            false => element_state
+                                .footprint
+                                .filter(|_| movable)
+                                .and_then(|footprint| {
+                                    window.view_shift(
+                                        element_state.cache_key.bounds,
+                                        &element_state.cache_key.content_mask,
+                                        bounds,
+                                        &element_state.prepaint_range,
+                                        &element_state.paint_range,
+                                        &footprint,
+                                        &element_state.shown,
+                                    )
+                                })
+                                .map(Some),
+                        };
+                        shift.map(|shift| (element_state, shift))
                     }
-                {
+                    _ => None,
+                };
+                // A view holding a dirty island replays around it, or renders where it cannot.
+                let replay = replay.and_then(|(element_state, shift)| {
+                    match window.holding_views.contains(&entity_id) {
+                        false => Some((element_state, shift, None)),
+                        true if shift.is_some() || movable => None,
+                        true => island::plan(
+                            window,
+                            entity_id,
+                            &element_state.prepaint_range,
+                            &element_state.paint_range,
+                        )
+                        .map(|splice| (element_state, None, Some(splice))),
+                    }
+                });
+                if let Some((mut element_state, shift, splice)) = replay {
+                    if let Some(island) = island {
+                        island::record_prepaint(window, island, global_id.unwrap(), layout_id);
+                    }
                     let prepaint_start = window.prepaint_index();
                     window.note_view_cache(true);
-                    window.reuse_prepaint(element_state.prepaint_range.clone(), shift.as_ref());
-                    window.keep_layout_scopes(&element_state.layout_scopes);
+                    let recorded = element_state.prepaint_range.clone();
+                    match splice {
+                        Some(splice) => {
+                            let mut reuse = SplicedReuse::default();
+                            island::splice_prepaint(window, cx, &recorded, &splice, &mut reuse);
+                            window.next_frame.dispatch_tree.finish_reuse(&mut reuse);
+                            if reuse.contains_focus() {
+                                window.next_frame.focus = window.focus;
+                            }
+                            element_state.splice = Some(splice);
+                        }
+                        None => {
+                            window.reuse_prepaint(recorded.clone(), shift.as_ref());
+                            window.keep_layout_scopes(&element_state.layout_scopes);
+                            if shift.is_none() && island::on_chain(window, entity_id) {
+                                island::carry_prepaint(window, &recorded, &prepaint_start);
+                            }
+                            element_state.splice = None;
+                        }
+                    }
                     cx.entities
                         .extend_accessed(element_state.accessed_entities.iter().copied());
                     let prepaint_end = window.prepaint_index();
@@ -666,6 +744,14 @@ fn prepaint_view(
                 window.note_view_cache(false);
                 window.note_notified(entity_id, bounds);
                 window.note_repaint(entity_id, bounds);
+                if let Some(island) = island {
+                    island::record_prepaint(window, island, global_id.unwrap(), layout_id);
+                }
+                // An island inside a movable view could not be drawn alone where it moved to.
+                window.island_blocked += usize::from(movable);
+                window
+                    .island_path
+                    .push((entity_id, global_id.unwrap().clone()));
                 let prepaint_start = window.prepaint_index();
                 let scopes_start = window.layout_scope_mark();
                 let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
@@ -679,6 +765,8 @@ fn prepaint_view(
                     element.prepaint_at(window.element_offset(), window, cx);
                     element
                 });
+                window.island_path.pop();
+                window.island_blocked -= usize::from(movable);
 
                 let prepaint_end = window.prepaint_index();
 
@@ -696,6 +784,7 @@ fn prepaint_view(
                         moved: false,
                         shift: None,
                         layout_scopes: window.layout_scopes_since(scopes_start),
+                        splice: None,
                         cache_key: ViewElementCacheKey {
                             bounds,
                             content_mask,
@@ -739,6 +828,7 @@ fn paint_view(
     entity_id: EntityId,
     cached: bool,
     movable: bool,
+    island: bool,
     global_id: Option<&GlobalElementId>,
     element: &mut Option<AnyElement>,
     window: &mut Window,
@@ -751,6 +841,9 @@ fn paint_view(
                 global_id.unwrap(),
                 |element_state, window| {
                     let mut element_state = element_state.unwrap();
+                    if island {
+                        island::record_paint(window, entity_id);
+                    }
 
                     let paint_start = window.paint_index();
                     let opacity = window.element_opacity();
@@ -763,7 +856,18 @@ fn paint_view(
                     // actually painted, and output replayed under a different opacity is
                     // redrawn on the next frame.
                     let rendered = element.is_some();
-                    if let Some(element) = element {
+                    let splice = element_state.splice.take();
+                    let spliced = splice.is_some();
+                    if let Some(splice) = splice {
+                        // The islands inside note what they leave out as they paint. What the
+                        // rest left out stays recorded as it was, since no movable view holds an
+                        // island and so none reads it.
+                        let recorded = element_state.paint_range.clone();
+                        island::splice_paint(window, cx, &recorded, &splice);
+                        if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
+                            window.request_animation_frame();
+                        }
+                    } else if let Some(element) = element {
                         let ((), accessed_entities) =
                             cx.detect_accessed_entities(|cx| element.paint(window, cx));
                         element_state.accessed_entities.extend(accessed_entities);
@@ -791,7 +895,11 @@ fn paint_view(
                             window.next_frame.scene.note_shown(shown);
                         }
                         let kept = element_state.culled.len();
-                        window.reuse_paint(element_state.paint_range.clone(), shift.as_ref());
+                        let recorded = element_state.paint_range.clone();
+                        window.reuse_paint(recorded.clone(), shift.as_ref());
+                        if shift.is_none() && island::on_chain(window, entity_id) {
+                            island::carry_paint(window, &recorded, &paint_start);
+                        }
                         if let Some(shift) = shift {
                             let outer = window.primitive_mask();
                             element_state.footprint = element_state.footprint.map(|footprint| {
@@ -810,19 +918,21 @@ fn paint_view(
                     }
 
                     let paint_end = window.paint_index();
-                    let culled = window.next_frame.scene.culled_since(culled_start);
-                    let shown = window.next_frame.scene.shown_since(shown_start);
-                    if movable && rendered {
-                        element_state.footprint = Some(window.next_frame.scene.footprint(
-                            paint_start.scene_index..paint_end.scene_index,
-                            culled,
-                            window.primitive_mask(),
-                        ));
+                    if !spliced {
+                        let culled = window.next_frame.scene.culled_since(culled_start);
+                        let shown = window.next_frame.scene.shown_since(shown_start);
+                        if movable && rendered {
+                            element_state.footprint = Some(window.next_frame.scene.footprint(
+                                paint_start.scene_index..paint_end.scene_index,
+                                culled,
+                                window.primitive_mask(),
+                            ));
+                        }
+                        element_state.culled.clear();
+                        element_state.culled.extend_from_slice(culled);
+                        element_state.shown.clear();
+                        element_state.shown.extend_from_slice(shown);
                     }
-                    element_state.culled.clear();
-                    element_state.culled.extend_from_slice(culled);
-                    element_state.shown.clear();
-                    element_state.shown.extend_from_slice(shown);
                     element_state.paint_range = paint_start..paint_end;
                     element_state.painted = Some(window.drawn_frames);
 
@@ -2365,5 +2475,294 @@ mod tests {
         let mut expected = vec![0; rows.len()];
         expected[chosen] = 1;
         assert_eq!(clicked, expected);
+    }
+
+    /// A box that renders a stripe whose height and offset change with `step`, so each render
+    /// records a different amount and places its edges off the pixel grid.
+    struct Isle {
+        step: usize,
+        renders: Rc<Cell<usize>>,
+        clicked: Rc<Cell<usize>>,
+    }
+
+    impl Render for Isle {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let step = self.step as f32;
+            let clicked = self.clicked.clone();
+            div()
+                .id("isle")
+                .size_full()
+                .bg(blue())
+                .on_click(move |_, _, _| clicked.set(clicked.get() + 1))
+                .child(
+                    div()
+                        .ml(px(0.3 * step))
+                        .w(px(4.25))
+                        .h(px(1. + step % 3.))
+                        .bg(red()),
+                )
+                .children((0..self.step % 3).map(|_| div().size(px(2.5)).bg(green())))
+        }
+    }
+
+    /// A cached view holding an island, then a cached leaf and a box of its own after it, so a
+    /// replay around the island has output on both sides of it.
+    struct Coast {
+        isle: Entity<Isle>,
+        leaf: Entity<Leaf>,
+        renders: usize,
+        clicked: Rc<Cell<usize>>,
+    }
+
+    impl Render for Coast {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let clicked = self.clicked.clone();
+            div()
+                .size_full()
+                .flex()
+                .pixel_snap(false)
+                .pl(px(10.4))
+                .child(div().w(px(3.)).h(px(4.)).bg(green()))
+                .child(self.isle.clone().cached(cached_box(30.3)).island())
+                .child(self.leaf.clone().cached(cached_box(20.)))
+                .child(
+                    div()
+                        .id("tail")
+                        .w(px(7.))
+                        .h(px(9.))
+                        .bg(red())
+                        .on_click(move |_, _, _| clicked.set(clicked.get() + 1)),
+                )
+        }
+    }
+
+    /// The window root: a cached view holding the coast and a second island beside it.
+    struct Sea {
+        bay: Entity<Bay>,
+    }
+
+    impl Render for Sea {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                self.bay
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            )
+        }
+    }
+
+    /// A cached view holding the coast, itself cached, and an island of its own.
+    struct Bay {
+        coast: Entity<Coast>,
+        isle: Entity<Isle>,
+        renders: usize,
+    }
+
+    impl Render for Bay {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            div()
+                .size_full()
+                .flex()
+                .child(self.isle.clone().cached(cached_box(15.5)).island())
+                .child(self.coast.clone().cached(cached_box(120.)))
+                .child(div().w(px(5.)).h(px(5.)).bg(blue()))
+        }
+    }
+
+    #[crate::test]
+    fn a_notified_island_renders_alone_and_paints_as_a_full_render(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(300.), px(50.)), |_, cx| {
+            let isle = |cx: &mut App| {
+                cx.new(|_| Isle {
+                    step: 0,
+                    renders: Rc::default(),
+                    clicked: Rc::default(),
+                })
+            };
+            let coast = Coast {
+                isle: isle(cx),
+                leaf: leaf(green(), cx),
+                renders: 0,
+                clicked: Rc::default(),
+            };
+            let bay = Bay {
+                coast: cx.new(|_| coast),
+                isle: isle(cx),
+                renders: 0,
+            };
+            Sea {
+                bay: cx.new(|_| bay),
+            }
+        });
+        cx.simulate_window_scale_factor_change(window.into(), 1.25);
+        let sea = window.root(cx).expect("the window has a root");
+        let (bay, coast, near, far) = sea.read_with(cx, |sea, cx| {
+            let bay = sea.bay.read(cx);
+            (
+                sea.bay.clone(),
+                bay.coast.clone(),
+                bay.isle.clone(),
+                bay.coast.read(cx).isle.clone(),
+            )
+        });
+        let shown = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, _| {
+                window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .map(|quad| format!("{:?} {:?}", quad.bounds, quad.background))
+                    .collect::<Vec<_>>()
+            })
+            .expect("the window is open")
+        };
+        let refreshed = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("the window is open");
+            shown(cx)
+        };
+        let renders = |cx: &mut TestAppContext| {
+            (
+                bay.read_with(cx, |bay, _| bay.renders),
+                coast.read_with(cx, |coast, _| coast.renders),
+                near.read_with(cx, |isle, _| isle.renders.get()),
+                far.read_with(cx, |isle, _| isle.renders.get()),
+            )
+        };
+        // Each island notifies alone and both together, every one rendering a different amount.
+        let steps: [&[&Entity<Isle>]; 6] = [
+            &[&far],
+            &[&far],
+            &[&near],
+            &[&far, &near],
+            &[&near],
+            &[&far],
+        ];
+        for (index, notified) in steps.into_iter().enumerate() {
+            let before = renders(cx);
+            for isle in notified {
+                isle.update(cx, |isle, cx| {
+                    isle.step += 1;
+                    cx.notify();
+                });
+            }
+            cx.run_until_parked();
+            let after = renders(cx);
+            let rendered = |isle: &Entity<Isle>| notified.contains(&isle);
+            assert_eq!(
+                after,
+                (
+                    before.0,
+                    before.1,
+                    before.2 + usize::from(rendered(&near)),
+                    before.3 + usize::from(rendered(&far)),
+                ),
+                "step {index}: only the notified islands render"
+            );
+            let frame = shown(cx);
+            assert_eq!(
+                frame,
+                refreshed(cx),
+                "step {index}: as a full render paints"
+            );
+        }
+
+        // A click reaches the island and the view replayed around it after a frame drawn alone.
+        far.update(cx, |isle, cx| {
+            isle.step += 1;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(coast.read_with(cx, |coast, _| coast.renders), renders(cx).1);
+        let click = |x: f32, y: f32, cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                let position = crate::point(px(x), px(y));
+                window.dispatch_event(
+                    crate::PlatformInput::MouseDown(crate::MouseDownEvent {
+                        position,
+                        modifiers: crate::Modifiers::default(),
+                        button: crate::MouseButton::Left,
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    crate::PlatformInput::MouseUp(crate::MouseUpEvent {
+                        position,
+                        modifiers: crate::Modifiers::default(),
+                        button: crate::MouseButton::Left,
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+            })
+            .expect("the window is open");
+        };
+        let clicks = |cx: &mut TestAppContext| {
+            (
+                far.read_with(cx, |isle, _| isle.clicked.get()),
+                coast.read_with(cx, |coast, _| coast.clicked.get()),
+            )
+        };
+        click(40., 30., cx);
+        assert_eq!(clicks(cx), (1, 0), "the island hears a click on it");
+        click(80., 3., cx);
+        assert_eq!(
+            clicks(cx),
+            (1, 1),
+            "the view around it hears a click past it"
+        );
+    }
+
+    #[crate::test]
+    fn the_views_around_a_notified_island_render_when_one_of_them_is_notified(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx.open_window(size(px(300.), px(50.)), |_, cx| {
+            let coast = Coast {
+                isle: cx.new(|_| Isle {
+                    step: 0,
+                    renders: Rc::default(),
+                    clicked: Rc::default(),
+                }),
+                leaf: leaf(green(), cx),
+                renders: 0,
+                clicked: Rc::default(),
+            };
+            let bay = Bay {
+                coast: cx.new(|_| coast),
+                isle: cx.new(|_| Isle {
+                    step: 0,
+                    renders: Rc::default(),
+                    clicked: Rc::default(),
+                }),
+                renders: 0,
+            };
+            Sea {
+                bay: cx.new(|_| bay),
+            }
+        });
+        let sea = window.root(cx).expect("the window has a root");
+        let (coast, isle) = sea.read_with(cx, |sea, cx| {
+            let coast = sea.bay.read(cx).coast.clone();
+            let isle = coast.read(cx).isle.clone();
+            (coast, isle)
+        });
+        let before = coast.read_with(cx, |coast, _| coast.renders);
+        coast.update(cx, |_, cx| cx.notify());
+        isle.update(cx, |isle, cx| {
+            isle.step += 1;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(coast.read_with(cx, |coast, _| coast.renders), before + 1);
     }
 }

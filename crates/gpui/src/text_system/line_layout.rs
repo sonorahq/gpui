@@ -859,6 +859,35 @@ pub(crate) struct LineLayoutIndex {
     wrapped_lines_index: usize,
 }
 
+impl LineLayoutIndex {
+    /// Whether `inner` lies within `outer`, in the same font generation.
+    pub(crate) fn within(inner: &Range<Self>, outer: &Range<Self>) -> bool {
+        inner.start.font_generation == outer.start.font_generation
+            && inner.end.font_generation == outer.end.font_generation
+            && outer.start.lines_index <= inner.start.lines_index
+            && inner.end.lines_index <= outer.end.lines_index
+            && outer.start.wrapped_lines_index <= inner.start.wrapped_lines_index
+            && inner.end.wrapped_lines_index <= outer.end.wrapped_lines_index
+    }
+
+    /// Whether two indices come from the same font generation, which is all a reuse carries
+    /// layouts across.
+    pub(crate) fn same_generation(&self, other: &Self) -> bool {
+        self.font_generation == other.font_generation
+    }
+
+    /// This index moved along with a run of reused layouts that started at `from` and starts at
+    /// `to` now.
+    pub(crate) fn moved(&self, from: &Self, to: &Self) -> Self {
+        Self {
+            font_generation: to.font_generation,
+            lines_index: self.lines_index - from.lines_index + to.lines_index,
+            wrapped_lines_index: self.wrapped_lines_index - from.wrapped_lines_index
+                + to.wrapped_lines_index,
+        }
+    }
+}
+
 impl LineLayoutCache {
     pub fn new(
         platform_text_system: Arc<dyn PlatformTextSystem>,

@@ -112,6 +112,35 @@ impl ReusedSubtree {
     }
 }
 
+/// Nodes of the last frame moved into this one a run at a time, with fresh nodes added between
+/// the runs. A node a run leaves open stays the parent of whatever comes next, fresh or moved,
+/// as it would have in a subtree moved whole.
+#[derive(Default)]
+pub(crate) struct SplicedReuse {
+    /// The moved nodes still open, by their ids in the last frame.
+    open: Vec<DispatchNodeId>,
+    /// Each run by its ids in the last frame, and where it starts in this one.
+    runs: SmallVec<[(Range<usize>, usize); 4]>,
+    contains_focus: bool,
+}
+
+impl SplicedReuse {
+    /// The id in this frame of a node of the last frame that one of the runs moved.
+    pub fn refresh_node_id(&self, node_id: DispatchNodeId) -> DispatchNodeId {
+        let (old, new) = self
+            .runs
+            .iter()
+            .rev()
+            .find(|(old, _)| old.contains(&node_id.0))
+            .expect("a node refreshed after its run was moved");
+        DispatchNodeId(node_id.0 - old.start + new)
+    }
+
+    pub fn contains_focus(&self) -> bool {
+        self.contains_focus
+    }
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct Replay {
     pub(crate) keystroke: Keystroke,
@@ -304,6 +333,48 @@ impl DispatchTree {
             old_range,
             new_range,
             contains_focus,
+        }
+    }
+
+    /// Moves the nodes `old_range` of `source` here as the next run of `reuse`, leaving the
+    /// nodes they open open for whatever follows the run.
+    pub fn reuse_run(
+        &mut self,
+        reuse: &mut SplicedReuse,
+        old_range: Range<usize>,
+        source: &mut Self,
+        focus: Option<FocusId>,
+    ) {
+        reuse.runs.push((old_range.clone(), self.nodes.len()));
+        for (source_node_id, source_node) in source
+            .nodes
+            .iter_mut()
+            .enumerate()
+            .skip(old_range.start)
+            .take(old_range.len())
+        {
+            let source_node_id = DispatchNodeId(source_node_id);
+            while let Some(source_ancestor) = reuse.open.last() {
+                if source_node.parent == Some(*source_ancestor) {
+                    break;
+                } else {
+                    reuse.open.pop();
+                    self.pop_node();
+                }
+            }
+
+            reuse.open.push(source_node_id);
+            if source_node.focus_id.is_some() && source_node.focus_id == focus {
+                reuse.contains_focus = true;
+            }
+            self.move_node(source_node);
+        }
+    }
+
+    /// Closes every node the runs of `reuse` left open.
+    pub fn finish_reuse(&mut self, reuse: &mut SplicedReuse) {
+        while reuse.open.pop().is_some() {
+            self.pop_node();
         }
     }
 

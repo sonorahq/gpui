@@ -168,6 +168,26 @@ pub struct TaffyLayoutEngine {
     gliding: FxHashMap<LayoutId, Point<Option<f32>>>,
     /// The nodes an animation moved or resized lately, which need frames until they settle.
     unsettled: FxHashSet<LayoutId>,
+    /// Leaf nodes that stand for a node of an earlier frame, which [`Self::stand_in_place`] lays
+    /// a root out in place of. They are never attached to a tree and are reused every frame.
+    phantoms: Vec<NodeId>,
+    /// How many of `phantoms` this frame took.
+    phantoms_used: usize,
+    /// Where each phantom taken this frame stands.
+    phantom_places: FxHashMap<LayoutId, Place>,
+}
+
+/// Where a laid out node stood, kept so that a later frame that does not lay the node out can
+/// still lay a root out in its place with every edge rounding as it would inside it.
+#[derive(Clone, Debug)]
+pub(crate) struct Place {
+    /// The node itself before rounding.
+    unrounded: Unrounded,
+    /// The node's bounds after rounding.
+    bounds: Bounds<Pixels>,
+    /// The origin and size, in device pixels, of each box above the node, nearest first, as far
+    /// as a root laid out inside it could look for the grid.
+    above: SmallVec<[(Point<f32>, Size<f32>); 4]>,
 }
 
 /// Layout nodes requested by elements under one element ID path, in request order.
@@ -290,6 +310,9 @@ impl TaffyLayoutEngine {
             ease: 0.,
             gliding: FxHashMap::default(),
             unsettled: FxHashSet::default(),
+            phantoms: Vec::new(),
+            phantoms_used: 0,
+            phantom_places: FxHashMap::default(),
         }
     }
 
@@ -319,6 +342,9 @@ impl TaffyLayoutEngine {
     /// tree from scratch.
     pub(crate) fn clear_layout_cache(&mut self) {
         self.taffy.clear();
+        self.phantoms.clear();
+        self.phantoms_used = 0;
+        self.phantom_places.clear();
         self.contexts.clear();
         self.cache = LayoutCache::default();
         self.absolute_layout_bounds.clear();
@@ -360,6 +386,8 @@ impl TaffyLayoutEngine {
     pub fn clear(&mut self) {
         self.cache
             .evict_unrequested(&mut self.taffy, &mut self.contexts);
+        self.phantoms_used = 0;
+        self.phantom_places.clear();
         self.absolute_layout_bounds.clear();
         self.absolute_outer_origins.clear();
         self.stand_ins.clear();
@@ -713,7 +741,8 @@ impl TaffyLayoutEngine {
         );
         // A root standing in for a node fills the box that node has before rounding.
         let available_space = match self.stand_ins.get(&id) {
-            Some(node) => Size::from(self.taffy.layout(node.0).expect(EXPECT_MESSAGE).size)
+            Some(node) => self
+                .device_size(*node)
                 .map(|length: f32| AvailableSpace::Definite(Pixels(length))),
             None => available_space,
         };
@@ -1116,6 +1145,62 @@ impl TaffyLayoutEngine {
         }
     }
 
+    /// Where `id` stands this frame, with the boxes above it a root laid out in its place could
+    /// look at for the grid. `None` before [`Self::layout_bounds`] has placed it.
+    pub(crate) fn place(&self, id: LayoutId) -> Option<Place> {
+        let unrounded = self.unrounded(id)?;
+        let bounds = *self.absolute_layout_bounds.get(&id)?;
+        let mut above = SmallVec::new();
+        let mut node = self.above(id);
+        while let Some(at) = node
+            && let Some(origin) = self.absolute_outer_origins.get(&at)
+        {
+            above.push((*origin, self.device_size(at)));
+            node = self.above(at);
+        }
+        Some(Place {
+            unrounded,
+            bounds,
+            above,
+        })
+    }
+
+    /// Lays `root` out in place of the node that stood at `place` on an earlier frame, which
+    /// this frame does not lay out. Every edge of the root's subtree rounds where it would
+    /// have inside the node. Call it before [`Self::compute_layout`] computes `root`.
+    pub(crate) fn stand_in_place(&mut self, root: LayoutId, place: &Place) {
+        let phantom = match self.phantoms.get(self.phantoms_used) {
+            Some(&node) => node,
+            None => {
+                let node = self
+                    .taffy
+                    .new_leaf(taffy::Style::default())
+                    .expect(EXPECT_MESSAGE);
+                self.phantoms.push(node);
+                node
+            }
+        };
+        self.phantoms_used += 1;
+        let phantom = LayoutId(phantom);
+        self.absolute_layout_bounds.insert(phantom, place.bounds);
+        self.absolute_outer_origins
+            .insert(phantom, place.unrounded.origin);
+        let shift = place.unrounded.shift;
+        if shift.x.is_some() || shift.y.is_some() {
+            self.grid_shifts.insert(phantom, shift);
+        }
+        self.phantom_places.insert(phantom, place.clone());
+        self.stand_ins.insert(root, phantom);
+    }
+
+    /// The size of a node in device pixels, a phantom's being that of the node it stands for.
+    fn device_size(&self, id: LayoutId) -> Size<f32> {
+        match self.phantom_places.get(&id) {
+            Some(place) => place.unrounded.size,
+            None => Size::from(self.taffy.layout(id.into()).expect(EXPECT_MESSAGE).size),
+        }
+    }
+
     /// Where a node was placed before rounding. `None` before [`Self::layout_bounds`] has placed
     /// it this frame.
     pub(crate) fn unrounded(&self, id: LayoutId) -> Option<Unrounded> {
@@ -1141,17 +1226,31 @@ impl TaffyLayoutEngine {
     fn grid_shift(&self, id: LayoutId) -> Point<f32> {
         let residual = |at: f32| round_half_toward_zero(at) - at;
         let (mut x, mut y) = (None, None);
-        let mut node = Some(id);
-        while let Some(at) = node
-            && (x.is_none() || y.is_none())
-            && let Some(origin) = self.absolute_outer_origins.get(&at)
-        {
-            let size = self.taffy.layout(at.into()).expect(EXPECT_MESSAGE).size;
+        let mut look = |origin: &Point<f32>, size: &Size<f32>| {
             if x.is_none() && spans_whole(origin.x, size.width) {
                 x = Some(residual(origin.x));
             }
             if y.is_none() && spans_whole(origin.y, size.height) {
                 y = Some(residual(origin.y));
+            }
+            x.is_some() && y.is_some()
+        };
+        let mut node = Some(id);
+        while let Some(at) = node
+            && let Some(origin) = self.absolute_outer_origins.get(&at)
+        {
+            if look(origin, &self.device_size(at)) {
+                break;
+            }
+            // A phantom has no parent of its own, so the boxes the node it stands for had above
+            // it are looked at in their place.
+            if let Some(place) = self.phantom_places.get(&at) {
+                for (origin, size) in &place.above {
+                    if look(origin, size) {
+                        break;
+                    }
+                }
+                break;
             }
             node = self.above(at);
         }
@@ -1196,6 +1295,13 @@ pub(crate) struct Unrounded {
     pub(crate) size: Size<f32>,
     /// How far the node and its subtree are shifted off the grid along each axis.
     pub(crate) shift: Point<Option<f32>>,
+}
+
+impl Place {
+    /// The node's bounds after rounding.
+    pub(crate) fn bounds(&self) -> Bounds<Pixels> {
+        self.bounds
+    }
 }
 
 impl Unrounded {
