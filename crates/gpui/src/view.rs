@@ -279,6 +279,9 @@ pub struct ViewElement<V: View> {
     movable: bool,
     /// The view as an island, see [`ViewElement::island`].
     island: Option<AnyView>,
+    /// Whether the view renders this frame though nothing notified it, see
+    /// [`ViewElement::stale`].
+    stale: bool,
     /// The node the view took in its parent's layout, from [`Element::request_layout`].
     layout_id: Option<LayoutId>,
     #[cfg(feature = "profiler")]
@@ -305,6 +308,7 @@ impl<V: View> ViewElement<V> {
             cached_style: None,
             movable: false,
             island: None,
+            stale: false,
             layout_id: None,
             #[cfg(feature = "profiler")]
             view_type_name,
@@ -341,6 +345,15 @@ impl<V: View> ViewElement<V> {
     /// against [`Window::hitbox_bounds`] instead.
     pub fn movable(mut self) -> Self {
         self.movable = true;
+        self
+    }
+
+    /// Has a cached view render this frame though nothing notified it, when `stale`. A view
+    /// whose owner hands it what to draw each frame, as a list hands its rows, says so when
+    /// that changed rather than notifying the view in the middle of drawing. It is still laid
+    /// out from its style, so what it draws changes nothing around it.
+    pub fn stale(mut self, stale: bool) -> Self {
+        self.stale = stale;
         self
     }
 }
@@ -503,6 +516,7 @@ impl<V: View> Element for ViewElement<V> {
             let prepainted = prepaint_view(
                 entity_id,
                 self.movable,
+                self.stale,
                 self.island.as_ref(),
                 global_id,
                 self.layout_id
@@ -616,6 +630,7 @@ fn request_layout_component(
 fn prepaint_view(
     entity_id: EntityId,
     movable: bool,
+    stale: bool,
     island: Option<&AnyView>,
     global_id: Option<&GlobalElementId>,
     layout_id: LayoutId,
@@ -651,6 +666,7 @@ fn prepaint_view(
                             && element_state.cache_key.rem_size == rem_size
                             && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                             && lands_alike(element_state.cache_key.unrounded, unrounded)
+                            && !stale
                             && !window.dirty_views.contains(&entity_id)
                             && !window.refreshing
                             && window.can_replay_a11y()
