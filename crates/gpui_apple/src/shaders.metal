@@ -1521,22 +1521,30 @@ fragment float4 backdrop_punch_fragment(
   return float4(0.0, 0.0, 0.0, coverage * backdrop.opacity);
 }
 
-// How much of a texel wide footprint centred at `at`, in texels, lies within `0..extent` on both
-// axes. Nothing lies past the frame's edges, so every blur pass weighs its taps by this and
-// divides by the weight it kept, with `extent` as how many texels of the texture it reads hold
+// How much of a texel wide footprint centred at `at`, in texels, lies within `start..end` on
+// both axes. Nothing lies past the frame's edges, so every blur pass weighs its taps by this and
+// divides by the weight it kept, with `start..end` as the texels of the texture it reads that hold
 // the frame. A blur against an edge then averages what is there instead of stretching the border
 // row across the kernel, which made every row that scrolled out under the edge flash through the
-// blur on its way.
-float blur_inside(float2 at, float2 extent) {
-  float2 span = saturate(min(at + 0.5, extent) - max(at - 0.5, float2(0.0)));
+// blur on its way. A layer a clip cuts holds nothing past the cut either, so there `start..end`
+// stops at the cut.
+float blur_inside(float2 at, float2 start, float2 end) {
+  float2 span = saturate(min(at + 0.5, end) - max(at - 0.5, start));
   return span.x * span.y;
 }
 
-// How much of a texel wide span centred at `at`, in texels, lies within `0..limit` along one
+// How much of a texel wide span centred at `at`, in texels, lies within `start..end` along one
 // axis. A gaussian pass reads along one axis only, so a texel's coverage across it is the same
 // for every tap and must not weigh the taps against the centre.
-float blur_along(float at, float limit) {
-  return saturate(min(at + 0.5, limit) - max(at - 0.5, 0.0));
+float blur_along(float at, float start, float end) {
+  return saturate(min(at + 0.5, end) - max(at - 0.5, start));
+}
+
+// Where a bilinear fetch at `at`, in texels, lands so it blends only texels within `start..end`.
+// A tap that straddles the edge reads the edge texel alone, as the sampler's clamp does at the
+// edge of the texture.
+float2 blur_fetch(float2 at, float2 start, float2 end) {
+  return clamp(at, start + 0.5, end - 0.5);
 }
 
 // A narrow blur runs `gaussian_fragment` across and then down at full resolution, with `radius`
@@ -1554,15 +1562,15 @@ fragment float4 gaussian_fragment(
                                    address::clamp_to_edge);
   float2 size = float2(source.get_width(), source.get_height());
   float2 direction = float2(params->direction[0], params->direction[1]);
-  float2 extent = float2(params->extent[0], params->extent[1]);
   float2 texel = direction / size;
   float axis = dot(input.uv * size, direction);
-  float limit = dot(extent, direction);
+  float start = dot(float2(params->start[0], params->start[1]), direction);
+  float end = dot(float2(params->end[0], params->end[1]), direction);
   float sigma = max(params->radius, 0.0001);
   float reach = min(ceil(sigma * 3.0), 24.0);
   float spread = 2.0 * sigma * sigma;
 
-  float own = blur_along(axis, limit);
+  float own = blur_along(axis, start, end);
   float4 total = own * source.sample(source_sampler, input.uv);
   float weight = own;
   for (float inner = 1.0; inner <= reach; inner += 2.0) {
@@ -1570,8 +1578,8 @@ fragment float4 gaussian_fragment(
     float inner_weight = exp(-inner * inner / spread);
     float outer_weight = outer <= reach ? exp(-outer * outer / spread) : 0.0;
     for (float side = -1.0; side <= 1.0; side += 2.0) {
-      float inner_tap = inner_weight * blur_along(axis + inner * side, limit);
-      float outer_tap = outer_weight * blur_along(axis + outer * side, limit);
+      float inner_tap = inner_weight * blur_along(axis + inner * side, start, end);
+      float outer_tap = outer_weight * blur_along(axis + outer * side, start, end);
       float pair = inner_tap + outer_tap;
       float2 at = texel * (side * (inner * inner_tap + outer * outer_tap) / max(pair, 0.0001));
       total += pair * source.sample(source_sampler, input.uv + at);
@@ -1583,8 +1591,9 @@ fragment float4 gaussian_fragment(
 }
 
 // Four bilinear taps at `centre` plus `offset` mirrored into each quadrant, in texels of
-// `source`, each weighed by how much of it falls within `extent`.
-float4 pyramid_taps(texture2d<float> source, float2 centre, float2 offset, float2 extent) {
+// `source`, each weighed by how much of it falls within `start..end`.
+float4 pyramid_taps(texture2d<float> source, float2 centre, float2 offset, float2 start,
+                    float2 end) {
   constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
                                    address::clamp_to_edge);
   float2 size = float2(source.get_width(), source.get_height());
@@ -1593,8 +1602,8 @@ float4 pyramid_taps(texture2d<float> source, float2 centre, float2 offset, float
   for (int i = 0; i < 4; i++) {
     float2 corner = float2((i & 1) ? 1.0 : -1.0, (i & 2) ? 1.0 : -1.0);
     float2 at = centre + offset * corner;
-    float tap = blur_inside(at, extent);
-    total += tap * source.sample(source_sampler, at / size);
+    float tap = blur_inside(at, start, end);
+    total += tap * source.sample(source_sampler, blur_fetch(at, start, end) / size);
     weight += tap;
   }
   return total / max(weight, 0.0001);
@@ -1607,8 +1616,9 @@ fragment float4 pyramid_down_fragment(
     FilterFragmentInput input [[stage_in]],
     constant BlurParams *params [[buffer(FilterInputIndex_Params)]],
     texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
-  float2 extent = float2(params->extent[0], params->extent[1]);
-  return pyramid_taps(source, input.position.xy * 2.0, float2(1.0), extent);
+  float2 start = float2(params->start[0], params->start[1]);
+  float2 end = float2(params->end[0], params->end[1]);
+  return pyramid_taps(source, input.position.xy * 2.0, float2(1.0), start, end);
 }
 
 // Doubles the level it reads, back towards full size. Four bilinear taps half a texel out on
@@ -1618,8 +1628,9 @@ fragment float4 pyramid_up_fragment(
     FilterFragmentInput input [[stage_in]],
     constant BlurParams *params [[buffer(FilterInputIndex_Params)]],
     texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
-  float2 extent = float2(params->extent[0], params->extent[1]);
-  return pyramid_taps(source, input.position.xy * 0.5, float2(0.5), extent);
+  float2 start = float2(params->start[0], params->start[1]);
+  float2 end = float2(params->end[0], params->end[1]);
+  return pyramid_taps(source, input.position.xy * 0.5, float2(0.5), start, end);
 }
 
 // Wipes the scissored part of a layer target, so a layer only clears what it will be read from.

@@ -1577,12 +1577,14 @@ struct FilterParams {
     float fade_left;
     float fade_right;
     float2 translation;
-    // How many texels of the texture a blur pass reads hold the frame.
-    float2 extent;
+    // The texel of the texture a blur pass reads where the part it may read ends.
+    float2 end;
     // The bounds a layer is clipped to in source coordinates, rounded by `corners`.
     Bounds clip;
     Corners corners;
     float corner_smoothing;
+    // The texel of the texture a blur pass reads where the part it may read starts.
+    float2 start;
 };
 
 struct FilterVertexOutput {
@@ -1622,22 +1624,30 @@ FilterVertexOutput mask_vertex(uint vertex_id: SV_VertexID) {
     return filter_vertex_impl(vertex_id);
 }
 
-// How much of a texel wide footprint centred at `at`, in texels, lies within `0..extent` on both
-// axes. Nothing lies past the frame's edges, so every blur pass weighs its taps by this and
-// divides by the weight it kept, with `extent` as how many texels of the texture it reads hold
+// How much of a texel wide footprint centred at `at`, in texels, lies within `start..end` on
+// both axes. Nothing lies past the frame's edges, so every blur pass weighs its taps by this and
+// divides by the weight it kept, with `start..end` as the texels of the texture it reads that hold
 // the frame. A blur against an edge then averages what is there instead of stretching the border
 // row across the kernel, which made every row that scrolled out under the edge flash through the
-// blur on its way.
-float blur_inside(float2 at, float2 extent) {
-    float2 span = saturate(min(at + 0.5, extent) - max(at - 0.5, float2(0.0, 0.0)));
+// blur on its way. A layer a clip cuts holds nothing past the cut either, so there `start..end`
+// stops at the cut.
+float blur_inside(float2 at, float2 start, float2 end) {
+    float2 span = saturate(min(at + 0.5, end) - max(at - 0.5, start));
     return span.x * span.y;
 }
 
-// How much of a texel wide span centred at `at`, in texels, lies within `0..limit` along one
+// How much of a texel wide span centred at `at`, in texels, lies within `start..end` along one
 // axis. A gaussian pass reads along one axis only, so a texel's coverage across it is the same
 // for every tap and must not weigh the taps against the centre.
-float blur_along(float at, float limit) {
-    return saturate(min(at + 0.5, limit) - max(at - 0.5, 0.0));
+float blur_along(float at, float start, float end) {
+    return saturate(min(at + 0.5, end) - max(at - 0.5, start));
+}
+
+// Where a bilinear fetch at `at`, in texels, lands so it blends only texels within `start..end`.
+// A tap that straddles the edge reads the edge texel alone, as the sampler's clamp does at the
+// edge of the texture.
+float2 blur_fetch(float2 at, float2 start, float2 end) {
+    return clamp(at, start + 0.5, end - 0.5);
 }
 
 // A narrow blur runs `gaussian_fragment` across and then down at full resolution, with `radius`
@@ -1655,12 +1665,13 @@ float4 gaussian_fragment(FilterFragmentInput input): SV_Target {
     float2 size = float2(width, height);
     float2 texel = params.direction / size;
     float axis = dot(input.uv * size, params.direction);
-    float limit = dot(params.extent, params.direction);
+    float start = dot(params.start, params.direction);
+    float end = dot(params.end, params.direction);
     float sigma = max(params.radius, 0.0001);
     float reach = min(ceil(sigma * 3.0), 24.0);
     float spread = 2.0 * sigma * sigma;
 
-    float own = blur_along(axis, limit);
+    float own = blur_along(axis, start, end);
     float4 total = own * t_sprite.Sample(s_sprite, input.uv);
     float weight = own;
     for (float inner = 1.0; inner <= reach; inner += 2.0) {
@@ -1670,8 +1681,8 @@ float4 gaussian_fragment(FilterFragmentInput input): SV_Target {
         [unroll]
         for (int i = 0; i < 2; i++) {
             float side = i == 0 ? -1.0 : 1.0;
-            float inner_tap = inner_weight * blur_along(axis + inner * side, limit);
-            float outer_tap = outer_weight * blur_along(axis + outer * side, limit);
+            float inner_tap = inner_weight * blur_along(axis + inner * side, start, end);
+            float outer_tap = outer_weight * blur_along(axis + outer * side, start, end);
             float pair = inner_tap + outer_tap;
             float2 at = texel * (side * (inner * inner_tap + outer * outer_tap) / max(pair, 0.0001));
             total += pair * t_sprite.Sample(s_sprite, input.uv + at);
@@ -1683,8 +1694,8 @@ float4 gaussian_fragment(FilterFragmentInput input): SV_Target {
 }
 
 // Four bilinear taps at `centre` plus `offset` mirrored into each quadrant, in texels of the
-// texture read, each weighed by how much of it falls within `extent`.
-float4 pyramid_taps(float2 centre, float2 offset, float2 extent) {
+// texture read, each weighed by how much of it falls within `start..end`.
+float4 pyramid_taps(float2 centre, float2 offset, float2 start, float2 end) {
     float width;
     float height;
     t_sprite.GetDimensions(width, height);
@@ -1695,8 +1706,8 @@ float4 pyramid_taps(float2 centre, float2 offset, float2 extent) {
     for (int i = 0; i < 4; i++) {
         float2 corner = float2((i & 1) ? 1.0 : -1.0, (i & 2) ? 1.0 : -1.0);
         float2 at = centre + offset * corner;
-        float tap = blur_inside(at, extent);
-        total += tap * t_sprite.Sample(s_sprite, at / size);
+        float tap = blur_inside(at, start, end);
+        total += tap * t_sprite.Sample(s_sprite, blur_fetch(at, start, end) / size);
         weight += tap;
     }
     return total / max(weight, 0.0001);
@@ -1707,7 +1718,7 @@ float4 pyramid_taps(float2 centre, float2 offset, float2 extent) {
 // the four by four texels under it.
 float4 pyramid_down_fragment(FilterFragmentInput input): SV_Target {
     FilterParams params = filter_params[batch_start_index];
-    return pyramid_taps(input.position.xy * 2.0, float2(1.0, 1.0), params.extent);
+    return pyramid_taps(input.position.xy * 2.0, float2(1.0, 1.0), params.start, params.end);
 }
 
 // Doubles the level it reads, back towards full size. Four bilinear taps half a texel out on
@@ -1715,7 +1726,7 @@ float4 pyramid_down_fragment(FilterFragmentInput input): SV_Target {
 // tent alone leaves at every texel of the level below and keeps its grid from showing.
 float4 pyramid_up_fragment(FilterFragmentInput input): SV_Target {
     FilterParams params = filter_params[batch_start_index];
-    return pyramid_taps(input.position.xy * 0.5, float2(0.5, 0.5), params.extent);
+    return pyramid_taps(input.position.xy * 0.5, float2(0.5, 0.5), params.start, params.end);
 }
 
 

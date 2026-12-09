@@ -1326,6 +1326,36 @@ impl LayerEffect {
         }
     }
 
+    /// The part of a frame `frame` large that the blur of this layer reads, as corners from the
+    /// top left. Where the parent content mask cuts into the layer, the blur stops at the cut as
+    /// it stops at the frame's edges, so a layer that runs on past a clip does not darken towards
+    /// the empty texels the clip left. A transformed layer reads the whole frame.
+    pub fn blur_reach(&self, frame: Size<ScaledPixels>) -> Bounds<ScaledPixels> {
+        let whole = Bounds::new(Point::default(), frame);
+        if self.filter.transforms() {
+            return whole;
+        }
+        let (layer, mask) = (self.destination_bounds, self.content_mask);
+        let cut = |mask: ScaledPixels, inside: bool, edge: ScaledPixels| match inside {
+            true => mask,
+            false => edge,
+        };
+        Bounds::from_corners(
+            point(
+                cut(mask.left(), mask.left() > layer.left(), whole.left()),
+                cut(mask.top(), mask.top() > layer.top(), whole.top()),
+            ),
+            point(
+                cut(mask.right(), mask.right() < layer.right(), whole.right()),
+                cut(
+                    mask.bottom(),
+                    mask.bottom() < layer.bottom(),
+                    whole.bottom(),
+                ),
+            ),
+        )
+    }
+
     /// Whether adjacent sibling layers may share one composite operation.
     pub fn can_merge_with(&self, next: &Self) -> bool {
         self.filter == next.filter
@@ -3573,5 +3603,46 @@ mod tests {
         scene.insert_primitive(quad(5.));
         scene.pop_layer();
         assert_eq!(batch_labels(&mut scene), ["underlines (1)", "quads (1)"]);
+    }
+
+    #[test]
+    fn a_blur_reads_up_to_the_clip_that_cuts_its_layer() {
+        let rect = |left: f32, top: f32, right: f32, bottom: f32| {
+            Bounds::from_corners(
+                point(ScaledPixels(left), ScaledPixels(top)),
+                point(ScaledPixels(right), ScaledPixels(bottom)),
+            )
+        };
+        let layer = |content_mask, filter| LayerEffect {
+            start: 0,
+            end: 0,
+            source_bounds: rect(100., 50., 900., 400.),
+            transform_origin: Point::default(),
+            destination_bounds: rect(100., 50., 900., 400.),
+            content_mask,
+            filter,
+            parent: None,
+        };
+        let frame = Size {
+            width: ScaledPixels(1000.),
+            height: ScaledPixels(800.),
+        };
+        let blur = Filter {
+            blur: 48.,
+            ..Filter::default()
+        };
+
+        // A sheet narrower than the layer cuts it on the right, so the blur stops there and
+        // reads the frame on every other side.
+        let cut = layer(rect(0., 0., 700., 800.), blur);
+        assert_eq!(cut.blur_reach(frame), rect(0., 0., 700., 800.));
+
+        // A mask that holds the whole layer cuts nothing.
+        let whole = layer(rect(50., 20., 950., 450.), blur);
+        assert_eq!(whole.blur_reach(frame), rect(0., 0., 1000., 800.));
+
+        // A transformed layer reads the whole frame, as its clip lies in another space.
+        let moved = layer(rect(0., 0., 700., 800.), Filter { scale: 0.5, ..blur });
+        assert_eq!(moved.blur_reach(frame), rect(0., 0., 1000., 800.));
     }
 }

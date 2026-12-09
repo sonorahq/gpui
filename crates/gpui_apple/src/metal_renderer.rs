@@ -1070,7 +1070,8 @@ impl MetalRenderer {
         let mut stack: Vec<usize> = Vec::new();
         // What each open layer will be composited through: neighbours that ask for the same filter
         // share one target, so a list of separately blurred rows costs one pass, not one per row.
-        let mut spans: Vec<Bounds<ScaledPixels>> = Vec::new();
+        let mut spans: Vec<Span> = Vec::new();
+        let extent = whole_frame(viewport_size).size;
         // The part of each open layer's target that was wiped when it opened. A neighbour may only
         // share the target when everything it draws lands inside it.
         let mut wiped: Vec<Bounds<ScaledPixels>> = Vec::new();
@@ -1098,13 +1099,19 @@ impl MetalRenderer {
                 {
                     let next = scene.effects[wanted[shared]];
                     let layer = scene.effects[*open];
+                    // A neighbour shares the target only when its blur reads as far as the open
+                    // layer's, since one blur runs for both.
                     if layer.can_merge_with(&next)
+                        && span.reach == next.blur_reach(extent)
                         && wiped
                             .last()
                             .is_some_and(|wiped| covers(*wiped, layer_wipe(next)))
                     {
                         *open = wanted[shared];
-                        *span = span.union(&next.destination_clip());
+                        *span = Span {
+                            clip: span.clip.union(&next.destination_clip()),
+                            ..*span
+                        };
                         merged = true;
                         break;
                     }
@@ -1112,7 +1119,10 @@ impl MetalRenderer {
 
                 let index = stack.pop().expect("the stack is not empty");
                 let layer = scene.effects[index];
-                let clip = spans.pop().unwrap_or_else(|| layer.destination_clip());
+                let Span { clip, reach } = spans.pop().unwrap_or_else(|| Span {
+                    clip: layer.destination_clip(),
+                    reach: layer.blur_reach(extent),
+                });
                 wiped.pop();
 
                 command_encoder.endEncoding();
@@ -1120,6 +1130,7 @@ impl MetalRenderer {
                     &command_buffer,
                     layer,
                     clip,
+                    reach,
                     stack.len(),
                     &main_texture,
                     viewport_size,
@@ -1144,7 +1155,10 @@ impl MetalRenderer {
                 bind_viewport(&command_encoder, viewport_size, depth_scale);
                 self.clear_within(&command_encoder, layer_wipe(layer), viewport_size);
                 stack.push(*index);
-                spans.push(layer.destination_clip());
+                spans.push(Span {
+                    clip: layer.destination_clip(),
+                    reach: layer.blur_reach(extent),
+                });
                 wiped.push(layer_wipe(layer));
             }
 
@@ -1246,6 +1260,7 @@ impl MetalRenderer {
                         false,
                         sigma,
                         clip,
+                        whole_frame(viewport_size),
                         viewport_size,
                     )?;
                     let target = match stack.len().checked_sub(1) {
@@ -1291,7 +1306,10 @@ impl MetalRenderer {
 
         while let Some(index) = stack.pop() {
             let layer = scene.effects[index];
-            let clip = spans.pop().unwrap_or_else(|| layer.destination_clip());
+            let Span { clip, reach } = spans.pop().unwrap_or_else(|| Span {
+                clip: layer.destination_clip(),
+                reach: layer.blur_reach(extent),
+            });
             wiped.pop();
 
             command_encoder.endEncoding();
@@ -1299,6 +1317,7 @@ impl MetalRenderer {
                 &command_buffer,
                 layer,
                 clip,
+                reach,
                 stack.len(),
                 &main_texture,
                 viewport_size,
@@ -1332,6 +1351,7 @@ impl MetalRenderer {
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         layer: LayerEffect,
         clip: Bounds<ScaledPixels>,
+        reach: Bounds<ScaledPixels>,
         depth: usize,
         main_texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
@@ -1355,6 +1375,7 @@ impl MetalRenderer {
                 true,
                 layer.filter.blur,
                 Some(layer.blur_bounds(clip)),
+                reach,
                 viewport_size,
             )?,
             false => source,
@@ -1481,15 +1502,28 @@ impl MetalRenderer {
         spare: bool,
         sigma: f32,
         clip: Option<Bounds<ScaledPixels>>,
+        reach: Bounds<ScaledPixels>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
         match BlurPasses::for_sigma(sigma) {
-            BlurPasses::Gaussian(sigma) => {
-                self.gaussian_blur(command_buffer, source, spare, sigma, clip, viewport_size)
-            }
-            BlurPasses::Pyramid(pyramid) => {
-                self.pyramid_blur(command_buffer, source, spare, pyramid, clip, viewport_size)
-            }
+            BlurPasses::Gaussian(sigma) => self.gaussian_blur(
+                command_buffer,
+                source,
+                spare,
+                sigma,
+                clip,
+                reach,
+                viewport_size,
+            ),
+            BlurPasses::Pyramid(pyramid) => self.pyramid_blur(
+                command_buffer,
+                source,
+                spare,
+                pyramid,
+                clip,
+                reach,
+                viewport_size,
+            ),
         }
     }
 
@@ -1503,24 +1537,11 @@ impl MetalRenderer {
         spare: bool,
         sigma: f32,
         clip: Option<Bounds<ScaledPixels>>,
+        reach: Bounds<ScaledPixels>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
-        let extent = [
-            i32::from(viewport_size.width) as f32,
-            i32::from(viewport_size.height) as f32,
-        ];
-        let across = BlurParams {
-            direction: [1., 0.],
-            extent,
-            radius: sigma,
-            pad: 0.,
-        };
-        let down = BlurParams {
-            direction: [0., 1.],
-            extent,
-            radius: sigma,
-            pad: 0.,
-        };
+        let across = BlurParams::new([1., 0.], sigma, reach, 0, viewport_size);
+        let down = BlurParams::new([0., 1.], sigma, reach, 0, viewport_size);
         let scratch = self.filter_texture(FilterTarget::Scratch, viewport_size)?;
         let settled = match spare {
             true => source.retain(),
@@ -1560,23 +1581,14 @@ impl MetalRenderer {
         spare: bool,
         pyramid: Pyramid,
         clip: Option<Bounds<ScaledPixels>>,
+        reach: Bounds<ScaledPixels>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
         let deepest = pyramid.levels;
-        let frame = (
-            i32::from(viewport_size.width) as f32,
-            i32::from(viewport_size.height) as f32,
-        );
         // A pass reads a level of its own, so each gets its own parameters, which carry how
-        // much of that level holds the frame.
+        // much of that level it may read.
         let params = |level: usize, direction: [f32; 2], radius: f32| {
-            let shrink = (1u32 << level) as f32;
-            BlurParams {
-                direction,
-                extent: [frame.0 / shrink, frame.1 / shrink],
-                radius,
-                pad: 0.,
-            }
+            BlurParams::new(direction, radius, reach, level, viewport_size)
         };
         let reads: Vec<BlurParams> = (0..=deepest)
             .map(|level| params(level, [0., 0.], 0.))
@@ -2635,15 +2647,73 @@ impl FilterTargets {
     }
 }
 
+/// The area an open layer is composited through and the part of the frame its blur reads.
+/// Neighbours merged into one composite share both.
+#[derive(Clone, Copy)]
+struct Span {
+    clip: Bounds<ScaledPixels>,
+    reach: Bounds<ScaledPixels>,
+}
+
+/// The whole frame, which a blur nothing clips reads.
+fn whole_frame(viewport_size: Size<DevicePixels>) -> Bounds<ScaledPixels> {
+    Bounds::new(
+        point(ScaledPixels(0.), ScaledPixels(0.)),
+        size(
+            ScaledPixels(i32::from(viewport_size.width) as f32),
+            ScaledPixels(i32::from(viewport_size.height) as f32),
+        ),
+    )
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct BlurParams {
     pub direction: [f32; 2],
-    /// How many texels of the texture the pass reads hold the frame. A blur level rounds its
-    /// size up, so its last texel can hang past the frame's edge.
-    pub extent: [f32; 2],
+    /// The texels of the texture the pass reads that it may read, from `start` to `end`: the
+    /// frame, or the part of it a clip leaves a layer, grown out to whole texels. A blur level
+    /// rounds its size up, so its last texel can hang past the frame's edge.
+    pub start: [f32; 2],
+    pub end: [f32; 2],
     pub radius: f32,
     pub pad: f32,
+}
+
+impl BlurParams {
+    /// A pass along `direction` with `radius` as its standard deviation, reading `reach` of the
+    /// frame from a texture halved `level` times. Past the frame's edges there is nothing to
+    /// read either. A texel the reach only partly covers already holds what lies inside it, as
+    /// a level is made from taps that stay inside, so it counts whole, and a reach narrower than
+    /// a texel still keeps the texel it lies in.
+    fn new(
+        direction: [f32; 2],
+        radius: f32,
+        reach: Bounds<ScaledPixels>,
+        level: usize,
+        viewport_size: Size<DevicePixels>,
+    ) -> Self {
+        let shrink = (1u32 << level) as f32;
+        let frame = [
+            i32::from(viewport_size.width) as f32,
+            i32::from(viewport_size.height) as f32,
+        ];
+        let start = [reach.left().0.max(0.), reach.top().0.max(0.)];
+        let end = [
+            reach.right().0.min(frame[0]).max(start[0]),
+            reach.bottom().0.min(frame[1]).max(start[1]),
+        ];
+        let low = [(start[0] / shrink).floor(), (start[1] / shrink).floor()];
+        Self {
+            direction,
+            start: low,
+            end: [
+                (end[0] / shrink).ceil().max(low[0] + 1.),
+                (end[1] / shrink).ceil().max(low[1] + 1.),
+            ],
+            radius,
+            pad: 0.,
+        }
+    }
 }
 
 #[repr(C)]
