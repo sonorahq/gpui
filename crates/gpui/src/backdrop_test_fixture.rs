@@ -535,7 +535,9 @@ fn backdrop_beside_what_it_reaches() -> Case {
     scene.insert_primitive(backdrop(rect(0., 32., 64., 16.), 4., frame()));
     scene.finish();
     Case::new("backdrop_beside_what_it_reaches", scene, |image| {
-        expect(image, 32, 31, "the glow of the image below", |[r, ..]| r > 15)?;
+        expect(image, 32, 31, "the glow of the image below", |[r, ..]| {
+            r > 15
+        })?;
         expect(image, 32, 44, "the image blurred", |[r, ..]| r > 200)?;
         expect_color(image, 32, 4, BLACK)
     })

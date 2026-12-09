@@ -1028,7 +1028,6 @@ impl Scene {
         }
     }
 
-    /// Folds one event into the history.
     /// Records a primitive going into the bounds tree at `clipped_bounds`, with how far around
     /// them it reads when it reads past them, and returns that reach.
     fn record_insert(
@@ -1048,6 +1047,7 @@ impl Scene {
         reach
     }
 
+    /// Folds one event into the history.
     fn record(&mut self, event: TreeEvent, bounds: Bounds<ScaledPixels>) {
         let pair = |a: ScaledPixels, b: ScaledPixels| {
             (u64::from(a.0.to_bits()) << 32) | u64::from(b.0.to_bits())
