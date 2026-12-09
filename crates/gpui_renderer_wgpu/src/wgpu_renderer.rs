@@ -13,7 +13,7 @@ use log::warn;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
@@ -34,6 +34,13 @@ const INSTANCE_DATA_SETTLE: Duration = Duration::from_secs(5);
 const IDLE_RELEASE: Duration = Duration::from_secs(2);
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
+
+/// The room one parameter block of a filter or composite pass takes in [`ParamSlots`]: the
+/// largest storage offset alignment an adapter may ask for, and more than any block needs.
+const PARAM_SLOT: u64 = 256;
+
+/// How many parameter blocks [`ParamSlots`] holds before a frame first needs more.
+const INITIAL_PARAM_SLOTS: u64 = 64;
 
 /// Shader variant for backends with storage buffer support.
 const STORAGE_BUFFER_SHADERS: &str = concat!(
@@ -258,6 +265,23 @@ struct WgpuResources {
     shader_globals_bind_group: wgpu::BindGroup,
     instance_data: InstanceData,
     filter_targets: FilterTargets,
+    /// Where filter and composite passes keep their parameters, `None` on the texture transport,
+    /// which writes them with the instance data.
+    params: Option<ParamSlots>,
+}
+
+/// The parameters of filter and composite passes, one block to each `PARAM_SLOT` of a storage
+/// buffer of their own. A frame fills the slots in order from the first, so a scene that keeps
+/// its filters writes every block into the slot it took last frame and binds it through the bind
+/// group made then, rather than making one per pass.
+struct ParamSlots {
+    buffer: wgpu::Buffer,
+    /// The bind group of each slot bound so far, with the size of the block it binds.
+    bind_groups: Vec<Option<(u64, wgpu::BindGroup)>>,
+    /// How many slots the frame being recorded has filled.
+    used: u64,
+    /// What the frame wrote into the slots since they were last uploaded.
+    staged: Vec<u8>,
 }
 
 struct CachedTextureBindGroup {
@@ -318,6 +342,9 @@ struct Scratch {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     used: Instant,
+    /// The bind group a pass samples the target through, made the first time one does and kept
+    /// for as long as the target, so a filter costs no bind group per frame.
+    bind_group: OnceCell<wgpu::BindGroup>,
 }
 
 impl Scratch {
@@ -350,6 +377,7 @@ impl Scratch {
             texture,
             view,
             used: now,
+            bind_group: OnceCell::new(),
         }
     }
 
@@ -500,6 +528,18 @@ impl FilterTargets {
         }
     }
 
+    /// The target whose view is `view`, if it is one of these.
+    fn holding(&self, view: &wgpu::TextureView) -> Option<&Scratch> {
+        std::iter::once(&self.frame)
+            .chain(std::iter::once(&self.backdrop))
+            .chain(self.layers.iter())
+            .chain(self.levels.iter())
+            .chain(self.spreads.iter())
+            .chain(std::iter::once(&self.scratch))
+            .flatten()
+            .find(|scratch| scratch.view == *view)
+    }
+
     fn slots(&mut self) -> impl Iterator<Item = &mut Option<Scratch>> {
         std::iter::once(&mut self.frame)
             .chain(std::iter::once(&mut self.backdrop))
@@ -507,6 +547,87 @@ impl FilterTargets {
             .chain(self.levels.iter_mut())
             .chain(self.spreads.iter_mut())
             .chain(std::iter::once(&mut self.scratch))
+    }
+}
+
+impl ParamSlots {
+    fn new(device: &wgpu::Device, slots: u64) -> Self {
+        Self {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("param_buffer"),
+                size: slots * PARAM_SLOT,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            bind_groups: Vec::new(),
+            used: 0,
+            staged: Vec::new(),
+        }
+    }
+
+    fn capacity(&self) -> u64 {
+        self.buffer.size() / PARAM_SLOT
+    }
+
+    /// Uploads what the frame wrote since the last upload, in one write.
+    fn upload(&mut self, queue: &wgpu::Queue) {
+        if !self.staged.is_empty() {
+            queue.write_buffer(&self.buffer, 0, &self.staged);
+            self.staged.clear();
+        }
+    }
+
+    /// Writes `data` into the next free slot and binds it as `layout` describes, growing the
+    /// buffer when the frame has filled it. The passes recorded before a grow keep the old buffer
+    /// alive through their bind groups, so what they read stays where it was written.
+    fn write(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        label: &str,
+        data: &[u8],
+    ) -> wgpu::BindGroup {
+        debug_assert!(data.len() as u64 <= PARAM_SLOT);
+        if self.used == self.capacity() {
+            self.upload(queue);
+            let used = self.used;
+            *self = Self::new(device, self.capacity() * 2);
+            self.used = used;
+        }
+        let slot = self.used;
+        self.used += 1;
+        let offset = (slot * PARAM_SLOT) as usize;
+        let end = offset + data.len();
+        if self.staged.len() < end {
+            self.staged.resize(end, 0);
+        }
+        self.staged[offset..end].copy_from_slice(data);
+
+        let size = (data.len() as u64).max(16);
+        let slot = slot as usize;
+        if self.bind_groups.len() <= slot {
+            self.bind_groups.resize(slot + 1, None);
+        }
+        if let Some((bound, bind_group)) = &self.bind_groups[slot]
+            && *bound == size
+        {
+            return bind_group.clone();
+        }
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &self.buffer,
+                    offset: offset as u64,
+                    size: NonZeroU64::new(size),
+                }),
+            }],
+        });
+        self.bind_groups[slot] = Some((size, bind_group.clone()));
+        bind_group
     }
 }
 
@@ -543,6 +664,11 @@ struct WgpuRendererCore {
     instance_data_alignment: u64,
     /// The most instance data any frame has written since `instance_data_window` began.
     instance_data_peak: u64,
+    /// The instance data written since the last upload, from the start of the instance buffer.
+    /// wgpu stages every `write_buffer` through a buffer it creates and destroys with the frame,
+    /// so the frame's data goes up in one write, before the buffer is replaced or the frame is
+    /// submitted.
+    staged: Vec<u8>,
     instance_data_window: Instant,
     uses_texture_instance_data: bool,
     /// When the frame being recorded started, which stamps every offscreen target it touches.
@@ -1664,7 +1790,7 @@ impl WgpuRendererCore {
             return;
         }
 
-        let texture = self.create_texture_bind_group("layer_bind_group", source);
+        let texture = self.sampled_bind_group("layer_bind_group", source);
         let resources = self.resources();
         pass.set_pipeline(match composite {
             Composite::Plain => &resources.pipelines.composite,
@@ -1699,15 +1825,15 @@ impl WgpuRendererCore {
         }
         let target = self.filter_view(FilterTarget::Backdrop);
         let bounds = [0., 0., self.frame_size.0 as f32, self.frame_size.1 as f32];
-        let params = self.write_instance_binding(
+        let params = self.write_params(
             "backdrop_source_params",
             instance_offset,
-            &[MaskParams {
+            &MaskParams {
                 source_bounds: bounds,
                 fade_bounds: bounds,
                 scale: 1.,
                 ..Default::default()
-            }],
+            },
         )?;
         let mut sources = vec![frame.clone()];
         sources.extend((0..depth).map(|level| self.filter_view(FilterTarget::Layer(level))));
@@ -1774,15 +1900,15 @@ impl WgpuRendererCore {
         instance_offset: &mut u64,
     ) -> Result<wgpu::TextureView> {
         let scratch = self.gaussian_across(encoder, source, sigma, clip, reach, instance_offset)?;
-        let down = self.write_instance_binding(
+        let down = self.write_params(
             "gaussian_down_bind_group",
             instance_offset,
-            &[BlurParams {
+            &BlurParams {
                 direction: [0., 1.],
                 radius: sigma,
                 level: 0,
                 reach: corners_of(reach),
-            }],
+            },
         )?;
         let settled = match spare {
             true => source.clone(),
@@ -1813,15 +1939,15 @@ impl WgpuRendererCore {
         reach: Bounds<ScaledPixels>,
         instance_offset: &mut u64,
     ) -> Result<wgpu::TextureView> {
-        let across = self.write_instance_binding(
+        let across = self.write_params(
             "gaussian_across_bind_group",
             instance_offset,
-            &[BlurParams {
+            &BlurParams {
                 direction: [1., 0.],
                 radius: sigma,
                 level: 0,
                 reach: corners_of(reach),
-            }],
+            },
         )?;
         let scratch = self.filter_view(FilterTarget::Scratch);
         let gaussian = self.resources().pipelines.gaussian.clone();
@@ -1856,15 +1982,15 @@ impl WgpuRendererCore {
         let reach = corners_of(reach);
         // A pass reads a level of its own, so each gets its own parameters, which name it.
         let mut params = |label: &str, level: usize, direction: [f32; 2], radius: f32| {
-            self.write_instance_binding(
+            self.write_params(
                 label,
                 instance_offset,
-                &[BlurParams {
+                &BlurParams {
                     direction,
                     radius,
                     level: level as u32,
                     reach,
-                }],
+                },
             )
         };
         let reads = (0..=deepest)
@@ -1951,15 +2077,15 @@ impl WgpuRendererCore {
         let deepest = soft.levels;
         let reach = corners_of(self.whole_frame());
         let mut params = |label: &str, level: usize, direction: [f32; 2], radius: f32| {
-            self.write_instance_binding(
+            self.write_params(
                 label,
                 instance_offset,
-                &[BlurParams {
+                &BlurParams {
                     direction,
                     radius,
                     level: level as u32,
                     reach,
-                }],
+                },
             )
         };
         // A pass down names the level it reads.
@@ -2028,7 +2154,7 @@ impl WgpuRendererCore {
         instances: &InstanceBinding,
         within: Option<[u32; 4]>,
     ) {
-        let texture = self.create_texture_bind_group("backdrop_texture_bind_group", source);
+        let texture = self.sampled_bind_group("backdrop_texture_bind_group", source);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2067,7 +2193,7 @@ impl WgpuRendererCore {
         if range.is_empty() {
             return;
         }
-        let texture = self.create_texture_bind_group("backdrop_blurred_bind_group", blurred);
+        let texture = self.sampled_bind_group("backdrop_blurred_bind_group", blurred);
         let instances = binding.first_instance + range.start..binding.first_instance + range.end;
         let pipelines = &self.resources().pipelines;
         let copy = match (soft, &pipelines.soft_backdrops) {
@@ -2530,6 +2656,8 @@ impl WgpuRendererCore {
             }],
         });
         let max_texture_size = device.limits().max_texture_dimension_2d;
+        let params =
+            (!uses_texture_instance_data).then(|| ParamSlots::new(&device, INITIAL_PARAM_SLOTS));
 
         Self {
             resources: WgpuResources {
@@ -2546,6 +2674,7 @@ impl WgpuRendererCore {
                 // Offscreen targets are created by the first frame that draws through them,
                 // once the target is known to be healthy, and released again when they go unused.
                 filter_targets: FilterTargets::default(),
+                params,
             },
             atlas,
             shader_globals_offset,
@@ -2554,6 +2683,7 @@ impl WgpuRendererCore {
             max_instance_data_size,
             instance_data_alignment,
             instance_data_peak: 0,
+            staged: Vec::new(),
             instance_data_window: Instant::now(),
             uses_texture_instance_data,
             frame_time: Instant::now(),
@@ -2670,6 +2800,7 @@ impl WgpuRendererCore {
         )
         .inspect_err(|_| {
             // Queue writes are staged before encoding; flush them even if the frame fails.
+            self.upload_staged();
             self.resources.queue.submit(std::iter::empty());
         })
     }
@@ -2684,6 +2815,9 @@ impl WgpuRendererCore {
         queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         let mut instance_offset = 0;
+        if let Some(params) = self.resources.params.as_mut() {
+            params.used = 0;
+        }
         let filtered = !(scene.backdrops.is_empty() && scene.effects.is_empty())
             && !self.uses_texture_instance_data;
         // GPU queries time one pass from start to end, so only a frame drawn in a single pass is
@@ -3131,10 +3265,10 @@ impl WgpuRendererCore {
             _ => false,
         };
         if mirrored && !copied {
-            let plain = self.write_instance_binding(
+            let plain = self.write_params(
                 "frame_blit_bind_group",
                 &mut instance_offset,
-                &[BlurParams::default()],
+                &BlurParams::default(),
             )?;
             let blit = self.resources().pipelines.blit.clone();
             self.fullscreen_pass(
@@ -3148,6 +3282,7 @@ impl WgpuRendererCore {
             );
         }
 
+        self.upload_staged();
         self.resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
@@ -3218,8 +3353,7 @@ impl WgpuRendererCore {
             ),
             (None, false) => (source, Composite::of(layer)),
         };
-        let params =
-            self.write_instance_binding("layer_composite_bind_group", instance_offset, &[mask])?;
+        let params = self.write_params("layer_composite_bind_group", instance_offset, &mask)?;
         Ok((onto, blurred, params, composite))
     }
 
@@ -3307,6 +3441,18 @@ impl WgpuRendererCore {
                 &scene.polychrome_sprites,
             )?,
         })
+    }
+
+    /// The bind group a pass samples `view` through: the one an offscreen target keeps, or a
+    /// new one for any other view.
+    fn sampled_bind_group(&self, label: &str, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        match self.resources().filter_targets.holding(view) {
+            Some(target) => target
+                .bind_group
+                .get_or_init(|| self.create_texture_bind_group(label, view))
+                .clone(),
+            None => self.create_texture_bind_group(label, view),
+        }
     }
 
     fn create_texture_bind_group(
@@ -3572,12 +3718,18 @@ impl WgpuRendererCore {
             0
         };
 
-        let resources = self.resources();
         if !data.is_empty() {
-            match &resources.instance_data {
-                InstanceData::Storage(buffer) => resources.queue.write_buffer(buffer, offset, data),
+            match &self.resources.instance_data {
+                InstanceData::Storage(_) => {
+                    let start = offset as usize;
+                    let end = start + data.len();
+                    if self.staged.len() < end {
+                        self.staged.resize(end, 0);
+                    }
+                    self.staged[start..end].copy_from_slice(data);
+                }
                 InstanceData::Texture { .. } => {
-                    Self::write_instance_texture(resources, offset, data)
+                    Self::write_instance_texture(self.resources(), offset, data)
                 }
             }
         }
@@ -3828,8 +3980,50 @@ impl WgpuRendererCore {
         self.replace_instance_data(capacity);
     }
 
+    /// Uploads the instance data and the parameters the frame wrote since the last upload.
+    fn upload_staged(&mut self) {
+        let resources = &mut self.resources;
+        if !self.staged.is_empty() {
+            if let InstanceData::Storage(buffer) = &resources.instance_data {
+                resources.queue.write_buffer(buffer, 0, &self.staged);
+            }
+            self.staged.clear();
+        }
+        if let Some(params) = resources.params.as_mut() {
+            params.upload(&resources.queue);
+        }
+    }
+
+    /// Writes the one parameter block of a filter or composite pass and returns its binding.
+    fn write_params<T>(
+        &mut self,
+        label: &str,
+        instance_offset: &mut u64,
+        params: &T,
+    ) -> Result<InstanceBinding> {
+        let block = std::slice::from_ref(params);
+        let resources = &mut self.resources;
+        let Some(slots) = resources.params.as_mut() else {
+            return self.write_instance_binding(label, instance_offset, block);
+        };
+        let data = unsafe { Self::instance_bytes(block) };
+        let bind_group = slots.write(
+            &resources.device,
+            &resources.queue,
+            &resources.bind_group_layouts.instances,
+            label,
+            data,
+        );
+        Ok(InstanceBinding {
+            bind_group,
+            first_instance: 0,
+        })
+    }
+
     /// Swaps the instance data for a fresh allocation of at least `capacity` bytes.
     fn replace_instance_data(&mut self, capacity: u64) {
+        // What the frame wrote so far belongs in the allocation its bind groups hold.
+        self.upload_staged();
         let uses_texture_instance_data = self.uses_texture_instance_data;
         let resources = self.resources_mut();
         if uses_texture_instance_data {
