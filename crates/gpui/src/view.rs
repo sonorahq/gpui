@@ -7,7 +7,7 @@ use crate::{
 use crate::{
     Empty, Window,
     scene::{Culled, Footprint, Shift, Shown},
-    taffy::Unrounded,
+    taffy::{ScopeRun, Unrounded},
 };
 use anyhow::Result;
 use gpui_util::collections::FxHashSet;
@@ -366,6 +366,9 @@ struct ViewElementState {
     moved: bool,
     /// The move prepaint replayed the view with, which its paint replays with too.
     shift: Option<Shift>,
+    /// The layout scopes the view's last render requested, kept while it replays so a render
+    /// after it lays out from what it left.
+    layout_scopes: Vec<ScopeRun>,
 }
 
 struct ViewElementCacheKey {
@@ -638,6 +641,7 @@ fn prepaint_view(
                     let prepaint_start = window.prepaint_index();
                     window.note_view_cache(true);
                     window.reuse_prepaint(element_state.prepaint_range.clone(), shift.as_ref());
+                    window.keep_layout_scopes(&element_state.layout_scopes);
                     cx.entities
                         .extend_accessed(element_state.accessed_entities.iter().copied());
                     let prepaint_end = window.prepaint_index();
@@ -663,6 +667,7 @@ fn prepaint_view(
                 window.note_notified(entity_id, bounds);
                 window.note_repaint(entity_id, bounds);
                 let prepaint_start = window.prepaint_index();
+                let scopes_start = window.layout_scope_mark();
                 let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
                     let mut element = render(window, cx);
                     // Laid out in place of the view's own node, the subtree rounds every edge
@@ -690,6 +695,7 @@ fn prepaint_view(
                         shown: Vec::new(),
                         moved: false,
                         shift: None,
+                        layout_scopes: window.layout_scopes_since(scopes_start),
                         cache_key: ViewElementCacheKey {
                             bounds,
                             content_mask,
@@ -1245,6 +1251,42 @@ mod tests {
                 .collect()
         })
         .expect("the window is open")
+    }
+
+    #[crate::test]
+    fn a_cached_view_renders_again_from_the_layout_it_kept_while_replaying(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx.open_window(size(px(200.), px(200.)), |_, cx| Slot {
+            content: leaf(blue(), cx),
+            cached: true,
+            lead: None,
+            width: px(100.),
+            off_grid: false,
+        });
+        let root = window.root(cx).expect("the window has a root");
+        let content = root.read_with(cx, |slot, _| slot.content.clone());
+        let renders = content.read_with(cx, |leaf, _| leaf.renders.clone());
+        let fresh = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, _| window.fresh_layout_nodes())
+                .expect("the window is open")
+        };
+
+        painted(window.into(), cx);
+        for _ in 0..2 {
+            root.update(cx, |_, cx| cx.notify());
+            painted(window.into(), cx);
+        }
+        assert_eq!(renders.get(), 1, "the leaf replays while its slot renders");
+        let before = fresh(cx);
+        content.update(cx, |_, cx| cx.notify());
+        painted(window.into(), cx);
+        assert_eq!(renders.get(), 2, "the leaf renders once notified");
+        assert_eq!(
+            fresh(cx),
+            before,
+            "the leaf finds every layout node it had before it replayed"
+        );
     }
 
     #[crate::test]

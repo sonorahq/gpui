@@ -7554,6 +7554,11 @@ impl Window {
         self.layout_engine.as_ref().unwrap().node_count()
     }
 
+    #[cfg(test)]
+    pub(crate) fn fresh_layout_nodes(&self) -> usize {
+        self.layout_engine.as_ref().unwrap().fresh_node_count()
+    }
+
     /// Compute the layout for the given id within the given available space.
     /// This method is called for its side effect, typically by the framework prior to painting.
     /// After calling it, you can request the bounds of the given layout node id or any descendant.
@@ -7599,6 +7604,30 @@ impl Window {
             }
         }
         self.layout_engine.as_ref().unwrap().gliding(layout_id)
+    }
+
+    /// Where the layout scopes a view renders from here on begin. See
+    /// [`Window::layout_scopes_since`].
+    pub(crate) fn layout_scope_mark(&self) -> usize {
+        self.layout_engine
+            .as_ref()
+            .map_or(0, |engine| engine.scope_mark())
+    }
+
+    /// The layout scopes requested or kept from the mark `start` on, which a cached view keeps
+    /// through the frames it replays with [`Window::keep_layout_scopes`].
+    pub(crate) fn layout_scopes_since(&self, start: usize) -> Vec<crate::taffy::ScopeRun> {
+        self.layout_engine
+            .as_ref()
+            .map_or_else(Vec::new, |engine| engine.scopes_since(start))
+    }
+
+    /// Keeps the layout nodes of `scopes` through this frame, for a cached view that replays
+    /// what they laid out, so its next render reuses them.
+    pub(crate) fn keep_layout_scopes(&mut self, scopes: &[crate::taffy::ScopeRun]) {
+        if let Some(engine) = self.layout_engine.as_mut() {
+            engine.keep_scopes(scopes);
+        }
     }
 
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by

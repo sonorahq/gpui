@@ -182,11 +182,23 @@ struct LayoutScope {
     nodes: SmallVec<[NodeId; 4]>,
 }
 
+/// Nodes `start..end` of a scope, in request order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScopeRun {
+    scope: PathHash,
+    start: usize,
+    end: usize,
+}
+
 struct CachedNode {
     /// What the node's Taffy style was converted from, compared before converting again.
     style: LayoutStyle,
-    /// The last frame the node was requested in.
+    /// The last frame the node was requested in, by its element or by a replaying view that
+    /// kept it.
     frame: u64,
+    /// The last frame its element requested the node in. A frame that only kept it laid nothing
+    /// out, so an animation's motion carries on only from a frame that laid it out.
+    laid_out: u64,
     /// Whether `stretch_auto_size_to_fill` changed the Taffy style since it was converted.
     stretched: bool,
     /// Where the node was placed in the latest frame that placed it.
@@ -223,7 +235,13 @@ struct LayoutCache {
     /// misses reuses one before allocating, and those still unused at the end of this
     /// frame are removed.
     free_nodes: Vec<NodeId>,
+    /// The nodes requested or kept this frame, as runs of ordinals within a scope in the order
+    /// they were.
+    requests: Vec<ScopeRun>,
     frame: u64,
+    /// How many requests found no node of their own kept from the frame before.
+    #[cfg(test)]
+    fresh: usize,
     /// Scale factor Taffy's cached device-pixel styles and measurements were computed at.
     scale_factor: Option<f32>,
 }
@@ -332,6 +350,12 @@ impl TaffyLayoutEngine {
         self.taffy.total_node_count()
     }
 
+    /// How many layout requests so far found no node kept for them.
+    #[cfg(test)]
+    pub(crate) fn fresh_node_count(&self) -> usize {
+        self.cache.fresh
+    }
+
     /// Ends the frame: nodes that weren't requested during it are evicted.
     pub fn clear(&mut self) {
         self.cache
@@ -438,8 +462,17 @@ impl TaffyLayoutEngine {
         let motion = self.motion;
 
         let frame = cache.frame;
+        let hash = scope;
         let scope = cache.scopes.entry(scope).or_default();
         let ordinal = scope.requested;
+        match cache.requests.last_mut() {
+            Some(run) if run.scope == hash && run.end == ordinal => run.end += 1,
+            _ => cache.requests.push(ScopeRun {
+                scope: hash,
+                start: ordinal,
+                end: ordinal + 1,
+            }),
+        }
         scope.requested += 1;
         let id = if let Some(&id) = scope.nodes.get(ordinal) {
             let node = &mut cache.nodes[node_key(id)];
@@ -458,7 +491,7 @@ impl TaffyLayoutEngine {
             // A length an animation changed lately keeps its fractions, or a size springing
             // through layout would round to whole pixels before layout placed it. The lengths it
             // left alone keep rounding.
-            let continuous = node.frame + 1 == frame && same;
+            let continuous = node.laid_out + 1 == frame && same;
             let changed = match motion && continuous && snapping {
                 true => node.style.changed_lengths(style),
                 false => 0,
@@ -486,6 +519,10 @@ impl TaffyLayoutEngine {
             }
             id
         } else {
+            #[cfg(test)]
+            {
+                cache.fresh += 1;
+            }
             let style = LayoutStyle::new(style, rem_size, grid);
             let taffy_style = style.to_taffy();
             let id = if let Some(id) = cache.free_nodes.pop() {
@@ -503,6 +540,7 @@ impl TaffyLayoutEngine {
                 let node = CachedNode {
                     style,
                     frame,
+                    laid_out: frame,
                     stretched: false,
                     placed: None,
                     before: None,
@@ -520,7 +558,9 @@ impl TaffyLayoutEngine {
             id
         };
 
-        cache.nodes[node_key(id)].frame = frame;
+        let node = &mut cache.nodes[node_key(id)];
+        node.frame = frame;
+        node.laid_out = frame;
         self.note_pixel_snap(id.into(), snap);
         id
     }
@@ -1034,6 +1074,48 @@ impl TaffyLayoutEngine {
         self.stand_ins.insert(root, node);
     }
 
+    /// How many runs of nodes this frame requested or kept so far, which marks where a view's
+    /// own begin in [`Self::scopes_since`].
+    pub(crate) fn scope_mark(&self) -> usize {
+        self.cache.requests.len()
+    }
+
+    /// The nodes requested or kept this frame from the mark `start` on, in request order. The
+    /// runs of one scope follow each other in ordinal order, as [`Self::keep_scopes`] needs.
+    pub(crate) fn scopes_since(&self, start: usize) -> Vec<ScopeRun> {
+        self.cache.requests[start..].to_vec()
+    }
+
+    /// Keeps the nodes of `runs` through this frame as if their elements had requested them
+    /// again, for a cached view that replays what they laid out. Its next render then finds
+    /// its nodes with their styles, children and Taffy's cached sizes, so a layout that did not
+    /// change costs nothing to compute. A run is kept only where the scope's requests this
+    /// frame have reached its start and no further, as they had when the view rendered.
+    pub(crate) fn keep_scopes(&mut self, runs: &[ScopeRun]) {
+        let cache = &mut self.cache;
+        let frame = cache.frame;
+        for run in runs {
+            let Some(scope) = cache.scopes.get_mut(&run.scope) else {
+                continue;
+            };
+            if scope.requested != run.start || scope.nodes.len() < run.end {
+                continue;
+            }
+            scope.requested = run.end;
+            for id in &scope.nodes[run.start..run.end] {
+                if let Some(node) = cache.nodes.get_mut(node_key(*id)) {
+                    node.frame = frame;
+                }
+            }
+            match cache.requests.last_mut() {
+                Some(last) if last.scope == run.scope && last.end == run.start => {
+                    last.end = run.end
+                }
+                _ => cache.requests.push(*run),
+            }
+        }
+    }
+
     /// Where a node was placed before rounding. `None` before [`Self::layout_bounds`] has placed
     /// it this frame.
     pub(crate) fn unrounded(&self, id: LayoutId) -> Option<Unrounded> {
@@ -1196,6 +1278,7 @@ impl LayoutCache {
             free_nodes.extend(scope.nodes.drain(requested..));
             requested > 0
         });
+        self.requests.clear();
 
         // Every node an element requested this frame had its children set to nodes also
         // requested this frame, so an unrequested node's parent is unrequested too (or it
@@ -2341,6 +2424,32 @@ mod tests {
                 with_snap(None, None, 2.0),
             ],
         );
+    }
+
+    /// A node a replaying view kept was laid out in no frame since its last render, so a length
+    /// that changed by then rounds onto the grid at once, as it would for a node made afresh,
+    /// rather than springing as if an animation had moved it.
+    #[test]
+    fn a_node_kept_by_a_replay_does_not_spring_on_its_next_render() {
+        let mut engine = TaffyLayoutEngine::new();
+        let scope = PathHash::EMPTY.extend(&ElementId::Name("kept".into()));
+        let style = |width: f32| Style {
+            size: Size {
+                width: px(width).into(),
+                height: px(10.).into(),
+            },
+            ..Style::default()
+        };
+        let mark = engine.scope_mark();
+        let id = engine.request_layout(scope, &style(10.), px(16.), 1., true, &[]);
+        let runs = engine.scopes_since(mark);
+        engine.clear();
+        engine.keep_scopes(&runs);
+        engine.clear();
+        engine.set_motion(true, Duration::from_millis(16));
+        let again = engine.request_layout(scope, &style(10.5), px(16.), 1., true, &[]);
+        assert_eq!(again, id, "the kept node is found again");
+        assert_eq!(engine.cache.nodes[node_key(id.0)].springing, 0);
     }
 
     #[test]
