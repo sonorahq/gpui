@@ -154,6 +154,16 @@ pub struct TaffyLayoutEngine {
     /// For each node laid out off the grid along an axis, how far its subtree was shifted as one
     /// along it to land on a device pixel, `None` along an axis it keeps on the grid.
     grid_shifts: FxHashMap<LayoutId, Point<Option<f32>>>,
+    /// Whether this frame was asked for by an animation, so that a node whose edges moved since
+    /// the last frame is moving rather than jumping.
+    motion: bool,
+    /// Whether a length that kept its fractions rounded onto the grid this frame. What that moves
+    /// is the motion settling, not more of it, so no edge starts gliding again for it.
+    landing: bool,
+    /// The nodes with an edge an animation moved lately, left off the grid where it moved.
+    gliding: FxHashSet<LayoutId>,
+    /// The nodes an animation moved or resized lately, which need frames until they settle.
+    unsettled: FxHashSet<LayoutId>,
 }
 
 /// Layout nodes requested by elements under one element ID path, in request order.
@@ -175,7 +185,28 @@ struct CachedNode {
     frame: u64,
     /// Whether `stretch_auto_size_to_fill` changed the Taffy style since it was converted.
     stretched: bool,
+    /// Where the node was placed in the latest frame that placed it.
+    placed: Option<Placed>,
+    /// Where it was placed in the frame before that, which tells whether its edges move.
+    before: Option<Placed>,
+    /// For how many more frames its authored lengths keep their fractions, after an animation
+    /// last changed them.
+    springing: u8,
 }
+
+/// Where a node's edges were before rounding in one frame, in device pixels from its root.
+#[derive(Clone, Copy)]
+struct Placed {
+    frame: u64,
+    near: Point<f32>,
+    far: Point<f32>,
+    /// For how many more frames each edge stays off the grid after an animation last moved it.
+    gliding: Edges4,
+}
+
+/// A count of frames for each of a node's four edges: the near ones at its origin across and
+/// down, then the far ones.
+type Edges4 = [u8; 4];
 
 #[derive(Default)]
 struct LayoutCache {
@@ -198,6 +229,13 @@ const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by constructio
 /// How far apart the distances of a box's two edges to the device pixel grid may sit and still
 /// count as one, which covers the error layout arithmetic leaves in them.
 const WHOLE_SLACK: f32 = 1e-3;
+/// How far in device pixels an edge has to move from one frame to the next to count as moving,
+/// which leaves out the error layout arithmetic leaves in it.
+const MOTION_SLACK: f32 = 1e-3;
+/// How many frames an edge or a length an animation changed stays off the grid after it last
+/// changed. The slow tail of a spring may move only every few frames, and rounding in between
+/// would make it tremble by up to half a pixel.
+pub(crate) const SETTLE_FRAMES: u8 = 8;
 
 impl TaffyLayoutEngine {
     pub fn new() -> Self {
@@ -214,7 +252,30 @@ impl TaffyLayoutEngine {
             layout_bounds_scratch_space: Vec::new(),
             pixel_snap: FxHashMap::default(),
             grid_shifts: FxHashMap::default(),
+            motion: false,
+            landing: false,
+            gliding: FxHashSet::default(),
+            unsettled: FxHashSet::default(),
         }
+    }
+
+    /// Says whether the coming frame was asked for by an animation. Only then do edges that moved
+    /// since the last frame leave the grid, so a resize or a change of content stays sharp.
+    pub(crate) fn set_motion(&mut self, motion: bool) {
+        self.motion = motion;
+        self.landing = false;
+    }
+
+    /// Whether `id` has an edge an animation moved lately and was placed off the grid, so what it
+    /// paints should follow it there.
+    pub(crate) fn gliding(&self, id: LayoutId) -> bool {
+        self.gliding.contains(&id)
+    }
+
+    /// Whether `id` still holds lengths or edges off the grid, so its view has to draw again
+    /// until they settle onto it.
+    pub(crate) fn unsettled(&self, id: LayoutId) -> bool {
+        self.unsettled.contains(&id)
     }
 
     /// Drops every layout node kept from earlier frames, so the next frame builds its
@@ -229,6 +290,8 @@ impl TaffyLayoutEngine {
         self.computed_layouts.clear();
         self.pixel_snap.clear();
         self.grid_shifts.clear();
+        self.gliding.clear();
+        self.unsettled.clear();
     }
 
     /// Clears the layout cache when the window's scale factor changes. Taffy stores styles
@@ -260,6 +323,8 @@ impl TaffyLayoutEngine {
         self.computed_layouts.clear();
         self.pixel_snap.clear();
         self.grid_shifts.clear();
+        self.gliding.clear();
+        self.unsettled.clear();
     }
 
     /// `snapping` is whether the subtree the node sits in keeps to the device pixel grid, which
@@ -345,11 +410,13 @@ impl TaffyLayoutEngine {
         children: &[LayoutId],
     ) -> NodeId {
         let snap = axis_snap(style);
-        let grid = Grid::new(scale_factor, Some(grid_snap(snap, snapping)));
+        let snapping = grid_snap(snap, snapping);
+        let grid = Grid::new(scale_factor, Some(snapping));
         // This is safe because LayoutId is repr(transparent) to taffy::tree::NodeId.
         let children = LayoutId::to_taffy_slice(children);
         let taffy = &mut self.taffy;
         let cache = &mut self.cache;
+        let motion = self.motion;
 
         let frame = cache.frame;
         let scope = cache.scopes.entry(scope).or_default();
@@ -361,6 +428,16 @@ impl TaffyLayoutEngine {
                 node.frame, frame,
                 "layout node requested twice in one frame"
             );
+            // A length an animation changed lately keeps its fractions, or a size springing
+            // through layout would round to whole pixels before layout placed it.
+            let was = node.springing;
+            node.springing = match (node.frame + 1 == frame, node.style.lengths_match(style)) {
+                (false, _) => 0,
+                (true, false) if motion => SETTLE_FRAMES,
+                (true, _) => node.springing.saturating_sub(1),
+            };
+            self.landing |= was == 1 && node.springing == 0;
+            let grid = Grid::new(scale_factor, Some(snapping && node.springing == 0));
             if node.stretched || !node.style.matches(style, rem_size, grid) {
                 node.style = LayoutStyle::new(style, rem_size, grid);
                 node.stretched = false;
@@ -381,6 +458,9 @@ impl TaffyLayoutEngine {
                 let node = &mut cache.nodes[node_key(id)];
                 node.style = style;
                 node.stretched = false;
+                node.placed = None;
+                node.before = None;
+                node.springing = 0;
                 id
             } else {
                 let id = taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
@@ -388,6 +468,9 @@ impl TaffyLayoutEngine {
                     style,
                     frame,
                     stretched: false,
+                    placed: None,
+                    before: None,
+                    springing: 0,
                 };
                 cache.nodes.insert(node_key(id), node);
                 id
@@ -526,6 +609,8 @@ impl TaffyLayoutEngine {
                 self.absolute_layout_bounds.remove(&id);
                 self.absolute_outer_origins.remove(&id);
                 self.grid_shifts.remove(&id);
+                self.gliding.remove(&id);
+                self.unsettled.remove(&id);
                 stack.extend(
                     self.taffy
                         .children(id.into())
@@ -743,24 +828,93 @@ impl TaffyLayoutEngine {
         if shift.x.is_some() || shift.y.is_some() {
             self.grid_shifts.insert(id, shift);
         }
-        let place = |at: f32, shift: Option<f32>| match shift {
+        // An edge an animation moves since the last frame stays where layout put it, so it
+        // glides rather than stepping a pixel at a time. One that stands still rounds, so
+        // whatever rests is sharp. A node that chose the grid keeps it either way.
+        let moved = self.moved(id, absolute_outer_origin, absolute_far);
+        let glides = Point {
+            x: chosen.x != Some(true) && shift.x.is_none(),
+            y: chosen.y != Some(true) && shift.y.is_none(),
+        };
+        let place = |at: f32, shift: Option<f32>, moved: bool| match shift {
             Some(shift) => at + shift,
+            None if moved => at,
             None => round_half_toward_zero(at),
         };
+        let near = Point {
+            x: moved.near.x && glides.x,
+            y: moved.near.y && glides.y,
+        };
+        let far = Point {
+            x: moved.far.x && glides.x,
+            y: moved.far.y && glides.y,
+        };
+        if near.x || near.y || far.x || far.y {
+            self.gliding.insert(id);
+        }
+        if moved.unsettled {
+            self.unsettled.insert(id);
+        }
         let device_bounds = Bounds::from_corners(
             Point {
-                x: place(absolute_outer_origin.x, shift.x),
-                y: place(absolute_outer_origin.y, shift.y),
+                x: place(absolute_outer_origin.x, shift.x, near.x),
+                y: place(absolute_outer_origin.y, shift.y, near.y),
             },
             Point {
-                x: place(absolute_far.x, shift.x),
-                y: place(absolute_far.y, shift.y),
+                x: place(absolute_far.x, shift.x, far.x),
+                y: place(absolute_far.y, shift.y, far.y),
             },
         );
 
         let bounds = (device_bounds / scale_factor).map(Pixels);
         self.absolute_layout_bounds.insert(id, bounds);
         bounds
+    }
+
+    /// Records where `id` is placed this frame and says which of its edges an animation moved
+    /// lately. A node that was not laid out in the last frame has none.
+    fn moved(&mut self, id: LayoutId, near: Point<f32>, far: Point<f32>) -> Moved {
+        let frame = self.cache.frame;
+        let motion = self.motion && !self.landing;
+        let Some(node) = self.cache.nodes.get_mut(node_key(id.0)) else {
+            return Moved::default();
+        };
+        if node.placed.is_some_and(|placed| placed.frame != frame) {
+            node.before = node.placed.take();
+        }
+        let before = node.before.filter(|before| before.frame + 1 == frame);
+        let now = [near.x, near.y, far.x, far.y];
+        let gliding: Edges4 = std::array::from_fn(|edge| {
+            let Some(before) = before else {
+                return 0;
+            };
+            let was = [before.near.x, before.near.y, before.far.x, before.far.y][edge];
+            match motion && (now[edge] - was).abs() > MOTION_SLACK {
+                true => SETTLE_FRAMES,
+                false => before.gliding[edge].saturating_sub(1),
+            }
+        });
+        node.placed = Some(Placed {
+            frame,
+            near,
+            far,
+            gliding,
+        });
+        // A node whose lengths keep their fractions keeps its edges off the grid with them, so
+        // the two land together rather than a frame or more apart.
+        let springing = node.springing > 0;
+        let glides = |edge: usize| springing || gliding[edge] > 0;
+        Moved {
+            near: Point {
+                x: glides(0),
+                y: glides(1),
+            },
+            far: Point {
+                x: glides(2),
+                y: glides(3),
+            },
+            unsettled: springing || gliding.iter().any(|&left| left > 0),
+        }
     }
 
     /// Lays `root` out in place of `node`, a node of another tree laid out this frame. Call it
@@ -849,6 +1003,16 @@ pub(crate) struct Unrounded {
     pub(crate) size: Size<f32>,
     /// How far the node and its subtree are shifted off the grid along each axis.
     pub(crate) shift: Point<Option<f32>>,
+}
+
+/// Which edges of a node an animation moved lately along each axis: the near ones at its origin
+/// and the far ones across from it.
+#[derive(Clone, Copy, Default)]
+struct Moved {
+    near: Point<bool>,
+    far: Point<bool>,
+    /// Whether anything of the node is still off the grid and has frames left to settle.
+    unsettled: bool,
 }
 
 impl LayoutCache {
@@ -1027,6 +1191,18 @@ layout_style! {
 }
 
 impl LayoutStyle {
+    /// Whether `style` authors the same lengths, the ones that round to the grid before layout.
+    fn lengths_match(&self, style: &Style) -> bool {
+        self.inset == style.inset
+            && self.size == style.size
+            && self.min_size == style.min_size
+            && self.max_size == style.max_size
+            && self.margin == style.margin
+            && self.padding == style.padding
+            && self.gap == style.gap
+            && self.flex_basis == style.flex_basis
+    }
+
     fn to_taffy(&self) -> taffy::style::Style {
         use taffy::style_helpers::{fr, length, minmax, repeat};
 
@@ -1887,5 +2063,77 @@ mod tests {
             taffy_border.left,
             taffy::style::LengthPercentage::length(2.0)
         );
+    }
+
+    /// A box an animation slides and widens by fractions of a pixel, beside one that stands
+    /// still at a fractional offset.
+    struct Slide {
+        /// The moving box's left edge and width, and whether this frame asks for the next.
+        at: Rc<Cell<(f32, f32, bool)>>,
+    }
+
+    impl Render for Slide {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (left, width, animating) = self.at.get();
+            if animating {
+                window.request_animation_frame();
+            }
+            div()
+                .size_full()
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(5.))
+                        .w(px(width))
+                        .h(px(10.))
+                        .debug_selector(|| "moving".into()),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(3.2))
+                        .top(px(40.))
+                        .w(px(20.))
+                        .h(px(10.))
+                        .debug_selector(|| "still".into()),
+                )
+        }
+    }
+
+    #[crate::test]
+    fn edges_an_animation_moves_glide_and_round_once_they_rest(cx: &mut TestAppContext) {
+        let at = Rc::new(Cell::new((10.0, 20.0, true)));
+        let window = cx.open_window(size(px(800.), px(600.)), {
+            let at = at.clone();
+            move |_, _| Slide { at }
+        });
+        let window = AnyWindowHandle::from(window);
+        let mut draw = |left: f32, width: f32, animating: bool| {
+            at.set((left, width, animating));
+            cx.update_window(window, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let bounds = |selector: &str| window.rendered_frame.debug_bounds[selector];
+                let (moving, still) = (bounds("moving"), bounds("still"));
+                ((moving.left().0, moving.size.width.0), still.left().0)
+            })
+            .expect("window should remain open")
+        };
+
+        assert_eq!(draw(10.0, 20.0, true), ((10.0, 20.0), 3.0));
+        // asked for by the last frame, the moving box keeps its fractions, the still one rounds
+        assert_eq!(draw(10.2, 20.2, true), ((10.2, 20.2), 3.0));
+        // it holds them while it may still be moving, so a slow tail never trembles
+        for _ in 1..SETTLE_FRAMES {
+            assert_eq!(draw(10.2, 20.2, true), ((10.2, 20.2), 3.0));
+        }
+        // and lands on the grid once it has stood still long enough
+        assert_eq!(draw(10.2, 20.2, true), ((10.0, 20.0), 3.0));
+        for _ in 0..SETTLE_FRAMES {
+            draw(10.2, 20.2, false);
+        }
+        // nothing asked for this frame, so a change jumps to whole pixels
+        assert_eq!(draw(12.2, 20.2, false), ((12.0, 20.0), 3.0));
     }
 }

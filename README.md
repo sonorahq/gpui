@@ -24,7 +24,9 @@ the GPU-accelerated UI framework behind Zed. Everything below works on wgpu, Met
   - Fractional values for smooth spring animations
 
 - **Pixel snapping**
-  - `Window::with_pixel_snapping` keeps a subtree off the pixel grid
+  - Edges an animation moves through layout stay off the pixel grid until they settle, and land
+    on it once they stop, with their text kept hinted
+  - `Styled::pixel_snap` and `Window::with_pixel_snapping` keep a subtree off the pixel grid
 
 - **Text**
   - `Styled::letter_spacing`, like CSS `letter-spacing`, in ems

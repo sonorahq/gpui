@@ -609,7 +609,7 @@ mod tests {
 
     use crate::{
         Animation, Context, InteractiveElement, Pixels, Render, SpringAnimation, SpringConfig,
-        TestAppContext, WindowHandle, div, prelude::*, px, size,
+        TestAppContext, WindowHandle, div, prelude::*, px, size, taffy::SETTLE_FRAMES,
     };
 
     use super::*;
@@ -720,6 +720,14 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         callback_count
+    }
+
+    /// Draws the frames a box the spring moved asks for while it settles onto the pixel grid,
+    /// and answers how many there were before it asked for none.
+    fn settle<V: Render>(window: &WindowHandle<V>, cx: &mut TestAppContext) -> usize {
+        (0..=SETTLE_FRAMES as usize * 2)
+            .take_while(|_| simulate_next_frame(window, cx) > 0)
+            .count()
     }
     // Before parent-animation-element, using .with_animation
     // would not allow chaining .parent after. This is just a
@@ -837,7 +845,7 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(500));
         assert!(simulate_next_frame(&window, cx) > 0);
         assert_eq!(*rendered_values.borrow().last().unwrap(), paused_value);
-        assert_eq!(simulate_next_frame(&window, cx), 0);
+        assert!(settle(&window, cx) <= SETTLE_FRAMES as usize);
 
         window
             .update(cx, |view, _, cx| {
@@ -888,7 +896,7 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(500));
         assert!(simulate_next_frame(&window, cx) > 0);
         assert_eq!(*rendered_values.borrow().last().unwrap(), stopped_value);
-        assert_eq!(simulate_next_frame(&window, cx), 0);
+        assert!(settle(&window, cx) <= SETTLE_FRAMES as usize);
 
         window
             .update(cx, |view, _, cx| {
@@ -930,7 +938,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(*rendered_values.borrow().last().unwrap(), px(20.0));
         assert!(simulate_next_frame(&window, cx) > 0);
-        assert_eq!(simulate_next_frame(&window, cx), 0);
+        assert!(settle(&window, cx) <= SETTLE_FRAMES as usize);
 
         window
             .update(cx, |view, _, cx| {

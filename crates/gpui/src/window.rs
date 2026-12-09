@@ -1308,6 +1308,22 @@ pub struct Window {
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     /// Whether element offsets and painted primitives land on the device pixel grid.
     pub(crate) pixel_snapping: bool,
+    /// Whether the element painting now has an edge an animation moved off the grid, so its
+    /// quads, icons, images and text follow it there. Its text stays hinted.
+    gliding: bool,
+    /// Where that element's bounds start in device pixels, which its text keeps its place from.
+    glide_origin: Point<ScaledPixels>,
+    /// Whether an animation asked for the next frame, which lets layout tell motion from a jump.
+    animation_requested: Cell<bool>,
+    /// The viewport the last frame was drawn at. A frame drawn at another size is a resize, and
+    /// keeps every edge on the grid.
+    drawn_viewport: Option<Size<Pixels>>,
+    /// The views that drew something an animation left off the grid this frame, which draw again
+    /// next frame until it settles onto the grid.
+    unsettled_views: FxHashSet<EntityId>,
+    /// Whether something drawn outside any view was left off the grid this frame, which redraws
+    /// the whole window next frame.
+    unsettled_window: bool,
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
@@ -2556,6 +2572,12 @@ impl Window {
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             pixel_snapping: true,
+            gliding: false,
+            glide_origin: Point::default(),
+            animation_requested: Cell::new(false),
+            drawn_viewport: None,
+            unsettled_views: FxHashSet::default(),
+            unsettled_window: false,
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
@@ -3206,6 +3228,7 @@ impl Window {
     /// method directly for decorative motion, check [`App::reduce_motion`]
     /// and skip the frame request when it is set.
     pub fn request_animation_frame(&self) {
+        self.animation_requested.set(true);
         let entity = self.current_view();
         self.on_next_frame(move |_, cx| cx.notify(entity));
     }
@@ -3865,7 +3888,7 @@ impl Window {
     #[inline]
     fn snap_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
         let scale_factor = self.scale_factor();
-        if !self.pixel_snapping {
+        if !self.pixel_snapping || self.gliding {
             return bounds.scale(scale_factor);
         }
         let left = round_to_device_pixel(bounds.left().0, scale_factor);
@@ -4052,11 +4075,23 @@ impl Window {
         self.settle_backdrop_overscan();
         self.next_frame.scene.overscan = self.backdrop_overscan;
         if !cx.mode.skip_drawing() {
-            self.layout_engine
-                .as_mut()
-                .unwrap()
-                .clear_if_scale_factor_changed(self.scale_factor);
+            let resized =
+                self.drawn_viewport.replace(self.viewport_size) != Some(self.viewport_size);
+            let motion = self.animation_requested.replace(false) && !resized;
+            let layout_engine = self.layout_engine.as_mut().unwrap();
+            layout_engine.clear_if_scale_factor_changed(self.scale_factor);
+            layout_engine.set_motion(motion);
             self.draw_roots(cx);
+            // Whatever an animation left off the grid draws again until it lands on the grid, so
+            // it settles right after rather than whenever the window next draws. Those frames
+            // are not motion, so what they move as it lands does not glide again.
+            let unsettled: Vec<EntityId> = self.unsettled_views.drain().collect();
+            for view in unsettled {
+                self.on_next_frame(move |_, cx| cx.notify(view));
+            }
+            if mem::take(&mut self.unsettled_window) {
+                self.on_next_frame(|window, _| window.refresh());
+            }
             #[cfg(feature = "profiler")]
             {
                 let viewport_size = self.viewport_size;
@@ -5251,6 +5286,24 @@ impl Window {
         self.with_absolute_element_offset(abs_offset, f)
     }
 
+    /// Paints what `f` draws for an element at `origin` whose layout bounds have an edge an
+    /// animation moved off the grid this frame, with quads, icons and images at the bounds they
+    /// were given.
+    pub(crate) fn with_gliding<R>(
+        &mut self,
+        gliding: bool,
+        origin: Point<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let origin = origin.scale(self.scale_factor());
+        let was = std::mem::replace(&mut self.gliding, gliding);
+        let was_origin = std::mem::replace(&mut self.glide_origin, origin);
+        let result = f(self);
+        self.gliding = was;
+        self.glide_origin = was_origin;
+        result
+    }
+
     /// Lays a subtree out at exactly the offset it was given, and paints its quads, images and
     /// icons at exactly the bounds they were given, instead of rounding either to the device
     /// pixel grid. Shadows still grow to cover whole device pixels, so a shadow's extent steps
@@ -6439,7 +6492,8 @@ impl Window {
     /// A glyph sits on a whole device pixel vertically and a quarter pixel across, hinted to the
     /// grid, which keeps its strokes sharp, unless it is painted inside a subtree that opts out of
     /// pixel snapping. There it is placed at an eighth of a pixel both ways and left unhinted, so
-    /// text that moves or scales glides rather than stepping.
+    /// text that moves or scales glides rather than stepping. Text an animation moves through
+    /// layout is placed at an eighth of a pixel too but stays hinted, so it keeps its shape.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_glyph(
@@ -6456,14 +6510,27 @@ impl Window {
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
 
-        let (variants_x, variants_y) = match self.pixel_snapping {
-            true => (SUBPIXEL_VARIANTS_X / 2, 1),
-            false => (SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y),
+        let quantize = |at: Point<ScaledPixels>, variants_x: u8, variants_y: u8| {
+            Point::new(
+                round_half_toward_zero(at.x.0 * variants_x as f32) / variants_x as f32,
+                round_half_toward_zero(at.y.0 * variants_y as f32) / variants_y as f32,
+            )
         };
-        let quantized_origin = Point::new(
-            round_half_toward_zero(glyph_origin.x.0 * variants_x as f32) / variants_x as f32,
-            round_half_toward_zero(glyph_origin.y.0 * variants_y as f32) / variants_y as f32,
-        );
+        let quantized_origin = match (self.pixel_snapping, self.gliding) {
+            (true, false) => quantize(glyph_origin, SUBPIXEL_VARIANTS_X / 2, 1),
+            // Text an animation moves sits where it sits at rest within the box it belongs to,
+            // and that box carries it by the fraction of a pixel it is off the grid.
+            (true, true) => {
+                let anchor = self.glide_origin;
+                let within = quantize(glyph_origin - anchor, SUBPIXEL_VARIANTS_X / 2, 1);
+                let at = point(
+                    ScaledPixels(anchor.x.0 + within.x),
+                    ScaledPixels(anchor.y.0 + within.y),
+                );
+                quantize(at, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y)
+            }
+            (false, _) => quantize(glyph_origin, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y),
+        };
         // the variant is the distance past the pixel below, so a glyph at a negative fraction keeps
         // its place too
         let subpixel_variant = Point::new(
@@ -6675,7 +6742,7 @@ impl Window {
                 .map(|value| ScaledPixels(value.0 as f32 / SMOOTH_SVG_SCALE_FACTOR)),
         };
         let final_bounds = svg_bounds
-            .map_origin(|value| match self.pixel_snapping {
+            .map_origin(|value| match self.pixel_snapping && !self.gliding {
                 true => ScaledPixels(round_half_toward_zero(value.0)),
                 false => value,
             })
@@ -7024,6 +7091,22 @@ impl Window {
     /// Lays `root` out in place of `node`, so its edges round where they would inside it.
     pub(crate) fn stand_in(&mut self, root: LayoutId, node: LayoutId) {
         self.layout_engine.as_mut().unwrap().stand_in(root, node);
+    }
+
+    /// Whether the node's bounds, once [`Self::layout_bounds`] placed it, have an edge an
+    /// animation moved off the grid lately. A node that has not settled yet has the view drawing
+    /// it draw again next frame.
+    pub(crate) fn layout_gliding(&mut self, layout_id: LayoutId) -> bool {
+        let layout_engine = self.layout_engine.as_ref().unwrap();
+        if layout_engine.unsettled(layout_id) {
+            match self.rendered_entity_stack.last() {
+                Some(&view) => {
+                    self.unsettled_views.insert(view);
+                }
+                None => self.unsettled_window = true,
+            }
+        }
+        self.layout_engine.as_ref().unwrap().gliding(layout_id)
     }
 
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
