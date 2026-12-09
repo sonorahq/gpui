@@ -1439,8 +1439,8 @@ layout_style! {
 
 impl LayoutStyle {
     /// Whether `style` could belong to the same element, one an animation changed some lengths
-    /// of. It differs at most in the values of its lengths, never in their units or whether
-    /// they are set.
+    /// or flex factors of. It differs at most in those values, never in the units of its lengths
+    /// or whether they are set.
     fn same_kind(&self, style: &Style) -> bool {
         fn edges<T: PartialEq + Clone + Debug + Default>(
             a: &Edges<T>,
@@ -1484,8 +1484,6 @@ impl LayoutStyle {
             && self.justify_content == style.justify_content
             && self.flex_direction == style.flex_direction
             && self.flex_wrap == style.flex_wrap
-            && self.flex_grow == style.flex_grow
-            && self.flex_shrink == style.flex_shrink
             && self.grid_rows == style.grid_rows
             && self.grid_cols == style.grid_cols
             && self.grid_location == style.grid_location
