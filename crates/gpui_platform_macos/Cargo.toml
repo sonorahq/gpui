@@ -1,8 +1,8 @@
 [package]
 name = "gpui_platform_macos"
-version = "0.3.0"
+version = "0.1.0"
 edition.workspace = true
-publish = true
+publish.workspace = true
 license = "Apache-2.0"
 description = "The macOS platform backend for GPUI"
 repository.workspace = true
@@ -64,5 +64,5 @@ uuid.workspace = true
 # GPUI and the extracted renderer. A dependency does not inherit this crate's
 # `cfg(test)`, so dev-dependencies enable those APIs only for test builds.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-gpui = { path = "../../crates/gpui", default-features = false , package = "gpui", features = ["test-support"] }
-gpui_platform_apple = { path = "../../crates/gpui_platform_apple", package = "gpui_platform_apple", features = ["test-support"] }
+gpui = { workspace = true, features = ["test-support"] }
+gpui_platform_apple = { workspace = true, features = ["test-support"] }

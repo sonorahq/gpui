@@ -1,10 +1,10 @@
 [package]
 name = "gpui"
-version = "0.3.0"
+version = "0.2.2"
 edition.workspace = true
 description = "Zed's GPU-accelerated UI framework"
 repository.workspace = true
-publish = true
+publish.workspace = true
 license = "Apache-2.0"
 homepage = "https://gpui.rs"
 readme = "README.md"
@@ -178,21 +178,21 @@ env_logger.workspace = true
 futures-concurrency.workspace = true
 postage = { workspace = true, features = ["blocking"] }
 web-time.workspace = true
-gpui_platform = { path = "../../crates/gpui_platform", default-features = false , package = "gpui_platform", features = ["font-kit", "wayland", "x11"] }
-gpui_util = { path = "../../crates/gpui_util", package = "gpui_util" }
+gpui_platform = { workspace = true, features = ["font-kit", "wayland", "x11"] }
+gpui_util.workspace = true
 lyon_extra = "1.1.0"
 rand = { workspace = true, default-features = true }
-gpui_scheduler = { path = "../../crates/gpui_scheduler", package = "gpui_scheduler", features = ["test-support"] }
+gpui_scheduler = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
-http_client = { path = "../../crates/http_client", package = "gpui_http_client", features = ["test-support"] }
+http_client = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dev-dependencies]
-gpui_platform_web = { path = "../../crates/gpui_platform_web", default-features = false , package = "gpui_platform_web" }
+gpui_platform_web.workspace = true
 wasm-bindgen.workspace = true
 web-sys.workspace = true
 

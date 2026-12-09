@@ -1,8 +1,8 @@
 [package]
 name = "gpui_platform"
-version = "0.3.0"
+version = "0.1.0"
 edition.workspace = true
-publish = true
+publish.workspace = true
 license = "Apache-2.0"
 description = "Selects the GPUI platform backend for the current target"
 repository.workspace = true
@@ -68,7 +68,7 @@ anyhow.workspace = true
 gpui.workspace = true
 
 [dev-dependencies]
-bench_metrics = { path = "../../crates/bench_metrics", package = "gpui_bench_metrics" }
+bench_metrics.workspace = true
 criterion.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
