@@ -1,3 +1,4 @@
+use crate::layer_cache::{self, Group, LayerCache, Plan};
 #[cfg(not(target_family = "wasm"))]
 use crate::present_thread::PresentThread;
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
@@ -270,6 +271,8 @@ struct WgpuResources {
     /// with it, so a frame creates no bind group for its instances.
     instance_bind_group: Option<wgpu::BindGroup>,
     filter_targets: FilterTargets,
+    /// The blurred results of filtered layers kept from the frames before.
+    layer_cache: LayerCache,
     /// Where filter and composite passes keep their parameters, `None` on the texture transport,
     /// which writes them with the instance data.
     params: Option<ParamSlots>,
@@ -314,6 +317,13 @@ struct MaskParams {
     corners: [f32; 4],
     /// How far the corners of `clip` are smoothed towards a squircle.
     corner_smoothing: f32,
+    /// Puts `texture_origin` on the eight byte boundary the shader reads it at.
+    pad_texture: f32,
+    /// Where the sampled texture starts in the frame, in device pixels.
+    texture_origin: [f32; 2],
+    /// The size of the sampled texture in texels: the frame's for a layer's own target, the
+    /// region's for a kept copy of a blurred layer.
+    texture_size: [f32; 2],
 }
 
 #[repr(C)]
@@ -643,6 +653,7 @@ impl WgpuResources {
                 scratch.texture.destroy();
             }
         }
+        self.layer_cache.clear();
     }
 
     /// Drops every offscreen target that no frame has drawn through within `IDLE_RELEASE` of
@@ -696,6 +707,12 @@ struct WgpuRendererCore {
     max_texture_size: u32,
     /// The paints, curves and tiles of the frame's paths, kept for their allocations.
     path_data: (Vec<PathPaint>, Vec<PathCurve>, Vec<PathTile>),
+    /// The groups of filtered layers the frame being recorded opens, in order, and what it does
+    /// with each. Kept between frames for their allocations.
+    layer_groups: Vec<Group>,
+    layer_plans: Vec<Plan>,
+    /// The key of the group being planned, kept for its allocation.
+    layer_key: Vec<u8>,
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
@@ -1779,6 +1796,20 @@ impl WgpuRendererCore {
         instances: &InstanceBinding,
         pass: &mut wgpu::RenderPass<'_>,
     ) {
+        let texture = self.sampled_bind_group("layer_bind_group", source);
+        self.composite_from(&texture, bounds, composite, instances, pass);
+    }
+
+    /// Draws a filtered layer back into its parent from the texture `texture` binds, clipped to
+    /// the layer's bounds.
+    fn composite_from(
+        &self,
+        texture: &wgpu::BindGroup,
+        bounds: Bounds<ScaledPixels>,
+        composite: Composite,
+        instances: &InstanceBinding,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
         let width = self.frame_size.0 as f32;
         let height = self.frame_size.1 as f32;
         // A layer whose edges fall between pixels covers the pixels they cross, so its scissor
@@ -1796,8 +1827,6 @@ impl WgpuRendererCore {
         if right <= left || bottom <= top {
             return;
         }
-
-        let texture = self.sampled_bind_group("layer_bind_group", source);
         let resources = self.resources();
         pass.set_pipeline(match composite {
             Composite::Plain => &resources.pipelines.composite,
@@ -1806,7 +1835,7 @@ impl WgpuRendererCore {
         });
         pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
         pass.set_bind_group(1, &instances.bind_group, &[]);
-        pass.set_bind_group(2, &texture, &[]);
+        pass.set_bind_group(2, texture, &[]);
         pass.set_scissor_rect(
             left as u32,
             top as u32,
@@ -1839,6 +1868,7 @@ impl WgpuRendererCore {
                 source_bounds: bounds,
                 fade_bounds: bounds,
                 scale: 1.,
+                texture_size: [bounds[2], bounds[3]],
                 ..Default::default()
             },
         )?;
@@ -2229,6 +2259,12 @@ impl WgpuRendererCore {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC
             }
+            // The layer cache copies a layer's blurred result out of these.
+            (FilterTarget::Layer(_) | FilterTarget::Scratch, _) => {
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+            }
             _ => wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         };
         let size = shrunk(
@@ -2297,6 +2333,10 @@ impl WgpuRenderer {
     pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
         self.is_bgr = is_bgr;
         if let Some(core) = self.core_mut() {
+            // Kept layers hold text drawn for the old layout.
+            if core.is_bgr != is_bgr {
+                core.resources.layer_cache.clear();
+            }
             core.is_bgr = is_bgr;
         }
     }
@@ -2682,6 +2722,7 @@ impl WgpuRendererCore {
                 // Offscreen targets are created by the first frame that draws through them,
                 // once the target is known to be healthy, and released again when they go unused.
                 filter_targets: FilterTargets::default(),
+                layer_cache: LayerCache::default(),
                 params,
             },
             atlas,
@@ -2706,6 +2747,9 @@ impl WgpuRendererCore {
             target_format,
             max_texture_size,
             path_data: Default::default(),
+            layer_groups: Vec::new(),
+            layer_plans: Vec::new(),
+            layer_key: Vec::new(),
         }
     }
 
@@ -2727,6 +2771,8 @@ impl WgpuRendererCore {
             self.uses_texture_instance_data,
             self.software,
         );
+        // Kept layers were drawn and blended by the old pipelines.
+        self.resources.layer_cache.clear();
     }
 
     fn resources_mut(&mut self) -> &mut WgpuResources {
@@ -2862,6 +2908,13 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&globals),
         );
         self.prepare_texture_bind_groups(scene);
+        let mut groups = std::mem::take(&mut self.layer_groups);
+        let mut plans = std::mem::take(&mut self.layer_plans);
+        plans.clear();
+        groups.clear();
+        if filtered {
+            self.plan_layers(scene, &mut groups, &mut plans);
+        }
         // Without the depth pre-pass the frame takes no depth attachment, as no fork pass does.
         let depth_view = match DEPTH_PREPASS {
             true => {
@@ -2946,16 +2999,23 @@ impl WgpuRendererCore {
             // per row.
             let mut spans: Vec<Span> = Vec::new();
             let extent = self.frame_extent();
+            // The layers the batch in hand is drawn inside, outermost first.
+            let mut wanted: SmallVec<[usize; 8]> = SmallVec::new();
+            // The group of layers each open entry of `stack` belongs to, as an index into `plans`.
+            let mut opened: Vec<usize> = Vec::new();
+            let mut next_group = 0;
+            // The depth of the open group that is composited from the copy an earlier frame kept.
+            // Nothing inside it is drawn.
+            let mut reused: Option<usize> = None;
             let viewport_width = self.frame_size.0 as f32;
             let viewport_height = self.frame_size.1 as f32;
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
             for batch in scene.batches() {
-                let wanted = filtered
-                    .then(|| scene.filtered(scene.batch_order(&batch)))
-                    .flatten()
-                    .map(|index| scene.filter_chain(index))
-                    .unwrap_or_default();
+                wanted.clear();
+                if filtered && let Some(index) = scene.filtered(scene.batch_order(&batch)) {
+                    layer_cache::filter_chain(scene, index, &mut wanted);
+                }
 
                 let shared = stack
                     .iter()
@@ -2986,20 +3046,40 @@ impl WgpuRendererCore {
                     }
 
                     let index = stack.pop().expect("the stack is not empty");
+                    let group = opened.pop();
                     let layer = scene.effects[index];
                     let Span { clip, reach } = spans.pop().unwrap_or_else(|| Span {
                         clip: layer.destination_clip(),
                         reach: layer.blur_reach(extent),
                     });
+                    if reused.is_some_and(|depth| stack.len() > depth) {
+                        continue;
+                    }
+                    if reused == Some(stack.len()) {
+                        reused = None;
+                        if let Some(Plan::Reuse { hash }) = group.and_then(|group| plans.get(group))
+                        {
+                            self.composite_kept(
+                                *hash,
+                                layer,
+                                clip,
+                                reach,
+                                &mut pass,
+                                &mut instance_offset,
+                            )?;
+                            continue;
+                        }
+                    }
 
                     drop(pass);
-                    let (onto, blurred, params, composite) = self.close_layer(
+                    let (onto, blurred, params, composite) = self.finish_layer(
                         &mut encoder,
                         layer,
                         clip,
                         reach,
                         stack.len(),
                         &main_view,
+                        group.and_then(|group| plans.get_mut(group)),
                         &mut instance_offset,
                     )?;
                     target = onto;
@@ -3025,6 +3105,21 @@ impl WgpuRendererCore {
                     }
                     let layer = scene.effects[*index];
                     let depth = stack.len();
+                    let group = next_group;
+                    next_group += 1;
+                    stack.push(*index);
+                    spans.push(Span {
+                        clip: layer.destination_clip(),
+                        reach: layer.blur_reach(extent),
+                    });
+                    opened.push(group);
+                    if reused.is_some() {
+                        continue;
+                    }
+                    if let Some(Plan::Reuse { .. }) = plans.get(group) {
+                        reused = Some(depth);
+                        continue;
+                    }
                     let load = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
 
                     drop(pass);
@@ -3036,11 +3131,20 @@ impl WgpuRendererCore {
                         load,
                         &self.resources().globals_bind_group,
                     );
-                    stack.push(*index);
-                    spans.push(Span {
-                        clip: layer.destination_clip(),
-                        reach: layer.blur_reach(extent),
-                    });
+                }
+
+                if reused.is_some() {
+                    match &batch {
+                        PrimitiveBatch::Quads(range) => quad_cursor += range.len() as u32,
+                        PrimitiveBatch::Paths(range) => {
+                            path_tile_cursor += scene.paths[range.clone()]
+                                .iter()
+                                .map(PaintedPath::tile_count)
+                                .sum::<usize>()
+                        }
+                        _ => {}
+                    }
+                    continue;
                 }
 
                 // Quad shaders assign each quad its own depth.
@@ -3219,20 +3323,39 @@ impl WgpuRendererCore {
             }
 
             while let Some(index) = stack.pop() {
+                let group = opened.pop();
                 let layer = scene.effects[index];
                 let Span { clip, reach } = spans.pop().unwrap_or_else(|| Span {
                     clip: layer.destination_clip(),
                     reach: layer.blur_reach(extent),
                 });
+                if reused.is_some_and(|depth| stack.len() > depth) {
+                    continue;
+                }
+                if reused == Some(stack.len()) {
+                    reused = None;
+                    if let Some(Plan::Reuse { hash }) = group.and_then(|group| plans.get(group)) {
+                        self.composite_kept(
+                            *hash,
+                            layer,
+                            clip,
+                            reach,
+                            &mut pass,
+                            &mut instance_offset,
+                        )?;
+                        continue;
+                    }
+                }
 
                 drop(pass);
-                let (onto, blurred, params, composite) = self.close_layer(
+                let (onto, blurred, params, composite) = self.finish_layer(
                     &mut encoder,
                     layer,
                     clip,
                     reach,
                     stack.len(),
                     &main_view,
+                    group.and_then(|group| plans.get_mut(group)),
                     &mut instance_offset,
                 )?;
                 target = onto;
@@ -3298,6 +3421,9 @@ impl WgpuRendererCore {
 
         let now = self.frame_time;
         self.resources_mut().release_targets_idle_at(now);
+        self.resources.layer_cache.finish();
+        self.layer_groups = groups;
+        self.layer_plans = plans;
         self.settle_instance_data(instance_offset, now);
 
         Ok(())
@@ -3326,15 +3452,8 @@ impl WgpuRendererCore {
             Some(parent) => self.filter_view(FilterTarget::Layer(parent.min(LAYER_DEPTH - 1))),
             None => main_view.clone(),
         };
-        let mut mask = mask_params(layer, clip);
-        // A narrow blur leaves its pass down to the composite, which saves a pass of its own. The
-        // composite reads the whole frame, so a blur a clip cuts runs its pass down itself.
-        let folded = match BlurPasses::for_sigma(layer.filter.blur) {
-            BlurPasses::Gaussian(sigma) if layer.filter.blurs() && reach == self.whole_frame() => {
-                Some(sigma)
-            }
-            _ => None,
-        };
+        let mut mask = mask_params(layer, clip, self.frame_size);
+        let folded = folded_sigma(layer, reach, self.whole_frame());
         let (blurred, composite) = match (folded, layer.filter.blurs()) {
             (Some(sigma), _) => {
                 mask.pad = sigma;
@@ -3364,6 +3483,205 @@ impl WgpuRendererCore {
         };
         let params = self.write_params("layer_composite_bind_group", instance_offset, &mask)?;
         Ok((onto, blurred, params, composite))
+    }
+
+    /// Closes a filtered layer, blurring it and keeping a copy of the result when its plan asks
+    /// for one. Returns what [`Self::close_layer`] returns.
+    fn finish_layer(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        layer: LayerEffect,
+        clip: Bounds<ScaledPixels>,
+        reach: Bounds<ScaledPixels>,
+        depth: usize,
+        main_view: &wgpu::TextureView,
+        plan: Option<&mut Plan>,
+        instance_offset: &mut u64,
+    ) -> Result<(
+        wgpu::TextureView,
+        wgpu::TextureView,
+        InstanceBinding,
+        Composite,
+    )> {
+        let plan = plan.map_or(Plan::Draw, |plan| std::mem::replace(plan, Plan::Draw));
+        let closed = self.close_layer(
+            encoder,
+            layer,
+            clip,
+            reach,
+            depth,
+            main_view,
+            instance_offset,
+        )?;
+        if let Plan::Record { hash, key, region } = plan {
+            self.keep_layer(encoder, &closed.1, hash, key, region);
+        }
+        Ok(closed)
+    }
+
+    /// Copies `region` of a layer's blurred result into a texture of its own and keeps it in the
+    /// layer cache under `hash`.
+    fn keep_layer(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        blurred: &wgpu::TextureView,
+        hash: u64,
+        key: Vec<u8>,
+        region: [u32; 4],
+    ) {
+        let Some(source) = self
+            .resources
+            .filter_targets
+            .holding(blurred)
+            .map(|target| target.texture.clone())
+        else {
+            return;
+        };
+        let [left, top, width, height] = region;
+        let extent = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = self
+            .resources
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("layer_cache"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.target_format,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &source,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: left,
+                    y: top,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            texture.as_image_copy(),
+            extent,
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.create_texture_bind_group("layer_cache_bind_group", &view);
+        self.resources
+            .layer_cache
+            .insert(hash, key, texture, bind_group, region);
+    }
+
+    /// Composites the copy of a layer's blurred result kept under `hash` into the pass in hand,
+    /// which draws into the layer's parent, in place of drawing, blurring and compositing the
+    /// layer. The copy holds only part of the frame, so the composite samples it offset by where
+    /// that part starts.
+    fn composite_kept(
+        &mut self,
+        hash: u64,
+        layer: LayerEffect,
+        clip: Bounds<ScaledPixels>,
+        reach: Bounds<ScaledPixels>,
+        pass: &mut wgpu::RenderPass<'_>,
+        instance_offset: &mut u64,
+    ) -> Result<()> {
+        let (texture, region) = self
+            .resources
+            .layer_cache
+            .entry(hash)
+            .context("a reused layer is in the cache")?;
+        let texture = texture.clone();
+        let [left, top, width, height] = region;
+        let mut mask = mask_params(layer, clip, self.frame_size);
+        mask.texture_origin = [left as f32, top as f32];
+        mask.texture_size = [width as f32, height as f32];
+        let composite = match folded_sigma(layer, reach, self.whole_frame()) {
+            Some(sigma) => {
+                mask.pad = sigma;
+                Composite::Blurred
+            }
+            None => Composite::of(layer),
+        };
+        let params = self.write_params("layer_composite_bind_group", instance_offset, &mask)?;
+        self.composite_from(
+            &texture,
+            layer.destination_scissor_bounds(clip),
+            composite,
+            &params,
+            pass,
+        );
+        Ok(())
+    }
+
+    /// Decides for every group of filtered layers the frame opens whether it is drawn, drawn
+    /// and kept, or composited from the copy an earlier frame kept, into `plans` in the order
+    /// of `groups`.
+    fn plan_layers(&mut self, scene: &Scene, groups: &mut Vec<Group>, plans: &mut Vec<Plan>) {
+        let extent = self.frame_extent();
+        layer_cache::plan_groups(scene, LAYER_DEPTH, extent, groups);
+        self.resources.layer_cache.begin();
+        // The copies together hold at most a frame's worth of pixels.
+        let budget = self.frame_size.0 as u64 * self.frame_size.1 as u64;
+        let mut key = std::mem::take(&mut self.layer_key);
+        let mut textures = SmallVec::new();
+        for group in groups.iter() {
+            let Some(last) = group.last() else {
+                plans.push(Plan::Draw);
+                continue;
+            };
+            let layer = scene.effects[*last];
+            let blurred = layer.blur_bounds(layer_cache::group_clip(scene, group));
+            if !layer_cache::write_key(scene, group, blurred, &mut textures, &mut key) {
+                plans.push(Plan::Draw);
+                continue;
+            }
+            // Merged layers share the reach of the first, which decides how far the blur reads.
+            let reach = scene.effects[group[0]].blur_reach(extent);
+            layer_cache::push(
+                &mut key,
+                &[
+                    reach.left().0,
+                    reach.top().0,
+                    reach.right().0,
+                    reach.bottom().0,
+                ],
+            );
+            let generations = textures
+                .iter()
+                .map(|id| self.atlas.get_texture_info(*id).map(|info| info.generation))
+                .collect::<Option<SmallVec<[u64; 4]>>>();
+            let Some(generations) = generations else {
+                plans.push(Plan::Draw);
+                continue;
+            };
+            for generation in &generations {
+                layer_cache::push(&mut key, generation);
+            }
+            let region = self.cache_region(layer, blurred, reach);
+            plans.push(self.resources.layer_cache.plan(&key, region, budget));
+        }
+        self.layer_key = key;
+    }
+
+    /// The part of the frame a layer's composite reads of its blurred result, which lies within
+    /// `blurred`, the area its blur covers, with a texel to spare on every side. `reach` is the
+    /// part of the frame its blur reads.
+    fn cache_region(
+        &self,
+        layer: LayerEffect,
+        blurred: Bounds<ScaledPixels>,
+        reach: Bounds<ScaledPixels>,
+    ) -> [u32; 4] {
+        // The composite of a narrow blur runs its pass down, which reads that far up and down.
+        let down = folded_sigma(layer, reach, self.whole_frame())
+            .map_or(0., |sigma| (sigma * GAUSSIAN_REACH).ceil());
+        self.scissor(blurred.dilate(ScaledPixels(down + 2.)), 1)
     }
 
     fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
@@ -4188,6 +4506,7 @@ impl WgpuRenderer {
         };
         let resources = &mut core.resources;
         resources.release_targets_idle_at(Instant::now());
+        resources.layer_cache.clear();
         // A dropped texture is only freed when the device is next maintained, which a frame
         // does on submit. With no frame coming, the device is polled here instead, which also
         // frees whatever the last frame released.
@@ -4884,7 +5203,28 @@ impl Composite {
     }
 }
 
-fn mask_params(layer: LayerEffect, destination_span: Bounds<ScaledPixels>) -> MaskParams {
+/// The standard deviation of a blur narrow enough that the composite runs its pass down, which
+/// saves a pass of its own, or `None` for a layer that does not blur or blurs wider. The
+/// composite reads the whole frame, so a blur a clip cuts, whose `reach` is less than the
+/// `whole` frame, runs its pass down itself.
+fn folded_sigma(
+    layer: LayerEffect,
+    reach: Bounds<ScaledPixels>,
+    whole: Bounds<ScaledPixels>,
+) -> Option<f32> {
+    match BlurPasses::for_sigma(layer.filter.blur) {
+        BlurPasses::Gaussian(sigma) if layer.filter.blurs() && reach == whole => Some(sigma),
+        _ => None,
+    }
+}
+
+/// The parameters of a layer's composite through `destination_span`, sampling a target that
+/// covers the whole frame of `frame_size`.
+fn mask_params(
+    layer: LayerEffect,
+    destination_span: Bounds<ScaledPixels>,
+    frame_size: (u32, u32),
+) -> MaskParams {
     // An untransformed layer masks every pixel it crosses, as its scissor does.
     let source_bounds = if layer.filter.transforms() {
         layer.source_bounds
@@ -4926,6 +5266,9 @@ fn mask_params(layer: LayerEffect, destination_span: Bounds<ScaledPixels>) -> Ma
             layer.filter.corners.bottom_left.0,
         ],
         corner_smoothing: layer.filter.corner_smoothing,
+        pad_texture: 0.,
+        texture_origin: [0., 0.],
+        texture_size: [frame_size.0 as f32, frame_size.1 as f32],
     }
 }
 
@@ -5301,6 +5644,69 @@ mod tests {
         Ok(())
     }
 
+    /// A frame that composites blurred layers from the copies earlier frames kept matches the
+    /// frame that drew and blurred them, and a layer whose contents moved is drawn again next to
+    /// one still reused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_reuses_unchanged_blurred_layers() -> anyhow::Result<()> {
+        let size = device_size(96, 64);
+        // The red square sits at `red` in a layer the composite finishes blurring, the blue one in
+        // a layer wide enough for a pyramid.
+        let scene = |red: Point<f32>| {
+            let frame = Bounds {
+                origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                size: gpui::size(ScaledPixels(96.), ScaledPixels(64.)),
+            };
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 96.0, 64.0, gpui::white()));
+            for (at, blur, color) in [
+                (red, 2.0, gpui::red()),
+                (point(52., 20.), 9.0, gpui::blue()),
+            ] {
+                let square = Bounds {
+                    origin: point(ScaledPixels(at.x), ScaledPixels(at.y)),
+                    size: gpui::size(ScaledPixels(24.), ScaledPixels(24.)),
+                };
+                let source = square.dilate(ScaledPixels(blur * 3.));
+                let filter = gpui::Filter {
+                    blur,
+                    ..Default::default()
+                };
+                scene.push_filter(source, source.center(), frame, filter);
+                scene.insert_primitive(solid_quad(at.x, at.y, 24.0, 24.0, color));
+                scene.pop_filter();
+            }
+            scene.finish();
+            scene
+        };
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let still = scene(point(12., 20.));
+        let drawn = renderer.render_scene_to_image(&still, size)?;
+        let kept = renderer.render_scene_to_image(&still, size)?;
+        assert_eq!(renderer.core.resources.layer_cache.len(), 2);
+        let reused = renderer.render_scene_to_image(&still, size)?;
+        assert!(
+            kept == drawn,
+            "a frame that keeps its layers draws them as before"
+        );
+        assert!(
+            reused == drawn,
+            "a frame that reuses its layers draws them as before"
+        );
+
+        let moved = scene(point(12., 23.));
+        let drawn = renderer.render_scene_to_image(&moved, size)?;
+        let fresh = WgpuHeadlessRenderer::new()?.render_scene_to_image(&moved, size)?;
+        assert!(
+            drawn == fresh,
+            "a moved layer is drawn again beside a reused one"
+        );
+        assert_eq!(renderer.core.resources.layer_cache.len(), 1);
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn headless_renderer_reuses_target_for_same_size() -> anyhow::Result<()> {
@@ -5412,7 +5818,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
-        assert_eq!(std::mem::size_of::<MaskParams>(), 28 * 4);
+        assert_eq!(std::mem::size_of::<MaskParams>(), 32 * 4);
         assert_eq!(std::mem::align_of::<MaskParams>(), 8);
         assert_eq!(std::mem::offset_of!(MaskParams, source_bounds), 0);
         assert_eq!(std::mem::offset_of!(MaskParams, fade_bounds), 16);
@@ -5427,6 +5833,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(MaskParams, clip), 72);
         assert_eq!(std::mem::offset_of!(MaskParams, corners), 88);
         assert_eq!(std::mem::offset_of!(MaskParams, corner_smoothing), 104);
+        assert_eq!(std::mem::offset_of!(MaskParams, texture_origin), 112);
+        assert_eq!(std::mem::offset_of!(MaskParams, texture_size), 120);
     }
 
     #[test]

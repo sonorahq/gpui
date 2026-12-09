@@ -1,0 +1,441 @@
+//! Keeps the blurred result of filtered layers that a frame draws exactly as the frame before, so
+//! a layer that stands still is composited from its copy instead of being drawn and blurred again.
+
+use gpui::{
+    AtlasTextureId, Bounds, DrawOrder, LayerEffect, MonochromeSprite, PolychromeSprite, Quad,
+    ScaledPixels, Scene, Shadow, Size, SpriteAnimationId, SubpixelSprite, Underline,
+};
+use gpui_util::collections::{FxHashMap, FxHashSet, FxHasher};
+use smallvec::{SmallVec, smallvec};
+use std::hash::Hasher as _;
+
+/// The layers a frame composites through one target, as effect indices in the order the frame
+/// opens them: a layer and the siblings with the same filter that merge into it.
+pub(crate) type Group = SmallVec<[usize; 2]>;
+
+/// What a frame does with one group of layers.
+pub(crate) enum Plan {
+    /// Draws and blurs the group as usual.
+    Draw,
+    /// Draws and blurs the group, then keeps a copy of `region`, the part of the frame its
+    /// composite reads, under this key.
+    Record {
+        hash: u64,
+        key: Vec<u8>,
+        region: [u32; 4],
+    },
+    /// Skips drawing and blurring the group and composites the copy kept under this key.
+    Reuse { hash: u64 },
+}
+
+/// The copy of one group's blurred result.
+pub(crate) struct Entry {
+    /// Everything the group's pixels follow from. An entry is reused only for equal bytes, so a
+    /// colliding hash never shows the wrong layer.
+    key: Vec<u8>,
+    /// Holds the copy. Kept alive by `bind_group` too, which samples it.
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    /// The part of the frame the copy holds: left, top, width and height in device pixels.
+    region: [u32; 4],
+    /// Whether the frame being recorded reused or recorded the entry. Entries no frame used are
+    /// dropped once it is submitted.
+    used: bool,
+}
+
+/// The copies kept between frames, with the keys of the groups the last frame drew.
+#[derive(Default)]
+pub(crate) struct LayerCache {
+    entries: FxHashMap<u64, Entry>,
+    /// The keys of every group the previous frame could have kept. A group is copied only once a
+    /// second frame draws it unchanged, so layers that move every frame cost no copies.
+    seen: FxHashSet<u64>,
+    seen_now: FxHashSet<u64>,
+    /// The pixels every entry holds together.
+    held_px: u64,
+}
+
+impl LayerCache {
+    /// Starts a frame: no entry is used yet.
+    pub(crate) fn begin(&mut self) {
+        std::mem::swap(&mut self.seen, &mut self.seen_now);
+        self.seen_now.clear();
+        for entry in self.entries.values_mut() {
+            entry.used = false;
+        }
+    }
+
+    /// Decides what the frame does with a group whose key is `key`, its composite reading
+    /// `region` of the frame. A copy is kept only while all copies together hold no more than
+    /// `budget_px` pixels.
+    pub(crate) fn plan(&mut self, key: &[u8], region: [u32; 4], budget_px: u64) -> Plan {
+        let hash = hash(key);
+        self.seen_now.insert(hash);
+        if let Some(entry) = self.entries.get_mut(&hash)
+            && entry.key == key
+            && entry.region == region
+        {
+            entry.used = true;
+            return Plan::Reuse { hash };
+        }
+        let area = region[2] as u64 * region[3] as u64;
+        match self.seen.contains(&hash) && area > 0 && self.held_px + area <= budget_px {
+            true => Plan::Record {
+                hash,
+                key: key.to_vec(),
+                region,
+            },
+            false => Plan::Draw,
+        }
+    }
+
+    /// How many copies are kept.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// The bind group that samples the copy kept under `hash`, and the part of the frame it
+    /// holds.
+    pub(crate) fn entry(&self, hash: u64) -> Option<(&wgpu::BindGroup, [u32; 4])> {
+        self.entries
+            .get(&hash)
+            .map(|entry| (&entry.bind_group, entry.region))
+    }
+
+    /// Keeps `texture` as the copy of the group recorded under `hash`.
+    pub(crate) fn insert(
+        &mut self,
+        hash: u64,
+        key: Vec<u8>,
+        texture: wgpu::Texture,
+        bind_group: wgpu::BindGroup,
+        region: [u32; 4],
+    ) {
+        self.held_px += region[2] as u64 * region[3] as u64;
+        if let Some(old) = self.entries.insert(
+            hash,
+            Entry {
+                key,
+                _texture: texture,
+                bind_group,
+                region,
+                used: true,
+            },
+        ) {
+            self.held_px -= old.region[2] as u64 * old.region[3] as u64;
+        }
+    }
+
+    /// Ends a frame: drops every entry it neither reused nor recorded.
+    pub(crate) fn finish(&mut self) {
+        let held_px = &mut self.held_px;
+        self.entries.retain(|_, entry| {
+            if !entry.used {
+                *held_px -= entry.region[2] as u64 * entry.region[3] as u64;
+            }
+            entry.used
+        });
+    }
+
+    /// Drops every entry, as when the frame changes size or the window goes idle.
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.seen.clear();
+        self.seen_now.clear();
+        self.held_px = 0;
+    }
+}
+
+/// Works out which layers a frame opens and which siblings merge into them, walking the batches
+/// the way `record_frame` does, so a group's contents are known before it opens. `depth` is how
+/// deeply layers can nest, `extent` the size of the frame their blurs read within.
+pub(crate) fn plan_groups(
+    scene: &Scene,
+    depth: usize,
+    extent: Size<ScaledPixels>,
+    groups: &mut Vec<Group>,
+) {
+    groups.clear();
+    // The effect on top of each open entry, the group it opened and how far that group's blur
+    // reads.
+    let mut stack: SmallVec<[(usize, usize, Bounds<ScaledPixels>); 8]> = SmallVec::new();
+    let mut wanted: SmallVec<[usize; 8]> = SmallVec::new();
+    for batch in scene.batches() {
+        wanted.clear();
+        if let Some(index) = scene.filtered(scene.batch_order(&batch)) {
+            filter_chain(scene, index, &mut wanted);
+        }
+        let shared = stack
+            .iter()
+            .zip(wanted.iter())
+            .take_while(|((open, _, _), next)| open == *next)
+            .count();
+        let mut merged = false;
+        while stack.len() > shared {
+            if stack.len() == shared + 1
+                && wanted.len() == stack.len()
+                && let Some((open, group, reach)) = stack.last_mut()
+                && scene.effects[*open].can_merge_with(&scene.effects[wanted[shared]])
+                && *reach == scene.effects[wanted[shared]].blur_reach(extent)
+            {
+                *open = wanted[shared];
+                groups[*group].push(wanted[shared]);
+                merged = true;
+                break;
+            }
+            stack.pop();
+        }
+        for index in wanted.iter().skip(shared + usize::from(merged)) {
+            if stack.len() >= depth {
+                break;
+            }
+            let reach = scene.effects[*index].blur_reach(extent);
+            stack.push((*index, groups.len(), reach));
+            groups.push(smallvec![*index]);
+        }
+    }
+}
+
+/// Fills `chain` with the layer `index` and every layer that encloses it, outermost first, as
+/// [`Scene::filter_chain`] lists them, without allocating for each batch.
+pub(crate) fn filter_chain(scene: &Scene, index: usize, chain: &mut SmallVec<[usize; 8]>) {
+    chain.clear();
+    let mut walk = Some(index);
+    while let Some(layer) = walk {
+        chain.push(layer);
+        walk = scene.effects[layer].parent;
+    }
+    chain.reverse();
+}
+
+/// The span a group composites through: the union of its layers' clips, as `record_frame` grows
+/// it while siblings merge.
+pub(crate) fn group_clip(scene: &Scene, group: &[usize]) -> Bounds<ScaledPixels> {
+    let mut members = group.iter().map(|index| scene.effects[*index]);
+    let first = members.next().map(|layer| layer.destination_clip());
+    members.fold(first.unwrap_or_default(), |span, layer| {
+        span.union(&layer.destination_clip())
+    })
+}
+
+/// Writes into `key` everything a group's blurred result follows from: the area `blurred` the
+/// blur covers, the blur and orders of the group's layers, every layer nested in them in full,
+/// and every primitive they hold, with orders taken from where the group starts. What only its
+/// composite uses, such as an edge fade or rounded corners, is left out, since the composite
+/// runs every frame. Collects the atlas textures its sprites sample into `textures`, whose
+/// generations the caller adds. Returns false for a group that cannot be kept: one that does not
+/// blur, is transformed, or holds something drawn from more than its instance data (backdrops,
+/// custom shaders, paths, surfaces and native views).
+pub(crate) fn write_key(
+    scene: &Scene,
+    group: &[usize],
+    blurred: Bounds<ScaledPixels>,
+    textures: &mut SmallVec<[AtlasTextureId; 4]>,
+    key: &mut Vec<u8>,
+) -> bool {
+    key.clear();
+    textures.clear();
+    let (Some(first), Some(last)) = (group.first(), group.last()) else {
+        return false;
+    };
+    let first = scene.effects[*first];
+    let (start, end) = (first.start, scene.effects[*last].end);
+    if !first.filter.blurs() || first.filter.transforms() || end <= start {
+        return false;
+    }
+    let within = |order: DrawOrder| (start..end).contains(&order);
+    if !(within_range(&scene.backdrops, |item| item.order, start, end).is_empty()
+        && within_range(&scene.shaders, |item| item.order, start, end).is_empty()
+        && within_range(&scene.paths, |item| item.order(), start, end).is_empty()
+        && within_range(&scene.surfaces, |item| item.order, start, end).is_empty()
+        && within_range(&scene.native_views, |item| item.order, start, end).is_empty())
+    {
+        return false;
+    }
+
+    push_bounds(key, blurred);
+    push(key, &first.filter.blur.to_bits());
+    push(key, &(group.len() as u32));
+    let layers = scene.effects.partition_point(|layer| layer.start < start);
+    for (index, layer) in scene.effects[layers..]
+        .iter()
+        .enumerate()
+        .take_while(|(_, layer)| within(layer.start))
+    {
+        match group.contains(&(layers + index)) {
+            true => {
+                push(key, &(layer.start - start));
+                push(key, &(layer.end.saturating_sub(start)));
+            }
+            false => push_layer(key, layer, start),
+        }
+    }
+
+    let shadows = within_range(&scene.shadows, |item| item.order, start, end);
+    push(key, &(shadows.len() as u32));
+    for shadow in shadows {
+        let mut plain: Shadow = *shadow;
+        plain.order -= start;
+        plain.bounds = Bounds::default();
+        plain.content_mask = Default::default();
+        plain.shape_bounds = Bounds::default();
+        plain.element_bounds = Bounds::default();
+        push(key, &plain);
+        push_bounds(key, shadow.bounds);
+        push_mask(key, shadow.content_mask.bounds, shadow.bounds);
+        push_bounds(key, shadow.shape_bounds);
+        push_bounds(key, shadow.element_bounds);
+    }
+    let quads = within_range(&scene.quads, |item| item.order, start, end);
+    push(key, &(quads.len() as u32));
+    for quad in quads {
+        let mut plain: Quad = *quad;
+        plain.order -= start;
+        plain.bounds = Bounds::default();
+        plain.content_mask = Default::default();
+        push(key, &plain);
+        push_bounds(key, quad.bounds);
+        push_mask(key, quad.content_mask.bounds, quad.bounds);
+    }
+    let underlines = within_range(&scene.underlines, |item| item.order, start, end);
+    push(key, &(underlines.len() as u32));
+    for underline in underlines {
+        let mut plain: Underline = *underline;
+        plain.order -= start;
+        plain.bounds = Bounds::default();
+        plain.content_mask = Default::default();
+        push(key, &plain);
+        push_bounds(key, underline.bounds);
+        push_mask(key, underline.content_mask.bounds, underline.bounds);
+    }
+    let sprites = within_range(&scene.monochrome_sprites, |item| item.order, start, end);
+    push(key, &(sprites.len() as u32));
+    for sprite in sprites {
+        let mut plain: MonochromeSprite = *sprite;
+        plain.order -= start;
+        // Which animation of the scene moves the sprite says nothing about where it is drawn.
+        plain.animation = SpriteAnimationId::NONE;
+        plain.bounds = Bounds::default();
+        plain.content_mask = Default::default();
+        push(key, &plain);
+        push_bounds(key, sprite.bounds);
+        push_mask(key, sprite.content_mask.bounds, sprite.bounds);
+        note_texture(textures, sprite.tile.texture_id);
+    }
+    let sprites = within_range(&scene.subpixel_sprites, |item| item.order, start, end);
+    push(key, &(sprites.len() as u32));
+    for sprite in sprites {
+        let mut plain: SubpixelSprite = *sprite;
+        plain.order -= start;
+        plain.bounds = Bounds::default();
+        plain.content_mask = Default::default();
+        push(key, &plain);
+        push_bounds(key, sprite.bounds);
+        push_mask(key, sprite.content_mask.bounds, sprite.bounds);
+        note_texture(textures, sprite.tile.texture_id);
+    }
+    let sprites = within_range(&scene.polychrome_sprites, |item| item.order, start, end);
+    push(key, &(sprites.len() as u32));
+    for sprite in sprites {
+        let mut plain: PolychromeSprite = *sprite;
+        plain.order -= start;
+        plain.bounds = Bounds::default();
+        plain.content_mask = Default::default();
+        push(key, &plain);
+        push_bounds(key, sprite.bounds);
+        push_mask(key, sprite.content_mask.bounds, sprite.bounds);
+        note_texture(textures, sprite.tile.texture_id);
+    }
+    true
+}
+
+/// Appends a value of the scene's plain data to a key as its bytes.
+pub(crate) fn push<T: Copy>(key: &mut Vec<u8>, value: &T) {
+    // SAFETY: the scene's primitives are `repr(C)` plain data that the renderer already uploads
+    // byte for byte, and the other values pushed are integers.
+    let bytes =
+        unsafe { std::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) };
+    key.extend_from_slice(bytes);
+}
+
+fn hash(key: &[u8]) -> u64 {
+    let mut hasher = FxHasher::default();
+    hasher.write(key);
+    hasher.finish()
+}
+
+fn push_layer(key: &mut Vec<u8>, layer: &LayerEffect, start: DrawOrder) {
+    push(key, &(layer.start - start));
+    push(key, &(layer.end.saturating_sub(start)));
+    for bounds in [
+        layer.source_bounds,
+        layer.destination_bounds,
+        layer.content_mask,
+        layer.filter.clip,
+    ] {
+        push_bounds(key, bounds);
+    }
+    let filter = layer.filter;
+    for value in [
+        layer.transform_origin.x.0,
+        layer.transform_origin.y.0,
+        filter.blur,
+        filter.fade_top,
+        filter.fade_bottom,
+        filter.fade_left,
+        filter.fade_right,
+        filter.scale,
+        filter.translate.x.0,
+        filter.translate.y.0,
+        filter.corners.top_left.0,
+        filter.corners.top_right.0,
+        filter.corners.bottom_right.0,
+        filter.corners.bottom_left.0,
+        filter.corner_smoothing,
+    ] {
+        push(key, &value.to_bits());
+    }
+}
+
+fn push_bounds(key: &mut Vec<u8>, bounds: Bounds<ScaledPixels>) {
+    for value in [
+        bounds.origin.x.0,
+        bounds.origin.y.0,
+        bounds.size.width.0,
+        bounds.size.height.0,
+    ] {
+        push(key, &value.to_bits());
+    }
+}
+
+/// Appends the mask a primitive drawn within `bounds` is clipped to. A mask that holds all of it
+/// clips nothing, so it counts the same as any other such mask.
+fn push_mask(key: &mut Vec<u8>, mask: Bounds<ScaledPixels>, bounds: Bounds<ScaledPixels>) {
+    let holds = mask.origin.x <= bounds.origin.x
+        && mask.origin.y <= bounds.origin.y
+        && mask.bottom_right().x >= bounds.bottom_right().x
+        && mask.bottom_right().y >= bounds.bottom_right().y;
+    push(key, &u32::from(holds));
+    if !holds {
+        push_bounds(key, mask);
+    }
+}
+
+/// The run of a slice sorted by order that lies in `start..end`.
+fn within_range<T>(
+    items: &[T],
+    order: impl Fn(&T) -> DrawOrder,
+    start: DrawOrder,
+    end: DrawOrder,
+) -> &[T] {
+    let first = items.partition_point(|item| order(item) < start);
+    let last = first + items[first..].partition_point(|item| order(item) < end);
+    &items[first..last]
+}
+
+fn note_texture(textures: &mut SmallVec<[AtlasTextureId; 4]>, id: AtlasTextureId) {
+    if !textures.contains(&id) {
+        textures.push(id);
+    }
+}

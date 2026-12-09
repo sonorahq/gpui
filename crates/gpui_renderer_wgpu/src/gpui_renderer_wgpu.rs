@@ -1,4 +1,5 @@
 mod cosmic_text_system;
+mod layer_cache;
 #[cfg(not(target_family = "wasm"))]
 mod present_thread;
 mod system_fonts;

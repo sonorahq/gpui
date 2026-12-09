@@ -4204,6 +4204,11 @@ impl PaintedPath {
         self.tiles.tiles().len()
     }
 
+    /// Where the path is drawn among the scene's other primitives.
+    pub fn order(&self) -> DrawOrder {
+        self.order
+    }
+
     pub fn append_to(
         &self,
         paints: &mut Vec<PathPaint>,
