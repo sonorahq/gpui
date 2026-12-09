@@ -1652,6 +1652,166 @@ mod tests {
         }
     }
 
+    /// A row that lights up under the pointer, with a dot in it that lights up too.
+    struct HoverRow {
+        renders: usize,
+    }
+
+    impl Render for HoverRow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            div()
+                .id("row")
+                .size_full()
+                .bg(red())
+                .hover(|style| style.bg(green()))
+                .child(
+                    div()
+                        .id("dot")
+                        .ml(px(100.))
+                        .mt(px(10.))
+                        .w(px(20.))
+                        .h(px(10.))
+                        .bg(blue())
+                        .hover(|style| style.bg(red())),
+                )
+        }
+    }
+
+    /// Six 30 px movable [`HoverRow`]s in a list 100 px tall, 20 px below the window's top.
+    struct HoverList {
+        rows: Vec<Entity<HoverRow>>,
+        scroll: crate::ScrollHandle,
+    }
+
+    impl Render for HoverList {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().pt(px(20.)).child(
+                div()
+                    .id("list")
+                    .h(px(100.))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(self.rows.iter().map(|row| {
+                        row.clone()
+                            .cached(StyleRefinement::default().w_full().h(px(30.)).flex_none())
+                            .movable()
+                    })),
+            )
+        }
+    }
+
+    #[crate::test]
+    fn a_movable_cached_view_replays_while_the_pointer_stays_over_the_same_hitboxes(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx.open_window(size(px(200.), px(200.)), |_, cx| HoverList {
+            rows: (0..6)
+                .map(|_| cx.new(|_| HoverRow { renders: 0 }))
+                .collect(),
+            scroll: crate::ScrollHandle::new(),
+        });
+        let list = window.root(cx).expect("the window has a root");
+        let rows = list.read_with(cx, |list, _| list.rows.clone());
+        let renders = |cx: &mut TestAppContext| -> Vec<usize> {
+            rows.iter()
+                .map(|row| row.read_with(cx, |row, _| row.renders))
+                .collect()
+        };
+        let drawn = |cx: &mut TestAppContext| -> Vec<String> {
+            cx.update_window(window.into(), |_, window, _| {
+                let frame = &window.rendered_frame;
+                frame
+                    .scene
+                    .quads
+                    .iter()
+                    .map(|quad| format!("{:?} {:?}", quad.bounds, quad.background))
+                    .chain(
+                        frame
+                            .hitboxes
+                            .iter()
+                            .map(|hitbox| format!("{:?} {:?}", hitbox.bounds, hitbox.content_mask)),
+                    )
+                    .collect()
+            })
+            .expect("the window is open")
+        };
+        let refreshed = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("the window is open");
+            drawn(cx)
+        };
+        let point_at = |x: f32, y: f32, cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.simulate_mouse_move(crate::point(px(x), px(y)), cx);
+            })
+            .expect("the window is open");
+            refreshed(cx);
+        };
+        let scroll = |offset: f32, cx: &mut TestAppContext| {
+            list.update(cx, |list, cx| {
+                list.scroll.set_offset(crate::point(px(0.), px(offset)));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+
+        // The pointer rests on the first row, clear of its dot, and the row lights up.
+        point_at(20., 40., cx);
+        let before = renders(cx);
+        scroll(-3., cx);
+        scroll(-6., cx);
+        assert_eq!(
+            renders(cx)[0],
+            before[0],
+            "the row under the pointer replays"
+        );
+        let moved = drawn(cx);
+        assert_eq!(
+            moved,
+            refreshed(cx),
+            "the replayed row still shows the hover"
+        );
+
+        // Moved on until the pointer reaches the second row, both render.
+        let before = renders(cx);
+        scroll(-12., cx);
+        let after = renders(cx);
+        assert!(after[0] > before[0], "the row the pointer left renders");
+        assert!(after[1] > before[1], "the row the pointer reached renders");
+        let moved = drawn(cx);
+        assert_eq!(moved, refreshed(cx), "the hover moved to the second row");
+
+        // On the first row's dot, the row replays while the dot stays under the pointer and
+        // renders once it slides off.
+        scroll(0., cx);
+        point_at(110., 35., cx);
+        let before = renders(cx);
+        scroll(-2., cx);
+        scroll(-4., cx);
+        assert_eq!(
+            renders(cx)[0],
+            before[0],
+            "the row replays while its dot stays hovered"
+        );
+        let moved = drawn(cx);
+        assert_eq!(moved, refreshed(cx), "the dot still shows the hover");
+        let before = renders(cx);
+        scroll(-6., cx);
+        assert!(
+            renders(cx)[0] > before[0],
+            "the row renders once its dot slides off"
+        );
+        let moved = drawn(cx);
+        assert_eq!(moved, refreshed(cx), "the dot lost the hover");
+    }
+
     /// Eight movable [`Row`]s `height` tall in a list that runs from 20 px below the window's
     /// top to its bottom edge, under a frosted bar along that edge, which draws the frame on
     /// past it.

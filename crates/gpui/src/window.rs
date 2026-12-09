@@ -5398,9 +5398,9 @@ impl Window {
     /// stands or could change by moving: a tooltip, a deferred draw or an input handler,
     /// something the clip around it left out that the move could bring into view, a mask it
     /// set that the clip around it could cut differently now, a window edge, or the pointer
-    /// over it before or after, whose hover a render would show. Masks are weighed along each
-    /// axis on its own, so a clip that cuts only across, as truncated text does, follows the
-    /// clip around the view along the other axis.
+    /// coming onto or leaving one of its hitboxes, whose hover a render would show. Masks are
+    /// weighed along each axis on its own, so a clip that cuts only across, as truncated text
+    /// does, follows the clip around the view along the other axis.
     pub(crate) fn view_shift(
         &self,
         was: Bounds<Pixels>,
@@ -5593,25 +5593,30 @@ impl Window {
             return None;
         }
 
-        let pointer = self.mouse_position();
-        let under = |bounds: Bounds<Pixels>| {
-            bounds.contains(&pointer)
-                || Bounds::new(bounds.origin + logical, bounds.size).contains(&pointer)
-        };
-        if under(was)
-            || hitboxes
-                .iter()
-                .any(|hitbox| under(hitbox.bounds) || self.captured_hitbox == Some(hitbox.id))
-        {
-            return None;
-        }
-
-        Some(Shift {
+        let shift = Shift {
             logical,
             device,
             outer: (from, to),
             hitbox_outer: (hitbox_from, hitbox_to),
-        })
+        };
+        // The view shows the pointer only through its hitboxes, so it replays as long as the
+        // move keeps the pointer over the same ones, as rows of a list scrolled under a pointer
+        // that stands still do between the edges of what they hold.
+        let pointer = self.mouse_position();
+        let hovers = |hitbox: &Hitbox| {
+            hitbox
+                .bounds
+                .intersect(&hitbox.content_mask.bounds)
+                .contains(&pointer)
+        };
+        if hitboxes.iter().any(|hitbox| {
+            self.captured_hitbox == Some(hitbox.id)
+                || hovers(hitbox) != hovers(&moved_hitbox(hitbox, &shift))
+        }) {
+            return None;
+        }
+
+        Some(shift)
     }
 
     /// Where `hitbox` stands in the frame drawn last, or in the one being drawn while it
