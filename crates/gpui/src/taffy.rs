@@ -197,8 +197,6 @@ struct CachedNode {
     springing: u8,
     /// Which authored lengths keep their fractions while `springing` lasts, as `Loose` bits.
     loose: u32,
-    /// Whether `springing` ran out this frame, so the edges it held land with the lengths.
-    landed: bool,
 }
 
 /// Where a node's edges were before rounding in one frame, in device pixels from its root.
@@ -210,6 +208,9 @@ struct Placed {
     /// Whether each edge was drawn off the grid, where an animation moved it, across and down at
     /// its origin and then across and down at the far corner.
     gliding: [bool; 4],
+    /// For how many more frames each edge holds where it was drawn before it eases onto the
+    /// grid, counted from when an animation last moved it.
+    hold: [u8; 4],
     /// How far each edge was drawn from where layout put it, in device pixels.
     offset: [f32; 4],
 }
@@ -238,9 +239,9 @@ const WHOLE_SLACK: f32 = 1e-3;
 /// How far in device pixels an edge has to move from one frame to the next to count as moving,
 /// which leaves out the error layout arithmetic leaves in it.
 const MOTION_SLACK: f32 = 1e-3;
-/// How many frames a length an animation changed keeps its fractions after it last changed. The
-/// slow tail of a spring may move only every few frames, and rounding in between would make it
-/// tremble by up to half a pixel.
+/// How many frames a length an animation changed keeps its fractions, and an edge it moved holds
+/// off the grid, after it last changed. The slow tail of a spring may move only every few frames,
+/// and rounding in between would make it tremble by up to half a pixel.
 pub(crate) const SETTLE_FRAMES: u8 = 8;
 /// How fast an edge that stopped eases onto the grid: the distance left shrinks by a factor of
 /// e in this long, so the last half pixel takes about a tenth of a second at any frame rate.
@@ -469,7 +470,7 @@ impl TaffyLayoutEngine {
                 (true, 0) => (0, 0),
                 (true, changed) => (SETTLE_FRAMES, node.loose | changed),
             };
-            node.landed = was > 0 && node.springing == 0;
+            let landed = continuous && snapping && was > 0 && node.springing == 0;
             let grid = Grid::new(scale_factor, Some(snapping)).loosen(node.loose);
             if node.stretched || !node.style.matches(style, rem_size, grid) {
                 node.style = LayoutStyle::new(style, rem_size, grid);
@@ -477,7 +478,7 @@ impl TaffyLayoutEngine {
                 let taffy_style = node.style.to_taffy();
                 if taffy.style(id).expect(EXPECT_MESSAGE) != &taffy_style {
                     taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
-                    self.landing |= node.landed;
+                    self.landing |= landed;
                 }
             }
             if !taffy.child_ids(id).eq(children.iter().copied()) {
@@ -496,7 +497,6 @@ impl TaffyLayoutEngine {
                 node.before = None;
                 node.springing = 0;
                 node.loose = 0;
-                node.landed = false;
                 id
             } else {
                 let id = taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
@@ -508,7 +508,6 @@ impl TaffyLayoutEngine {
                     before: None,
                     springing: 0,
                     loose: 0,
-                    landed: false,
                 };
                 cache.nodes.insert(node_key(id), node);
                 id
@@ -919,6 +918,7 @@ impl TaffyLayoutEngine {
             id,
             edges,
             std::array::from_fn(|edge| gliding[edge] || settled[edge]),
+            moved.hold,
             offset,
         );
         let near = Point {
@@ -940,9 +940,10 @@ impl TaffyLayoutEngine {
                 x: place(0),
                 y: place(1),
             },
+            // a far edge eased up to a pixel from its near one never crosses it
             Point {
-                x: place(2),
-                y: place(3),
+                x: place(2).max(place(0)),
+                y: place(3).max(place(1)),
             },
         );
 
@@ -979,35 +980,41 @@ impl TaffyLayoutEngine {
         for edge in 0..4 {
             let step = now[edge] - was[edge];
             let moves = step.abs() > MOTION_SLACK;
-            let gliding = before.gliding[edge];
-            moved.edges[edge] = match (motion, landing && moves) {
-                // A length rounding onto the grid moves the edge by less than a pixel, and the
-                // edge stays where it was drawn and settles from there.
-                (_, true) => {
-                    let kept = before.offset[edge] - step;
-                    if kept.abs() <= 1. {
-                        moved.carry[edge] = kept;
-                    }
-                    Edge::Held
+            let (gliding, hold) = (before.gliding[edge], before.hold[edge]);
+            // Lengths rounding onto the grid move an edge by a pixel at most, and the edge stays
+            // where it was drawn and settles from there. Another animation moving it on the same
+            // frame loses that step, so what it keeps is bounded and never adds up.
+            let kept = before.offset[edge] - step;
+            let lands = landing
+                && moves
+                && step.abs() <= 1. + MOTION_SLACK
+                && kept.abs() <= 1.5 + MOTION_SLACK;
+            (moved.edges[edge], moved.hold[edge]) = match (lands, motion && moves) {
+                (true, _) => {
+                    moved.carry[edge] = kept;
+                    (Edge::Held, 0)
                 }
-                (true, false) if moves => Edge::Held,
+                (false, true) => (Edge::Held, SETTLE_FRAMES),
                 // an edge holds while its lengths keep their fractions, so the two settle together
-                _ if gliding && springing => Edge::Held,
-                _ if gliding => Edge::Settling,
-                _ => Edge::Resting,
+                _ if gliding && springing => (Edge::Held, hold.saturating_sub(1)),
+                _ if gliding && hold > 0 => (Edge::Held, hold - 1),
+                _ if gliding => (Edge::Settling, 0),
+                _ => (Edge::Resting, 0),
             };
         }
-        let off = |edge: usize| moved.edges[edge] != Edge::Resting;
-        moved.near = Point {
-            x: off(0),
-            y: off(1),
-        };
         moved
     }
 
-    /// Remembers where `id` was placed this frame, which edges were drawn off the grid and how
-    /// far each was drawn from where layout put it.
-    fn record(&mut self, id: LayoutId, edges: [f32; 4], gliding: [bool; 4], offset: [f32; 4]) {
+    /// Remembers where `id` was placed this frame, which edges were drawn off the grid, how long
+    /// each still holds and how far each was drawn from where layout put it.
+    fn record(
+        &mut self,
+        id: LayoutId,
+        edges: [f32; 4],
+        gliding: [bool; 4],
+        hold: [u8; 4],
+        offset: [f32; 4],
+    ) {
         let frame = self.cache.frame;
         if let Some(node) = self.cache.nodes.get_mut(node_key(id.0)) {
             node.placed = Some(Placed {
@@ -1015,6 +1022,7 @@ impl TaffyLayoutEngine {
                 near: crate::point(edges[0], edges[1]),
                 far: crate::point(edges[2], edges[3]),
                 gliding,
+                hold,
                 offset,
             });
         }
@@ -1113,8 +1121,8 @@ pub(crate) struct Unrounded {
 #[derive(Clone, Copy, Default)]
 struct Moved {
     edges: [Edge; 4],
-    /// Whether the origin is off the grid along each axis.
-    near: Point<bool>,
+    /// For how many more frames each edge holds after this one.
+    hold: [u8; 4],
     /// Whether the node's authored lengths still keep their fractions.
     springing: bool,
     /// How far from layout each edge was drawn in the last frame, or for an edge a landing length
