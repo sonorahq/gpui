@@ -608,7 +608,7 @@ fn prepaint_view(
                     && element_state.cache_key.text_style == text_style
                     && element_state.cache_key.rem_size == rem_size
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
-                    && element_state.cache_key.unrounded == unrounded
+                    && lands_alike(element_state.cache_key.unrounded, unrounded)
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
                     && window.can_replay_a11y()
@@ -643,6 +643,7 @@ fn prepaint_view(
                     let prepaint_end = window.prepaint_index();
                     element_state.prepaint_range = prepaint_start..prepaint_end;
                     element_state.frame = window.drawn_frames;
+                    element_state.cache_key.unrounded = unrounded;
                     if shift.is_some() {
                         element_state.cache_key.bounds = bounds;
                         element_state.cache_key.content_mask = content_mask;
@@ -702,6 +703,16 @@ fn prepaint_view(
             },
         )
     })
+}
+
+/// Whether a view laid out at `was` before rounding comes out as it did when laid out at `now`.
+/// See [`Unrounded::lands_alike`].
+fn lands_alike(was: Option<Unrounded>, now: Option<Unrounded>) -> bool {
+    match (was, now) {
+        (Some(was), Some(now)) => was.lands_alike(&now),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 #[inline(never)]
@@ -1275,6 +1286,81 @@ mod tests {
 
         let inline = column(false, Some(0.00035), false, cx);
         assert_eq!(shown, painted(inline.into(), cx));
+    }
+
+    /// A cached leaf that keeps its place in the window while its place in the layout follows
+    /// the scroll, as a table head stuck to the top of a scrolled page does.
+    struct Stuck {
+        leaf: Entity<Leaf>,
+        scroll: crate::ScrollHandle,
+        top: f32,
+    }
+
+    impl Render for Stuck {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("page")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(
+                    div().relative().w_full().h(px(1000.)).child(
+                        div()
+                            .absolute()
+                            .top(px(self.top))
+                            .left_0()
+                            .w(px(100.))
+                            .h(px(20.))
+                            .child(
+                                self.leaf
+                                    .clone()
+                                    .cached(StyleRefinement::default().size_full()),
+                            ),
+                    ),
+                )
+        }
+    }
+
+    #[crate::test]
+    fn a_cached_view_laid_out_whole_pixels_away_in_the_same_place_replays(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(200.), px(200.)), |_, cx| Stuck {
+            leaf: leaf(blue(), cx),
+            scroll: crate::ScrollHandle::new(),
+            top: 0.,
+        });
+        let root = window.root(cx).expect("the window has a root");
+        let renders = root.read_with(cx, |stuck, cx| stuck.leaf.read(cx).renders.clone());
+        let stick = |at: f32, cx: &mut TestAppContext| {
+            root.update(cx, |stuck, cx| {
+                stuck.scroll.set_offset(crate::point(px(0.), px(-at)));
+                stuck.top = at;
+                cx.notify();
+            });
+            painted(window.into(), cx)
+        };
+        let refreshed = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("the window is open");
+            painted(window.into(), cx)
+        };
+
+        stick(0., cx);
+        for at in [7., 30., 31.] {
+            let before = renders.get();
+            let shown = stick(at, cx);
+            assert_eq!(renders.get(), before, "the leaf replays at {at}");
+            assert_eq!(shown, refreshed(cx), "the leaf shows as rendered at {at}");
+        }
+        // Half a pixel on, the layout snaps the leaf back onto the grid, whatever it does.
+        let shown = stick(31.5, cx);
+        assert_eq!(
+            shown,
+            refreshed(cx),
+            "the leaf shows as rendered half a pixel on"
+        );
     }
 
     /// Two rows in a uniform list, which lays one row out as a root while it requests its layout.

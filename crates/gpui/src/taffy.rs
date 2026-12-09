@@ -1116,6 +1116,25 @@ pub(crate) struct Unrounded {
     pub(crate) shift: Point<Option<f32>>,
 }
 
+impl Unrounded {
+    /// Whether a root laid out in place of a node standing at `self` rounds every edge where it
+    /// would at `other`, moved along with the node. It does when the node keeps its size and
+    /// shift and moved a whole number of device pixels, so its edges keep their place on the
+    /// grid.
+    pub(crate) fn lands_alike(&self, other: &Self) -> bool {
+        let residual = |at: f32| round_half_toward_zero(at) - at;
+        let alike = |a: f32, b: f32| {
+            let moved = a - b;
+            (moved - moved.round()).abs() < WHOLE_SLACK
+                && (residual(a) - residual(b)).abs() < WHOLE_SLACK
+        };
+        self.size == other.size
+            && self.shift == other.shift
+            && alike(self.origin.x, other.origin.x)
+            && alike(self.origin.y, other.origin.y)
+    }
+}
+
 /// How the edges of a node moved since the last frame: across and down at its origin, then
 /// across and down at the far corner.
 #[derive(Clone, Copy, Default)]
