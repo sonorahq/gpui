@@ -193,7 +193,7 @@ struct CachedNode {
     /// For how many more frames the authored lengths an animation changed keep their fractions.
     springing: u8,
     /// Which authored lengths keep their fractions while `springing` lasts, as `Loose` bits.
-    loose: u16,
+    loose: u32,
     /// Whether `springing` ran out this frame, so the edges it held land with the lengths.
     landed: bool,
 }
@@ -833,21 +833,27 @@ impl TaffyLayoutEngine {
             x: chosen.x.unwrap_or(parent_shift.x.is_none()),
             y: chosen.y.unwrap_or(parent_shift.y.is_none()),
         };
+        let moved = self.moved(id, absolute_outer_origin, absolute_far);
         // An axis that leaves the grid here, rather than inside its parent, finds its own shift.
-        // Inside a parent an animation carries off the grid there is none to find, since the
-        // parent already stands where layout put it.
-        let fresh =
-            (!on_grid.x && parent_shift.x.is_none()) || (!on_grid.y && parent_shift.y.is_none());
+        // One an animation moves, by itself or inside a parent it carries off the grid, has
+        // none to find, since it stands where layout put it until it settles.
+        let fresh = Point {
+            x: !on_grid.x && parent_shift.x.is_none(),
+            y: !on_grid.y && parent_shift.y.is_none(),
+        };
         let carried = parent
             .and_then(|parent_id| self.gliding.get(&LayoutId::from(parent_id)).copied())
             .unwrap_or_default();
-        let mut own = fresh.then(|| self.grid_shift(id)).unwrap_or_default();
-        if carried.x {
+        let mut own = (fresh.x || fresh.y)
+            .then(|| self.grid_shift(id))
+            .unwrap_or_default();
+        if carried.x || moved.near.x {
             own.x = 0.;
         }
-        if carried.y {
+        if carried.y || moved.near.y {
             own.y = 0.;
         }
+        let held = (fresh.x && moved.near.x) || (fresh.y && moved.near.y);
         let shift = Point {
             x: (!on_grid.x).then(|| parent_shift.x.unwrap_or(own.x)),
             y: (!on_grid.y).then(|| parent_shift.y.unwrap_or(own.y)),
@@ -858,7 +864,6 @@ impl TaffyLayoutEngine {
         // An edge an animation moves since the last frame stays where layout put it, so it
         // glides rather than stepping a pixel at a time. One that stands still rounds, so
         // whatever rests is sharp.
-        let moved = self.moved(id, absolute_outer_origin, absolute_far);
         let glides = Point {
             x: shift.x.is_none(),
             y: shift.y.is_none(),
@@ -879,7 +884,7 @@ impl TaffyLayoutEngine {
         if near.x || near.y || far.x || far.y {
             self.gliding.insert(id, near);
         }
-        if moved.unsettled && (glides.x || glides.y) {
+        if near.x || near.y || far.x || far.y || moved.springing || held {
             self.unsettled.insert(id);
         }
         let device_bounds = Bounds::from_corners(
@@ -944,7 +949,7 @@ impl TaffyLayoutEngine {
                 x: glides(2),
                 y: glides(3),
             },
-            unsettled: springing || gliding.iter().any(|&left| left > 0),
+            springing,
         }
     }
 
@@ -1042,8 +1047,8 @@ pub(crate) struct Unrounded {
 struct Moved {
     near: Point<bool>,
     far: Point<bool>,
-    /// Whether anything of the node is still off the grid and has frames left to settle.
-    unsettled: bool,
+    /// Whether the node's authored lengths still keep their fractions.
+    springing: bool,
 }
 
 impl LayoutCache {
@@ -1140,23 +1145,92 @@ struct Grid {
     scale_factor: f32,
     snap: bool,
     /// The `Loose` bits of the lengths an animation is changing, which keep their fractions.
-    loose: u16,
+    loose: u32,
 }
 
-/// Bits naming the groups of authored lengths that round to the grid before layout, so the ones
-/// an animation changes can keep their fractions while the rest round.
+/// Bits naming each authored length that rounds to the grid before layout, so the ones an
+/// animation changes keep their fractions while the rest round. A size takes two bits from its
+/// first, width then height, and a set of edges four, top, right, bottom then left.
 struct Loose;
 
 impl Loose {
-    const WIDTH: u16 = 1;
-    const HEIGHT: u16 = 1 << 1;
-    const MIN_SIZE: u16 = 1 << 2;
-    const MAX_SIZE: u16 = 1 << 3;
-    const INSET: u16 = 1 << 4;
-    const MARGIN: u16 = 1 << 5;
-    const PADDING: u16 = 1 << 6;
-    const GAP: u16 = 1 << 7;
-    const FLEX_BASIS: u16 = 1 << 8;
+    const SIZE: u32 = 1;
+    const MIN_SIZE: u32 = 1 << 2;
+    const MAX_SIZE: u32 = 1 << 4;
+    const INSET: u32 = 1 << 6;
+    const MARGIN: u32 = 1 << 10;
+    const PADDING: u32 = 1 << 14;
+    const GAP: u32 = 1 << 18;
+    const FLEX_BASIS: u32 = 1 << 20;
+
+    /// The bits of the sides of `edges` that differ from `was`, from `first` on.
+    fn edges<T: PartialEq + Clone + Debug + Default>(
+        edges: &Edges<T>,
+        was: &Edges<T>,
+        first: u32,
+    ) -> u32 {
+        [
+            edges.top != was.top,
+            edges.right != was.right,
+            edges.bottom != was.bottom,
+            edges.left != was.left,
+        ]
+        .into_iter()
+        .enumerate()
+        .filter(|(_, changed)| *changed)
+        .fold(0, |bits, (side, _)| bits | first << side)
+    }
+
+    /// The bits of the axes of `size` that differ from `was`, from `first` on.
+    fn size<T: PartialEq + Clone + Debug + Default>(
+        size: &Size<T>,
+        was: &Size<T>,
+        first: u32,
+    ) -> u32 {
+        let width = match size.width != was.width {
+            true => first,
+            false => 0,
+        };
+        let height = match size.height != was.height {
+            true => first << 1,
+            false => 0,
+        };
+        width | height
+    }
+}
+
+/// `edges` in device pixels, each side rounded unless its `Loose` bit from `first` on is loose.
+fn loose_edges<T: ToTaffy<U>, U>(
+    edges: &Edges<T>,
+    rem_size: Pixels,
+    grid: Grid,
+    first: u32,
+) -> TaffyRect<U>
+where
+    T: Clone + Debug + Default + PartialEq,
+{
+    TaffyRect {
+        top: edges.top.to_taffy(rem_size, grid.of(first)),
+        right: edges.right.to_taffy(rem_size, grid.of(first << 1)),
+        bottom: edges.bottom.to_taffy(rem_size, grid.of(first << 2)),
+        left: edges.left.to_taffy(rem_size, grid.of(first << 3)),
+    }
+}
+
+/// `size` in device pixels, each axis rounded unless its `Loose` bit from `first` on is loose.
+fn loose_size<T: ToTaffy<U>, U>(
+    size: &Size<T>,
+    rem_size: Pixels,
+    grid: Grid,
+    first: u32,
+) -> TaffySize<U>
+where
+    T: Clone + Debug + Default + PartialEq,
+{
+    TaffySize {
+        width: size.width.to_taffy(rem_size, grid.of(first)),
+        height: size.height.to_taffy(rem_size, grid.of(first << 1)),
+    }
 }
 
 impl Grid {
@@ -1169,12 +1243,12 @@ impl Grid {
     }
 
     /// The same grid with the lengths in `loose`, a set of `Loose` bits, keeping their fractions.
-    fn loosen(self, loose: u16) -> Self {
+    fn loosen(self, loose: u32) -> Self {
         Self { loose, ..self }
     }
 
     /// How the lengths under the `Loose` bit `length` turn into device pixels.
-    fn of(self, length: u16) -> Self {
+    fn of(self, length: u32) -> Self {
         Self {
             snap: self.snap && self.loose & length == 0,
             loose: 0,
@@ -1257,21 +1331,19 @@ layout_style! {
 impl LayoutStyle {
     /// Which authored lengths, the ones that round to the grid before layout, `style` changes,
     /// as `Loose` bits.
-    fn changed_lengths(&self, style: &Style) -> u16 {
-        [
-            (self.size.width != style.size.width, Loose::WIDTH),
-            (self.size.height != style.size.height, Loose::HEIGHT),
-            (self.min_size != style.min_size, Loose::MIN_SIZE),
-            (self.max_size != style.max_size, Loose::MAX_SIZE),
-            (self.inset != style.inset, Loose::INSET),
-            (self.margin != style.margin, Loose::MARGIN),
-            (self.padding != style.padding, Loose::PADDING),
-            (self.gap != style.gap, Loose::GAP),
-            (self.flex_basis != style.flex_basis, Loose::FLEX_BASIS),
-        ]
-        .into_iter()
-        .filter(|(changed, _)| *changed)
-        .fold(0, |bits, (_, bit)| bits | bit)
+    fn changed_lengths(&self, style: &Style) -> u32 {
+        let basis = match self.flex_basis != style.flex_basis {
+            true => Loose::FLEX_BASIS,
+            false => 0,
+        };
+        Loose::size(&style.size, &self.size, Loose::SIZE)
+            | Loose::size(&style.min_size, &self.min_size, Loose::MIN_SIZE)
+            | Loose::size(&style.max_size, &self.max_size, Loose::MAX_SIZE)
+            | Loose::edges(&style.inset, &self.inset, Loose::INSET)
+            | Loose::edges(&style.margin, &self.margin, Loose::MARGIN)
+            | Loose::edges(&style.padding, &self.padding, Loose::PADDING)
+            | Loose::size(&style.gap, &self.gap, Loose::GAP)
+            | basis
     }
 
     fn to_taffy(&self) -> taffy::style::Style {
@@ -1325,22 +1397,19 @@ impl LayoutStyle {
             overflow: self.overflow.into(),
             scrollbar_width: self.scrollbar_width.to_taffy(rem_size, grid),
             position: self.position.into(),
-            inset: self.inset.to_taffy(rem_size, grid.of(Loose::INSET)),
-            size: TaffySize {
-                width: self.size.width.to_taffy(rem_size, grid.of(Loose::WIDTH)),
-                height: self.size.height.to_taffy(rem_size, grid.of(Loose::HEIGHT)),
-            },
-            min_size: self.min_size.to_taffy(rem_size, grid.of(Loose::MIN_SIZE)),
-            max_size: self.max_size.to_taffy(rem_size, grid.of(Loose::MAX_SIZE)),
+            inset: loose_edges(&self.inset, rem_size, grid, Loose::INSET),
+            size: loose_size(&self.size, rem_size, grid, Loose::SIZE),
+            min_size: loose_size(&self.min_size, rem_size, grid, Loose::MIN_SIZE),
+            max_size: loose_size(&self.max_size, rem_size, grid, Loose::MAX_SIZE),
             aspect_ratio: self.aspect_ratio,
-            margin: self.margin.to_taffy(rem_size, grid.of(Loose::MARGIN)),
-            padding: self.padding.to_taffy(rem_size, grid.of(Loose::PADDING)),
+            margin: loose_edges(&self.margin, rem_size, grid, Loose::MARGIN),
+            padding: loose_edges(&self.padding, rem_size, grid, Loose::PADDING),
             border: border_widths_to_taffy(&self.border_widths, rem_size, grid.scale_factor),
             align_items: self.align_items.map(Into::into).unwrap_or_default(),
             align_self: self.align_self.map(|x| x.into()),
             align_content: self.align_content.map(Into::into).unwrap_or_default(),
             justify_content: self.justify_content.map(Into::into).unwrap_or_default(),
-            gap: self.gap.to_taffy(rem_size, grid.of(Loose::GAP)),
+            gap: loose_size(&self.gap, rem_size, grid, Loose::GAP),
             flex_direction: self.flex_direction.into(),
             flex_wrap: self.flex_wrap.into(),
             flex_basis: self
