@@ -6857,6 +6857,9 @@ impl Window {
     /// text that moves or scales glides rather than stepping. Text an animation moves through
     /// layout is placed at an eighth of a pixel too but stays hinted, so it keeps its shape.
     ///
+    /// A glyph painted fully transparent adds nothing to the scene, so it neither costs a sprite
+    /// nor stands between the layers painted around it.
+    ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_glyph(
         &mut self,
@@ -6869,6 +6872,9 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
+        if color.a <= 0. || element_opacity <= 0. {
+            return Ok(());
+        }
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
 
