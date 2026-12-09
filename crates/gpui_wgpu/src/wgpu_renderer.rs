@@ -295,6 +295,17 @@ struct BlurParams {
     /// How many times the texture the pass reads is halved, which tells it how much of that
     /// texture holds the frame.
     level: u32,
+    /// The part of the frame the pass reads, as left, top, right and bottom in frame pixels.
+    /// Taps past it drop out, as they do past the frame's edges.
+    reach: [f32; 4],
+}
+
+/// The area an open layer is composited through and the part of the frame its blur reads.
+/// Neighbours merged into one composite share both.
+#[derive(Clone, Copy)]
+struct Span {
+    clip: Bounds<ScaledPixels>,
+    reach: Bounds<ScaledPixels>,
 }
 
 /// How deeply filtered layers can nest before the innermost ones stop being filtered. Each depth
@@ -1586,6 +1597,22 @@ impl WgpuRendererCore {
         pass
     }
 
+    /// The whole frame, which a blur nothing clips reads.
+    fn whole_frame(&self) -> Bounds<ScaledPixels> {
+        Bounds::new(
+            point(ScaledPixels(0.), ScaledPixels(0.)),
+            self.frame_extent(),
+        )
+    }
+
+    /// The frame's size in scaled pixels.
+    fn frame_extent(&self) -> Size<ScaledPixels> {
+        size(
+            ScaledPixels(self.frame_size.0 as f32),
+            ScaledPixels(self.frame_size.1 as f32),
+        )
+    }
+
     /// A bounds rectangle as a scissor for a target shrunk by the given factor.
     fn scissor(&self, bounds: Bounds<ScaledPixels>, shrink: u32) -> [u32; 4] {
         let (width, height) = shrunk(self.frame_size, shrink);
@@ -1706,15 +1733,22 @@ impl WgpuRendererCore {
         spare: bool,
         sigma: f32,
         clip: Option<Bounds<ScaledPixels>>,
+        reach: Bounds<ScaledPixels>,
         instance_offset: &mut u64,
     ) -> Result<wgpu::TextureView> {
         match BlurPasses::for_sigma(sigma) {
             BlurPasses::Gaussian(sigma) => {
-                self.gaussian_blur(encoder, source, spare, sigma, clip, instance_offset)
+                self.gaussian_blur(encoder, source, spare, sigma, clip, reach, instance_offset)
             }
-            BlurPasses::Pyramid(pyramid) => {
-                self.pyramid_blur(encoder, source, spare, pyramid, clip, instance_offset)
-            }
+            BlurPasses::Pyramid(pyramid) => self.pyramid_blur(
+                encoder,
+                source,
+                spare,
+                pyramid,
+                clip,
+                reach,
+                instance_offset,
+            ),
         }
     }
 
@@ -1728,9 +1762,10 @@ impl WgpuRendererCore {
         spare: bool,
         sigma: f32,
         clip: Option<Bounds<ScaledPixels>>,
+        reach: Bounds<ScaledPixels>,
         instance_offset: &mut u64,
     ) -> Result<wgpu::TextureView> {
-        let scratch = self.gaussian_across(encoder, source, sigma, clip, instance_offset)?;
+        let scratch = self.gaussian_across(encoder, source, sigma, clip, reach, instance_offset)?;
         let down = self.write_instance_binding(
             "gaussian_down_bind_group",
             instance_offset,
@@ -1738,6 +1773,7 @@ impl WgpuRendererCore {
                 direction: [0., 1.],
                 radius: sigma,
                 level: 0,
+                reach: corners_of(reach),
             }],
         )?;
         let settled = match spare {
@@ -1766,6 +1802,7 @@ impl WgpuRendererCore {
         source: &wgpu::TextureView,
         sigma: f32,
         clip: Option<Bounds<ScaledPixels>>,
+        reach: Bounds<ScaledPixels>,
         instance_offset: &mut u64,
     ) -> Result<wgpu::TextureView> {
         let across = self.write_instance_binding(
@@ -1775,6 +1812,7 @@ impl WgpuRendererCore {
                 direction: [1., 0.],
                 radius: sigma,
                 level: 0,
+                reach: corners_of(reach),
             }],
         )?;
         let scratch = self.filter_view(FilterTarget::Scratch);
@@ -1803,9 +1841,11 @@ impl WgpuRendererCore {
         spare: bool,
         pyramid: Pyramid,
         clip: Option<Bounds<ScaledPixels>>,
+        reach: Bounds<ScaledPixels>,
         instance_offset: &mut u64,
     ) -> Result<wgpu::TextureView> {
         let deepest = pyramid.levels;
+        let reach = corners_of(reach);
         // A pass reads a level of its own, so each gets its own parameters, which name it.
         let mut params = |label: &str, level: usize, direction: [f32; 2], radius: f32| {
             self.write_instance_binding(
@@ -1815,6 +1855,7 @@ impl WgpuRendererCore {
                     direction,
                     radius,
                     level: level as u32,
+                    reach,
                 }],
             )
         };
@@ -1900,6 +1941,7 @@ impl WgpuRendererCore {
         instance_offset: &mut u64,
     ) -> Result<wgpu::TextureView> {
         let deepest = soft.levels;
+        let reach = corners_of(self.whole_frame());
         let mut params = |label: &str, level: usize, direction: [f32; 2], radius: f32| {
             self.write_instance_binding(
                 label,
@@ -1908,6 +1950,7 @@ impl WgpuRendererCore {
                     direction,
                     radius,
                     level: level as u32,
+                    reach,
                 }],
             )
         };
@@ -2727,7 +2770,8 @@ impl WgpuRendererCore {
             // What each open layer will be composited through: neighbours that ask for the same
             // filter share one target, so a list of separately blurred rows costs one pass, not one
             // per row.
-            let mut spans: Vec<Bounds<ScaledPixels>> = Vec::new();
+            let mut spans: Vec<Span> = Vec::new();
+            let extent = self.frame_extent();
             let viewport_width = self.frame_size.0 as f32;
             let viewport_height = self.frame_size.1 as f32;
             let mut quad_cursor: u32 = 0;
@@ -2756,7 +2800,10 @@ impl WgpuRendererCore {
                         let held = scene.effects[*open];
                         if held.can_merge_with(&next) {
                             *open = wanted[shared];
-                            *span = span.union(&next.destination_clip());
+                            *span = Span {
+                                clip: span.clip.union(&next.destination_clip()),
+                                reach: span.reach.union(&next.blur_reach(extent)),
+                            };
                             merged = true;
                             break;
                         }
@@ -2764,13 +2811,17 @@ impl WgpuRendererCore {
 
                     let index = stack.pop().expect("the stack is not empty");
                     let layer = scene.effects[index];
-                    let clip = spans.pop().unwrap_or_else(|| layer.destination_clip());
+                    let Span { clip, reach } = spans.pop().unwrap_or_else(|| Span {
+                        clip: layer.destination_clip(),
+                        reach: layer.blur_reach(extent),
+                    });
 
                     drop(pass);
                     let (onto, blurred, params, composite) = self.close_layer(
                         &mut encoder,
                         layer,
                         clip,
+                        reach,
                         stack.len(),
                         &main_view,
                         &mut instance_offset,
@@ -2810,7 +2861,10 @@ impl WgpuRendererCore {
                         &self.resources().globals_bind_group,
                     );
                     stack.push(*index);
-                    spans.push(layer.destination_clip());
+                    spans.push(Span {
+                        clip: layer.destination_clip(),
+                        reach: layer.blur_reach(extent),
+                    });
                 }
 
                 // Quad shaders assign each quad its own depth.
@@ -2960,6 +3014,7 @@ impl WgpuRendererCore {
                                 false,
                                 sigma,
                                 clip,
+                                self.whole_frame(),
                                 &mut instance_offset,
                             )?,
                         };
@@ -2989,13 +3044,17 @@ impl WgpuRendererCore {
 
             while let Some(index) = stack.pop() {
                 let layer = scene.effects[index];
-                let clip = spans.pop().unwrap_or_else(|| layer.destination_clip());
+                let Span { clip, reach } = spans.pop().unwrap_or_else(|| Span {
+                    clip: layer.destination_clip(),
+                    reach: layer.blur_reach(extent),
+                });
 
                 drop(pass);
                 let (onto, blurred, params, composite) = self.close_layer(
                     &mut encoder,
                     layer,
                     clip,
+                    reach,
                     stack.len(),
                     &main_view,
                     &mut instance_offset,
@@ -3073,6 +3132,7 @@ impl WgpuRendererCore {
         encoder: &mut wgpu::CommandEncoder,
         layer: LayerEffect,
         clip: Bounds<ScaledPixels>,
+        reach: Bounds<ScaledPixels>,
         depth: usize,
         main_view: &wgpu::TextureView,
         instance_offset: &mut u64,
@@ -3088,9 +3148,12 @@ impl WgpuRendererCore {
             None => main_view.clone(),
         };
         let mut mask = mask_params(layer, clip);
-        // A narrow blur leaves its pass down to the composite, which saves a pass of its own.
+        // A narrow blur leaves its pass down to the composite, which saves a pass of its own. The
+        // composite reads the whole frame, so a blur a clip cuts runs its pass down itself.
         let folded = match BlurPasses::for_sigma(layer.filter.blur) {
-            BlurPasses::Gaussian(sigma) if layer.filter.blurs() => Some(sigma),
+            BlurPasses::Gaussian(sigma) if layer.filter.blurs() && reach == self.whole_frame() => {
+                Some(sigma)
+            }
             _ => None,
         };
         let (blurred, composite) = match (folded, layer.filter.blurs()) {
@@ -3101,6 +3164,7 @@ impl WgpuRendererCore {
                     &source,
                     sigma,
                     Some(layer.blur_bounds(clip)),
+                    reach,
                     instance_offset,
                 )?;
                 (across, Composite::Blurred)
@@ -3112,6 +3176,7 @@ impl WgpuRendererCore {
                     true,
                     layer.filter.blur,
                     Some(layer.blur_bounds(clip)),
+                    reach,
                     instance_offset,
                 )?,
                 Composite::of(layer),
@@ -4374,6 +4439,16 @@ impl RenderingParameters {
             subpixel_enhanced_contrast,
         }
     }
+}
+
+/// A bounds rectangle as its left, top, right and bottom edges, the way a blur pass reads it.
+fn corners_of(bounds: Bounds<ScaledPixels>) -> [f32; 4] {
+    [
+        bounds.left().0,
+        bounds.top().0,
+        bounds.right().0,
+        bounds.bottom().0,
+    ]
 }
 
 #[cfg(test)]

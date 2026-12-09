@@ -234,6 +234,14 @@ impl FilterTargets {
     }
 }
 
+/// The area an open layer is composited through and the part of the frame its blur reads.
+/// Neighbours merged into one composite share both.
+#[derive(Clone, Copy)]
+struct Span {
+    clip: Bounds<ScaledPixels>,
+    reach: Bounds<ScaledPixels>,
+}
+
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct FilterParams {
@@ -248,19 +256,23 @@ struct FilterParams {
     fade_left: f32,
     fade_right: f32,
     translation: [f32; 2],
-    /// How many texels of the texture a blur pass reads hold the frame. A blur level rounds its
-    /// size up, so its last texel can hang past the frame's edge.
-    extent: [f32; 2],
+    /// The texel of the texture a blur pass reads where the part it may read ends: the frame's
+    /// far corner, or a clip that cuts the layer short of it. A blur level rounds its size up,
+    /// so its last texel can hang past the frame's edge.
+    end: [f32; 2],
     /// The bounds a layer is clipped to in source coordinates, rounded by `corners`.
     clip: Bounds<ScaledPixels>,
     /// The corner radii of `clip`. All zero leaves the layer unclipped.
     corners: Corners<ScaledPixels>,
     /// How far the corners of `clip` are smoothed towards a squircle.
     corner_smoothing: f32,
+    /// The texel of the texture a blur pass reads where the part it may read starts, as `end`
+    /// ends it.
+    start: [f32; 2],
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<FilterParams>() == 31 * std::mem::size_of::<f32>());
+    assert!(std::mem::size_of::<FilterParams>() == 33 * std::mem::size_of::<f32>());
     assert!(std::mem::offset_of!(FilterParams, source_bounds) == 0);
     assert!(std::mem::offset_of!(FilterParams, fade_bounds) == 16);
     assert!(std::mem::offset_of!(FilterParams, direction) == 32);
@@ -272,10 +284,11 @@ const _: () = {
     assert!(std::mem::offset_of!(FilterParams, fade_left) == 64);
     assert!(std::mem::offset_of!(FilterParams, fade_right) == 68);
     assert!(std::mem::offset_of!(FilterParams, translation) == 72);
-    assert!(std::mem::offset_of!(FilterParams, extent) == 80);
+    assert!(std::mem::offset_of!(FilterParams, end) == 80);
     assert!(std::mem::offset_of!(FilterParams, clip) == 88);
     assert!(std::mem::offset_of!(FilterParams, corners) == 104);
     assert!(std::mem::offset_of!(FilterParams, corner_smoothing) == 120);
+    assert!(std::mem::offset_of!(FilterParams, start) == 124);
 };
 
 #[derive(Clone, Copy)]
@@ -567,6 +580,7 @@ impl DirectXRenderer {
         stack: &[usize],
         layer: LayerEffect,
         clip: Bounds<ScaledPixels>,
+        reach: Bounds<ScaledPixels>,
         mirrored: bool,
     ) -> Result<()> {
         let depth = stack.len();
@@ -584,6 +598,7 @@ impl DirectXRenderer {
                 Some(depth),
                 layer.filter.blur,
                 Some(layer.blur_bounds(clip)),
+                Some(reach),
             )?,
             false => source,
         };
@@ -652,11 +667,30 @@ impl DirectXRenderer {
         spare: Option<usize>,
         sigma: f32,
         clip: Option<Bounds<ScaledPixels>>,
+        reach: Option<Bounds<ScaledPixels>>,
     ) -> Result<Option<ID3D11ShaderResourceView>> {
         match BlurPasses::for_sigma(sigma) {
-            BlurPasses::Gaussian(sigma) => self.gaussian_blur(source, spare, sigma, clip),
-            BlurPasses::Pyramid(pyramid) => self.pyramid_blur(source, spare, pyramid, clip),
+            BlurPasses::Gaussian(sigma) => self.gaussian_blur(source, spare, sigma, clip, reach),
+            BlurPasses::Pyramid(pyramid) => self.pyramid_blur(source, spare, pyramid, clip, reach),
         }
+    }
+
+    /// The part of the frame a blur pass may read, from its start to its end in frame pixels:
+    /// `reach` within the frame, or the whole frame without one.
+    fn blur_span(&self, reach: Option<Bounds<ScaledPixels>>) -> Result<([f32; 2], [f32; 2])> {
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let frame = [resources.viewport.Width, resources.viewport.Height];
+        let (start, end) = match reach {
+            Some(reach) => (
+                [reach.left().0.max(0.), reach.top().0.max(0.)],
+                [
+                    reach.right().0.min(frame[0]),
+                    reach.bottom().0.min(frame[1]),
+                ],
+            ),
+            None => ([0., 0.], frame),
+        };
+        Ok((start, [end[0].max(start[0]), end[1].max(start[1])]))
     }
 
     /// Blurs a source across into the scratch target and down into level zero, or back into the
@@ -668,21 +702,21 @@ impl DirectXRenderer {
         spare: Option<usize>,
         sigma: f32,
         clip: Option<Bounds<ScaledPixels>>,
+        reach: Option<Bounds<ScaledPixels>>,
     ) -> Result<Option<ID3D11ShaderResourceView>> {
-        let extent = {
-            let resources = self.resources.as_ref().context("resources missing")?;
-            [resources.viewport.Width, resources.viewport.Height]
-        };
+        let (start, end) = self.blur_span(reach)?;
         let across = FilterParams {
             direction: [1., 0.],
             radius: sigma,
-            extent,
+            start,
+            end,
             ..Default::default()
         };
         let down = FilterParams {
             direction: [0., 1.],
             radius: sigma,
-            extent,
+            start,
+            end,
             ..Default::default()
         };
         let region = |renderer: &Self, margin: f32| match clip {
@@ -718,20 +752,19 @@ impl DirectXRenderer {
         spare: Option<usize>,
         pyramid: Pyramid,
         clip: Option<Bounds<ScaledPixels>>,
+        reach: Option<Bounds<ScaledPixels>>,
     ) -> Result<Option<ID3D11ShaderResourceView>> {
         let deepest = pyramid.levels;
-        let frame = {
-            let resources = self.resources.as_ref().context("resources missing")?;
-            (resources.viewport.Width, resources.viewport.Height)
-        };
+        let (start, end) = self.blur_span(reach)?;
         // A pass reads a level of its own, so each gets its own parameters, which carry how
-        // much of that level holds the frame.
+        // much of that level it may read.
         let params = |level: usize, direction: [f32; 2], radius: f32| {
             let shrink = (1u32 << level) as f32;
             FilterParams {
                 direction,
                 radius,
-                extent: [frame.0 / shrink, frame.1 / shrink],
+                start: [start[0] / shrink, start[1] / shrink],
+                end: [end[0] / shrink, end[1] / shrink],
                 ..Default::default()
             }
         };
@@ -925,7 +958,7 @@ impl DirectXRenderer {
             stack.len(),
             clip.map(|clip| clip.dilate(BlurPasses::for_sigma(sigma).source_margin())),
         )?;
-        let blurred = self.blur_source(frame, None, sigma, clip)?;
+        let blurred = self.blur_source(frame, None, sigma, clip, None)?;
         self.resume_target(stack, mirrored)?;
 
         let (_, device_context, sampler, batch_params) = self.pipeline_handles()?;
@@ -1189,7 +1222,14 @@ impl DirectXRenderer {
         let mut stack: Vec<usize> = Vec::new();
         // What each open layer will be composited through: neighbours that ask for the same filter
         // share one target, so a list of separately blurred rows costs one pass, not one per row.
-        let mut spans: Vec<Bounds<ScaledPixels>> = Vec::new();
+        let mut spans: Vec<Span> = Vec::new();
+        let extent = {
+            let resources = self.resources.as_ref().context("resources missing")?;
+            size(
+                ScaledPixels(resources.viewport.Width),
+                ScaledPixels(resources.viewport.Height),
+            )
+        };
 
         let annotation = self
             .devices
@@ -1235,7 +1275,10 @@ impl DirectXRenderer {
                     let layer = scene.effects[*open];
                     if layer.can_merge_with(&next) {
                         *open = wanted[shared];
-                        *span = span.union(&next.destination_clip());
+                        *span = Span {
+                            clip: span.clip.union(&next.destination_clip()),
+                            reach: span.reach.union(&next.blur_reach(extent)),
+                        };
                         merged = true;
                         break;
                     }
@@ -1243,8 +1286,11 @@ impl DirectXRenderer {
 
                 let index = stack.pop().expect("the stack is not empty");
                 let layer = scene.effects[index];
-                let clip = spans.pop().unwrap_or_else(|| layer.destination_clip());
-                self.close_layer(&stack, layer, clip, mirrored)?;
+                let Span { clip, reach } = spans.pop().unwrap_or_else(|| Span {
+                    clip: layer.destination_clip(),
+                    reach: layer.blur_reach(extent),
+                });
+                self.close_layer(&stack, layer, clip, reach, mirrored)?;
             }
 
             for index in wanted.iter().skip(shared + usize::from(merged)) {
@@ -1254,7 +1300,10 @@ impl DirectXRenderer {
                 let layer = scene.effects[*index];
                 self.open_layer(stack.len())?;
                 stack.push(*index);
-                spans.push(layer.destination_clip());
+                spans.push(Span {
+                    clip: layer.destination_clip(),
+                    reach: layer.blur_reach(extent),
+                });
             }
 
             // Quad shaders assign each quad its own depth.
@@ -1332,8 +1381,11 @@ impl DirectXRenderer {
 
         while let Some(index) = stack.pop() {
             let layer = scene.effects[index];
-            let clip = spans.pop().unwrap_or_else(|| layer.destination_clip());
-            self.close_layer(&stack, layer, clip, mirrored)?;
+            let Span { clip, reach } = spans.pop().unwrap_or_else(|| Span {
+                clip: layer.destination_clip(),
+                reach: layer.blur_reach(extent),
+            });
+            self.close_layer(&stack, layer, clip, reach, mirrored)?;
         }
 
         if mirrored {

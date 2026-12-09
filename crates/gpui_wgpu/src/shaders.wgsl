@@ -1684,11 +1684,14 @@ fn fs_backdrop_punch(input: BackdropVarying) -> @location(0) vec4<f32> {
 // Nothing lies past the frame's edges, so every pass weighs its taps by how much of each falls
 // inside the frame and divides by the weight it kept. A blur against an edge then averages what
 // is there instead of stretching the border row across the kernel, which made every row that
-// scrolled out under the edge flash through the blur on its way.
+// scrolled out under the edge flash through the blur on its way. A layer a clip cuts holds
+// nothing past the cut either, so its blur stops there the same way: `reach` is the part of the
+// frame a pass reads, as left, top, right and bottom in frame pixels.
 struct Blur {
     direction: vec2<f32>,
     radius: f32,
     level: u32,
+    reach: vec4<f32>,
 }
 
 struct BlurVarying {
@@ -1706,24 +1709,28 @@ fn vs_blur(@builtin(vertex_index) vertex_id: u32) -> BlurVarying {
     return out;
 }
 
-// How many texels of a texture halved `level` times hold the frame. A level rounds its size
-// up, so its last texel can hang past the frame's edge.
-fn blur_extent(level: u32) -> vec2<f32> {
-    return globals.viewport_size / f32(1u << level);
+// The texels of a texture halved `blur.level` times that a pass reads, as the corners of the
+// blur's reach within the frame. A level rounds its size up, so its last texel can hang past the
+// frame's edge.
+fn blur_extent(blur: Blur) -> vec4<f32> {
+    let shrink = f32(1u << blur.level);
+    let start = max(blur.reach.xy, vec2<f32>(0.0));
+    let end = min(blur.reach.zw, globals.viewport_size);
+    return vec4<f32>(start, max(start, end)) / shrink;
 }
 
-// How much of a texel wide footprint centred at `at`, in texels, lies within `0..extent` on both
+// How much of a texel wide footprint centred at `at`, in texels, lies within `extent` on both
 // axes.
-fn blur_inside(at: vec2<f32>, extent: vec2<f32>) -> f32 {
-    let span = saturate(min(at + 0.5, extent) - max(at - 0.5, vec2<f32>(0.0)));
+fn blur_inside(at: vec2<f32>, extent: vec4<f32>) -> f32 {
+    let span = saturate(min(at + 0.5, extent.zw) - max(at - 0.5, extent.xy));
     return span.x * span.y;
 }
 
-// How much of a texel wide span centred at `at`, in texels, lies within `0..limit` along one
+// How much of a texel wide span centred at `at`, in texels, lies within `start..end` along one
 // axis. A gaussian pass reads along one axis only, so a texel's coverage across it is the same
 // for every tap and must not weigh the taps against the centre.
-fn blur_along(at: f32, limit: f32) -> f32 {
-    return saturate(min(at + 0.5, limit) - max(at - 0.5, 0.0));
+fn blur_along(at: f32, start: f32, end: f32) -> f32 {
+    return saturate(min(at + 0.5, end) - max(at - 0.5, start));
 }
 
 // Pairs neighbouring taps into one bilinear fetch placed between them by their weights, which
@@ -1732,22 +1739,23 @@ fn blur_along(at: f32, limit: f32) -> f32 {
 @fragment
 fn fs_gaussian(input: BlurVarying) -> @location(0) vec4<f32> {
     let blur = load_blur(0u);
-    return gaussian_pass(input.uv, blur.direction, blur.radius, blur_extent(blur.level));
+    return gaussian_pass(input.uv, blur.direction, blur.radius, blur_extent(blur));
 }
 
 // One gaussian pass along `direction` at `uv`, with `radius` as its standard deviation. Every
 // tap, the centre too, counts by how much of it lies within `extent` along `direction`: a tap
 // past it drops out of the pair it belongs to, and the pass divides by what is left.
-fn gaussian_pass(uv: vec2<f32>, direction: vec2<f32>, radius: f32, extent: vec2<f32>) -> vec4<f32> {
+fn gaussian_pass(uv: vec2<f32>, direction: vec2<f32>, radius: f32, extent: vec4<f32>) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(t_sprite));
     let texel = direction / size;
     let axis = dot(uv * size, direction);
-    let limit = dot(extent, direction);
+    let start = dot(extent.xy, direction);
+    let end = dot(extent.zw, direction);
     let sigma = max(radius, 0.0001);
     let reach = min(ceil(sigma * 3.0), 24.0);
     let spread = 2.0 * sigma * sigma;
 
-    let own = blur_along(axis, limit);
+    let own = blur_along(axis, start, end);
     var total = own * textureSample(t_sprite, s_sprite, uv);
     var weight = own;
     var inner = 1.0;
@@ -1756,8 +1764,8 @@ fn gaussian_pass(uv: vec2<f32>, direction: vec2<f32>, radius: f32, extent: vec2<
         let inner_weight = exp(-inner * inner / spread);
         let outer_weight = select(0.0, exp(-outer * outer / spread), outer <= reach);
         for (var side = -1.0; side <= 1.0; side += 2.0) {
-            let inner_tap = inner_weight * blur_along(axis + inner * side, limit);
-            let outer_tap = outer_weight * blur_along(axis + outer * side, limit);
+            let inner_tap = inner_weight * blur_along(axis + inner * side, start, end);
+            let outer_tap = outer_weight * blur_along(axis + outer * side, start, end);
             let pair = inner_tap + outer_tap;
             let at = texel * (side * (inner * inner_tap + outer * outer_tap) / max(pair, 0.0001));
             total += pair * textureSample(t_sprite, s_sprite, uv + at);
@@ -1771,7 +1779,7 @@ fn gaussian_pass(uv: vec2<f32>, direction: vec2<f32>, radius: f32, extent: vec2<
 
 // Four taps at `centre` plus each of `offsets` and their mirror images, in texels of the texture
 // read, each weighed by how much of it falls within `extent`.
-fn pyramid_taps(centre: vec2<f32>, offset: vec2<f32>, extent: vec2<f32>) -> vec4<f32> {
+fn pyramid_taps(centre: vec2<f32>, offset: vec2<f32>, extent: vec4<f32>) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(t_sprite));
     var total = vec4<f32>(0.0);
     var weight = 0.0;
@@ -1791,7 +1799,7 @@ fn pyramid_taps(centre: vec2<f32>, offset: vec2<f32>, extent: vec2<f32>) -> vec4
 @fragment
 fn fs_pyramid_down(input: BlurVarying) -> @location(0) vec4<f32> {
     let blur = load_blur(0u);
-    return pyramid_taps(input.position.xy * 2.0, vec2<f32>(1.0), blur_extent(blur.level));
+    return pyramid_taps(input.position.xy * 2.0, vec2<f32>(1.0), blur_extent(blur));
 }
 
 // Doubles the level it reads, back towards full size. Four bilinear taps half a texel out on
@@ -1800,7 +1808,7 @@ fn fs_pyramid_down(input: BlurVarying) -> @location(0) vec4<f32> {
 @fragment
 fn fs_pyramid_up(input: BlurVarying) -> @location(0) vec4<f32> {
     let blur = load_blur(0u);
-    return pyramid_taps(input.position.xy * 0.5, vec2<f32>(0.5), blur_extent(blur.level));
+    return pyramid_taps(input.position.xy * 0.5, vec2<f32>(0.5), blur_extent(blur));
 }
 
 // A software rasteriser blurs a wide backdrop without a pyramid's passes back up: it runs the
@@ -1935,14 +1943,14 @@ fn fs_mask_gaussian(input: BlurVarying) -> @location(0) vec4<f32> {
 
     // the taps past the frame's edge drop out, as in `gaussian_pass`
     let limit = globals.viewport_size.y;
-    let own = blur_along(centre.y, limit);
+    let own = blur_along(centre.y, 0.0, limit);
     var total = own * textureSample(t_sprite, s_sprite, uv);
     var weight = own;
     var tap = 1.0;
     while (tap <= reach) {
         let tap_weight = exp(-tap * tap / spread);
-        let below = tap_weight * blur_along(centre.y + tap, limit);
-        let above = tap_weight * blur_along(centre.y - tap, limit);
+        let below = tap_weight * blur_along(centre.y + tap, 0.0, limit);
+        let above = tap_weight * blur_along(centre.y - tap, 0.0, limit);
         total += below * textureSample(t_sprite, s_sprite, uv + texel * tap);
         total += above * textureSample(t_sprite, s_sprite, uv - texel * tap);
         weight += below + above;
