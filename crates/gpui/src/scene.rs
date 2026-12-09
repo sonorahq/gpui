@@ -211,6 +211,89 @@ impl Culled {
     }
 }
 
+/// Where the glyphs a line drew stand, by the boxes text culls glyphs with, and how far the
+/// glyphs themselves reach past those boxes. A render leaves out a glyph whose box no longer
+/// meets its mask, where a replay that moved it keeps whatever of the glyph still shows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shown {
+    /// Along each axis, the span the ends of the boxes fall in, in device pixels.
+    pub(crate) ends: [Span; 2],
+    /// Along each axis, the span the starts of the boxes fall in, in device pixels.
+    pub(crate) starts: [Span; 2],
+    /// Along each axis, how far a glyph reaches past the end of its box and before its start.
+    pub(crate) past: [Span; 2],
+    /// The device mask the glyphs were drawn inside.
+    pub(crate) mask: Bounds<ScaledPixels>,
+}
+
+impl Shown {
+    /// A line whose first glyph has the box `bounds` and drew `glyph`, inside `mask`.
+    pub(crate) fn new(
+        bounds: Bounds<ScaledPixels>,
+        glyph: Option<Bounds<ScaledPixels>>,
+        mask: Bounds<ScaledPixels>,
+    ) -> Self {
+        let mut shown = Self {
+            ends: [0, 1].map(|axis| {
+                let end = span(bounds, axis).1;
+                (end, end)
+            }),
+            starts: [0, 1].map(|axis| {
+                let start = span(bounds, axis).0;
+                (start, start)
+            }),
+            past: [(0., 0.); 2],
+            mask,
+        };
+        shown.include(bounds, glyph);
+        shown
+    }
+
+    /// Takes in one more glyph whose box is `bounds` and which drew `glyph`.
+    pub(crate) fn include(
+        &mut self,
+        bounds: Bounds<ScaledPixels>,
+        glyph: Option<Bounds<ScaledPixels>>,
+    ) {
+        for axis in 0..2 {
+            let (start, end) = span(bounds, axis);
+            let widen = |(low, high): Span, at: f32| (low.min(at), high.max(at));
+            self.ends[axis] = widen(self.ends[axis], end);
+            self.starts[axis] = widen(self.starts[axis], start);
+            if let Some(glyph) = glyph {
+                let (glyph_start, glyph_end) = span(glyph, axis);
+                let (after, before) = self.past[axis];
+                self.past[axis] = (after.max(glyph_end - end), before.max(start - glyph_start));
+            }
+        }
+    }
+
+    /// The same line moved by `shift`.
+    pub(crate) fn moved(self, shift: &Shift) -> Self {
+        let offset = [shift.device.x.0, shift.device.y.0];
+        let move_span = |(low, high): Span, axis: usize| (low + offset[axis], high + offset[axis]);
+        Self {
+            ends: [0, 1].map(|axis| move_span(self.ends[axis], axis)),
+            starts: [0, 1].map(|axis| move_span(self.starts[axis], axis)),
+            mask: shift.mask(self.mask),
+            ..self
+        }
+    }
+
+    /// Whether moving the line by `offset` device pixels along `axis`, inside a mask spanning
+    /// `outer` there, lands one of its boxes where a render would leave the glyph out while a
+    /// replay would still show part of it. A device pixel of slack on either side covers how
+    /// masks round out to the device grid.
+    pub(crate) fn diverges(&self, axis: usize, offset: f32, outer: Span) -> bool {
+        let (start, end) = outer;
+        let meets =
+            |(low, high): Span, (from, to): Span| low + offset <= to && high + offset >= from;
+        let (after, before) = self.past[axis];
+        (after > 0. && meets(self.ends[axis], (start - after - 1., start + 1.)))
+            || (before > 0. && meets(self.starts[axis], (end - 1., end + before + 1.)))
+    }
+}
+
 /// Where `bounds` starts and ends along `axis`, 0 for x and 1 for y.
 #[inline]
 pub(crate) fn span(bounds: Bounds<ScaledPixels>, axis: usize) -> Span {
@@ -497,6 +580,8 @@ pub struct Scene {
     /// What this frame left out whole because it lay outside its clip, in the order it was
     /// left out.
     culled: Vec<Culled>,
+    /// How far the glyphs of each line this frame drew reach, in the order they were drawn.
+    shown: Vec<Shown>,
 }
 
 #[expect(missing_docs)]
@@ -526,6 +611,7 @@ impl Scene {
         self.overscan = Size::default();
         self.animations.clear();
         self.culled.clear();
+        self.shown.clear();
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -616,6 +702,22 @@ impl Scene {
     /// glyphs, among the primitives clipped away.
     pub(crate) fn note_clipped_away(&mut self, culled: Culled) {
         self.culled.push(culled);
+    }
+
+    /// How many lines of glyphs this frame drew, which marks where a run of paint operations
+    /// starts in [`Self::shown_since`].
+    pub(crate) fn shown_count(&self) -> usize {
+        self.shown.len()
+    }
+
+    /// How far the glyphs of the lines drawn from the count `start` on reach.
+    pub(crate) fn shown_since(&self, start: usize) -> &[Shown] {
+        &self.shown[start..]
+    }
+
+    /// Notes how far the glyphs of a line just drawn reach.
+    pub(crate) fn note_shown(&mut self, shown: Shown) {
+        self.shown.push(shown);
     }
 
     /// What a replay that moves the paint operations `range` has to know about them, with
@@ -3817,6 +3919,39 @@ impl From<PaintedPath> for Primitive {
 mod tests {
     use super::*;
     use crate::{point, size};
+
+    /// A box 10 wide spanning `top` to `bottom` down the y axis.
+    fn band(top: f32, bottom: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(top)),
+            size: size(ScaledPixels(10.), ScaledPixels(bottom - top)),
+        }
+    }
+
+    #[test]
+    fn a_moved_line_diverges_only_where_a_render_culls_a_glyph_that_still_shows() {
+        // The glyph sits lower than its box, as on a line taller than its font, and reaches 4
+        // past the box's end.
+        let lower = Shown::new(band(0., 20.), Some(band(6., 24.)), band(-100., 400.));
+        let mask = (50., 300.);
+        // Its box lands well above the mask, inside the gap where the glyph still shows, and
+        // inside the mask.
+        assert!(!lower.diverges(1, 20., mask));
+        assert!(lower.diverges(1, 28., mask));
+        assert!(!lower.diverges(1, 40., mask));
+        // Past the far end the glyph starts after its box, so it leaves no gap there.
+        assert!(!lower.diverges(1, 300., mask));
+
+        // A glyph that rises 3 above its box leaves a gap past the far end instead.
+        let higher = Shown::new(band(0., 20.), Some(band(-3., 15.)), band(-100., 400.));
+        assert!(higher.diverges(1, 301., mask));
+        assert!(!higher.diverges(1, 310., mask));
+        assert!(!higher.diverges(1, 28., mask));
+
+        // A line that drew no glyph leaves nothing to diverge.
+        let blank = Shown::new(band(0., 20.), None, band(-100., 400.));
+        assert!(!blank.diverges(1, 28., mask));
+    }
 
     fn square(x: f32) -> Bounds<ScaledPixels> {
         Bounds {

@@ -31,7 +31,7 @@ use crate::{
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, ScrollCoast, TouchGestureRecognizer};
 use crate::interactive::TouchEvent;
-use crate::scene::{Footprint, Shift};
+use crate::scene::{Footprint, Shift, Shown};
 
 /// A gaussian is cut off after three standard deviations.
 const BLUR_REACH: f32 = 3.;
@@ -1601,6 +1601,9 @@ pub struct Window {
     backdrop_overscan: Size<DevicePixels>,
     /// Frames left before a wider overscan than the last frame needed shrinks.
     overscan_hold_frames: u8,
+    /// Where the glyph painted last landed in device pixels, `None` when it drew nothing, so
+    /// text can tell how far its glyphs reach past the boxes it culls them with.
+    pub(crate) last_glyph: Option<Bounds<ScaledPixels>>,
     /// How many scaled layers are open. Nothing inside one is drawn past the edges, since the
     /// scale could carry it back into the window.
     overscan_suppressed: usize,
@@ -2876,6 +2879,7 @@ impl Window {
             backdrop_overscan: Size::default(),
             overscan_hold_frames: 0,
             overscan_suppressed: 0,
+            last_glyph: None,
             layout_engine: Some(TaffyLayoutEngine::new()),
             root: None,
             element_id_stack: ElementIdStack::default(),
@@ -5405,6 +5409,7 @@ impl Window {
         prepaint: &Range<PrepaintStateIndex>,
         paint: &Range<PaintIndex>,
         footprint: &Footprint,
+        shown: &[Shown],
     ) -> Option<Shift> {
         if was.size != now.size || footprint.fixed {
             return None;
@@ -5467,6 +5472,17 @@ impl Window {
         // Something the mask around the view left out whole could come into view along an
         // axis the view moves across it, unless the move keeps it on the side it lay on.
         let offset = [device.x.0, device.y.0];
+        // A render leaves out a glyph whose culling box no longer meets the mask around it,
+        // where a replay would keep the part of it that still shows. Only lines drawn inside
+        // the mask around the view along an axis it moves across can land there.
+        if shown.iter().any(|shown| {
+            let same = crate::scene::same_along(&shown.mask, &from);
+            (0..2).any(|axis| {
+                !rigid[axis] && same[axis] && shown.diverges(axis, offset[axis], span(to, axis))
+            })
+        }) {
+            return None;
+        }
         if (0..2).any(|axis| {
             let (start, end) = span(to, axis);
             !rigid[axis]
@@ -6990,6 +7006,7 @@ impl Window {
             hinted: self.pixel_snapping,
         };
 
+        self.last_glyph = None;
         let (raster_bounds, tile) =
             self.glyph_cache
                 .resolve_glyph(params, &self.text_system, &self.sprite_atlas)?;
@@ -6999,6 +7016,7 @@ impl Window {
                 size: tile.bounds.size.map(Into::into),
             };
             let content_mask = self.snapped_content_mask();
+            self.last_glyph = Some(bounds);
 
             if subpixel_rendering {
                 self.next_frame.scene.insert_primitive(SubpixelSprite {
@@ -7078,6 +7096,7 @@ impl Window {
             hinted: true,
         };
 
+        self.last_glyph = None;
         let (raster_bounds, tile) =
             self.glyph_cache
                 .resolve_glyph(params, &self.text_system, &self.sprite_atlas)?;
@@ -7086,6 +7105,7 @@ impl Window {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
+            self.last_glyph = Some(bounds);
             let content_mask = self.snapped_content_mask();
             let opacity = self.element_opacity();
 

@@ -1,4 +1,4 @@
-use crate::scene::Culled;
+use crate::scene::{Culled, Shown};
 use crate::{
     App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, Point, RenderGlyphParams, Result,
     SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window, WrapBoundary,
@@ -610,6 +610,7 @@ fn paint_line(
         let mut anchor_position = px(0.);
         let mut max_glyph_size = size(px(0.), px(0.));
         let mut first_glyph_x = origin.x;
+        let mut drawn: Option<Shown> = None;
         for (run_ix, run) in layout.runs.iter().enumerate() {
             max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
 
@@ -806,8 +807,12 @@ fn paint_line(
                             color,
                         )?;
                     }
+                    note_drawn(&mut drawn, max_glyph_bounds, window);
                 }
             }
+        }
+        if let Some(drawn) = drawn {
+            window.next_frame.scene.note_shown(drawn);
         }
 
         let mut last_line_end_x = first_glyph_x + layout.width;
@@ -1070,6 +1075,7 @@ fn paint_bidi_line(
         let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
         let baseline = point(px(0.), padding_top + layout.ascent);
         let text_system = window.text_system().clone();
+        let mut drawn: Option<Shown> = None;
         for (line_ix, (glyphs, width)) in lines.lines.iter().enumerate() {
             let left = aligned_x(
                 origin.x,
@@ -1141,6 +1147,7 @@ fn paint_bidi_line(
                     window.next_frame.scene.note_clipped_away(culled);
                     continue;
                 }
+                window.last_glyph = None;
                 let at = glyph_origin + baseline + point(px(0.), glyph.position.y);
                 match glyph.is_emoji {
                     true if tint.is_some() => {}
@@ -1149,6 +1156,7 @@ fn paint_bidi_line(
                         window.paint_glyph(at, run.font_id, glyph.id, layout.font_size, color)?
                     }
                 }
+                note_drawn(&mut drawn, max_glyph_bounds, window);
             }
             if let Some((from, to, style)) = underline {
                 paint_underline(
@@ -1163,8 +1171,21 @@ fn paint_bidi_line(
                 window.paint_strikethrough(point(from, strikethrough_y), to - from, &style);
             }
         }
+        if let Some(drawn) = drawn {
+            window.next_frame.scene.note_shown(drawn);
+        }
         Ok(())
     })
+}
+
+/// Takes the glyph just painted, whose culling box is `bounds`, into what a line drew.
+fn note_drawn(drawn: &mut Option<Shown>, bounds: Bounds<Pixels>, window: &mut Window) {
+    let bounds = bounds.scale(window.scale_factor());
+    let glyph = window.last_glyph.take();
+    match drawn {
+        Some(drawn) => drawn.include(bounds, glyph),
+        None => *drawn = Some(Shown::new(bounds, glyph, window.primitive_mask())),
+    }
 }
 
 /// Paints the backgrounds of a layout that does not read left to right, each reaching across the

@@ -6,7 +6,7 @@ use crate::{
 };
 use crate::{
     Empty, Window,
-    scene::{Culled, Footprint, Shift},
+    scene::{Culled, Footprint, Shift, Shown},
     taffy::Unrounded,
 };
 use anyhow::Result;
@@ -358,6 +358,9 @@ struct ViewElementState {
     /// What the view's paint left out whole because it lay outside its clip, which a replay
     /// leaves out too and has to note again for the views around it.
     culled: Vec<Culled>,
+    /// How far the glyphs the view's paint drew reach, which a replay notes again for the
+    /// views around it.
+    shown: Vec<Shown>,
     /// Whether the view was replayed somewhere other than where it last rendered, so its
     /// listeners hold places it no longer stands at.
     moved: bool,
@@ -626,6 +629,7 @@ fn prepaint_view(
                                     &element_state.prepaint_range,
                                     &element_state.paint_range,
                                     &footprint,
+                                    &element_state.shown,
                                 )
                             })
                             .map(Some),
@@ -682,6 +686,7 @@ fn prepaint_view(
                         painted: None,
                         footprint: None,
                         culled: Vec::new(),
+                        shown: Vec::new(),
                         moved: false,
                         shift: None,
                         cache_key: ViewElementCacheKey {
@@ -733,6 +738,7 @@ fn paint_view(
                     let paint_start = window.paint_index();
                     let opacity = window.element_opacity();
                     let culled_start = window.next_frame.scene.clipped_away();
+                    let shown_start = window.next_frame.scene.shown_count();
 
                     // Prepaint can only predict the opacity paint applies: an ancestor's
                     // hover or drag-over style depends on this frame's hit test, which
@@ -760,6 +766,13 @@ fn paint_view(
                             };
                             window.next_frame.scene.note_clipped_away(culled);
                         }
+                        for shown in &element_state.shown {
+                            let shown = match shift {
+                                Some(shift) => shown.moved(&shift),
+                                None => *shown,
+                            };
+                            window.next_frame.scene.note_shown(shown);
+                        }
                         let kept = element_state.culled.len();
                         window.reuse_paint(element_state.paint_range.clone(), shift.as_ref());
                         if let Some(shift) = shift {
@@ -781,6 +794,7 @@ fn paint_view(
 
                     let paint_end = window.paint_index();
                     let culled = window.next_frame.scene.culled_since(culled_start);
+                    let shown = window.next_frame.scene.shown_since(shown_start);
                     if movable && rendered {
                         element_state.footprint = Some(window.next_frame.scene.footprint(
                             paint_start.scene_index..paint_end.scene_index,
@@ -790,6 +804,8 @@ fn paint_view(
                     }
                     element_state.culled.clear();
                     element_state.culled.extend_from_slice(culled);
+                    element_state.shown.clear();
+                    element_state.shown.extend_from_slice(shown);
                     element_state.paint_range = paint_start..paint_end;
                     element_state.painted = Some(window.drawn_frames);
 
