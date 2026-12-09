@@ -264,6 +264,10 @@ struct WgpuResources {
     globals_bind_group: wgpu::BindGroup,
     shader_globals_bind_group: wgpu::BindGroup,
     instance_data: InstanceData,
+    /// The bind group over the whole instance buffer, which a draw of any primitive kind indexes
+    /// from where its instances start. Made the first time a frame binds the buffer and dropped
+    /// with it, so a frame creates no bind group for its instances.
+    instance_bind_group: Option<wgpu::BindGroup>,
     filter_targets: FilterTargets,
     /// Where filter and composite passes keep their parameters, `None` on the texture transport,
     /// which writes them with the instance data.
@@ -2671,6 +2675,7 @@ impl WgpuRendererCore {
                 globals_bind_group,
                 shader_globals_bind_group,
                 instance_data,
+                instance_bind_group: None,
                 // Offscreen targets are created by the first frame that draws through them,
                 // once the target is known to be healthy, and released again when they go unused.
                 filter_targets: FilterTargets::default(),
@@ -3674,7 +3679,12 @@ impl WgpuRendererCore {
                 size.next_multiple_of(INSTANCE_TEXTURE_TEXEL_SIZE),
             )
         } else {
-            (self.instance_data_alignment.max(1), size)
+            // A primitive kind's draws index the whole buffer from where its instances start,
+            // so an allocation starts on a whole instance too.
+            (
+                least_common_multiple(self.instance_data_alignment.max(1), stride),
+                size,
+            )
         }
     }
 
@@ -3761,6 +3771,30 @@ impl WgpuRendererCore {
         instances: &[T],
     ) -> Result<InstanceBinding> {
         let allocation = self.write_instance_data(instance_offset, instances)?;
+        let resources = &mut self.resources;
+        if let InstanceData::Storage(buffer) = &resources.instance_data {
+            let stride = (std::mem::size_of::<T>() as u64).max(1);
+            let bind_group = resources
+                .instance_bind_group
+                .get_or_insert_with(|| {
+                    resources
+                        .device
+                        .create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("instances_bind_group"),
+                            layout: &resources.bind_group_layouts.instances,
+                            entries: &[wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: buffer.as_entire_binding(),
+                            }],
+                        })
+                })
+                .clone();
+            return Ok(InstanceBinding {
+                bind_group,
+                first_instance: u32::try_from(allocation.offset / stride)
+                    .context("instance index exceeds u32 range")?,
+            });
+        }
         let resources = self.resources();
         let bind_group = resources
             .device
@@ -4033,6 +4067,7 @@ impl WgpuRendererCore {
             resources.instance_data = instance_data;
             self.instance_data_capacity = actual_capacity;
         } else {
+            resources.instance_bind_group = None;
             resources.instance_data =
                 InstanceData::Storage(resources.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("instance_buffer"),
