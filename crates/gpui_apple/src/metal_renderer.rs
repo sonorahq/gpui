@@ -2694,10 +2694,11 @@ pub enum FilterInputIndex {
 
 fn mask_params(layer: LayerEffect, destination_clip: Bounds<ScaledPixels>) -> MaskParams {
     MaskParams {
+        // An untransformed layer masks every pixel it crosses, as its scissor does.
         source_bounds: if layer.filter.transforms() {
             layer.source_bounds
         } else {
-            destination_clip
+            destination_clip.covered_pixels()
         },
         // Preserve the existing Metal fade clip for unscaled layers. A scaled layer must apply
         // the fade in source coordinates before the final transform.

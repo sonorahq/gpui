@@ -598,10 +598,11 @@ impl DirectXRenderer {
 
         let (device, device_context, sampler, batch_params) = self.pipeline_handles()?;
         let params = [FilterParams {
+            // An untransformed layer masks every pixel it crosses, as its scissor does.
             source_bounds: if layer.filter.transforms() {
                 layer.source_bounds
             } else {
-                clip
+                clip.covered_pixels()
             },
             // Preserve the existing DirectX fade clip for unscaled layers. A scaled layer applies
             // the fade in source coordinates before the final transform.

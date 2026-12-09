@@ -4272,10 +4272,11 @@ impl Composite {
 }
 
 fn mask_params(layer: LayerEffect, destination_span: Bounds<ScaledPixels>) -> MaskParams {
+    // An untransformed layer masks every pixel it crosses, as its scissor does.
     let source_bounds = if layer.filter.transforms() {
         layer.source_bounds
     } else {
-        destination_span
+        destination_span.covered_pixels()
     };
     MaskParams {
         source_bounds: [
