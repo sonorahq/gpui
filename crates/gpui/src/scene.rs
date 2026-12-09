@@ -32,6 +32,9 @@ enum TreeEvent {
     /// Bounds going in with the kind they take and the highest kind they may share an order
     /// with, which together decide the order they get.
     Insert(PrimitiveKind, PrimitiveKind),
+    /// How far around the bounds of the insert before it the primitive reads, which raises
+    /// its order over whatever lies there and holds what lands there later after it.
+    Reach,
     PushLayer,
     PopLayer,
     Open,
@@ -46,6 +49,7 @@ impl TreeEvent {
             Self::PopLayer => 3,
             Self::Open => 4,
             Self::Close => 5,
+            Self::Reach => 6,
         }
     }
 }
@@ -799,13 +803,21 @@ impl Scene {
 
         let kind = primitive.kind();
         if !self.add_to_layer(clipped_bounds, kind) {
-            self.record(
-                TreeEvent::Insert(kind, kind.max_shared_kind()),
-                clipped_bounds,
-            );
-            let order = self
-                .primitive_bounds
-                .insert(clipped_bounds, kind, kind.max_shared_kind());
+            let reach = self.record_insert(&primitive, clipped_bounds);
+            let order = match reach {
+                // A backdrop never paints over the backdrops it only reaches, so it blurs in one
+                // batch with them, as a haze of strips does.
+                Some(reach) => self.primitive_bounds.insert_reaching(
+                    clipped_bounds,
+                    reach,
+                    kind,
+                    kind.max_shared_kind(),
+                    PrimitiveKind::Backdrop,
+                ),
+                None => self
+                    .primitive_bounds
+                    .insert(clipped_bounds, kind, kind.max_shared_kind()),
+            };
             primitive.set_order(order);
             self.push_primitive(primitive.clone(), order);
         }
@@ -857,12 +869,12 @@ impl Scene {
         let kind = primitive.kind();
         let order = primitive.order();
         if !self.add_to_layer(clipped_bounds, kind) {
-            self.record(
-                TreeEvent::Insert(kind, kind.max_shared_kind()),
-                clipped_bounds,
-            );
+            let reach = self.record_insert(&primitive, clipped_bounds);
             self.primitive_bounds
                 .insert_known(clipped_bounds, order, kind);
+            if let Some(reach) = reach {
+                self.primitive_bounds.insert_read(reach, order);
+            }
             self.push_primitive(primitive.clone(), order);
         }
         self.paint_operations
@@ -1017,6 +1029,25 @@ impl Scene {
                 PaintOperation::EndSpan => self.pop_span(),
             }
         }
+    }
+
+    /// Records a primitive going into the bounds tree at `clipped_bounds`, with how far around
+    /// them it reads when it reads past them, and returns that reach.
+    fn record_insert(
+        &mut self,
+        primitive: &Primitive,
+        clipped_bounds: Bounds<ScaledPixels>,
+    ) -> Option<Bounds<ScaledPixels>> {
+        let kind = primitive.kind();
+        self.record(
+            TreeEvent::Insert(kind, kind.max_shared_kind()),
+            clipped_bounds,
+        );
+        let reach = primitive.reach(clipped_bounds);
+        if let Some(reach) = reach {
+            self.record(TreeEvent::Reach, reach);
+        }
+        reach
     }
 
     /// Folds one event into the history.
@@ -2221,6 +2252,118 @@ mod layer_filter_tests {
     }
 
     #[test]
+    fn a_backdrop_blurs_once_what_its_blur_reaches_is_drawn() {
+        let content_mask = ContentMask {
+            bounds: rect(0.0, 0.0, 500.0, 500.0),
+        };
+        let strip = |bounds| Backdrop {
+            blur: 6.0,
+            opacity: 1.0,
+            bounds,
+            content_mask,
+            ..Default::default()
+        };
+        let mut scene = Scene::default();
+        // A page, and a card over a line on it with an image on the card, so the card and the
+        // image draw at a later order than the page.
+        scene.insert_primitive(quad(rect(0.0, 0.0, 200.0, 200.0)));
+        scene.insert_primitive(underline(rect(0.0, 100.0, 200.0, 100.0)));
+        scene.insert_primitive(quad(rect(0.0, 100.0, 200.0, 100.0)));
+        scene.insert_primitive(quad(rect(50.0, 110.0, 100.0, 50.0)));
+        // A haze of two strips, the first lying over the page alone and ending just above the
+        // card and the image.
+        scene.insert_primitive(strip(rect(0.0, 90.0, 200.0, 10.0)));
+        scene.insert_primitive(strip(rect(0.0, 100.0, 200.0, 20.0)));
+        scene.finish();
+
+        let image = scene.quads[2].order;
+        assert!(image > scene.quads[0].order);
+        assert!(
+            scene.backdrops.iter().all(|strip| strip.order > image),
+            "the image at {image} draws after a strip that blurs it: {:?}",
+            scene
+                .backdrops
+                .iter()
+                .map(|strip| strip.order)
+                .collect::<Vec<_>>()
+        );
+        let batches: Vec<_> = scene
+            .batches()
+            .filter_map(|batch| match batch {
+                PrimitiveBatch::Backdrops(range) => Some(range),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(batches, vec![0..2]);
+    }
+
+    #[test]
+    fn how_far_a_backdrop_reads_goes_into_the_history() {
+        let history = |blur| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(Backdrop {
+                blur,
+                opacity: 1.0,
+                bounds: rect(0.0, 0.0, 100.0, 10.0),
+                content_mask: ContentMask {
+                    bounds: rect(0.0, 0.0, 500.0, 500.0),
+                },
+                ..Default::default()
+            });
+            scene.history
+        };
+        // A wider blur reaches more, so what is painted after it may order differently.
+        assert_ne!(history(2.0), history(8.0));
+    }
+
+    #[test]
+    fn what_is_painted_beside_a_backdrop_after_it_stays_out_of_its_blur() {
+        // A page, a card over a line on it, and a strip over the page alone whose blur reaches
+        // the card, painted live or replayed from `prev`. A bar is then painted on the card
+        // beside the strip, at an order the card alone would leave below the strip's.
+        let paint = |scene: &mut Scene, prev: Option<(&Scene, Range<usize>)>| {
+            scene.mark();
+            let start = scene.len();
+            match prev {
+                Some((prev, range)) => scene.replay(range, prev),
+                None => {
+                    scene.insert_primitive(quad(rect(0.0, 0.0, 200.0, 200.0)));
+                    scene.insert_primitive(underline(rect(0.0, 100.0, 200.0, 100.0)));
+                    scene.insert_primitive(quad(rect(0.0, 100.0, 200.0, 100.0)));
+                    scene.insert_primitive(Backdrop {
+                        blur: 4.0,
+                        opacity: 1.0,
+                        bounds: rect(0.0, 90.0, 200.0, 10.0),
+                        content_mask: ContentMask {
+                            bounds: rect(0.0, 0.0, 500.0, 500.0),
+                        },
+                        ..Default::default()
+                    });
+                }
+            }
+            let range = start..scene.len();
+            scene.mark();
+            scene.insert_primitive(quad(rect(50.0, 101.0, 100.0, 9.0)));
+            scene.mark();
+            range
+        };
+        let mut painted = Scene::default();
+        let range = paint(&mut painted, None);
+        let [.., strip, bar] = orders(&painted)[..] else {
+            unreachable!()
+        };
+        assert!(
+            bar >= strip,
+            "the bar at {bar} draws before the strip at {strip}"
+        );
+
+        let mut replayed = Scene::default();
+        paint(&mut replayed, Some((&painted, range)));
+        assert_eq!(replayed.primitive_bounds.known_inserts, 4);
+        assert_eq!(orders(&replayed), orders(&painted));
+    }
+
+    #[test]
     fn a_replay_that_closes_an_open_paint_layer_orders_afresh() {
         let mut painted = Scene::default();
         painted.push_layer();
@@ -2471,6 +2614,15 @@ impl Primitive {
         self.transformation()
             .transform_bounds(*self.bounds())
             .intersect(&self.content_mask().bounds)
+    }
+
+    /// What a primitive painted at `clipped_bounds` reads of the frame beyond them, which has to
+    /// be drawn before it: the reach of a backdrop's blur, and nothing for the rest.
+    fn reach(&self, clipped_bounds: Bounds<ScaledPixels>) -> Option<Bounds<ScaledPixels>> {
+        match self {
+            Primitive::Backdrop(backdrop) => Some(backdrop.reach(clipped_bounds)),
+            _ => None,
+        }
     }
 
     pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {
@@ -2932,6 +3084,15 @@ impl Default for Backdrop {
             tint_amount: 0.,
             saturation: 1.,
         }
+    }
+}
+
+impl Backdrop {
+    /// The part of the frame the blur mixes into what shows at `shown`: those bounds grown by as
+    /// far as a gaussian's weights still matter. A blur reads further for a wide radius, but what
+    /// lies past this adds nothing that shows.
+    fn reach(&self, shown: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        shown.dilate(ScaledPixels((self.blur * GAUSSIAN_REACH).ceil()))
     }
 }
 

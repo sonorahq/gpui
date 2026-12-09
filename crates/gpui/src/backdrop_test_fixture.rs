@@ -71,6 +71,7 @@ pub fn cases() -> Vec<Case> {
     cases.push(overscan());
     cases.push(tinted_backdrop());
     cases.push(saturated_backdrop());
+    cases.push(backdrop_beside_what_it_reaches());
     cases
 }
 
@@ -513,6 +514,32 @@ fn saturated_backdrop() -> Case {
             &format!("more saturated than the {red}, {green} above it"),
             |[r, g, ..]| r >= red && r > 245 && g.saturating_add(15) < green,
         )
+    })
+}
+
+/// A haze of two strips over a black page, the lower one over a white image on a card and the
+/// upper one ending just above them. The card covers a path, so it and the image draw at a later
+/// order than the page. The upper strip lies over nothing but the page and could blur before
+/// them, yet its blur reaches the image and has to glow with it rather than stop dead at the
+/// image's top edge.
+fn backdrop_beside_what_it_reaches() -> Case {
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad(frame(), BLACK));
+    scene.insert_primitive(polygon(
+        &[(0., 32.), (64., 32.), (64., 64.), (0., 64.)],
+        BLACK,
+    ));
+    scene.insert_primitive(quad(rect(0., 32., 64., 32.), BLACK));
+    scene.insert_primitive(quad(rect(16., 36., 32., 28.), WHITE));
+    scene.insert_primitive(backdrop(rect(0., 16., 64., 16.), 4., frame()));
+    scene.insert_primitive(backdrop(rect(0., 32., 64., 16.), 4., frame()));
+    scene.finish();
+    Case::new("backdrop_beside_what_it_reaches", scene, |image| {
+        expect(image, 32, 31, "the glow of the image below", |[r, ..]| {
+            r > 15
+        })?;
+        expect(image, 32, 44, "the image blurred", |[r, ..]| r > 200)?;
+        expect_color(image, 32, 4, BLACK)
     })
 }
 
