@@ -5465,11 +5465,17 @@ impl Window {
             return None;
         }
         // Something the mask around the view left out whole could come into view along an
-        // axis the view moves across it.
-        if (0..2).any(|axis| !rigid[axis] && footprint.exposed[axis]) {
+        // axis the view moves across it, unless the move keeps it on the side it lay on.
+        let offset = [device.x.0, device.y.0];
+        if (0..2).any(|axis| {
+            let (start, end) = span(to, axis);
+            !rigid[axis]
+                && (footprint.exposed[axis]
+                    || footprint.before[axis].is_some_and(|reach| reach + offset[axis] > start)
+                    || footprint.after[axis].is_some_and(|first| first + offset[axis] < end))
+        }) {
             return None;
         }
-        let offset = [device.x.0, device.y.0];
         let inner = |axis: usize| {
             footprint.inner[axis]
                 .map(|(start, end)| [(start, end), (start + offset[axis], end + offset[axis])])

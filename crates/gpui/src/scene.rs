@@ -142,8 +142,14 @@ pub(crate) struct Footprint {
     /// Along each axis, whether a mask took the outer span there while it cut narrower along
     /// the other axis. Such a mask follows the outer one along this axis when the view moves.
     pub(crate) partial: [bool; 2],
-    /// Along each axis, whether something left out whole lay outside only the mask around the
-    /// run there, so a move along it could bring that into view.
+    /// Along each axis, how far the things left out whole before the start of the mask around
+    /// the run reach, which stay out while they do not reach its start after a move.
+    pub(crate) before: [Option<f32>; 2],
+    /// Along each axis, where the first of the things left out whole after the end of the mask
+    /// around the run starts, which stay out while they do not reach back past its end.
+    pub(crate) after: [Option<f32>; 2],
+    /// Along each axis, whether something left out whole lay outside the mask around the run
+    /// in a way neither of the above tells, so any move along it could bring that into view.
     pub(crate) exposed: [bool; 2],
     /// Whether the run holds something a move cannot carry: a path, whose tiles are binned on
     /// the grid where it was painted, a surface or a native view.
@@ -157,6 +163,8 @@ pub(crate) type Span = (f32, f32);
 /// glyphs, kept so that a replay moving it can tell whether the move brings it into view.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Culled {
+    /// Where it would have drawn, in device pixels.
+    pub(crate) bounds: Bounds<ScaledPixels>,
     /// The device mask it lay outside.
     pub(crate) mask: Bounds<ScaledPixels>,
     /// The axes along which it lay wholly outside that mask.
@@ -164,16 +172,23 @@ pub(crate) struct Culled {
 }
 
 impl Culled {
-    /// What `bounds`, left out by the clip `clip` whose device mask is `mask`, lay outside. A
-    /// box that only touches the clip along an edge lies outside along that axis.
-    pub(crate) fn new<T>(bounds: Bounds<T>, mask: Bounds<ScaledPixels>, clip: Bounds<T>) -> Self
+    /// What `bounds`, left out by the clip `clip` whose device mask is `mask`, lay outside, with
+    /// `device` the same bounds in device pixels. A box that only touches the clip along an edge
+    /// lies outside along that axis.
+    pub(crate) fn new<T>(
+        bounds: Bounds<T>,
+        device: Bounds<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
+        clip: Bounds<T>,
+    ) -> Self
     where
         T: Clone + Debug + Default + PartialEq + PartialOrd + std::ops::Add<Output = T>,
     {
         let apart = |start: T, length: T, clip_start: T, clip_length: T| {
-            start.clone() >= clip_start.clone() + clip_length || start + length <= clip_start
+            start >= clip_start.clone() + clip_length || start + length <= clip_start
         };
         Self {
+            bounds: device,
             mask,
             outside: [
                 apart(
@@ -375,6 +390,8 @@ impl Footprint {
             inner: [0, 1].map(|axis| {
                 self.inner[axis].map(|(start, end)| (start + offset[axis], end + offset[axis]))
             }),
+            before: [0, 1].map(|axis| self.before[axis].map(|end| end + offset[axis])),
+            after: [0, 1].map(|axis| self.after[axis].map(|start| start + offset[axis])),
             ..self
         }
     }
@@ -396,18 +413,34 @@ impl Footprint {
     }
 
     /// Takes in something the run left out whole. It stays out after a move when one axis it
-    /// lies outside along is cut by a mask of the run's own, which moves with it. Otherwise a
-    /// move along any axis it lies outside along could bring it into view.
+    /// lies outside along is cut by a mask of the run's own, which moves with it. One that lies
+    /// outside the mask around the run along one axis alone stays out while the move keeps it
+    /// on the same side of that mask's new span. Otherwise a move along any axis it lies outside
+    /// along could bring it into view.
     pub(crate) fn cull(&mut self, culled: &Culled, outer: Bounds<ScaledPixels>) {
         let same = same_along(&culled.mask, &outer);
-        match (0..2).find(|&axis| culled.outside[axis] && !same[axis]) {
-            Some(axis) => join_span(&mut self.inner[axis], span(culled.mask, axis)),
-            None => {
-                let anywhere = !culled.outside.contains(&true);
-                for axis in 0..2 {
-                    self.exposed[axis] |= culled.outside[axis] || anywhere;
-                }
+        if let Some(axis) = (0..2).find(|&axis| culled.outside[axis] && !same[axis]) {
+            join_span(&mut self.inner[axis], span(culled.mask, axis));
+            return;
+        }
+        if let [x, y] = culled.outside
+            && x != y
+        {
+            let axis = usize::from(y);
+            let ((start, end), (outer_start, outer_end)) =
+                (span(culled.bounds, axis), span(outer, axis));
+            if end <= outer_start {
+                self.before[axis] = Some(self.before[axis].map_or(end, |reach| reach.max(end)));
+                return;
             }
+            if start >= outer_end {
+                self.after[axis] = Some(self.after[axis].map_or(start, |first| first.min(start)));
+                return;
+            }
+        }
+        let anywhere = !culled.outside.contains(&true);
+        for axis in 0..2 {
+            self.exposed[axis] |= culled.outside[axis] || anywhere;
         }
     }
 }
@@ -948,7 +981,7 @@ impl Scene {
             let bounds = primitive
                 .transformation()
                 .transform_bounds(*primitive.bounds());
-            self.culled.push(Culled::new(bounds, mask, mask));
+            self.culled.push(Culled::new(bounds, bounds, mask, mask));
             return false;
         }
 

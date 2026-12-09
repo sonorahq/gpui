@@ -779,6 +779,7 @@ fn paint_line(
                 if !shown {
                     let culled = Culled::new(
                         max_glyph_bounds,
+                        max_glyph_bounds.scale(window.scale_factor()),
                         window.primitive_mask(),
                         content_mask.bounds,
                     );
@@ -1131,7 +1132,12 @@ fn paint_bidi_line(
                 };
                 let clip = window.content_mask().bounds;
                 if !max_glyph_bounds.intersects(&clip) {
-                    let culled = Culled::new(max_glyph_bounds, window.primitive_mask(), clip);
+                    let culled = Culled::new(
+                        max_glyph_bounds,
+                        max_glyph_bounds.scale(window.scale_factor()),
+                        window.primitive_mask(),
+                        clip,
+                    );
                     window.next_frame.scene.note_clipped_away(culled);
                     continue;
                 }

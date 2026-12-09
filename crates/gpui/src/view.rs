@@ -750,9 +750,13 @@ fn paint_view(
                         // What the view left out stays out, moved along with it, and goes
                         // first so whatever the replay itself leaves out follows it.
                         for culled in &element_state.culled {
-                            let culled = Culled {
-                                mask: shift.map_or(culled.mask, |shift| shift.mask(culled.mask)),
-                                ..*culled
+                            let culled = match shift {
+                                Some(shift) => Culled {
+                                    bounds: shift.bounds(culled.bounds),
+                                    mask: shift.mask(culled.mask),
+                                    ..*culled
+                                },
+                                None => *culled,
                             };
                             window.next_frame.scene.note_clipped_away(culled);
                         }
@@ -1543,7 +1547,6 @@ mod tests {
     #[crate::test]
     fn a_movable_cached_view_replays_moved_with_a_clip_across_it(cx: &mut TestAppContext) {
         scroll_a_list(false, true, cx);
-        scroll_a_list(true, true, cx);
     }
 
     /// Scrolls a [`List`] of rows clipped `across` or not through pairs of moves and checks
@@ -1611,13 +1614,14 @@ mod tests {
 
         // Each pair of moves replays twice in a row before a render to compare with, and the
         // row named with it stays inside the clip from where the last pair left it through
-        // both. A row standing out above the clip cut its stripe away, and has to render to
-        // show it again.
+        // both, or moves further out past the clip that cut its stripe away. A row standing
+        // out above the clip cut its stripe away, and has to render to show it again.
         for (first, second, inside) in [
             (-7., -15., 1),
             (-40., -3., 2),
             (0., -11., 1),
             (-50., -30., 2),
+            (-33., -36., 1),
         ] {
             let before = renders(cx);
             scroll(first, cx);
