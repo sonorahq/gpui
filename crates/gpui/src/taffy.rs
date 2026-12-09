@@ -1532,32 +1532,6 @@ where
     }
 }
 
-impl<T, U> ToTaffy<TaffySize<U>> for Size<T>
-where
-    T: ToTaffy<U> + Clone + Debug + Default + PartialEq,
-{
-    fn to_taffy(&self, rem_size: Pixels, grid: Grid) -> TaffySize<U> {
-        TaffySize {
-            width: self.width.to_taffy(rem_size, grid),
-            height: self.height.to_taffy(rem_size, grid),
-        }
-    }
-}
-
-impl<T, U> ToTaffy<TaffyRect<U>> for Edges<T>
-where
-    T: ToTaffy<U> + Clone + Debug + Default + PartialEq,
-{
-    fn to_taffy(&self, rem_size: Pixels, grid: Grid) -> TaffyRect<U> {
-        TaffyRect {
-            top: self.top.to_taffy(rem_size, grid),
-            right: self.right.to_taffy(rem_size, grid),
-            bottom: self.bottom.to_taffy(rem_size, grid),
-            left: self.left.to_taffy(rem_size, grid),
-        }
-    }
-}
-
 impl<T, U> From<TaffySize<T>> for Size<U>
 where
     T: Into<U>,
