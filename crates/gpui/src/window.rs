@@ -1315,6 +1315,8 @@ pub struct Window {
     glide_origin: Point<ScaledPixels>,
     /// Whether an animation asked for the next frame, which lets layout tell motion from a jump.
     animation_requested: Cell<bool>,
+    /// When the last frame was drawn, which paces how fast stopped edges ease onto the grid.
+    drawn_at: Option<Instant>,
     /// The viewport the last frame was drawn at. A frame drawn at another size is a resize, and
     /// keeps every edge on the grid.
     drawn_viewport: Option<Size<Pixels>>,
@@ -2575,6 +2577,7 @@ impl Window {
             gliding: false,
             glide_origin: Point::default(),
             animation_requested: Cell::new(false),
+            drawn_at: None,
             drawn_viewport: None,
             unsettled_views: FxHashSet::default(),
             unsettled_window: false,
@@ -4078,9 +4081,14 @@ impl Window {
             let resized =
                 self.drawn_viewport.replace(self.viewport_size) != Some(self.viewport_size);
             let motion = self.animation_requested.replace(false) && !resized;
+            let now = cx.background_executor().now();
+            let elapsed = self
+                .drawn_at
+                .replace(now)
+                .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
             let layout_engine = self.layout_engine.as_mut().unwrap();
             layout_engine.clear_if_scale_factor_changed(self.scale_factor);
-            layout_engine.set_motion(motion);
+            layout_engine.set_motion(motion, elapsed);
             self.draw_roots(cx);
             // Whatever an animation left off the grid draws again until it lands on the grid, so
             // it settles right after rather than whenever the window next draws. Those frames

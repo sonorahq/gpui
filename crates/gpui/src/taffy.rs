@@ -9,7 +9,7 @@ use crate::{
 use collections::{FxHashMap, FxHashSet};
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
-use std::{any::Any, fmt::Debug, ops::Range};
+use std::{any::Any, fmt::Debug, ops::Range, time::Duration};
 use taffy::{
     TaffyTree, TraversePartialTree as _,
     geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
@@ -160,6 +160,8 @@ pub struct TaffyLayoutEngine {
     /// Whether a length that kept its fractions rounded onto the grid this frame. The edges that
     /// moves stay where they were drawn and settle from there, rather than jumping with it.
     landing: bool,
+    /// How much of its distance to the grid an easing edge keeps this frame.
+    ease: f32,
     /// The nodes with an edge an animation moved lately, drawn off the grid where it moved, and
     /// along each axis how far their origin is drawn from where layout put it, `None` where it
     /// keeps the grid.
@@ -205,15 +207,12 @@ struct Placed {
     frame: u64,
     near: Point<f32>,
     far: Point<f32>,
-    /// For how many more frames each edge stays off the grid after an animation last moved it.
-    gliding: Edges4,
+    /// Whether each edge was drawn off the grid, where an animation moved it, across and down at
+    /// its origin and then across and down at the far corner.
+    gliding: [bool; 4],
     /// How far each edge was drawn from where layout put it, in device pixels.
     offset: [f32; 4],
 }
-
-/// A count of frames for each of a node's four edges: the near ones at its origin across and
-/// down, then the far ones.
-type Edges4 = [u8; 4];
 
 #[derive(Default)]
 struct LayoutCache {
@@ -239,12 +238,18 @@ const WHOLE_SLACK: f32 = 1e-3;
 /// How far in device pixels an edge has to move from one frame to the next to count as moving,
 /// which leaves out the error layout arithmetic leaves in it.
 const MOTION_SLACK: f32 = 1e-3;
-/// How many frames an edge or a length an animation changed stays off the grid after it last
-/// changed. The slow tail of a spring may move only every few frames, and rounding in between
-/// would make it tremble by up to half a pixel.
+/// How many frames a length an animation changed keeps its fractions after it last changed. The
+/// slow tail of a spring may move only every few frames, and rounding in between would make it
+/// tremble by up to half a pixel.
 pub(crate) const SETTLE_FRAMES: u8 = 8;
-/// How many frames an edge takes to ease onto the grid after the lengths it hangs on land there.
-pub(crate) const LANDING_FRAMES: u8 = 4;
+/// How fast an edge that stopped eases onto the grid: the distance left shrinks by a factor of
+/// e in this long, so the last half pixel takes about a tenth of a second at any frame rate.
+const LANDING: Duration = Duration::from_millis(40);
+/// How close to the grid an easing edge lands on it, in device pixels. Text is placed at an
+/// eighth of a pixel, so nothing it draws moves for less.
+const LANDED: f32 = 1. / 16.;
+/// The least time a frame counts for while an edge eases, so frames drawn at once still settle.
+const SHORTEST_FRAME: Duration = Duration::from_micros(4_000);
 
 impl TaffyLayoutEngine {
     pub fn new() -> Self {
@@ -263,16 +268,20 @@ impl TaffyLayoutEngine {
             grid_shifts: FxHashMap::default(),
             motion: false,
             landing: false,
+            ease: 0.,
             gliding: FxHashMap::default(),
             unsettled: FxHashSet::default(),
         }
     }
 
-    /// Says whether the coming frame was asked for by an animation. Only then do edges that moved
-    /// since the last frame leave the grid, so a resize or a change of content stays sharp.
-    pub(crate) fn set_motion(&mut self, motion: bool) {
+    /// Says whether the coming frame was asked for by an animation, and how long after the last
+    /// one it comes. Only on such a frame do edges that moved leave the grid, so a resize or a
+    /// change of content stays sharp, and the time paces how fast stopped edges ease back.
+    pub(crate) fn set_motion(&mut self, motion: bool, elapsed: Duration) {
         self.motion = motion;
         self.landing = false;
+        let elapsed = elapsed.max(SHORTEST_FRAME).as_secs_f32();
+        self.ease = (-elapsed / LANDING.as_secs_f32()).exp();
     }
 
     /// Whether `id` has an edge an animation moved lately and was placed off the grid, so what it
@@ -862,17 +871,21 @@ impl TaffyLayoutEngine {
             .unwrap_or_default();
         // A subtree a gliding parent carries keeps to that parent as drawn. One that moves by
         // itself keeps the shift it was drawn with and settles onto its own.
-        own.x = match (carried.x, moved.near.x) {
-            (Some(offset), _) => offset,
-            (None, true) => moved.offset(0, own.x),
-            (None, false) => own.x,
+        let moving = |axis: usize, carried: Option<f32>, own: f32| match carried {
+            Some(offset) => (offset, false),
+            None => match moved.offset(axis, own, self.ease) {
+                Some(offset) => (offset, true),
+                None => (own, false),
+            },
         };
-        own.y = match (carried.y, moved.near.y) {
-            (Some(offset), _) => offset,
-            (None, true) => moved.offset(1, own.y),
-            (None, false) => own.y,
+        let (x, settling_x) = moving(0, carried.x, own.x);
+        let (y, settling_y) = moving(1, carried.y, own.y);
+        own = Point { x, y };
+        let settling = Point {
+            x: fresh.x && settling_x,
+            y: fresh.y && settling_y,
         };
-        let held = (fresh.x && moved.near.x) || (fresh.y && moved.near.y);
+        let held = settling.x || settling.y;
         let shift = Point {
             x: (!on_grid.x).then(|| parent_shift.x.unwrap_or(own.x)),
             y: (!on_grid.y).then(|| parent_shift.y.unwrap_or(own.y)),
@@ -882,33 +895,32 @@ impl TaffyLayoutEngine {
         }
         // An edge an animation moves keeps the distance from layout it was drawn at, so it moves
         // exactly as far as layout moves it and never jumps when it starts. Once it stands still
-        // that distance eases onto the grid over the frames it settles in, so whatever rests is
-        // sharp and nothing jumps when it lands.
-        let glides = Point {
-            x: shift.x.is_none(),
-            y: shift.y.is_none(),
-        };
+        // that distance eases onto the grid, so whatever rests is sharp and nothing jumps when it
+        // lands.
         let edges = [
             absolute_outer_origin.x,
             absolute_outer_origin.y,
             absolute_far.x,
             absolute_far.y,
         ];
-        let gliding: [bool; 4] = [
-            moved.near.x && glides.x,
-            moved.near.y && glides.y,
-            moved.far.x && glides.x,
-            moved.far.y && glides.y,
-        ];
-        let offset: [f32; 4] = std::array::from_fn(|edge| {
-            let at = edges[edge];
-            match [shift.x, shift.y][edge % 2] {
-                Some(shift) => shift,
-                None if gliding[edge] => moved.offset(edge, round_half_toward_zero(at) - at),
-                None => round_half_toward_zero(at) - at,
-            }
+        let shifts = [shift.x, shift.y];
+        let rest = |edge: usize| round_half_toward_zero(edges[edge]) - edges[edge];
+        let eased: [Option<f32>; 4] = std::array::from_fn(|edge| match shifts[edge % 2] {
+            Some(_) => None,
+            None => moved.offset(edge, rest(edge), self.ease),
         });
-        self.record(id, edges, moved.left, offset);
+        let gliding = eased.map(|offset| offset.is_some());
+        let offset: [f32; 4] = std::array::from_fn(|edge| match shifts[edge % 2] {
+            Some(shift) => shift,
+            None => eased[edge].unwrap_or_else(|| rest(edge)),
+        });
+        let settled = [settling.x, settling.y, settling.x, settling.y];
+        self.record(
+            id,
+            edges,
+            std::array::from_fn(|edge| gliding[edge] || settled[edge]),
+            offset,
+        );
         let near = Point {
             x: gliding[0].then_some(offset[0]),
             y: gliding[1].then_some(offset[1]),
@@ -919,7 +931,7 @@ impl TaffyLayoutEngine {
         if gliding.iter().any(|&edge| edge) || moved.springing || held {
             self.unsettled.insert(id);
         }
-        let place = |edge: usize| match [shift.x, shift.y][edge % 2].is_none() && !gliding[edge] {
+        let place = |edge: usize| match shifts[edge % 2].is_none() && !gliding[edge] {
             true => round_half_toward_zero(edges[edge]),
             false => edges[edge] + offset[edge],
         };
@@ -939,8 +951,8 @@ impl TaffyLayoutEngine {
         bounds
     }
 
-    /// Says which edges of `id` an animation moved lately, from where it was placed in the last
-    /// frame. A node that was not laid out in the last frame has none.
+    /// Says how each edge of `id` moved since the last frame, from where it was placed then. A
+    /// node that was not laid out in the last frame rests.
     fn moved(&mut self, id: LayoutId, near: Point<f32>, far: Point<f32>) -> Moved {
         let frame = self.cache.frame;
         let (motion, landing) = (self.motion, self.landing);
@@ -961,50 +973,41 @@ impl TaffyLayoutEngine {
         let was = [before.near.x, before.near.y, before.far.x, before.far.y];
         let mut moved = Moved {
             springing,
-            was: before.gliding,
             carry: before.offset,
             ..Moved::default()
         };
         for edge in 0..4 {
             let step = now[edge] - was[edge];
-            let left = before.gliding[edge];
             let moves = step.abs() > MOTION_SLACK;
-            moved.left[edge] = match (motion, landing && moves) {
+            let gliding = before.gliding[edge];
+            moved.edges[edge] = match (motion, landing && moves) {
                 // A length rounding onto the grid moves the edge by less than a pixel, and the
-                // edge stays where it was drawn and goes on settling from there.
+                // edge stays where it was drawn and settles from there.
                 (_, true) => {
                     let kept = before.offset[edge] - step;
                     if kept.abs() <= 1. {
                         moved.carry[edge] = kept;
                     }
-                    let left = match left {
-                        0 => LANDING_FRAMES,
-                        left => left.min(LANDING_FRAMES),
-                    };
-                    moved.was[edge] = left;
-                    left
+                    Edge::Held
                 }
-                (true, false) if moves => SETTLE_FRAMES,
+                (true, false) if moves => Edge::Held,
                 // an edge holds while its lengths keep their fractions, so the two settle together
-                _ if springing && left > 0 => left,
-                _ => left.saturating_sub(1),
+                _ if gliding && springing => Edge::Held,
+                _ if gliding => Edge::Settling,
+                _ => Edge::Resting,
             };
         }
-        let glides = |edge: usize| moved.left[edge] > 0;
+        let off = |edge: usize| moved.edges[edge] != Edge::Resting;
         moved.near = Point {
-            x: glides(0),
-            y: glides(1),
-        };
-        moved.far = Point {
-            x: glides(2),
-            y: glides(3),
+            x: off(0),
+            y: off(1),
         };
         moved
     }
 
-    /// Remembers where `id` was placed this frame, for how many more frames each edge settles and
-    /// how far each was drawn from there.
-    fn record(&mut self, id: LayoutId, edges: [f32; 4], gliding: Edges4, offset: [f32; 4]) {
+    /// Remembers where `id` was placed this frame, which edges were drawn off the grid and how
+    /// far each was drawn from where layout put it.
+    fn record(&mut self, id: LayoutId, edges: [f32; 4], gliding: [bool; 4], offset: [f32; 4]) {
         let frame = self.cache.frame;
         if let Some(node) = self.cache.nodes.get_mut(node_key(id.0)) {
             node.placed = Some(Placed {
@@ -1105,32 +1108,46 @@ pub(crate) struct Unrounded {
     pub(crate) shift: Point<Option<f32>>,
 }
 
-/// Which edges of a node an animation moved lately along each axis: the near ones at its origin
-/// and the far ones across from it.
+/// How the edges of a node moved since the last frame: across and down at its origin, then
+/// across and down at the far corner.
 #[derive(Clone, Copy, Default)]
 struct Moved {
+    edges: [Edge; 4],
+    /// Whether the origin is off the grid along each axis.
     near: Point<bool>,
-    far: Point<bool>,
     /// Whether the node's authored lengths still keep their fractions.
     springing: bool,
-    /// For how many more frames each edge settles, after this one.
-    left: Edges4,
-    /// For how many frames each edge was settling as of the last frame.
-    was: Edges4,
-    /// How far from layout each edge goes on being drawn while it moves.
+    /// How far from layout each edge was drawn in the last frame, or for an edge a landing length
+    /// moved, how far it has to be drawn to stay where it was.
     carry: [f32; 4],
 }
 
+/// What an edge does this frame.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Edge {
+    /// It sits on the grid.
+    #[default]
+    Resting,
+    /// An animation moves it, or holds it while its lengths keep their fractions, so it keeps
+    /// the distance from layout it was drawn at.
+    Held,
+    /// It stopped off the grid and eases onto it.
+    Settling,
+}
+
 impl Moved {
-    /// How far from layout to draw `edge` this frame, given the distance `rest` it would be drawn
-    /// at standing still. A moving or held edge keeps its distance, and one standing still
-    /// covers an even share of what is left to `rest` each frame, reaching it as it settles.
-    fn offset(&self, edge: usize, rest: f32) -> f32 {
-        let (left, was) = (self.left[edge], self.was[edge]);
-        match left {
-            0 => rest,
-            _ if left >= was => self.carry[edge],
-            _ => rest + (self.carry[edge] - rest) * left as f32 / was as f32,
+    /// How far from layout to draw `edge` this frame, given the distance `rest` it is drawn at
+    /// on the grid and the share `ease` of its distance to the grid an easing edge keeps. `None`
+    /// when it is on the grid.
+    fn offset(&self, edge: usize, rest: f32, ease: f32) -> Option<f32> {
+        let carry = self.carry[edge];
+        match self.edges[edge] {
+            Edge::Resting => None,
+            Edge::Held => Some(carry),
+            Edge::Settling => {
+                let eased = rest + (carry - rest) * ease;
+                ((eased - rest).abs() > LANDED).then_some(eased)
+            }
         }
     }
 }
@@ -2377,14 +2394,16 @@ mod tests {
     fn edges_an_animation_moves_glide_without_jumping_and_ease_onto_the_grid(
         cx: &mut TestAppContext,
     ) {
-        let at = Rc::new(Cell::new((10.4, 20.0, true)));
+        let at = Rc::new(Cell::new((10.0, 20.0, true)));
         let window = cx.open_window(size(px(800.), px(600.)), {
             let at = at.clone();
             move |_, _| Slide { at }
         });
         let window = AnyWindowHandle::from(window);
+        let frame = Duration::from_millis(16);
         let mut draw = |left: f32, width: f32, animating: bool| {
             at.set((left, width, animating));
+            cx.executor().advance_clock(frame);
             cx.update_window(window, |_, window, cx| {
                 window.refresh();
                 window.draw(cx).clear(cx);
@@ -2404,27 +2423,33 @@ mod tests {
 
         assert_eq!(draw(10.0, 20.0, true), (10.0, 30.0));
         // moved by a fraction of a pixel, it moves by exactly that much
-        let moved = draw(10.025, 20.05, true);
-        assert!(near(moved, (10.025, 30.075)), "{moved:?}");
+        let moved = draw(10.2, 20.2, true);
+        assert!(near(moved, (10.2, 30.4)), "{moved:?}");
         // it holds while its lengths keep their fractions, and when they round onto the grid it
         // stays where it was drawn rather than jumping with them
         for frame in 0..SETTLE_FRAMES {
-            let now = draw(10.025, 20.05, true);
+            let now = draw(10.2, 20.2, true);
             assert!(near(now, moved), "{frame}: {now:?}");
         }
-        // then it eases onto the grid by an even share each frame
-        for frame in 1..LANDING_FRAMES {
-            let now = draw(10.025, 20.05, true);
-            let share = 1. - frame as f32 / LANDING_FRAMES as f32;
+        // then each edge eases onto the grid, keeping the same share of its distance each frame,
+        // and lands once the distance left, in device pixels, is too small to see
+        let ease = (-frame.as_secs_f32() / LANDING.as_secs_f32()).exp();
+        let mut left = [0.4, 0.8];
+        let shown = |left: f32| match left > LANDED {
+            true => left / 2.,
+            false => 0.,
+        };
+        while left[1] > LANDED {
+            left = left.map(|left| left * ease);
+            let now = draw(10.2, 20.2, true);
             assert!(
-                near(now, (10.0 + 0.025 * share, 30.0 + 0.075 * share)),
-                "{frame}: {now:?}"
+                near(now, (10.0 + shown(left[0]), 30.0 + shown(left[1]))),
+                "{now:?}"
             );
         }
-        // and lands exactly on it
-        assert_eq!(draw(10.025, 20.05, true), (10.0, 30.0));
+        assert_eq!(draw(10.2, 20.2, true), (10.0, 30.0));
         for _ in 0..SETTLE_FRAMES {
-            draw(10.025, 20.05, false);
+            draw(10.2, 20.2, false);
         }
         // nothing asked for this frame, so a change jumps to whole pixels
         assert_eq!(draw(12.2, 20.0, false), (12.0, 32.0));

@@ -609,10 +609,7 @@ mod tests {
 
     use crate::{
         Animation, Context, InteractiveElement, Pixels, Render, SpringAnimation, SpringConfig,
-        TestAppContext, WindowHandle, div,
-        prelude::*,
-        px, size,
-        taffy::{LANDING_FRAMES, SETTLE_FRAMES},
+        TestAppContext, WindowHandle, div, prelude::*, px, size, taffy::SETTLE_FRAMES,
     };
 
     use super::*;
@@ -726,14 +723,17 @@ mod tests {
     }
 
     /// The most frames a box a spring stopped moving may still ask for: its lengths hold their
-    /// fractions, then its edges ease onto the grid.
-    const SETTLED: usize = (SETTLE_FRAMES + LANDING_FRAMES) as usize + 2;
+    /// fractions, then its edges take a few frames to ease onto the grid.
+    const SETTLED: usize = SETTLE_FRAMES as usize + 8;
 
     /// Draws the frames a box the spring moved asks for while it settles onto the pixel grid,
     /// and answers how many there were before it asked for none.
     fn settle<V: Render>(window: &WindowHandle<V>, cx: &mut TestAppContext) -> usize {
         (0..=SETTLED * 2)
-            .take_while(|_| simulate_next_frame(window, cx) > 0)
+            .take_while(|_| {
+                cx.executor().advance_clock(Duration::from_millis(16));
+                simulate_next_frame(window, cx) > 0
+            })
             .count()
     }
     // Before parent-animation-element, using .with_animation
