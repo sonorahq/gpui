@@ -1619,10 +1619,16 @@ impl WgpuRendererCore {
     ) {
         let width = self.frame_size.0 as f32;
         let height = self.frame_size.1 as f32;
-        let left = bounds.origin.x.0.max(0.).min(width);
-        let top = bounds.origin.y.0.max(0.).min(height);
-        let right = (bounds.origin.x.0 + bounds.size.width.0).max(0.).min(width);
+        // A layer whose edges fall between pixels covers the pixels they cross, so its scissor
+        // takes them whole rather than cutting the edge it antialiases.
+        let left = bounds.origin.x.0.floor().max(0.).min(width);
+        let top = bounds.origin.y.0.floor().max(0.).min(height);
+        let right = (bounds.origin.x.0 + bounds.size.width.0)
+            .ceil()
+            .max(0.)
+            .min(width);
         let bottom = (bounds.origin.y.0 + bounds.size.height.0)
+            .ceil()
             .max(0.)
             .min(height);
         if right <= left || bottom <= top {
