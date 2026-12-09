@@ -899,6 +899,28 @@ impl BoundsTree {
         );
     }
 
+    /// The ordering the lowest bounds of a run inserted as one at `bounds` takes, as
+    /// [`BoundsTree::insert`] would order bounds there that may share an ordering with bounds
+    /// of a kind of at most `max_shared_kind`. `None` when that ordering lands in a closed
+    /// layer's range, which `insert` lifts.
+    pub fn run_start(
+        &mut self,
+        bounds: Bounds<ScaledPixels>,
+        max_shared_kind: PrimitiveKind,
+    ) -> Option<u32> {
+        let bounds = NodeBounds::from_bounds(&bounds);
+        let max_key = self.find_max_key(&bounds).map(|(key, _)| key);
+        let ordering = self.ordering_over(max_key, max_shared_kind);
+        (self.lifted(ordering) == ordering).then_some(ordering)
+    }
+
+    /// Whether no closed layer holds an ordering from `start` to `end`, both included.
+    pub fn clear_of_layers(&self, start: u32, end: u32) -> bool {
+        self.reserved
+            .iter()
+            .all(|(from, to)| *to < start || *from > end)
+    }
+
     /// Inserts bounds of the given kind with the ordering [`BoundsTree::insert`] gave them in an
     /// earlier frame that told the tree the same things up to this point. Every later search
     /// answers as it would after `insert`, without searching for the ordering.

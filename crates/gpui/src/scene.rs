@@ -18,6 +18,10 @@ use std::{
 #[expect(missing_docs)]
 pub type DrawOrder = u32;
 
+/// Mixed into the history a mark inside a moved run carries, so it matches no history a frame
+/// reaches by inserting.
+const RUN_SEAL: u64 = 0x9e37_79b9_7f4a_7c15;
+
 /// Names a run of paint operations, so a later frame can find what an element drew and draw it
 /// again.
 pub type SpanId = u64;
@@ -39,6 +43,9 @@ enum TreeEvent {
     PopLayer,
     Open,
     Close,
+    /// A run of primitives replayed moved, going in as one box at the ordering and kind of its
+    /// highest primitive.
+    Run(u32, PrimitiveKind),
 }
 
 impl TreeEvent {
@@ -50,6 +57,7 @@ impl TreeEvent {
             Self::Open => 4,
             Self::Close => 5,
             Self::Reach => 6,
+            Self::Run(ordering, kind) => 7 | (kind as u64) << 8 | u64::from(ordering) << 16,
         }
     }
 }
@@ -582,6 +590,12 @@ pub struct Scene {
     culled: Vec<Culled>,
     /// How far the glyphs of each line this frame drew reach, in the order they were drawn.
     shown: Vec<Shown>,
+    /// The paint operations of each outermost paint layer, in rising order. Primitives in a
+    /// layer share its order, so a later frame cannot take their orders apart.
+    layered: Vec<Range<usize>>,
+    /// The primitives of a moved replay on their way in, by paint operation index, kept to
+    /// reuse the allocation.
+    run: Vec<(usize, Primitive)>,
 }
 
 #[expect(missing_docs)]
@@ -612,6 +626,7 @@ impl Scene {
         self.animations.clear();
         self.culled.clear();
         self.shown.clear();
+        self.layered.clear();
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -817,12 +832,19 @@ impl Scene {
     pub fn pop_layer(&mut self) {
         self.record(TreeEvent::PopLayer, Bounds::default());
         self.layer_stack.pop();
+        let outermost = match self.layer_stack.is_empty() {
+            true => self.layers.front().map(|layer| layer.start),
+            false => None,
+        };
         if self.layer_stack.is_empty() {
             while let Some(layer) = self.layers.pop_front() {
                 self.insert_layer(layer);
             }
         }
         self.paint_operations.push(PaintOperation::EndLayer);
+        if let Some(start) = outermost {
+            self.layered.push(start..self.paint_operations.len());
+        }
     }
 
     /// Gives a closed layer its order and its primitives that order, in the scene and in the
@@ -1267,6 +1289,11 @@ impl Scene {
     }
 
     fn replay_with(&mut self, range: Range<usize>, prev_scene: &Scene, shift: Option<&Shift>) {
+        if let Some(shift) = shift
+            && self.replay_run(range.clone(), prev_scene, shift)
+        {
+            return;
+        }
         let first_mark = prev_scene
             .marks
             .partition_point(|(index, _)| *index < range.start);
@@ -1359,6 +1386,201 @@ impl Scene {
             self.record(TreeEvent::Reach, reach);
         }
         reach
+    }
+
+    /// Paints the operations `range` of `prev_scene` moved by `shift` as one run, or returns
+    /// false having painted nothing when the range holds a filter or a primitive a move cannot
+    /// carry, or lay inside a paint layer. Each primitive and paint layer keeps its distance in
+    /// order from the lowest one of the run, and the run starts where one search of the bounds
+    /// tree over all of it says. Every pair of overlapping primitives then keeps the order the
+    /// paint gave it, which is all the frame's pixels depend on, while the tree takes the run as
+    /// one box at its highest order instead of an insert per primitive.
+    fn replay_run(&mut self, range: Range<usize>, prev_scene: &Scene, shift: &Shift) -> bool {
+        if !self.layer_stack.is_empty() {
+            return false;
+        }
+        // Primitives painted in a layer that was open around the run share its order, which
+        // tells nothing of their own.
+        let layered = prev_scene
+            .layered
+            .partition_point(|layer| layer.end <= range.start);
+        if prev_scene
+            .layered
+            .get(layered)
+            .is_some_and(|layer| layer.start < range.start)
+        {
+            return false;
+        }
+        let has_animations = !prev_scene.animations.is_empty();
+        let mut run = std::mem::take(&mut self.run);
+        run.clear();
+        let mut culled = SmallVec::<[Culled; 4]>::new();
+        // The bounds each paint layer's own primitives reach once moved, by the layer's place
+        // among the layers of the run, and the layers open around the primitive in hand.
+        let mut layers = SmallVec::<[Option<Bounds<ScaledPixels>>; 8]>::new();
+        let mut open = SmallVec::<[usize; 4]>::new();
+        let mut bounds: Option<Bounds<ScaledPixels>> = None;
+        let (mut lowest, mut highest) = (DrawOrder::MAX, 0);
+        let refuse = |this: &mut Self, run| {
+            this.run = run;
+            false
+        };
+        for (index, operation) in (range.start..).zip(&prev_scene.paint_operations[range.clone()]) {
+            let primitive = match operation {
+                PaintOperation::Primitive(primitive) => primitive,
+                PaintOperation::StartLayer(_) => {
+                    open.push(layers.len());
+                    layers.push(None);
+                    continue;
+                }
+                PaintOperation::EndLayer => {
+                    if open.pop().is_none() {
+                        return refuse(self, run);
+                    }
+                    continue;
+                }
+                PaintOperation::StartSpan(..) | PaintOperation::EndSpan => continue,
+                PaintOperation::StartFilter(..) | PaintOperation::EndFilter => {
+                    return refuse(self, run);
+                }
+            };
+            let plain = !matches!(
+                primitive.kind(),
+                PrimitiveKind::Backdrop
+                    | PrimitiveKind::Shader
+                    | PrimitiveKind::Path
+                    | PrimitiveKind::Surface
+                    | PrimitiveKind::NativeView
+            );
+            if !plain || (has_animations && prev_scene.animated_sprite(primitive).is_some()) {
+                return refuse(self, run);
+            }
+            let moved = shift.primitive(primitive.clone());
+            let clipped = moved.clipped_bounds();
+            if clipped.is_empty() {
+                let mask = moved.content_mask().bounds;
+                let whole = moved.transformation().transform_bounds(*moved.bounds());
+                culled.push(Culled::new(whole, whole, mask, mask));
+                continue;
+            }
+            let join = |bounds: Option<Bounds<ScaledPixels>>| {
+                Some(bounds.map_or(clipped, |bounds| bounds.join(&clipped)))
+            };
+            bounds = join(bounds);
+            if let Some(&layer) = open.last() {
+                layers[layer] = join(layers[layer]);
+            }
+            lowest = lowest.min(moved.order());
+            highest = highest.max(moved.order());
+            run.push((index, moved));
+        }
+        if !open.is_empty() {
+            return refuse(self, run);
+        }
+        let start = match bounds {
+            None => 0,
+            Some(bounds) => {
+                // The run's lowest primitives share an ordering only with what all of them may.
+                let max_shared_kind = run
+                    .iter()
+                    .filter(|(_, primitive)| primitive.order() == lowest)
+                    .map(|(_, primitive)| primitive.kind().max_shared_kind())
+                    .min()
+                    .unwrap_or(PrimitiveKind::Shadow);
+                let start = self.primitive_bounds.run_start(bounds, max_shared_kind);
+                match start.filter(|start| {
+                    self.primitive_bounds
+                        .clear_of_layers(*start, start + (highest - lowest))
+                }) {
+                    Some(start) => start,
+                    None => return refuse(self, run),
+                }
+            }
+        };
+        self.culled.extend(culled);
+
+        let first_mark = prev_scene
+            .marks
+            .partition_point(|(index, _)| *index < range.start);
+        let mut marks = prev_scene.marks[first_mark..]
+            .iter()
+            .map(|(index, _)| *index)
+            .peekable();
+        // A cached view nested in the run never finds its orders kept next frame, since they
+        // were given out for the whole run, which no history before its own start tells.
+        let sealed = self.history.rotate_left(17) ^ RUN_SEAL;
+        let mut primitives = run.drain(..).peekable();
+        let mut top_kind = PrimitiveKind::Shadow;
+        let mut layer = 0;
+        let mut outermost = None;
+        let mut depth = 0usize;
+        for (index, operation) in (range.start..).zip(&prev_scene.paint_operations[range.clone()]) {
+            if marks.next_if_eq(&index).is_some() {
+                match index == range.start {
+                    true => self.mark(),
+                    false => {
+                        let at = self.paint_operations.len();
+                        if self.marks.last().is_none_or(|(last, _)| *last < at) {
+                            self.marks.push((at, sealed));
+                        }
+                    }
+                }
+            }
+            match operation {
+                PaintOperation::Primitive(_) => {
+                    // A primitive the move clipped away is left out.
+                    let Some((_, mut primitive)) = primitives.next_if(|(at, _)| *at == index)
+                    else {
+                        continue;
+                    };
+                    let order = start + (primitive.order() - lowest);
+                    if order == start + (highest - lowest) {
+                        top_kind = top_kind.max(primitive.kind());
+                    }
+                    primitive.set_order(order);
+                    self.push_primitive(primitive.clone(), order);
+                    self.paint_operations
+                        .push(PaintOperation::Primitive(primitive));
+                }
+                PaintOperation::StartLayer(key) => {
+                    if depth == 0 {
+                        outermost = Some(self.paint_operations.len());
+                    }
+                    depth += 1;
+                    // A layer the move clipped away whole goes in nowhere, as one painted
+                    // empty does.
+                    let key = key.zip(layers[layer]).map(|(key, bounds)| LayerKey {
+                        bounds,
+                        order: start + (key.order - lowest),
+                        ..key
+                    });
+                    layer += 1;
+                    self.paint_operations.push(PaintOperation::StartLayer(key));
+                }
+                PaintOperation::EndLayer => {
+                    depth -= 1;
+                    self.paint_operations.push(PaintOperation::EndLayer);
+                    if depth == 0
+                        && let Some(start) = outermost.take()
+                    {
+                        self.layered.push(start..self.paint_operations.len());
+                    }
+                }
+                PaintOperation::StartSpan(id, bounds) => {
+                    self.push_span(*id, Bounds::new(bounds.origin + shift.logical, bounds.size))
+                }
+                PaintOperation::EndSpan => self.pop_span(),
+                PaintOperation::StartFilter(..) | PaintOperation::EndFilter => {}
+            }
+        }
+        drop(primitives);
+        self.run = run;
+        if let Some(bounds) = bounds {
+            let top = start + (highest - lowest);
+            self.record(TreeEvent::Run(top, top_kind), bounds);
+            self.primitive_bounds.insert_known(bounds, top, top_kind);
+        }
+        true
     }
 
     /// Folds one event into the history.
@@ -2279,6 +2501,97 @@ mod layer_filter_tests {
         }
         scene.mark();
         ranges
+    }
+
+    /// Whether every pair of overlapping primitives draws in the order it was painted: the later
+    /// one has a higher order, or the same order and a kind drawn no earlier.
+    fn drawn_as_painted(scene: &Scene) -> bool {
+        let painted: Vec<&Primitive> = scene
+            .paint_operations
+            .iter()
+            .filter_map(|operation| match operation {
+                PaintOperation::Primitive(primitive) => Some(primitive),
+                _ => None,
+            })
+            .collect();
+        painted.iter().enumerate().all(|(later, b)| {
+            painted[..later].iter().all(|a| {
+                !a.clipped_bounds().intersects(&b.clipped_bounds())
+                    || a.order() < b.order()
+                    || (a.order() == b.order() && a.kind() <= b.kind())
+            })
+        })
+    }
+
+    #[test]
+    fn a_moved_replay_orders_its_run_as_painted_with_one_search() {
+        let underline = |bounds| Underline {
+            order: 0,
+            pad: 0,
+            bounds,
+            content_mask: ContentMask {
+                bounds: rect(0.0, 0.0, 500.0, 500.0),
+            },
+            color: Hsla::default(),
+            thickness: ScaledPixels(1.0),
+            wavy: PaddedBool32::default(),
+        };
+        let view = |scene: &mut Scene, dy: f32| {
+            scene.insert_primitive(quad(rect(10.0, 10.0 + dy, 100.0, 20.0)));
+            scene.insert_primitive(underline(rect(15.0, 15.0 + dy, 20.0, 2.0)));
+            scene.insert_primitive(quad(rect(12.0, 12.0 + dy, 30.0, 10.0)));
+            scene.insert_primitive(quad(rect(60.0, 12.0 + dy, 10.0, 10.0)));
+            scene.push_layer();
+            scene.insert_primitive(underline(rect(13.0, 13.0 + dy, 5.0, 2.0)));
+            scene.insert_primitive(underline(rect(62.0, 14.0 + dy, 5.0, 2.0)));
+            scene.pop_layer();
+        };
+        let ground = || quad(rect(0.0, 0.0, 200.0, 200.0));
+        let over = || quad(rect(50.0, 0.0, 10.0, 200.0));
+
+        let mut painted = Scene::default();
+        painted.insert_primitive(ground());
+        let start = painted.len();
+        view(&mut painted, 0.0);
+        let range = start..painted.len();
+        painted.insert_primitive(over());
+
+        let mask = rect(0.0, 0.0, 500.0, 500.0);
+        let logical = Bounds::new(
+            Point::default(),
+            crate::size(crate::px(500.0), crate::px(500.0)),
+        );
+        let shift = Shift {
+            logical: point(crate::px(0.0), crate::px(30.0)),
+            device: point(ScaledPixels(0.0), ScaledPixels(30.0)),
+            outer: (mask, mask),
+            hitbox_outer: (logical, logical),
+        };
+        let mut replayed = Scene::default();
+        replayed.insert_primitive(ground());
+        let searches = replayed.primitive_bounds.searches;
+        replayed.replay_moved(range, &painted, &shift);
+        assert_eq!(replayed.primitive_bounds.searches, searches + 1);
+        replayed.insert_primitive(over());
+
+        let mut fresh = Scene::default();
+        fresh.insert_primitive(ground());
+        view(&mut fresh, 30.0);
+        fresh.insert_primitive(over());
+
+        let bounds = |scene: &Scene| {
+            scene
+                .paint_operations
+                .iter()
+                .filter_map(|operation| match operation {
+                    PaintOperation::Primitive(primitive) => Some(primitive.clipped_bounds()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bounds(&replayed), bounds(&fresh));
+        assert!(drawn_as_painted(&fresh));
+        assert!(drawn_as_painted(&replayed));
     }
 
     /// The order of every primitive, in paint order.
