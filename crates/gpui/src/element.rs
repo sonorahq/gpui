@@ -355,6 +355,8 @@ enum ElementDrawPhase<RequestLayoutState, PrepaintState> {
         global_id: Option<GlobalElementId>,
         inspector_id: Option<InspectorElementId>,
         bounds: Bounds<Pixels>,
+        /// Whether an animation moved an edge of `bounds` off the grid this frame.
+        gliding: bool,
         request_layout: RequestLayoutState,
         prepaint: PrepaintState,
     },
@@ -438,6 +440,7 @@ impl<E: Element> Drawable<E> {
                 }
 
                 let bounds = window.layout_bounds(layout_id);
+                let gliding = window.layout_gliding(layout_id);
                 let mut pushed_a11y_node = false;
                 if window.a11y.is_active() {
                     if let Some(global_id) = global_id.as_ref() {
@@ -519,6 +522,7 @@ impl<E: Element> Drawable<E> {
                     global_id,
                     inspector_id,
                     bounds,
+                    gliding,
                     request_layout,
                     prepaint,
                 };
@@ -538,9 +542,9 @@ impl<E: Element> Drawable<E> {
                 global_id,
                 inspector_id,
                 bounds,
+                gliding,
                 mut request_layout,
                 mut prepaint,
-                ..
             } => {
                 if let Some(element_id) = self.element.id() {
                     window.element_id_stack.push(element_id);
@@ -548,15 +552,17 @@ impl<E: Element> Drawable<E> {
                 }
 
                 window.next_frame.dispatch_tree.set_active_node(node_id);
-                self.element.paint(
-                    global_id.as_ref(),
-                    inspector_id.as_ref(),
-                    bounds,
-                    &mut request_layout,
-                    &mut prepaint,
-                    window,
-                    cx,
-                );
+                window.with_gliding(gliding, bounds.origin, |window| {
+                    self.element.paint(
+                        global_id.as_ref(),
+                        inspector_id.as_ref(),
+                        bounds,
+                        &mut request_layout,
+                        &mut prepaint,
+                        window,
+                        cx,
+                    )
+                });
 
                 if global_id.is_some() {
                     window.element_id_stack.pop();
