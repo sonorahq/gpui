@@ -3778,7 +3778,7 @@ impl Window {
         exclusions: &[Range<ScaledPixels>],
     ) {
         self.invalidator.debug_assert_paint();
-        if !self.pixel_snapping && !style.wavy {
+        if (!self.pixel_snapping || self.gliding) && !style.wavy {
             self.paint_gliding_underline(origin, width, style, exclusions);
             return;
         }
@@ -6444,7 +6444,7 @@ impl Window {
         style: &UnderlineStyle,
     ) {
         self.invalidator.debug_assert_paint();
-        if !self.pixel_snapping && !style.wavy {
+        if (!self.pixel_snapping || self.gliding) && !style.wavy {
             self.paint_gliding_underline(origin, width, style, &[]);
             return;
         }

@@ -160,8 +160,9 @@ pub struct TaffyLayoutEngine {
     /// Whether a length that kept its fractions rounded onto the grid this frame. What that moves
     /// is the motion settling, not more of it, so no edge starts gliding again for it.
     landing: bool,
-    /// The nodes with an edge an animation moved lately, left off the grid where it moved.
-    gliding: FxHashSet<LayoutId>,
+    /// The nodes with an edge an animation moved lately, left off the grid where it moved, and
+    /// whether that left their origin off the grid along each axis.
+    gliding: FxHashMap<LayoutId, Point<bool>>,
     /// The nodes an animation moved or resized lately, which need frames until they settle.
     unsettled: FxHashSet<LayoutId>,
 }
@@ -189,9 +190,12 @@ struct CachedNode {
     placed: Option<Placed>,
     /// Where it was placed in the frame before that, which tells whether its edges move.
     before: Option<Placed>,
-    /// For how many more frames its authored lengths keep their fractions, after an animation
-    /// last changed them.
+    /// For how many more frames the authored lengths an animation changed keep their fractions.
     springing: u8,
+    /// Which authored lengths keep their fractions while `springing` lasts, as `Loose` bits.
+    loose: u16,
+    /// Whether `springing` ran out this frame, so the edges it held land with the lengths.
+    landed: bool,
 }
 
 /// Where a node's edges were before rounding in one frame, in device pixels from its root.
@@ -254,7 +258,7 @@ impl TaffyLayoutEngine {
             grid_shifts: FxHashMap::default(),
             motion: false,
             landing: false,
-            gliding: FxHashSet::default(),
+            gliding: FxHashMap::default(),
             unsettled: FxHashSet::default(),
         }
     }
@@ -269,7 +273,7 @@ impl TaffyLayoutEngine {
     /// Whether `id` has an edge an animation moved lately and was placed off the grid, so what it
     /// paints should follow it there.
     pub(crate) fn gliding(&self, id: LayoutId) -> bool {
-        self.gliding.contains(&id)
+        self.gliding.contains_key(&id)
     }
 
     /// Whether `id` still holds lengths or edges off the grid, so its view has to draw again
@@ -429,21 +433,29 @@ impl TaffyLayoutEngine {
                 "layout node requested twice in one frame"
             );
             // A length an animation changed lately keeps its fractions, or a size springing
-            // through layout would round to whole pixels before layout placed it.
-            let was = node.springing;
-            node.springing = match (node.frame + 1 == frame, node.style.lengths_match(style)) {
-                (false, _) => 0,
-                (true, false) if motion => SETTLE_FRAMES,
-                (true, _) => node.springing.saturating_sub(1),
+            // through layout would round to whole pixels before layout placed it. The lengths it
+            // left alone keep rounding.
+            let continuous = node.frame + 1 == frame;
+            let changed = match motion && continuous && snapping {
+                true => node.style.changed_lengths(style),
+                false => 0,
             };
-            self.landing |= was == 1 && node.springing == 0;
-            let grid = Grid::new(scale_factor, Some(snapping && node.springing == 0));
+            let was = node.springing;
+            (node.springing, node.loose) = match (continuous && snapping, changed) {
+                (false, _) => (0, 0),
+                (true, 0) if was > 1 => (was - 1, node.loose),
+                (true, 0) => (0, 0),
+                (true, changed) => (SETTLE_FRAMES, node.loose | changed),
+            };
+            node.landed = was > 0 && node.springing == 0;
+            let grid = Grid::new(scale_factor, Some(snapping)).loosen(node.loose);
             if node.stretched || !node.style.matches(style, rem_size, grid) {
                 node.style = LayoutStyle::new(style, rem_size, grid);
                 node.stretched = false;
                 let taffy_style = node.style.to_taffy();
                 if taffy.style(id).expect(EXPECT_MESSAGE) != &taffy_style {
                     taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
+                    self.landing |= node.landed;
                 }
             }
             if !taffy.child_ids(id).eq(children.iter().copied()) {
@@ -461,6 +473,8 @@ impl TaffyLayoutEngine {
                 node.placed = None;
                 node.before = None;
                 node.springing = 0;
+                node.loose = 0;
+                node.landed = false;
                 id
             } else {
                 let id = taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
@@ -471,6 +485,8 @@ impl TaffyLayoutEngine {
                     placed: None,
                     before: None,
                     springing: 0,
+                    loose: 0,
+                    landed: false,
                 };
                 cache.nodes.insert(node_key(id), node);
                 id
@@ -818,9 +834,20 @@ impl TaffyLayoutEngine {
             y: chosen.y.unwrap_or(parent_shift.y.is_none()),
         };
         // An axis that leaves the grid here, rather than inside its parent, finds its own shift.
+        // Inside a parent an animation carries off the grid there is none to find, since the
+        // parent already stands where layout put it.
         let fresh =
             (!on_grid.x && parent_shift.x.is_none()) || (!on_grid.y && parent_shift.y.is_none());
-        let own = fresh.then(|| self.grid_shift(id)).unwrap_or_default();
+        let carried = parent
+            .and_then(|parent_id| self.gliding.get(&LayoutId::from(parent_id)).copied())
+            .unwrap_or_default();
+        let mut own = fresh.then(|| self.grid_shift(id)).unwrap_or_default();
+        if carried.x {
+            own.x = 0.;
+        }
+        if carried.y {
+            own.y = 0.;
+        }
         let shift = Point {
             x: (!on_grid.x).then(|| parent_shift.x.unwrap_or(own.x)),
             y: (!on_grid.y).then(|| parent_shift.y.unwrap_or(own.y)),
@@ -830,11 +857,11 @@ impl TaffyLayoutEngine {
         }
         // An edge an animation moves since the last frame stays where layout put it, so it
         // glides rather than stepping a pixel at a time. One that stands still rounds, so
-        // whatever rests is sharp. A node that chose the grid keeps it either way.
+        // whatever rests is sharp.
         let moved = self.moved(id, absolute_outer_origin, absolute_far);
         let glides = Point {
-            x: chosen.x != Some(true) && shift.x.is_none(),
-            y: chosen.y != Some(true) && shift.y.is_none(),
+            x: shift.x.is_none(),
+            y: shift.y.is_none(),
         };
         let place = |at: f32, shift: Option<f32>, moved: bool| match shift {
             Some(shift) => at + shift,
@@ -850,9 +877,9 @@ impl TaffyLayoutEngine {
             y: moved.far.y && glides.y,
         };
         if near.x || near.y || far.x || far.y {
-            self.gliding.insert(id);
+            self.gliding.insert(id, near);
         }
-        if moved.unsettled {
+        if moved.unsettled && (glides.x || glides.y) {
             self.unsettled.insert(id);
         }
         let device_bounds = Bounds::from_corners(
@@ -884,14 +911,21 @@ impl TaffyLayoutEngine {
         }
         let before = node.before.filter(|before| before.frame + 1 == frame);
         let now = [near.x, near.y, far.x, far.y];
+        // An edge that glided holds while its lengths keep their fractions, so the two land
+        // together, and lands with them once they run out.
+        let springing = node.springing > 0;
+        let landed = node.landed;
         let gliding: Edges4 = std::array::from_fn(|edge| {
             let Some(before) = before else {
                 return 0;
             };
             let was = [before.near.x, before.near.y, before.far.x, before.far.y][edge];
+            let left = before.gliding[edge];
             match motion && (now[edge] - was).abs() > MOTION_SLACK {
                 true => SETTLE_FRAMES,
-                false => before.gliding[edge].saturating_sub(1),
+                false if landed => 0,
+                false if springing && left > 0 => left,
+                false => left.saturating_sub(1),
             }
         });
         node.placed = Some(Placed {
@@ -900,10 +934,7 @@ impl TaffyLayoutEngine {
             far,
             gliding,
         });
-        // A node whose lengths keep their fractions keeps its edges off the grid with them, so
-        // the two land together rather than a frame or more apart.
-        let springing = node.springing > 0;
-        let glides = |edge: usize| springing || gliding[edge] > 0;
+        let glides = |edge: usize| gliding[edge] > 0;
         Moved {
             near: Point {
                 x: glides(0),
@@ -1108,6 +1139,24 @@ fn border_widths_to_taffy(
 struct Grid {
     scale_factor: f32,
     snap: bool,
+    /// The `Loose` bits of the lengths an animation is changing, which keep their fractions.
+    loose: u16,
+}
+
+/// Bits naming the groups of authored lengths that round to the grid before layout, so the ones
+/// an animation changes can keep their fractions while the rest round.
+struct Loose;
+
+impl Loose {
+    const WIDTH: u16 = 1;
+    const HEIGHT: u16 = 1 << 1;
+    const MIN_SIZE: u16 = 1 << 2;
+    const MAX_SIZE: u16 = 1 << 3;
+    const INSET: u16 = 1 << 4;
+    const MARGIN: u16 = 1 << 5;
+    const PADDING: u16 = 1 << 6;
+    const GAP: u16 = 1 << 7;
+    const FLEX_BASIS: u16 = 1 << 8;
 }
 
 impl Grid {
@@ -1115,6 +1164,21 @@ impl Grid {
         Self {
             scale_factor,
             snap: snap != Some(false),
+            loose: 0,
+        }
+    }
+
+    /// The same grid with the lengths in `loose`, a set of `Loose` bits, keeping their fractions.
+    fn loosen(self, loose: u16) -> Self {
+        Self { loose, ..self }
+    }
+
+    /// How the lengths under the `Loose` bit `length` turn into device pixels.
+    fn of(self, length: u16) -> Self {
+        Self {
+            snap: self.snap && self.loose & length == 0,
+            loose: 0,
+            ..self
         }
     }
 
@@ -1191,16 +1255,23 @@ layout_style! {
 }
 
 impl LayoutStyle {
-    /// Whether `style` authors the same lengths, the ones that round to the grid before layout.
-    fn lengths_match(&self, style: &Style) -> bool {
-        self.inset == style.inset
-            && self.size == style.size
-            && self.min_size == style.min_size
-            && self.max_size == style.max_size
-            && self.margin == style.margin
-            && self.padding == style.padding
-            && self.gap == style.gap
-            && self.flex_basis == style.flex_basis
+    /// Which authored lengths, the ones that round to the grid before layout, `style` changes,
+    /// as `Loose` bits.
+    fn changed_lengths(&self, style: &Style) -> u16 {
+        [
+            (self.size.width != style.size.width, Loose::WIDTH),
+            (self.size.height != style.size.height, Loose::HEIGHT),
+            (self.min_size != style.min_size, Loose::MIN_SIZE),
+            (self.max_size != style.max_size, Loose::MAX_SIZE),
+            (self.inset != style.inset, Loose::INSET),
+            (self.margin != style.margin, Loose::MARGIN),
+            (self.padding != style.padding, Loose::PADDING),
+            (self.gap != style.gap, Loose::GAP),
+            (self.flex_basis != style.flex_basis, Loose::FLEX_BASIS),
+        ]
+        .into_iter()
+        .filter(|(changed, _)| *changed)
+        .fold(0, |bits, (_, bit)| bits | bit)
     }
 
     fn to_taffy(&self) -> taffy::style::Style {
@@ -1254,22 +1325,27 @@ impl LayoutStyle {
             overflow: self.overflow.into(),
             scrollbar_width: self.scrollbar_width.to_taffy(rem_size, grid),
             position: self.position.into(),
-            inset: self.inset.to_taffy(rem_size, grid),
-            size: self.size.to_taffy(rem_size, grid),
-            min_size: self.min_size.to_taffy(rem_size, grid),
-            max_size: self.max_size.to_taffy(rem_size, grid),
+            inset: self.inset.to_taffy(rem_size, grid.of(Loose::INSET)),
+            size: TaffySize {
+                width: self.size.width.to_taffy(rem_size, grid.of(Loose::WIDTH)),
+                height: self.size.height.to_taffy(rem_size, grid.of(Loose::HEIGHT)),
+            },
+            min_size: self.min_size.to_taffy(rem_size, grid.of(Loose::MIN_SIZE)),
+            max_size: self.max_size.to_taffy(rem_size, grid.of(Loose::MAX_SIZE)),
             aspect_ratio: self.aspect_ratio,
-            margin: self.margin.to_taffy(rem_size, grid),
-            padding: self.padding.to_taffy(rem_size, grid),
+            margin: self.margin.to_taffy(rem_size, grid.of(Loose::MARGIN)),
+            padding: self.padding.to_taffy(rem_size, grid.of(Loose::PADDING)),
             border: border_widths_to_taffy(&self.border_widths, rem_size, grid.scale_factor),
             align_items: self.align_items.map(Into::into).unwrap_or_default(),
             align_self: self.align_self.map(|x| x.into()),
             align_content: self.align_content.map(Into::into).unwrap_or_default(),
             justify_content: self.justify_content.map(Into::into).unwrap_or_default(),
-            gap: self.gap.to_taffy(rem_size, grid),
+            gap: self.gap.to_taffy(rem_size, grid.of(Loose::GAP)),
             flex_direction: self.flex_direction.into(),
             flex_wrap: self.flex_wrap.into(),
-            flex_basis: self.flex_basis.to_taffy(rem_size, grid),
+            flex_basis: self
+                .flex_basis
+                .to_taffy(rem_size, grid.of(Loose::FLEX_BASIS)),
             flex_grow: self.flex_grow,
             flex_shrink: self.flex_shrink,
             grid_template_rows: to_grid_repeat(&self.grid_rows),
@@ -2065,8 +2141,9 @@ mod tests {
         );
     }
 
-    /// A box an animation slides and widens by fractions of a pixel, beside one that stands
-    /// still at a fractional offset.
+    /// A box an animation slides and widens by fractions of a pixel while its height stays put,
+    /// holding a box of its own off the grid, beside one that stands still at a fractional
+    /// offset.
     struct Slide {
         /// The moving box's left edge and width, and whether this frame asks for the next.
         at: Rc<Cell<(f32, f32, bool)>>,
@@ -2086,8 +2163,15 @@ mod tests {
                         .left(px(left))
                         .top(px(5.))
                         .w(px(width))
-                        .h(px(10.))
-                        .debug_selector(|| "moving".into()),
+                        .h(px(10.2))
+                        .debug_selector(|| "moving".into())
+                        .child(
+                            div()
+                                .absolute()
+                                .pixel_snap(false)
+                                .size(px(4.))
+                                .debug_selector(|| "carried".into()),
+                        ),
                 )
                 .child(
                     div()
@@ -2116,6 +2200,9 @@ mod tests {
                 window.draw(cx).clear(cx);
                 let bounds = |selector: &str| window.rendered_frame.debug_bounds[selector];
                 let (moving, still) = (bounds("moving"), bounds("still"));
+                // the height it leaves alone keeps rounding, and what it holds rides along
+                assert_eq!(moving.size.height.0, 10.0);
+                assert_eq!(bounds("carried").left(), moving.left());
                 ((moving.left().0, moving.size.width.0), still.left().0)
             })
             .expect("window should remain open")
