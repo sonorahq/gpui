@@ -133,8 +133,11 @@ pub(crate) struct Shift {
 /// when they are painted and moved along with them after that.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Footprint {
-    /// Everything the run draws, before clipping, in device pixels.
-    pub(crate) extent: Option<Bounds<ScaledPixels>>,
+    /// The solid quads and filters of the run before clipping, joined, in device pixels, with
+    /// the largest width and height among them. The window carries a solid quad at least as
+    /// large as the overscan that ends at its right or bottom edge on through the overscan, so
+    /// a move that brings one to such an edge or away from it changes what a render draws.
+    pub(crate) edged: Option<(Bounds<ScaledPixels>, [f32; 2])>,
     /// Along each axis, the spans of the masks that cut the run narrower there than the one
     /// around it, joined. A mask that clips only across, as truncated text does, takes the
     /// outer span along the other axis and adds nothing to it.
@@ -386,7 +389,7 @@ impl Footprint {
         let shift = |bounds: Bounds<ScaledPixels>| Bounds::new(bounds.origin + device, bounds.size);
         let offset = [device.x.0, device.y.0];
         Self {
-            extent: self.extent.map(shift),
+            edged: self.edged.map(|(bounds, reach)| (shift(bounds), reach)),
             inner: [0, 1].map(|axis| {
                 self.inner[axis].map(|(start, end)| (start + offset[axis], end + offset[axis]))
             }),
@@ -396,13 +399,25 @@ impl Footprint {
         }
     }
 
+    /// Takes in a primitive or filter drawing `bounds` inside `mask`, which the window carries
+    /// on past its edges when `edged`.
     fn include(
         &mut self,
         bounds: Bounds<ScaledPixels>,
         mask: Bounds<ScaledPixels>,
         outer: Bounds<ScaledPixels>,
+        edged: bool,
     ) {
-        self.extent = Some(self.extent.map_or(bounds, |joined| joined.join(&bounds)));
+        if edged {
+            let size = [bounds.size.width.0, bounds.size.height.0];
+            self.edged = Some(match self.edged {
+                Some((joined, reach)) => (
+                    joined.join(&bounds),
+                    [0, 1].map(|axis| reach[axis].max(size[axis])),
+                ),
+                None => (bounds, size),
+            });
+        }
         let same = same_along(&mask, &outer);
         for axis in 0..2 {
             match same[axis] {
@@ -621,16 +636,26 @@ impl Scene {
                     Primitive::Path(_) | Primitive::Surface(_) | Primitive::NativeView(_) => {
                         footprint.fixed = true;
                     }
-                    primitive => footprint.include(
-                        primitive
-                            .transformation()
-                            .transform_bounds(*primitive.bounds()),
-                        primitive.content_mask().bounds,
-                        outer,
-                    ),
+                    primitive => {
+                        let solid = matches!(
+                            primitive,
+                            Primitive::Quad(quad) if quad.background.as_solid().is_some()
+                        );
+                        footprint.include(
+                            primitive
+                                .transformation()
+                                .transform_bounds(*primitive.bounds()),
+                            primitive.content_mask().bounds,
+                            outer,
+                            solid,
+                        )
+                    }
                 },
                 PaintOperation::StartFilter(bounds, _, content_mask, _) => {
-                    footprint.include(*bounds, *content_mask, outer)
+                    footprint.include(*bounds, *content_mask, outer, true);
+                    footprint.edged = footprint
+                        .edged
+                        .map(|(edged, _)| (edged, [f32::INFINITY; 2]));
                 }
                 PaintOperation::StartLayer(_)
                 | PaintOperation::EndLayer

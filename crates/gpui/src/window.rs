@@ -5496,7 +5496,8 @@ impl Window {
         // Hitboxes are clipped to the window on every side, and past the right and bottom
         // edges the frame goes on into the overscan, where a clip reaching an edge grows and a
         // quad ending at one gets strips. So along an axis the view moves along, its masks stay
-        // inside the window, and nothing it draws reaches those edges while there is overscan.
+        // inside the window, and no quad that could get strips reaches those edges while there
+        // is overscan.
         let width = (self.viewport_size.width.0 * scale_factor).round();
         let height = (self.viewport_size.height.0 * scale_factor).round();
         let overscan = self.backdrop_overscan_pixels();
@@ -5509,16 +5510,23 @@ impl Window {
             !moves
                 || ((!overscanned || end < edge - 0.5) && (!mask || (start >= 0. && end <= edge)))
         };
-        let extent_clear = footprint.extent.is_none_or(|extent| {
+        // Only a solid quad at least as large as the overscan gets strips, and a filter is
+        // weighed as if it always did.
+        let past = [
+            self.backdrop_overscan.width.0 as f32,
+            self.backdrop_overscan.height.0 as f32,
+        ];
+        let edged_clear = footprint.edged.is_none_or(|(edged, reach)| {
             (0..2).all(|axis| {
-                clear(axis, span(extent, axis), false)
-                    && clear(axis, span(moved(extent), axis), false)
+                reach[axis] < past[axis]
+                    || (clear(axis, span(edged, axis), false)
+                        && clear(axis, span(moved(edged), axis), false))
             })
         });
         let masks_clear = (0..2).all(|axis| {
             inner(axis).is_none_or(|spans| spans.iter().all(|&span| clear(axis, span, true)))
         });
-        if !extent_clear || !masks_clear {
+        if !edged_clear || !masks_clear {
             return None;
         }
 

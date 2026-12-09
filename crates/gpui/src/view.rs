@@ -1636,6 +1636,153 @@ mod tests {
         }
     }
 
+    /// Eight movable [`Row`]s `height` tall in a list that runs from 20 px below the window's
+    /// top to its bottom edge, under a frosted bar along that edge, which draws the frame on
+    /// past it.
+    struct EdgeList {
+        rows: Vec<Entity<Row>>,
+        scroll: crate::ScrollHandle,
+        height: f32,
+    }
+
+    impl Render for EdgeList {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .relative()
+                .child(
+                    div()
+                        .id("list")
+                        .absolute()
+                        .top(px(20.))
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .children(self.rows.iter().map(|row| {
+                            row.clone()
+                                .cached(
+                                    StyleRefinement::default()
+                                        .w_full()
+                                        .h(px(self.height))
+                                        .flex_none(),
+                                )
+                                .movable()
+                        })),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(20.))
+                        .backdrop_blur(px(12.)),
+                )
+        }
+    }
+
+    #[crate::test]
+    fn a_movable_cached_view_replays_moved_across_the_edge_of_the_overscan(
+        cx: &mut TestAppContext,
+    ) {
+        scroll_past_the_edge(30., true, cx);
+    }
+
+    #[crate::test]
+    fn a_movable_cached_view_as_tall_as_the_overscan_renders_at_the_edge(cx: &mut TestAppContext) {
+        scroll_past_the_edge(70., false, cx);
+    }
+
+    /// Scrolls an [`EdgeList`] so the row standing on the bottom edge moves off it and back,
+    /// checking every frame against a render. A solid row shallower than the overscan gets no
+    /// strips past the edge and replays, and one as tall as it renders where a strip could
+    /// come or go.
+    fn scroll_past_the_edge(height: f32, replays: bool, cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(200.), px(200.)), |_, cx| EdgeList {
+            rows: [
+                red(),
+                green(),
+                blue(),
+                red(),
+                green(),
+                blue(),
+                red(),
+                green(),
+            ]
+            .into_iter()
+            .map(|color| {
+                cx.new(|_| Row {
+                    color,
+                    across: false,
+                    renders: 0,
+                })
+            })
+            .collect(),
+            scroll: crate::ScrollHandle::new(),
+            height,
+        });
+        let list = window.root(cx).expect("the window has a root");
+        let rows = list.read_with(cx, |list, _| list.rows.clone());
+        let renders = |cx: &mut TestAppContext| -> Vec<usize> {
+            rows.iter()
+                .map(|row| row.read_with(cx, |row, _| row.renders))
+                .collect()
+        };
+        let scroll = |offset: f32, cx: &mut TestAppContext| {
+            list.update(cx, |list, cx| {
+                list.scroll.set_offset(crate::point(px(0.), px(offset)));
+                cx.notify();
+            });
+        };
+        let drawn = |cx: &mut TestAppContext| -> Vec<String> {
+            cx.update_window(window.into(), |_, window, _| {
+                window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .map(|quad| format!("{:?} {:?}", quad.bounds, quad.content_mask))
+                    .collect()
+            })
+            .expect("the window is open")
+        };
+        let refreshed = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("the window is open");
+            drawn(cx)
+        };
+        // The first frame finds the backdrop and the next one draws with the overscan.
+        refreshed(cx);
+        refreshed(cx);
+        let overscan = cx
+            .update_window(window.into(), |_, window, _| {
+                window.backdrop_overscan_pixels().height.0 * window.scale_factor()
+            })
+            .expect("the window is open");
+        assert!(overscan > 0. && overscan < 70. * 2., "overscan {overscan}");
+
+        // The row standing on the edge leaves it and comes back to it.
+        let edge = ((200. - 20.) / height).ceil() as usize - 1;
+        for offset in [-4., -10., -6., 0.] {
+            let before = renders(cx);
+            scroll(offset, cx);
+            let moved = drawn(cx);
+            assert_eq!(
+                renders(cx)[edge] == before[edge],
+                replays,
+                "row {edge} at offset {offset}"
+            );
+            assert_eq!(moved, refreshed(cx), "offset {offset}");
+        }
+    }
+
     /// A list row as a screen reader sees it: a labelled list item that can take focus, with a
     /// labelled cell, an action of its own, a click handler and a synthetic child. The `chosen`
     /// row claims the active descendant, on its cell while it holds focus itself and on the row
