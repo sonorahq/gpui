@@ -316,7 +316,10 @@ impl Binner {
             above,
             ..
         } = self;
-        let mut tiles: Vec<PathTile> = Vec::new();
+        // A thin path makes about a tile per listed cell and a filled one about a run per row,
+        // so this rarely grows tile by tile.
+        let mut tiles: Vec<PathTile> =
+            Vec::with_capacity(keys.len().min(grid.rows * grid.columns) + grid.rows);
         // Each listing is copied at most once.
         let mut curves = Vec::with_capacity(keys.len());
         above.clear();

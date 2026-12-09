@@ -5,8 +5,9 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
     AtlasTextureId, BLUR_LEVELS, BlurPasses, Bounds, DEPTH_PREPASS, DOWN_VARIANCE, DevicePixels,
-    GAUSSIAN_REACH, GpuSpecs, LayerEffect, PaintedPath, PrimitiveBatch, Pyramid, ScaledPixels,
-    Scene, ShaderId, Size, get_gamma_correction_ratios, point, quad_depth, quad_depth_scale, size,
+    GAUSSIAN_REACH, GpuSpecs, LayerEffect, PaintedPath, PathCurve, PathPaint, PathTile,
+    PrimitiveBatch, Pyramid, ScaledPixels, Scene, ShaderId, Size, get_gamma_correction_ratios,
+    point, quad_depth, quad_depth_scale, size,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -693,6 +694,8 @@ struct WgpuRendererCore {
     /// The format of the frame, which the offscreen filter targets share.
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
+    /// The paints, curves and tiles of the frame's paths, kept for their allocations.
+    path_data: (Vec<PathPaint>, Vec<PathCurve>, Vec<PathTile>),
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
@@ -2702,6 +2705,7 @@ impl WgpuRendererCore {
             depth_texture: None,
             target_format,
             max_texture_size,
+            path_data: Default::default(),
         }
     }
 
@@ -3817,23 +3821,36 @@ impl WgpuRendererCore {
         scene: &Scene,
         instance_offset: &mut u64,
     ) -> Result<PathTileBinding> {
-        let mut paint_data = Vec::with_capacity(scene.paths.len());
-        let mut curve_data = Vec::new();
-        let mut tile_data = Vec::new();
+        let (mut paint_data, mut curve_data, mut tile_data) = std::mem::take(&mut self.path_data);
+        paint_data.clear();
+        curve_data.clear();
+        tile_data.clear();
         for path in &scene.paths {
             path.append_to(&mut paint_data, &mut curve_data, &mut tile_data);
         }
+        let written = self.write_path_data(instance_offset, &paint_data, &curve_data, &tile_data);
+        self.path_data = (paint_data, curve_data, tile_data);
+        written
+    }
 
+    /// Writes the paints, curves and tiles of the frame's paths and binds them together.
+    fn write_path_data(
+        &mut self,
+        instance_offset: &mut u64,
+        paint_data: &[PathPaint],
+        curve_data: &[PathCurve],
+        tile_data: &[PathTile],
+    ) -> Result<PathTileBinding> {
         // All three arrays are bound together, so they must not be split by a
         // grow partway through.
-        let reserved = self.instance_allocation_bound(&paint_data)
-            + self.instance_allocation_bound(&curve_data)
-            + self.instance_allocation_bound(&tile_data);
+        let reserved = self.instance_allocation_bound(paint_data)
+            + self.instance_allocation_bound(curve_data)
+            + self.instance_allocation_bound(tile_data);
         self.reserve_instance_data(instance_offset, reserved)?;
 
-        let paints = self.write_instance_data(instance_offset, &paint_data)?;
-        let curves = self.write_instance_data(instance_offset, &curve_data)?;
-        let tiles = self.write_instance_data(instance_offset, &tile_data)?;
+        let paints = self.write_instance_data(instance_offset, paint_data)?;
+        let curves = self.write_instance_data(instance_offset, curve_data)?;
+        let tiles = self.write_instance_data(instance_offset, tile_data)?;
 
         let resources = self.resources();
         let bind_group = if self.uses_texture_instance_data {
