@@ -59,6 +59,8 @@ accesskit_windows = "0.34"
 anyhow = "1.0.86"
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "inhibit", "open_uri", "file_chooser", "settings"] }
 async-channel = { version = "2.5", default-features = false }
+async-io = "2.6"
+async-process = "2.6"
 async-task = "4.8.0"
 async-tungstenite = "0.33"
 backtrace = "0.3"
@@ -136,7 +138,6 @@ serde_json = { version = "1.0.144", features = ["preserve_order", "raw_value"] }
 serde_urlencoded = "0.7"
 slotmap = "1.0.6"
 smallvec = { version = "1.6", features = ["union", "const_new"] }
-smol = "2.0"
 spin = { version = "0.10", default-features = false, features = ["mutex", "spin_mutex", "lock_api"] }
 stacksafe = "1.0"
 strum = { version = "0.28", features = ["derive"] }
