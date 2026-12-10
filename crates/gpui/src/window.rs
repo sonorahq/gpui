@@ -1272,10 +1272,17 @@ impl Frame {
 
 const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
 
+/// How long an image's tile stays in the atlas after the last frame that drew it, whatever the
+/// inactive budget allows. An app's image cache keeps covers alive well past the screen that
+/// showed them, so without it a scrolled-away grid held its whole budget of GPU memory.
+const INACTIVE_IMAGE_KEPT: Duration = Duration::from_secs(8);
+
 struct ResidentImageTile {
     texture_id: AtlasTextureId,
     bytes: usize,
     last_used_frame: u64,
+    /// When a finished frame last drew the tile, for [`INACTIVE_IMAGE_KEPT`].
+    last_used_at: Instant,
     evict_when_inactive: bool,
 }
 
@@ -1289,6 +1296,8 @@ struct InactiveTextureGroup {
 
 struct WindowImageAtlasCache {
     frame_counter: u64,
+    /// When the last frame finished, which a tile painted since then counts as its last use.
+    finished_at: Instant,
     max_inactive_bytes: usize,
     resident_tiles: FxHashMap<RenderImageParams, ResidentImageTile>,
     live_images: FxHashMap<ImageId, std::sync::Weak<RenderImage>>,
@@ -1298,6 +1307,7 @@ impl WindowImageAtlasCache {
     fn new(max_inactive_bytes: usize) -> Self {
         Self {
             frame_counter: 0,
+            finished_at: Instant::now(),
             max_inactive_bytes,
             resident_tiles: FxHashMap::default(),
             live_images: FxHashMap::default(),
@@ -1327,6 +1337,7 @@ impl WindowImageAtlasCache {
                 texture_id,
                 bytes,
                 last_used_frame: self.frame_counter,
+                last_used_at: self.finished_at,
                 evict_when_inactive,
             },
         );
@@ -1356,12 +1367,17 @@ impl WindowImageAtlasCache {
         self.prune_dead_live_images();
     }
 
+    /// Evicts what the frame just drawn at `now` no longer needs: tiles of dropped images, of
+    /// large animations once inactive, of images no frame drew for [`INACTIVE_IMAGE_KEPT`], and
+    /// the least recently drawn inactive textures beyond the budget.
     fn finish_frame(
         &mut self,
         sprite_atlas: &dyn PlatformAtlas,
         rendered_painted: &[RenderImageParams],
+        now: Instant,
     ) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
+        self.finished_at = now;
         if self.resident_tiles.is_empty() {
             return;
         }
@@ -1370,6 +1386,7 @@ impl WindowImageAtlasCache {
         for params in rendered_painted {
             if let Some(tile) = self.resident_tiles.get_mut(params) {
                 tile.last_used_frame = current_frame;
+                tile.last_used_at = now;
             }
         }
 
@@ -1382,7 +1399,8 @@ impl WindowImageAtlasCache {
             let image_dropped = live_images
                 .get(&params.image_id)
                 .is_some_and(|weak| weak.strong_count() == 0);
-            if tile.evict_when_inactive || image_dropped {
+            let idle = now.saturating_duration_since(tile.last_used_at) >= INACTIVE_IMAGE_KEPT;
+            if tile.evict_when_inactive || image_dropped || idle {
                 sprite_atlas.remove(&AtlasKey::from(*params));
                 return false;
             }
@@ -4511,6 +4529,7 @@ impl Window {
         self.image_atlas_cache.finish_frame(
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
+            Instant::now(),
         );
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
@@ -13725,6 +13744,7 @@ mod tests {
         const TEXTURE_BYTES: usize = 4 * 1024 * 1024;
         let atlas = FixedTextureBytesAtlas::new(TEXTURE_BYTES);
         let mut cache = super::WindowImageAtlasCache::new(TEXTURE_BYTES);
+        let now = super::Instant::now();
 
         let image_a = make_test_render_image(1, 8, 8);
         let image_b = make_test_render_image(1, 8, 8);
@@ -13741,21 +13761,55 @@ mod tests {
             .insert_image_on_texture(params_a, 0)
             .expect("tile a inserted");
         cache.record_painted(&image_a, 0, tile_a.texture_id, 8 * 8 * 4);
-        cache.finish_frame(&atlas, &[params_a]);
+        cache.finish_frame(&atlas, &[params_a], now);
 
         let tile_b = atlas
             .insert_image_on_texture(params_b, 1)
             .expect("tile b inserted");
         cache.record_painted(&image_b, 0, tile_b.texture_id, 8 * 8 * 4);
-        cache.finish_frame(&atlas, &[params_b]);
+        cache.finish_frame(&atlas, &[params_b], now);
 
         assert!(atlas.contains(&AtlasKey::from(params_a)));
         assert!(atlas.contains(&AtlasKey::from(params_b)));
 
-        cache.finish_frame(&atlas, &[]);
+        cache.finish_frame(&atlas, &[], now);
 
         assert!(!atlas.contains(&AtlasKey::from(params_a)));
         assert!(atlas.contains(&AtlasKey::from(params_b)));
+    }
+
+    #[test]
+    fn an_image_no_frame_draws_for_a_while_leaves_the_atlas_within_budget() {
+        const TEXTURE_BYTES: usize = 4 * 1024 * 1024;
+        let atlas = FixedTextureBytesAtlas::new(TEXTURE_BYTES);
+        let mut cache = super::WindowImageAtlasCache::new(4 * TEXTURE_BYTES);
+        let start = super::Instant::now();
+
+        let shown = make_test_render_image(1, 8, 8);
+        let hidden = make_test_render_image(1, 8, 8);
+        let shown_params = crate::RenderImageParams {
+            image_id: shown.id,
+            frame_index: 0,
+        };
+        let hidden_params = crate::RenderImageParams {
+            image_id: hidden.id,
+            frame_index: 0,
+        };
+        for (image, params, texture) in [(&shown, shown_params, 0), (&hidden, hidden_params, 1)] {
+            let tile = atlas
+                .insert_image_on_texture(params, texture)
+                .expect("tile inserted");
+            cache.record_painted(image, 0, tile.texture_id, 8 * 8 * 4);
+        }
+        cache.finish_frame(&atlas, &[shown_params, hidden_params], start);
+
+        let almost = start + super::INACTIVE_IMAGE_KEPT - Duration::from_millis(1);
+        cache.finish_frame(&atlas, &[shown_params], almost);
+        assert!(atlas.contains(&AtlasKey::from(hidden_params)));
+
+        cache.finish_frame(&atlas, &[shown_params], start + super::INACTIVE_IMAGE_KEPT);
+        assert!(!atlas.contains(&AtlasKey::from(hidden_params)));
+        assert!(atlas.contains(&AtlasKey::from(shown_params)));
     }
 
     struct FixedTextureBytesAtlas {
