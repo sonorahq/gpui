@@ -2781,4 +2781,87 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(coast.read_with(cx, |coast, _| coast.renders), before + 1);
     }
+
+    /// A window root that renders around a cached coast, and changes what the island in it draws
+    /// while it renders when `bump` says so.
+    struct Tide {
+        coast: Entity<Coast>,
+        bump: bool,
+    }
+
+    impl Render for Tide {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if std::mem::take(&mut self.bump) {
+                let isle = self.coast.read(cx).isle.clone();
+                isle.update(cx, |isle, _| isle.step += 1);
+                assert!(window.redraw_island_now(isle.entity_id()));
+            }
+            div().size_full().child(
+                self.coast
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            )
+        }
+    }
+
+    #[crate::test]
+    fn an_island_redrawn_from_a_render_draws_alone_inside_the_cached_view_around_it(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx.open_window(size(px(300.), px(50.)), |_, cx| {
+            let coast = Coast {
+                isle: cx.new(|_| Isle {
+                    step: 0,
+                    renders: Rc::default(),
+                    clicked: Rc::default(),
+                }),
+                leaf: leaf(green(), cx),
+                renders: 0,
+                clicked: Rc::default(),
+            };
+            Tide {
+                coast: cx.new(|_| coast),
+                bump: false,
+            }
+        });
+        cx.simulate_window_scale_factor_change(window.into(), 1.25);
+        let tide = window.root(cx).expect("the window has a root");
+        let (coast, isle) = tide.read_with(cx, |tide, cx| {
+            (tide.coast.clone(), tide.coast.read(cx).isle.clone())
+        });
+        let shown = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, _| {
+                window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .map(|quad| format!("{:?} {:?}", quad.bounds, quad.background))
+                    .collect::<Vec<_>>()
+            })
+            .expect("the window is open")
+        };
+        for step in 0..3 {
+            let coasts = coast.read_with(cx, |coast, _| coast.renders);
+            let isles = isle.read_with(cx, |isle, _| isle.renders.get());
+            tide.update(cx, |tide, cx| {
+                tide.bump = true;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                coast.read_with(cx, |coast, _| coast.renders),
+                coasts,
+                "step {step}: the coast replays"
+            );
+            assert_eq!(isle.read_with(cx, |isle, _| isle.renders.get()), isles + 1);
+            let frame = shown(cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("the window is open");
+            assert_eq!(frame, shown(cx), "step {step}: as a full render paints");
+        }
+    }
 }

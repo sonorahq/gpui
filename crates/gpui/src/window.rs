@@ -7910,6 +7910,28 @@ impl Window {
         self.layout_engine.as_ref()?.place(layout_id)
     }
 
+    /// Has the island `view` render this frame, as if it had been notified before the frame
+    /// began, and answers whether it will. Call it while drawing, from the view that decides
+    /// what the island draws, before the cached views around the island are prepainted: those
+    /// replay around it rather than render. It answers false, and does nothing, for a view the
+    /// last frame did not draw as an island, whose cached view around it then has to render.
+    /// See [`crate::ViewElement::island`].
+    pub fn redraw_island_now(&mut self, view: EntityId) -> bool {
+        if !self.rendered_frame.islands.contains_key(&view) {
+            return false;
+        }
+        self.dirty_views.insert(view);
+        let around = self
+            .rendered_frame
+            .dispatch_tree
+            .view_path_reversed(view)
+            .skip(1)
+            .filter(|ancestor| !self.dirty_views.contains(ancestor))
+            .collect::<SmallVec<[EntityId; 8]>>();
+        self.holding_views.extend(around);
+        true
+    }
+
     /// Lays `root` out in place of a node that stood at `place` on an earlier frame, so its edges
     /// round where they would have inside it.
     pub(crate) fn stand_in_place(&mut self, root: LayoutId, place: &crate::taffy::Place) {
