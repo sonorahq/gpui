@@ -221,12 +221,14 @@ pub(crate) struct ScopeMark {
 struct CachedNode {
     /// What the node's Taffy style was converted from, compared before converting again.
     style: LayoutStyle,
-    /// The last frame the node was requested in, by its element or by a replaying view that
-    /// kept it.
-    frame: u64,
     /// The last frame its element requested the node in. A frame that only kept it laid nothing
     /// out, so an animation's motion carries on only from a frame that laid it out.
     laid_out: u64,
+    /// The scope the node was last handed out in and its ordinal there. It is requested this
+    /// frame while that scope still holds it there and has requested or kept that far, see
+    /// [`LayoutCache::requested`], so keeping a run of nodes touches none of them.
+    scope: PathHash,
+    ordinal: usize,
     /// Whether `stretch_auto_size_to_fill` changed the Taffy style since it was converted.
     stretched: bool,
     /// Where the node was placed in the latest frame that placed it.
@@ -283,6 +285,16 @@ struct LayoutCache {
     fresh: usize,
     /// Scale factor Taffy's cached device-pixel styles and measurements were computed at.
     scale_factor: Option<f32>,
+}
+
+impl LayoutCache {
+    /// Whether an element requested the node `id`, cached as `node`, this frame, or a view
+    /// that replayed kept it.
+    fn requested(&self, id: NodeId, node: &CachedNode) -> bool {
+        self.scopes.get(&node.scope).is_some_and(|scope| {
+            node.ordinal < scope.requested && scope.nodes.get(node.ordinal) == Some(&id)
+        })
+    }
 }
 
 fn node_key(id: NodeId) -> DefaultKey {
@@ -542,7 +554,7 @@ impl TaffyLayoutEngine {
         let id = if let Some(&id) = scope.nodes.get(ordinal) {
             let node = &mut cache.nodes[node_key(id)];
             debug_assert_ne!(
-                node.frame, frame,
+                node.laid_out, frame,
                 "layout node requested twice in one frame"
             );
             // A node an element of another kind takes over, as one without an ID does when an
@@ -604,8 +616,9 @@ impl TaffyLayoutEngine {
                 let id = taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
                 let node = CachedNode {
                     style,
-                    frame,
                     laid_out: frame,
+                    scope: hash,
+                    ordinal,
                     stretched: false,
                     placed: None,
                     before: None,
@@ -624,8 +637,9 @@ impl TaffyLayoutEngine {
         };
 
         let node = &mut cache.nodes[node_key(id)];
-        node.frame = frame;
         node.laid_out = frame;
+        node.scope = hash;
+        node.ordinal = ordinal;
         self.note_pixel_snap(id.into(), snap);
         id
     }
@@ -739,7 +753,7 @@ impl TaffyLayoutEngine {
             && cache
                 .nodes
                 .get(node_key(parent))
-                .is_none_or(|node| node.frame != cache.frame)
+                .is_none_or(|node| !cache.requested(parent, node))
         {
             self.taffy.remove_child(parent, id.0).expect(EXPECT_MESSAGE);
         }
@@ -1238,7 +1252,6 @@ impl TaffyLayoutEngine {
     /// Keeps one run as [`Self::keep_scopes`] does, answering whether it could.
     fn keep_run(&mut self, run: ScopeRun) -> bool {
         let cache = &mut self.cache;
-        let frame = cache.frame;
         let Some(scope) = cache.scopes.get_mut(&run.scope) else {
             return false;
         };
@@ -1246,11 +1259,6 @@ impl TaffyLayoutEngine {
             return false;
         }
         scope.requested = run.end;
-        for id in &scope.nodes[run.start..run.end] {
-            if let Some(node) = cache.nodes.get_mut(node_key(*id)) {
-                node.frame = frame;
-            }
-        }
         match cache.requests.last_mut() {
             Some(last) if last.scope == run.scope && last.end == run.start => last.end = run.end,
             _ => cache.requests.push(run),
