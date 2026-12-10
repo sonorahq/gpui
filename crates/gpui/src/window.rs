@@ -777,7 +777,25 @@ pub(crate) type AnyMouseListener =
 /// Dispatch compares `event` with the type of the incoming event and skips the call on a mismatch.
 pub(crate) struct MouseListener {
     event: TypeId,
-    call: AnyMouseListener,
+    call: MouseListenerCall,
+}
+
+/// What a mouse listener runs. The listeners every interactive element registers on each paint
+/// are plain data here, so painting them allocates nothing beyond what the element was built with.
+pub(crate) enum MouseListenerCall {
+    /// A listener registered through [`Window::on_mouse_event`].
+    Boxed(AnyMouseListener),
+    /// One of the listeners an interactive element registers for itself.
+    Element(crate::ElementMouseListener),
+}
+
+impl MouseListenerCall {
+    fn call(&mut self, event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Boxed(call) => call(event, phase, window, cx),
+            Self::Element(listener) => listener.call(event, phase, window, cx),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -8162,13 +8180,23 @@ impl Window {
 
         self.next_frame.mouse_listeners.push(Some(MouseListener {
             event: TypeId::of::<Event>(),
-            call: Box::new(
+            call: MouseListenerCall::Boxed(Box::new(
                 move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
                     if let Some(event) = event.downcast_ref() {
                         listener(event, phase, window, cx)
                     }
                 },
-            ),
+            )),
+        }));
+    }
+
+    /// Registers one of an element's own mouse listeners, which costs no allocation. Like
+    /// [`Window::on_mouse_event`], only call it in paint.
+    pub(crate) fn on_element_mouse_event(&mut self, listener: crate::ElementMouseListener) {
+        self.invalidator.debug_assert_paint();
+        self.next_frame.mouse_listeners.push(Some(MouseListener {
+            event: listener.event(),
+            call: MouseListenerCall::Element(listener),
         }));
     }
 
@@ -8754,7 +8782,7 @@ impl Window {
             if listener.event != wanted {
                 continue;
             }
-            (listener.call)(event, DispatchPhase::Capture, self, cx);
+            listener.call.call(event, DispatchPhase::Capture, self, cx);
             if !cx.propagate_event {
                 break;
             }
@@ -8767,7 +8795,7 @@ impl Window {
                 if listener.event != wanted {
                     continue;
                 }
-                (listener.call)(event, DispatchPhase::Bubble, self, cx);
+                listener.call.call(event, DispatchPhase::Bubble, self, cx);
                 if !cx.propagate_event {
                     break;
                 }
@@ -9722,6 +9750,20 @@ impl Window {
         self.next_frame
             .dispatch_tree
             .on_action(action_type, Rc::new(listener));
+    }
+
+    /// [`Window::on_action`] for a listener that is already reference counted, which saves
+    /// boxing it a second time.
+    pub(crate) fn on_shared_action(
+        &mut self,
+        action_type: TypeId,
+        listener: Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Window, &mut App)>,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        self.next_frame
+            .dispatch_tree
+            .on_action(action_type, listener);
     }
 
     /// Register a capturing action listener on this node for the next frame if the condition is true.
