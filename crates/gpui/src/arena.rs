@@ -5,7 +5,13 @@ use std::{
     ops::{Deref, DerefMut},
     ptr::{self, NonNull},
     rc::Rc,
+    time::{Duration, Instant},
 };
+
+/// How long the arena keeps chunks that no clear in that time found in use. A frame that once
+/// needed more, such as the first one, which builds every view, would otherwise hold its peak for
+/// the life of the window.
+const KEEP_UNUSED_CHUNKS: Duration = Duration::from_secs(2);
 
 struct ArenaElement {
     value: *mut u8,
@@ -85,6 +91,10 @@ pub struct Arena {
     current_chunk_index: usize,
     chunk_size: NonZeroUsize,
     scope_depth: usize,
+    /// The most chunks a clear found in use since `trimmed`.
+    peak_chunks: usize,
+    /// When the arena last gave back the chunks it had not used.
+    trimmed: Instant,
 }
 
 impl Drop for Arena {
@@ -103,6 +113,8 @@ impl Arena {
             current_chunk_index: 0,
             chunk_size,
             scope_depth: 0,
+            peak_chunks: 1,
+            trimmed: Instant::now(),
         }
     }
 
@@ -154,7 +166,13 @@ impl Arena {
         for chunk_index in 0..=self.current_chunk_index {
             self.chunks[chunk_index].reset();
         }
+        self.peak_chunks = self.peak_chunks.max(self.current_chunk_index + 1);
         self.current_chunk_index = 0;
+        if self.trimmed.elapsed() >= KEEP_UNUSED_CHUNKS {
+            self.chunks.truncate(self.peak_chunks);
+            self.trimmed = Instant::now();
+            self.peak_chunks = 1;
+        }
     }
 
     #[inline(always)]
@@ -261,6 +279,31 @@ mod tests {
     use std::{cell::Cell, rc::Rc};
 
     use super::*;
+
+    #[test]
+    fn chunks_go_back_only_after_a_whole_period_without_use() {
+        let mut arena = Arena::new(64);
+        let fill = |arena: &mut Arena, chunks: usize| {
+            for _ in 0..chunks * 8 {
+                arena.alloc(|| [0u8; 8]);
+            }
+        };
+        fill(&mut arena, 3);
+        arena.clear();
+        assert_eq!(arena.capacity(), 3 * 64);
+
+        // The period that saw three chunks in use ends, so they all stay.
+        arena.trimmed -= KEEP_UNUSED_CHUNKS;
+        fill(&mut arena, 1);
+        arena.clear();
+        assert_eq!(arena.capacity(), 3 * 64);
+
+        // A whole period with one chunk in use gives the other two back.
+        arena.trimmed -= KEEP_UNUSED_CHUNKS;
+        fill(&mut arena, 1);
+        arena.clear();
+        assert_eq!(arena.capacity(), 64);
+    }
 
     #[test]
     fn test_arena() {
