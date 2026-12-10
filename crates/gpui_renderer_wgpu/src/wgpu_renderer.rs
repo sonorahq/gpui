@@ -288,8 +288,9 @@ struct WgpuResources {
 /// group made then, rather than making one per pass.
 struct ParamSlots {
     buffer: wgpu::Buffer,
-    /// The bind group of each slot bound so far, with the size of the block it binds.
-    bind_groups: Vec<Option<(u64, wgpu::BindGroup)>>,
+    /// The bind group of each slot bound so far. Each binds its whole slot, so it serves a block
+    /// of any size and is made once rather than whenever the slot's block changes size.
+    bind_groups: Vec<Option<wgpu::BindGroup>>,
     /// How many slots the frame being recorded has filled.
     used: u64,
     /// What the frame wrote into the slots since they were last uploaded.
@@ -724,14 +725,11 @@ impl ParamSlots {
         }
         self.staged[offset..end].copy_from_slice(data);
 
-        let size = (data.len() as u64).max(16);
         let slot = slot as usize;
         if self.bind_groups.len() <= slot {
             self.bind_groups.resize(slot + 1, None);
         }
-        if let Some((bound, bind_group)) = &self.bind_groups[slot]
-            && *bound == size
-        {
+        if let Some(bind_group) = &self.bind_groups[slot] {
             return bind_group.clone();
         }
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -742,11 +740,11 @@ impl ParamSlots {
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: &self.buffer,
                     offset: offset as u64,
-                    size: NonZeroU64::new(size),
+                    size: NonZeroU64::new(PARAM_SLOT),
                 }),
             }],
         });
-        self.bind_groups[slot] = Some((size, bind_group.clone()));
+        self.bind_groups[slot] = Some(bind_group.clone());
         bind_group
     }
 }
