@@ -352,7 +352,10 @@ impl DispatchTree {
     }
 
     /// Moves the nodes `old_range` of `source` here as the next run of `reuse`, leaving the
-    /// nodes they open open for whatever follows the run.
+    /// nodes they open open for whatever follows the run. A node the run opens and closes
+    /// again never reaches the stacks of open nodes, contexts and views. Only those still open
+    /// at the end of the run are pushed there, so a node costs one write and its parent is
+    /// worked out from its place in the run.
     pub fn reuse_run(
         &mut self,
         reuse: &mut SplicedReuse,
@@ -360,29 +363,81 @@ impl DispatchTree {
         source: &mut Self,
         focus: Option<FocusId>,
     ) {
-        reuse.runs.push((old_range.clone(), self.nodes.len()));
-        for (source_node_id, source_node) in source
-            .nodes
-            .iter_mut()
-            .enumerate()
-            .skip(old_range.start)
-            .take(old_range.len())
-        {
-            let source_node_id = DispatchNodeId(source_node_id);
-            while let Some(source_ancestor) = reuse.open.last() {
-                if source_node.parent == Some(*source_ancestor) {
-                    break;
-                } else {
+        /// A node the run opened, by its id last frame and now, with the view open after it.
+        struct Opened {
+            source: DispatchNodeId,
+            target: DispatchNodeId,
+            view: Option<EntityId>,
+        }
+        let base = self.nodes.len();
+        reuse.runs.push((old_range.clone(), base));
+        self.nodes.reserve(old_range.len());
+        let mut opened = SmallVec::<[Opened; 32]>::new();
+        for (offset, source_node) in source.nodes[old_range.clone()].iter_mut().enumerate() {
+            let source_node_id = DispatchNodeId(old_range.start + offset);
+            while opened
+                .last()
+                .is_some_and(|open| source_node.parent != Some(open.source))
+            {
+                opened.pop();
+            }
+            if opened.is_empty() {
+                while let Some(source_ancestor) = reuse.open.last() {
+                    if source_node.parent == Some(*source_ancestor) {
+                        break;
+                    }
                     reuse.open.pop();
                     self.pop_node();
                 }
             }
-
-            reuse.open.push(source_node_id);
             if source_node.focus_id.is_some() && source_node.focus_id == focus {
                 reuse.contains_focus = true;
             }
-            self.move_node(source_node);
+
+            let node_id = DispatchNodeId(base + offset);
+            let (parent, view_open) = match opened.last() {
+                Some(open) => (Some(open.target), open.view),
+                None => (
+                    self.node_stack.last().copied(),
+                    self.view_stack.last().copied(),
+                ),
+            };
+            if let Some(focus_id) = source_node.focus_id {
+                self.focusable_node_ids.insert(focus_id, node_id);
+            }
+            let view_id = source_node
+                .view_id
+                .filter(|view_id| view_open != Some(*view_id));
+            if let Some(view_id) = view_id {
+                self.view_node_ids.insert(view_id, node_id);
+            }
+            self.nodes.push(DispatchNode {
+                key_listeners: mem::take(&mut source_node.key_listeners),
+                action_listeners: mem::take(&mut source_node.action_listeners),
+                modifiers_changed_listeners: mem::take(
+                    &mut source_node.modifiers_changed_listeners,
+                ),
+                context: source_node.context.clone(),
+                focus_id: source_node.focus_id,
+                view_id,
+                parent,
+            });
+            opened.push(Opened {
+                source: source_node_id,
+                target: node_id,
+                view: view_id.or(view_open),
+            });
+        }
+        for open in opened {
+            let node = &self.nodes[open.target.0];
+            if let Some(context) = &node.context {
+                self.context_stack.push(context.clone());
+            }
+            if let Some(view_id) = node.view_id {
+                self.view_stack.push(view_id);
+            }
+            self.node_stack.push(open.target);
+            reuse.open.push(open.source);
         }
     }
 
