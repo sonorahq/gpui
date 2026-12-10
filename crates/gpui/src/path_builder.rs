@@ -9,6 +9,7 @@ pub use lyon_path::math::Transform;
 pub use lyon_path::{FillRule, LineCap, LineJoin};
 
 use crate::{PathCurve, PathTiles, Pixels, Point, point, px};
+use std::cell::RefCell;
 use std::sync::Arc;
 
 /// Style of the PathBuilder
@@ -136,6 +137,16 @@ impl PathBuilder {
     /// Creates a new [`PathBuilder`] to build a Fill path.
     pub fn fill() -> Self {
         Self::default()
+    }
+
+    /// Reserves room for `points` points and `segments` segments, so a caller that knows how
+    /// big its path gets builds it without growing. Call it before adding anything, since it
+    /// starts the path over.
+    pub fn with_capacity(self, points: usize, segments: usize) -> Self {
+        Self {
+            raw: lyon_path::BuilderImpl::with_capacity(points, segments).with_svg(),
+            ..self
+        }
     }
 
     /// Sets the style of the [`PathBuilder`].
@@ -323,31 +334,36 @@ impl PathBuilder {
                 None => skia_path,
             })
             .and_then(|skia_path| {
-                skia_path.stroke(
-                    &tiny_skia_path::Stroke {
-                        width: options.line_width,
-                        miter_limit: options.miter_limit,
-                        line_cap: match options.line_cap {
-                            LineCap::Butt => tiny_skia_path::LineCap::Butt,
-                            LineCap::Square => tiny_skia_path::LineCap::Square,
-                            LineCap::Round => tiny_skia_path::LineCap::Round,
+                STROKER.with_borrow_mut(|stroker| {
+                    stroker.stroke(
+                        &skia_path,
+                        &tiny_skia_path::Stroke {
+                            width: options.line_width,
+                            miter_limit: options.miter_limit,
+                            line_cap: match options.line_cap {
+                                LineCap::Butt => tiny_skia_path::LineCap::Butt,
+                                LineCap::Square => tiny_skia_path::LineCap::Square,
+                                LineCap::Round => tiny_skia_path::LineCap::Round,
+                            },
+                            line_join: match options.line_join {
+                                LineJoin::Miter => tiny_skia_path::LineJoin::Miter,
+                                LineJoin::MiterClip => tiny_skia_path::LineJoin::MiterClip,
+                                LineJoin::Round => tiny_skia_path::LineJoin::Round,
+                                LineJoin::Bevel => tiny_skia_path::LineJoin::Bevel,
+                            },
+                            dash: None,
                         },
-                        line_join: match options.line_join {
-                            LineJoin::Miter => tiny_skia_path::LineJoin::Miter,
-                            LineJoin::MiterClip => tiny_skia_path::LineJoin::MiterClip,
-                            LineJoin::Round => tiny_skia_path::LineJoin::Round,
-                            LineJoin::Bevel => tiny_skia_path::LineJoin::Bevel,
-                        },
-                        dash: None,
-                    },
-                    STROKE_RESOLUTION_SCALE,
-                )
+                        STROKE_RESOLUTION_SCALE,
+                    )
+                })
             });
         let Some(outline) = outline else {
             return Ok(Vec::new());
         };
 
-        let mut output = Outline::default();
+        // A quadratic splits into at most three monotone pieces, and offset curves rarely
+        // have more than one extremum each.
+        let mut output = Outline::with_capacity(outline.verbs().len() * 2);
         let at = |p: tiny_skia_path::Point| point(p.x, p.y);
         for segment in outline.segments() {
             match segment {
@@ -385,27 +401,35 @@ impl PathBuilder {
 /// A filled path, ready to paint. Build one with [`PathBuilder`].
 #[derive(Clone, Debug)]
 pub struct Path {
+    inner: Arc<PathInner>,
+}
+
+/// What the clones of a [`Path`] share.
+#[derive(Debug)]
+struct PathInner {
     /// Closed contours of monotone curves, in logical pixels.
-    curves: Arc<[PathCurve]>,
+    curves: Vec<PathCurve>,
     even_odd: bool,
 }
 
 impl Path {
     pub(crate) fn from_curves(curves: Vec<PathCurve>, fill_rule: FillRule) -> Self {
         Self {
-            curves: curves.into(),
-            even_odd: matches!(fill_rule, FillRule::EvenOdd),
+            inner: Arc::new(PathInner {
+                curves,
+                even_odd: matches!(fill_rule, FillRule::EvenOdd),
+            }),
         }
     }
 
     pub(crate) fn even_odd(&self) -> bool {
-        self.even_odd
+        self.inner.even_odd
     }
 
     /// Bin the curves into tiles in device pixels, for painting at the given
     /// display scale.
     pub(crate) fn bin(&self, scale: f32) -> PathTiles {
-        crate::path_winding::bin(&self.curves, self.even_odd, scale)
+        crate::path_winding::bin(&self.inner.curves, self.inner.even_odd, scale)
     }
 }
 
@@ -419,6 +443,13 @@ pub(crate) struct Outline {
 }
 
 impl Outline {
+    fn with_capacity(curves: usize) -> Self {
+        Self {
+            curves: Vec::with_capacity(curves),
+            ..Self::default()
+        }
+    }
+
     /// Whether segments through these points can be added.
     fn accepts(&mut self, points: &[Point<f32>]) -> bool {
         self.non_finite |= !points
@@ -555,9 +586,15 @@ fn downward(from: Point<f32>, to: Point<f32>) -> (Point<f32>, Point<f32>, f32) {
 /// logical pixels.
 const STROKE_RESOLUTION_SCALE: f32 = 2.0;
 
+thread_local! {
+    /// Keeps the stroker's working buffers from one stroke to the next.
+    static STROKER: RefCell<tiny_skia_path::PathStroker> = RefCell::new(tiny_skia_path::PathStroker::new());
+}
+
 /// Returns [`None`] for empty geometry.
 fn skia_path(path: &lyon_path::Path) -> Option<tiny_skia_path::Path> {
-    let mut builder = tiny_skia_path::PathBuilder::new();
+    let events = path.iter().count();
+    let mut builder = tiny_skia_path::PathBuilder::with_capacity(events, events * 3);
     for event in path.iter() {
         match event {
             Event::Begin { at } => builder.move_to(at.x, at.y),
