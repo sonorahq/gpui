@@ -1753,6 +1753,17 @@ enum InputModality {
     Touch,
 }
 
+/// What painting the glyphs of one line reads from the window, worked out on the first glyph
+/// that needs it and kept for the rest of the line. Code that gets the window between two glyphs
+/// may change any of it, so the line starts a new state after handing the window out.
+#[derive(Default)]
+pub(crate) struct GlyphPaintState {
+    content_mask: Option<ContentMask<ScaledPixels>>,
+    subpixel_supported: Option<bool>,
+    subpixel_rendering: Option<(FontId, Pixels, bool)>,
+    dilation: Option<(Hsla, u8)>,
+}
+
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
 
 #[derive(Clone, Copy)]
@@ -7323,6 +7334,27 @@ impl Window {
         font_size: Pixels,
         color: Hsla,
     ) -> Result<()> {
+        self.paint_glyph_with_state(
+            &mut GlyphPaintState::default(),
+            origin,
+            font_id,
+            glyph_id,
+            font_size,
+            color,
+        )
+    }
+
+    /// Paints a glyph as [`Self::paint_glyph`] does, reading the content mask, the rendering
+    /// mode and the dilation from `state` once they are worked out for an earlier glyph.
+    pub(crate) fn paint_glyph_with_state(
+        &mut self,
+        state: &mut GlyphPaintState,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        color: Hsla,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
@@ -7362,8 +7394,25 @@ impl Window {
                 as u8,
         );
         let integer_origin = quantized_origin.map(|c| ScaledPixels(c.floor()));
-        let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
-        let dilation = self.text_system().glyph_dilation_for_color(color);
+        let subpixel_rendering = match state.subpixel_rendering {
+            Some((id, size, subpixel)) if id == font_id && size == font_size => subpixel,
+            _ => {
+                let supported = *state
+                    .subpixel_supported
+                    .get_or_insert_with(|| self.subpixel_rendering_supported());
+                let subpixel = supported && self.font_renders_subpixel(font_id, font_size);
+                state.subpixel_rendering = Some((font_id, font_size, subpixel));
+                subpixel
+            }
+        };
+        let dilation = match state.dilation {
+            Some((for_color, dilation)) if for_color == color => dilation,
+            _ => {
+                let dilation = self.text_system().glyph_dilation_for_color(color);
+                state.dilation = Some((color, dilation));
+                dilation
+            }
+        };
         let params = RenderGlyphParams {
             font_id,
             glyph_id,
@@ -7385,7 +7434,9 @@ impl Window {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
-            let content_mask = self.snapped_content_mask();
+            let content_mask = *state
+                .content_mask
+                .get_or_insert_with(|| self.snapped_content_mask());
             self.last_glyph = Some(bounds);
 
             if subpixel_rendering {
@@ -7413,17 +7464,15 @@ impl Window {
         Ok(())
     }
 
-    fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {
-        // Checked first because it's cheap, while some platforms lock the window to read its
-        // background appearance, and this runs for every glyph.
-        if !self.platform_window.is_subpixel_rendering_supported() {
-            return false;
-        }
+    /// Whether this window can draw subpixel glyphs at all. Some platforms lock the window to
+    /// answer, so a line asks once.
+    fn subpixel_rendering_supported(&self) -> bool {
+        self.platform_window.is_subpixel_rendering_supported()
+            && self.platform_window.background_appearance() == WindowBackgroundAppearance::Opaque
+    }
 
-        if self.platform_window.background_appearance() != WindowBackgroundAppearance::Opaque {
-            return false;
-        }
-
+    /// Whether glyphs of this font and size draw subpixel where the window supports it.
+    fn font_renders_subpixel(&self, font_id: FontId, font_size: Pixels) -> bool {
         let mode = match self.text_rendering_mode.get() {
             TextRenderingMode::PlatformDefault => self
                 .text_system()
@@ -7444,6 +7493,25 @@ impl Window {
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_emoji(
         &mut self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+    ) -> Result<()> {
+        self.paint_emoji_with_state(
+            &mut GlyphPaintState::default(),
+            origin,
+            font_id,
+            glyph_id,
+            font_size,
+        )
+    }
+
+    /// Paints an emoji as [`Self::paint_emoji`] does, reading the content mask from `state`
+    /// once it is worked out for an earlier glyph.
+    pub(crate) fn paint_emoji_with_state(
+        &mut self,
+        state: &mut GlyphPaintState,
         origin: Point<Pixels>,
         font_id: FontId,
         glyph_id: GlyphId,
@@ -7476,7 +7544,9 @@ impl Window {
                 size: tile.bounds.size.map(Into::into),
             };
             self.last_glyph = Some(bounds);
-            let content_mask = self.snapped_content_mask();
+            let content_mask = *state
+                .content_mask
+                .get_or_insert_with(|| self.snapped_content_mask());
             let opacity = self.element_opacity();
 
             self.next_frame.scene.insert_primitive(PolychromeSprite {

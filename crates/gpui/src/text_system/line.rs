@@ -1,8 +1,9 @@
 use crate::scene::{Culled, Shown};
+use crate::window::GlyphPaintState;
 use crate::{
-    App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, Point, RenderGlyphParams, Result,
-    SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window, WrapBoundary,
-    WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
+    App, Bounds, ContentMask, DevicePixels, Half, Hsla, LineLayout, Pixels, Point,
+    RenderGlyphParams, Result, SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window,
+    WrapBoundary, WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
 };
 use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
@@ -611,6 +612,7 @@ fn paint_line(
         let mut max_glyph_size = size(px(0.), px(0.));
         let mut first_glyph_x = origin.x;
         let mut drawn: Option<Shown> = None;
+        let mut read = LineRead::new(window);
         for (run_ix, run) in layout.runs.iter().enumerate() {
             max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
 
@@ -635,6 +637,7 @@ fn paint_line(
                             underline_style,
                             window,
                         );
+                        read = LineRead::new(window);
                         if glyph.index < run_end {
                             underline_origin.x = origin.x;
                             underline_origin.y += line_height;
@@ -755,6 +758,7 @@ fn paint_line(
                         &underline_style,
                         window,
                     );
+                    read = LineRead::new(window);
                 }
 
                 if let Some((mut strikethrough_origin, strikethrough_style)) =
@@ -775,7 +779,7 @@ fn paint_line(
                     size: max_glyph_size,
                 };
 
-                let content_mask = window.content_mask();
+                let content_mask = read.content_mask;
                 let shown = max_glyph_bounds.intersects(&content_mask.bounds);
                 // Inside a movable view a glyph left out is painted dormant, so a move that
                 // brings it into view shows it as a render would.
@@ -796,13 +800,15 @@ fn paint_line(
                     }
                     window.next_frame.scene.set_asleep(asleep);
                     let painted = match glyph.is_emoji {
-                        true => window.paint_emoji(
+                        true => window.paint_emoji_with_state(
+                            &mut read.glyphs,
                             glyph_origin + baseline_offset + vertical_offset,
                             run.font_id,
                             glyph.id,
                             layout.font_size,
                         ),
-                        false => window.paint_glyph(
+                        false => window.paint_glyph_with_state(
+                            &mut read.glyphs,
                             glyph_origin + baseline_offset + vertical_offset,
                             run.font_id,
                             glyph.id,
@@ -1081,6 +1087,7 @@ fn paint_bidi_line(
         let baseline = point(px(0.), padding_top + layout.ascent);
         let text_system = window.text_system().clone();
         let mut drawn: Option<Shown> = None;
+        let mut read = LineRead::new(window);
         for (line_ix, (glyphs, width)) in lines.lines.iter().enumerate() {
             let left = aligned_x(
                 origin.x,
@@ -1118,6 +1125,7 @@ fn paint_bidi_line(
                         &style,
                         window,
                     );
+                    read = LineRead::new(window);
                 }
                 underlined = match (closed.is_some() || underlined.is_empty(), wanted) {
                     (_, None) => 0..0,
@@ -1141,7 +1149,7 @@ fn paint_bidi_line(
                     origin: glyph_origin,
                     size: text_system.bounding_box(run.font_id, layout.font_size).size,
                 };
-                let clip = window.content_mask().bounds;
+                let clip = read.content_mask.bounds;
                 // Inside a movable view a glyph left out is painted dormant, as above.
                 let asleep = !max_glyph_bounds.intersects(&clip);
                 if asleep && !window.next_frame.scene.keeps_dormant() {
@@ -1159,8 +1167,21 @@ fn paint_bidi_line(
                 window.next_frame.scene.set_asleep(asleep);
                 let painted = match glyph.is_emoji {
                     true if tint.is_some() => Ok(()),
-                    true => window.paint_emoji(at, run.font_id, glyph.id, layout.font_size),
-                    false => window.paint_glyph(at, run.font_id, glyph.id, layout.font_size, color),
+                    true => window.paint_emoji_with_state(
+                        &mut read.glyphs,
+                        at,
+                        run.font_id,
+                        glyph.id,
+                        layout.font_size,
+                    ),
+                    false => window.paint_glyph_with_state(
+                        &mut read.glyphs,
+                        at,
+                        run.font_id,
+                        glyph.id,
+                        layout.font_size,
+                        color,
+                    ),
                 };
                 window.next_frame.scene.set_asleep(false);
                 painted?;
@@ -1174,6 +1195,7 @@ fn paint_bidi_line(
                     &style,
                     window,
                 );
+                read = LineRead::new(window);
             }
             if let Some((from, to, style)) = strikethrough {
                 window.paint_strikethrough(point(from, strikethrough_y), to - from, &style);
@@ -1184,6 +1206,22 @@ fn paint_bidi_line(
         }
         Ok(())
     })
+}
+
+/// What painting a line reads from the window for each glyph, read once for the line and again
+/// after an underline callback had the window, since the callback may change it.
+struct LineRead {
+    content_mask: ContentMask<Pixels>,
+    glyphs: GlyphPaintState,
+}
+
+impl LineRead {
+    fn new(window: &Window) -> Self {
+        Self {
+            content_mask: window.content_mask(),
+            glyphs: GlyphPaintState::default(),
+        }
+    }
 }
 
 /// Takes the glyph just painted, whose culling box is `bounds`, into what a line drew.
@@ -1855,6 +1893,92 @@ mod tests {
         assert_eq!(right.decoration_runs[0].color, green);
         assert_eq!(right.decoration_runs[1].len, 1);
         assert_eq!(right.decoration_runs[1].color, blue);
+    }
+
+    #[test]
+    fn test_underline_handler_background_change_updates_subpixel_rendering() {
+        let mut cx = TestAppContext::build_with_text_system(
+            crate::TestDispatcher::new(0),
+            None,
+            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1)),
+        );
+        test_underline_handler_at_scales(&mut cx, |window, cx| {
+            window
+                .platform_window
+                .as_test()
+                .unwrap()
+                .set_subpixel_rendering_supported(true);
+            window.set_background_appearance(crate::WindowBackgroundAppearance::Opaque);
+            cx.set_text_rendering_mode(crate::TextRenderingMode::Subpixel);
+
+            let line = ShapedLine {
+                layout: Arc::new(LineLayout {
+                    font_size: px(16.),
+                    width: px(16.),
+                    ascent: px(12.),
+                    descent: px(4.),
+                    runs: vec![ShapedRun {
+                        font_id: FontId(1),
+                        glyphs: [
+                            ShapedGlyph {
+                                id: GlyphId(1),
+                                position: point(px(0.), px(0.)),
+                                index: 0,
+                                is_emoji: false,
+                            },
+                            ShapedGlyph {
+                                id: GlyphId(2),
+                                position: point(px(8.), px(0.)),
+                                index: 1,
+                                is_emoji: false,
+                            },
+                        ]
+                        .into_iter()
+                        .collect(),
+                    }],
+                    len: 2,
+                }),
+                text: "AB".into(),
+                decoration_runs: smallvec::smallvec![
+                    DecorationRun {
+                        len: 1,
+                        color: black(),
+                        background_color: None,
+                        underline: Some(UnderlineStyle {
+                            thickness: px(1.),
+                            color: Some(black()),
+                            wavy: false,
+                        }),
+                        strikethrough: None,
+                    },
+                    DecorationRun {
+                        len: 1,
+                        color: black(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    },
+                ],
+            };
+
+            window.next_frame.scene.clear();
+            line.paint_with_underline_handler(
+                point(px(4.), px(4.)),
+                px(20.),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+                |_, _, _, _, window| {
+                    window
+                        .set_background_appearance(crate::WindowBackgroundAppearance::Transparent);
+                },
+            )
+            .unwrap();
+
+            assert_eq!(window.next_frame.scene.subpixel_sprites.len(), 1);
+            assert_eq!(window.next_frame.scene.monochrome_sprites.len(), 1);
+        });
     }
 
     struct UnderlineHandlerTestView(Rc<dyn Fn(&mut Window, &mut App)>);
