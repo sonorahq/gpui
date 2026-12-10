@@ -719,12 +719,20 @@ fn prepaint_view(
                     let recorded = element_state.prepaint_range.clone();
                     match splice {
                         Some(splice) => {
+                            // The islands lay themselves out again from the nodes they had,
+                            // so the replay keeps every other node of the view around them.
+                            let scopes_start = window.layout_scope_mark();
+                            let islands = island::layout_scopes(window, &splice);
+                            let pending = window
+                                .keep_layout_scopes_around(&element_state.layout_scopes, &islands);
                             let mut reuse = SplicedReuse::default();
                             island::splice_prepaint(window, cx, &recorded, &splice, &mut reuse);
                             window.next_frame.dispatch_tree.finish_reuse(&mut reuse);
                             if reuse.contains_focus() {
                                 window.next_frame.focus = window.focus;
                             }
+                            window.keep_layout_scopes(&pending);
+                            element_state.layout_scopes = window.layout_scopes_since(scopes_start);
                             element_state.splice = Some(splice);
                         }
                         None => {
@@ -2780,6 +2788,88 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(coast.read_with(cx, |coast, _| coast.renders), before + 1);
+    }
+
+    #[crate::test]
+    fn the_views_around_a_spliced_island_keep_their_layout_and_it_keeps_its_own(
+        cx: &mut TestAppContext,
+    ) {
+        let isle = |cx: &mut App| {
+            cx.new(|_| Isle {
+                step: 0,
+                renders: Rc::default(),
+                clicked: Rc::default(),
+            })
+        };
+        let window = cx.open_window(size(px(300.), px(50.)), |_, cx| {
+            let coast = Coast {
+                isle: isle(cx),
+                leaf: leaf(green(), cx),
+                renders: 0,
+                clicked: Rc::default(),
+            };
+            let bay = Bay {
+                coast: cx.new(|_| coast),
+                isle: isle(cx),
+                renders: 0,
+            };
+            Sea {
+                bay: cx.new(|_| bay),
+            }
+        });
+        let sea = window.root(cx).expect("the window has a root");
+        let (bay, coast, near, far) = sea.read_with(cx, |sea, cx| {
+            let bay = sea.bay.read(cx);
+            (
+                sea.bay.clone(),
+                bay.coast.clone(),
+                bay.isle.clone(),
+                bay.coast.read(cx).isle.clone(),
+            )
+        });
+        let layout = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, _| {
+                (window.fresh_layout_nodes(), window.layout_node_count())
+            })
+            .expect("the window is open")
+        };
+        let renders = |cx: &mut TestAppContext| {
+            (
+                bay.read_with(cx, |bay, _| bay.renders),
+                coast.read_with(cx, |coast, _| coast.renders),
+            )
+        };
+        // Three steps leave an island with the same elements, so it needs no new nodes.
+        let step = |isle: &Entity<Isle>, cx: &mut TestAppContext| {
+            isle.update(cx, |isle, cx| {
+                isle.step += 3;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        step(&far, cx);
+        step(&near, cx);
+        let (fresh, nodes) = layout(cx);
+        let around = renders(cx);
+        for _ in 0..3 {
+            step(&far, cx);
+            step(&near, cx);
+        }
+        assert_eq!(renders(cx), around, "the views around the islands replay");
+        assert_eq!(
+            layout(cx),
+            (fresh, nodes),
+            "each island lays out again from its own nodes"
+        );
+
+        coast.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(renders(cx), (around.0 + 1, around.1 + 1));
+        assert_eq!(
+            layout(cx).0,
+            fresh,
+            "the views around the islands find the nodes they kept while splicing"
+        );
     }
 
     /// A window root that renders around a cached coast, and changes what the island in it draws

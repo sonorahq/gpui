@@ -12,7 +12,9 @@ use super::{AnyView, ViewElementState, render_view};
 use crate::{
     AnyImageCache, App, AvailableSpace, ContentMask, DevicePixels, EntityId, GlobalElementId,
     PaintIndex, Pixels, Point, PrepaintStateIndex, Size, TextStyleRefinement, Window,
-    key_dispatch::SplicedReuse, taffy::Place, window::ElementIdStack,
+    key_dispatch::SplicedReuse,
+    taffy::{Place, ScopeRun},
+    window::ElementIdStack,
 };
 
 /// What drawing an island alone needs from the last frame that drew it in place, or carried it
@@ -305,6 +307,27 @@ pub(super) fn plan(
     ordered.then_some(Splice { holes })
 }
 
+/// The layout nodes the dirty islands of `splice` requested when they last rendered, which they
+/// request again as they render in their holes. Call it before [`splice_prepaint`].
+pub(super) fn layout_scopes(window: &Window, splice: &Splice) -> Vec<ScopeRun> {
+    let mut scopes = Vec::new();
+    collect_layout_scopes(window, splice, &mut scopes);
+    scopes
+}
+
+fn collect_layout_scopes(window: &Window, splice: &Splice, scopes: &mut Vec<ScopeRun>) {
+    for hole in &splice.holes {
+        match &hole.kind {
+            HoleKind::Island => {
+                if let Some(state) = peek_state(window, &hole.global_id) {
+                    scopes.extend_from_slice(&state.layout_scopes);
+                }
+            }
+            HoleKind::Around(inner) => collect_layout_scopes(window, inner, scopes),
+        }
+    }
+}
+
 /// Prepaints a view that recorded `outer` last frame by replaying it around the holes of
 /// `splice`, rendering the dirty islands among them again.
 pub(super) fn splice_prepaint(
@@ -466,6 +489,7 @@ fn render_island(window: &mut Window, cx: &mut App, hole: &Hole) {
             window.note_notified(hole.entity, bounds);
             window.note_repaint(hole.entity, bounds);
             let start = window.prepaint_index();
+            let scopes_start = window.layout_scope_mark();
             let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
                 let mut element = render_view(record.view.clone(), window, cx);
                 let root = element.request_layout(window, cx);
@@ -476,6 +500,7 @@ fn render_island(window: &mut Window, cx: &mut App, hole: &Hole) {
             });
             state.prepaint_range = start..window.prepaint_index();
             state.accessed_entities = accessed_entities;
+            state.layout_scopes = window.layout_scopes_since(scopes_start);
             element
         });
         window.island_path = path;

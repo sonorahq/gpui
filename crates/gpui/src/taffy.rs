@@ -210,6 +210,14 @@ pub(crate) struct ScopeRun {
     end: usize,
 }
 
+/// Where the runs of [`ScopeRun`]s requested this frame stood at some point: how many there were
+/// and where the last one ended.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ScopeMark {
+    runs: usize,
+    end: usize,
+}
+
 struct CachedNode {
     /// What the node's Taffy style was converted from, compared before converting again.
     style: LayoutStyle,
@@ -1103,16 +1111,32 @@ impl TaffyLayoutEngine {
         self.stand_ins.insert(root, node);
     }
 
-    /// How many runs of nodes this frame requested or kept so far, which marks where a view's
-    /// own begin in [`Self::scopes_since`].
-    pub(crate) fn scope_mark(&self) -> usize {
-        self.cache.requests.len()
+    /// Where the runs a view requests from here on begin, for [`Self::scopes_since`].
+    pub(crate) fn scope_mark(&self) -> ScopeMark {
+        ScopeMark {
+            runs: self.cache.requests.len(),
+            end: self.cache.requests.last().map_or(0, |run| run.end),
+        }
     }
 
-    /// The nodes requested or kept this frame from the mark `start` on, in request order. The
-    /// runs of one scope follow each other in ordinal order, as [`Self::keep_scopes`] needs.
-    pub(crate) fn scopes_since(&self, start: usize) -> Vec<ScopeRun> {
-        self.cache.requests[start..].to_vec()
+    /// The nodes requested or kept this frame from `mark` on, in request order. A request that
+    /// continued the run before the mark counts from where that run stood then. The runs of one
+    /// scope follow each other in ordinal order, as [`Self::keep_scopes`] needs.
+    pub(crate) fn scopes_since(&self, mark: ScopeMark) -> Vec<ScopeRun> {
+        let requests = &self.cache.requests;
+        let continued = mark
+            .runs
+            .checked_sub(1)
+            .map(|at| requests[at])
+            .filter(|run| run.end > mark.end)
+            .map(|run| ScopeRun {
+                start: mark.end,
+                ..run
+            });
+        continued
+            .into_iter()
+            .chain(requests[mark.runs..].iter().copied())
+            .collect()
     }
 
     /// Keeps the nodes of `runs` through this frame as if their elements had requested them
@@ -1121,28 +1145,88 @@ impl TaffyLayoutEngine {
     /// change costs nothing to compute. A run is kept only where the scope's requests this
     /// frame have reached its start and no further, as they had when the view rendered.
     pub(crate) fn keep_scopes(&mut self, runs: &[ScopeRun]) {
-        let cache = &mut self.cache;
-        let frame = cache.frame;
         for run in runs {
-            let Some(scope) = cache.scopes.get_mut(&run.scope) else {
+            self.keep_run(*run);
+        }
+    }
+
+    /// [`Self::keep_scopes`] for a view that replays around islands which render this frame and
+    /// request the nodes of `islands` themselves. Those are left out of `runs`. The answer is
+    /// what could not be kept yet because the scope's requests have not reached it, which is
+    /// kept with [`Self::keep_scopes`] once the islands have rendered.
+    pub(crate) fn keep_scopes_around(
+        &mut self,
+        runs: &[ScopeRun],
+        islands: &[ScopeRun],
+    ) -> Vec<ScopeRun> {
+        let mut cut = FxHashMap::<PathHash, SmallVec<[(usize, usize); 2]>>::default();
+        for island in islands {
+            cut.entry(island.scope)
+                .or_default()
+                .push((island.start, island.end));
+        }
+        for ranges in cut.values_mut() {
+            ranges.sort_unstable();
+        }
+        let mut pending = Vec::new();
+        let mut keep = |this: &mut Self, run: ScopeRun| {
+            if run.start < run.end
+                && !this.keep_run(run)
+                && this
+                    .cache
+                    .scopes
+                    .get(&run.scope)
+                    .is_some_and(|scope| scope.requested < run.start)
+            {
+                pending.push(run);
+            }
+        };
+        for run in runs {
+            let Some(ranges) = cut.get(&run.scope) else {
+                keep(self, *run);
                 continue;
             };
-            if scope.requested != run.start || scope.nodes.len() < run.end {
-                continue;
-            }
-            scope.requested = run.end;
-            for id in &scope.nodes[run.start..run.end] {
-                if let Some(node) = cache.nodes.get_mut(node_key(*id)) {
-                    node.frame = frame;
+            let mut start = run.start;
+            for &(from, to) in ranges {
+                if to <= start || from >= run.end {
+                    continue;
                 }
+                keep(
+                    self,
+                    ScopeRun {
+                        end: from.max(start),
+                        start,
+                        ..*run
+                    },
+                );
+                start = start.max(to);
             }
-            match cache.requests.last_mut() {
-                Some(last) if last.scope == run.scope && last.end == run.start => {
-                    last.end = run.end
-                }
-                _ => cache.requests.push(*run),
+            keep(self, ScopeRun { start, ..*run });
+        }
+        pending
+    }
+
+    /// Keeps one run as [`Self::keep_scopes`] does, answering whether it could.
+    fn keep_run(&mut self, run: ScopeRun) -> bool {
+        let cache = &mut self.cache;
+        let frame = cache.frame;
+        let Some(scope) = cache.scopes.get_mut(&run.scope) else {
+            return false;
+        };
+        if scope.requested != run.start || scope.nodes.len() < run.end {
+            return false;
+        }
+        scope.requested = run.end;
+        for id in &scope.nodes[run.start..run.end] {
+            if let Some(node) = cache.nodes.get_mut(node_key(*id)) {
+                node.frame = frame;
             }
         }
+        match cache.requests.last_mut() {
+            Some(last) if last.scope == run.scope && last.end == run.start => last.end = run.end,
+            _ => cache.requests.push(run),
+        }
+        true
     }
 
     /// Where `id` stands this frame, with the boxes above it a root laid out in its place could

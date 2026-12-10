@@ -7882,18 +7882,21 @@ impl Window {
 
     /// Where the layout scopes a view renders from here on begin. See
     /// [`Window::layout_scopes_since`].
-    pub(crate) fn layout_scope_mark(&self) -> usize {
+    pub(crate) fn layout_scope_mark(&self) -> crate::taffy::ScopeMark {
         self.layout_engine
             .as_ref()
-            .map_or(0, |engine| engine.scope_mark())
+            .map_or_else(Default::default, |engine| engine.scope_mark())
     }
 
-    /// The layout scopes requested or kept from the mark `start` on, which a cached view keeps
-    /// through the frames it replays with [`Window::keep_layout_scopes`].
-    pub(crate) fn layout_scopes_since(&self, start: usize) -> Vec<crate::taffy::ScopeRun> {
+    /// The layout scopes requested or kept from `mark` on, which a cached view keeps through the
+    /// frames it replays with [`Window::keep_layout_scopes`].
+    pub(crate) fn layout_scopes_since(
+        &self,
+        mark: crate::taffy::ScopeMark,
+    ) -> Vec<crate::taffy::ScopeRun> {
         self.layout_engine
             .as_ref()
-            .map_or_else(Vec::new, |engine| engine.scopes_since(start))
+            .map_or_else(Vec::new, |engine| engine.scopes_since(mark))
     }
 
     /// Keeps the layout nodes of `scopes` through this frame, for a cached view that replays
@@ -7902,6 +7905,19 @@ impl Window {
         if let Some(engine) = self.layout_engine.as_mut() {
             engine.keep_scopes(scopes);
         }
+    }
+
+    /// [`Window::keep_layout_scopes`] for a view that replays around islands rendering this
+    /// frame, leaving out the nodes of `islands`. Keep what it answers once the islands have
+    /// rendered.
+    pub(crate) fn keep_layout_scopes_around(
+        &mut self,
+        scopes: &[crate::taffy::ScopeRun],
+        islands: &[crate::taffy::ScopeRun],
+    ) -> Vec<crate::taffy::ScopeRun> {
+        self.layout_engine.as_mut().map_or_else(Vec::new, |engine| {
+            engine.keep_scopes_around(scopes, islands)
+        })
     }
 
     /// Where a laid out node stands this frame, for laying a root out in its place on a later
