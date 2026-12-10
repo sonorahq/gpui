@@ -9,18 +9,19 @@
 macos:
   - changed-files:
       - any-glob-to-any-file:
-          - crates/gpui_macos/**
-          - crates/gpui_apple/**
+          - crates/gpui_platform_macos/**
+          - crates/gpui_platform_apple/**
 
 linux:
   - changed-files:
       - any-glob-to-any-file:
-          - crates/gpui_linux/**
+          - crates/gpui_platform_linux/**
 
 windows:
   - changed-files:
       - any-glob-to-any-file:
-          - crates/gpui_windows/**
+          - crates/gpui_platform_windows/**
+          - crates/gpui_renderer_d3d11/**
 
 text:
   - changed-files:
@@ -28,10 +29,10 @@ text:
           - crates/gpui/src/text_system.rs
           - crates/gpui/src/text_system/**
           - crates/gpui/src/elements/text.rs
-          - crates/gpui_apple/src/text_system.rs
-          - crates/gpui_apple/src/open_type.rs
-          - crates/gpui_wgpu/src/cosmic_text_system.rs
-          - crates/gpui_windows/src/direct_write.rs
+          - crates/gpui_platform_apple/src/text_system.rs
+          - crates/gpui_platform_apple/src/open_type.rs
+          - crates/gpui_renderer_wgpu/src/cosmic_text_system.rs
+          - crates/gpui_platform_windows/src/direct_write.rs
 
 rendering:
   - changed-files:
@@ -39,11 +40,11 @@ rendering:
           - crates/gpui/src/scene.rs
           - crates/gpui/src/shader.rs
           - crates/gpui/src/shader/**
-          - crates/gpui_wgpu/**
-          - crates/gpui_apple/src/metal_*.rs
-          - crates/gpui_apple/src/shaders.metal
-          - crates/gpui_windows/src/directx_*.rs
-          - crates/gpui_windows/src/*.hlsl
+          - crates/gpui_renderer_wgpu/**
+          - crates/gpui_platform_apple/src/metal_*.rs
+          - crates/gpui_platform_apple/src/shaders.metal
+          - crates/gpui_renderer_d3d11/src/directx_*.rs
+          - crates/gpui_renderer_d3d11/src/*.hlsl
 
 ci:
   - changed-files:

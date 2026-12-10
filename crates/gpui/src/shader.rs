@@ -11,7 +11,7 @@
 //! DirectX translate it with naga, which is also what validates it at registration.
 
 use crate::{Hsla, Rgba, SharedString};
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use parking_lot::RwLock;
 use std::{
     hash::{Hash, Hasher},
@@ -459,7 +459,7 @@ struct Registry {
 impl Registry {
     fn register(&self, source: ShaderSource) -> Result<ShaderId, ShaderError> {
         let key = {
-            let mut hasher = collections::FxHasher::default();
+            let mut hasher = gpui_util::collections::FxHasher::default();
             source.wgsl.hash(&mut hasher);
             hasher.finish()
         };

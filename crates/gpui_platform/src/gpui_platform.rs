@@ -25,7 +25,7 @@ pub fn headless() -> gpui::Application {
 /// switch later with [`gpui::App::request_windowing`].
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub fn linux(allowed_modes: gpui::WindowingModes) -> gpui::Application {
-    gpui::Application::with_platform(gpui_linux::linux_platform(allowed_modes))
+    gpui::Application::with_platform(gpui_platform_linux::linux_platform(allowed_modes))
 }
 
 /// Returns the default [`Platform`] for the current OS.
@@ -40,35 +40,42 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
 
     #[cfg(target_os = "macos")]
     {
-        Rc::new(gpui_macos::MacPlatform::new(headless))
+        Rc::new(gpui_platform_macos::MacPlatform::new(headless))
     }
 
     #[cfg(target_os = "windows")]
     {
         Rc::new(
-            gpui_windows::WindowsPlatform::new(headless)
+            gpui_platform_windows::WindowsPlatform::new(headless)
                 .expect("failed to initialize Windows platform"),
         )
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
-        gpui_linux::current_platform(headless)
+        gpui_platform_linux::current_platform(headless)
     }
 }
 
 /// Returns the current platform's text system for benchmark contexts, built once per
 /// thread and shared by every context on it.
 ///
-/// `#[gpui::bench]` creates a context for every Criterion routine call. Building a whole
-/// platform each time only to take its text system leaks the platform's threads on Linux
-/// (a 20-worker dispatcher and a timer thread per call), which slows every later
-/// benchmark in the process.
+/// On Linux, builds [`gpui_renderer_wgpu::CosmicTextSystem`] directly so benchmarks get real text
+/// shaping with `--features bench-support` alone, without requiring `x11`/`wayland` or
+/// spawning a full platform dispatcher.
 #[cfg(feature = "bench-support")]
 pub fn bench_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
     thread_local! {
-        static TEXT_SYSTEM: std::sync::Arc<dyn gpui::PlatformTextSystem> =
-            current_platform(true).text_system();
+        static TEXT_SYSTEM: std::sync::Arc<dyn gpui::PlatformTextSystem> = {
+            #[cfg(target_os = "linux")]
+            {
+                std::sync::Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("IBM Plex Sans"))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                current_platform(true).text_system()
+            }
+        };
     }
     TEXT_SYSTEM.with(|text_system| text_system.clone())
 }
@@ -80,13 +87,13 @@ pub fn current_headless_renderer() -> anyhow::Result<Option<Box<dyn gpui::Platfo
     #[cfg(target_os = "macos")]
     {
         Ok(Some(Box::new(
-            gpui_macos::metal_renderer::MetalHeadlessRenderer::new()?,
+            gpui_platform_macos::metal_renderer::MetalHeadlessRenderer::new()?,
         )))
     }
 
     #[cfg(target_os = "linux")]
     {
-        gpui_wgpu::WgpuHeadlessRenderer::new()
+        gpui_renderer_wgpu::WgpuHeadlessRenderer::new()
             .map(|renderer| Some(Box::new(renderer) as Box<dyn gpui::PlatformHeadlessRenderer>))
     }
 

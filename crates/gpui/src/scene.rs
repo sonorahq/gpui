@@ -9,7 +9,7 @@ use crate::{
     HitboxId, Hsla, NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, ShaderId,
     Size, TimedTransformation, bounds_tree::BoundsTree, point,
 };
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use smallvec::SmallVec;
 use std::{
     collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
@@ -283,7 +283,7 @@ impl Footprint {
 #[expect(missing_docs)]
 pub struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
-    primitive_bounds: BoundsTree<ScaledPixels>,
+    primitive_bounds: BoundsTree,
     /// A running hash of every insert into the bounds tree this frame, a primitive's or a closed
     /// paint layer's, and of every layer and filter it opened and closed, in order. Two scenes
     /// with the same history hand out the same orders from there on.

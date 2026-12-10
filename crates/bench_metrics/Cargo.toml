@@ -1,9 +1,11 @@
 [package]
-name = "bench_metrics"
-version = "0.1.0"
+name = "gpui_bench_metrics"
+version = "0.3.0"
 edition.workspace = true
-publish = false
+publish = true
 license = "Apache-2.0"
+description = "Criterion measurements beyond wall time, such as hardware counters and allocations"
+repository.workspace = true
 
 [lints]
 workspace = true
@@ -11,6 +13,7 @@ workspace = true
 [lib]
 path = "src/bench_metrics.rs"
 doctest = false
+name = "bench_metrics"
 
 [features]
 test-support = []

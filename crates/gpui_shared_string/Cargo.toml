@@ -1,9 +1,11 @@
 [package]
 name = "gpui_shared_string"
-version = "0.1.0"
-publish.workspace = true
+version = "0.3.0"
+publish = true
 edition.workspace = true
 license = "Apache-2.0"
+description = "An immutable, cheaply cloneable string type used by GPUI"
+repository.workspace = true
 
 [lib]
 path = "gpui_shared_string.rs"

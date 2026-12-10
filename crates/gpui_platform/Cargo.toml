@@ -1,9 +1,11 @@
 [package]
 name = "gpui_platform"
-version = "0.1.0"
+version = "0.3.0"
 edition.workspace = true
-publish.workspace = true
+publish = true
 license = "Apache-2.0"
+description = "Selects the GPUI platform backend for the current target"
+repository.workspace = true
 
 [lints]
 workspace = true
@@ -14,19 +16,19 @@ doctest = false
 
 [features]
 default = []
-bench-support = ["gpui/bench-support", "gpui_macos/bench-support", "gpui_wgpu/bench-support"]
-font-kit = ["gpui_linux/font-kit", "gpui_macos/font-kit"]
+bench-support = ["gpui/bench-support", "gpui_platform_macos/bench-support", "gpui_renderer_wgpu/bench-support", "font-kit"]
+font-kit = ["gpui_platform_linux/font-kit", "gpui_platform_macos/font-kit"]
 inspector = ["gpui/inspector"]
-test-support = ["gpui/test-support", "gpui_macos/test-support", "gpui_windows/test-support", "gpui_wgpu/test-support"]
+test-support = ["gpui/test-support", "gpui_platform_macos/test-support", "gpui_platform_windows/test-support", "gpui_renderer_wgpu/test-support"]
 screen-capture = [
     "gpui/screen-capture",
-    "gpui_linux/screen-capture",
-    "gpui_macos/screen-capture",
-    "gpui_windows/screen-capture",
+    "gpui_platform_linux/screen-capture",
+    "gpui_platform_macos/screen-capture",
+    "gpui_platform_windows/screen-capture",
 ]
-runtime_shaders = ["gpui_macos/runtime_shaders"]
-wayland = ["gpui_linux/wayland"]
-x11 = ["gpui_linux/x11"]
+runtime_shaders = ["gpui_platform_macos/runtime_shaders"]
+wayland = ["gpui_platform_linux/wayland"]
+x11 = ["gpui_platform_linux/x11"]
 
 [[bench]]
 name = "atlas_upload"
@@ -35,7 +37,6 @@ required-features = ["bench-support"]
 
 [[bench]]
 name = "focus_cleanup"
-path = "../gpui/benches/focus_cleanup.rs"
 harness = false
 required-features = ["bench-support"]
 
@@ -54,23 +55,33 @@ name = "primitives"
 harness = false
 required-features = ["bench-support"]
 
+[[bench]]
+name = "dashboard_table"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
+name = "realistic_ui"
+harness = false
+required-features = ["bench-support"]
+
 [dependencies]
 anyhow.workspace = true
 gpui.workspace = true
 
 [dev-dependencies]
-bench_metrics.workspace = true
+bench_metrics = { path = "../../crates/bench_metrics", package = "gpui_bench_metrics" }
 criterion.workspace = true
 
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
-gpui_linux.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-gpui_wgpu = { workspace = true, optional = true }
-
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui_macos.workspace = true
+gpui_platform_macos.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-gpui_windows.workspace = true
+gpui_platform_windows.workspace = true
 gpui = { workspace = true, features = ["windows-manifest"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+gpui_platform_linux.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_renderer_wgpu = { workspace = true, optional = true }
