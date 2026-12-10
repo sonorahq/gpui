@@ -9,7 +9,7 @@ use crate::{
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
-use std::{any::Any, fmt::Debug, ops::Range, time::Duration};
+use std::{any::Any, collections::hash_map::Entry, fmt::Debug, ops::Range, time::Duration};
 use taffy::{
     TaffyTree, TraversePartialTree as _,
     geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
@@ -258,6 +258,17 @@ struct Placed {
 #[derive(Default)]
 struct LayoutCache {
     scopes: FxHashMap<PathHash, LayoutScope>,
+    /// Scopes no element requested lately, kept whole with their nodes still linked and
+    /// measured, so that an element coming back, as a row of a list scrolled back does, finds
+    /// the layout Taffy cached for it. See [`RETIRED_NODES`].
+    retired: FxHashMap<PathHash, (u64, LayoutScope)>,
+    /// The scopes in `retired`, oldest first, with the stamp each was retired under. A scope
+    /// taken back leaves its entry behind, which no longer matches its stamp.
+    retired_order: std::collections::VecDeque<(u64, PathHash)>,
+    /// How many nodes `retired` holds.
+    retired_nodes: usize,
+    /// Counts retirements, which stamps them.
+    retired_clock: u64,
     nodes: SecondaryMap<DefaultKey, CachedNode>,
     /// Nodes no element requested last frame, detached from the tree. A request that
     /// misses reuses one before allocating, and those still unused at the end of this
@@ -279,6 +290,9 @@ fn node_key(id: NodeId) -> DefaultKey {
 }
 
 const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by construction if possible";
+/// How many layout nodes the scopes no element requested lately may hold before the oldest of
+/// them are freed.
+const RETIRED_NODES: usize = 2048;
 /// How far apart the distances of a box's two edges to the device pixel grid may sit and still
 /// count as one, which covers the error layout arithmetic leaves in them.
 const WHOLE_SLACK: f32 = 1e-3;
@@ -382,6 +396,12 @@ impl TaffyLayoutEngine {
     #[cfg(test)]
     pub(crate) fn node_count(&self) -> usize {
         self.taffy.total_node_count()
+    }
+
+    /// How many entries the queue of retired scopes holds, stale ones included.
+    #[cfg(test)]
+    pub(crate) fn retired_queue_len(&self) -> usize {
+        self.cache.retired_order.len()
     }
 
     /// How many layout requests so far found no node kept for them.
@@ -499,7 +519,16 @@ impl TaffyLayoutEngine {
 
         let frame = cache.frame;
         let hash = scope;
-        let scope = cache.scopes.entry(scope).or_default();
+        let scope = match cache.scopes.entry(scope) {
+            Entry::Occupied(scope) => scope.into_mut(),
+            Entry::Vacant(vacant) => {
+                let retired = cache.retired.remove(&hash).map(|(_, retired)| retired);
+                if let Some(retired) = &retired {
+                    cache.retired_nodes -= retired.nodes.len();
+                }
+                vacant.insert(retired.unwrap_or_default())
+            }
+        };
         let ordinal = scope.requested;
         match cache.requests.last_mut() {
             Some(run) if run.scope == hash && run.end == ordinal => run.end += 1,
@@ -1463,22 +1492,59 @@ impl LayoutCache {
         }
 
         let free_nodes = &mut self.free_nodes;
-        self.scopes.retain(|_, scope| {
+        let retired = &mut self.retired;
+        let retired_order = &mut self.retired_order;
+        let retired_nodes = &mut self.retired_nodes;
+        let retired_clock = &mut self.retired_clock;
+        self.scopes.retain(|hash, scope| {
             let requested = std::mem::take(&mut scope.requested);
-            free_nodes.extend(scope.nodes.drain(requested..));
-            requested > 0
+            if requested > 0 {
+                free_nodes.extend(scope.nodes.drain(requested..));
+                return true;
+            }
+            // A scope nobody requested is kept whole, linked as it was laid out last.
+            *retired_clock += 1;
+            *retired_nodes += scope.nodes.len();
+            retired_order.push_back((*retired_clock, *hash));
+            retired.insert(*hash, (*retired_clock, std::mem::take(scope)));
+            false
         });
+        // A scope taken back leaves its entry behind, so the queue is compacted once stale
+        // entries outnumber live ones.
+        if self.retired_order.len() > 2 * self.retired.len() + 64 {
+            let retired = &self.retired;
+            self.retired_order
+                .retain(|(stamp, hash)| retired.get(hash).is_some_and(|(kept, _)| kept == stamp));
+        }
+        while self.retired_nodes > RETIRED_NODES {
+            let Some((stamp, hash)) = self.retired_order.pop_front() else {
+                break;
+            };
+            if self
+                .retired
+                .get(&hash)
+                .is_some_and(|(kept, _)| *kept == stamp)
+                && let Some((_, scope)) = self.retired.remove(&hash)
+            {
+                self.retired_nodes -= scope.nodes.len();
+                self.free_nodes.extend(scope.nodes);
+            }
+        }
         self.requests.clear();
 
         // Every node an element requested this frame had its children set to nodes also
-        // requested this frame, so an unrequested node's parent is unrequested too (or it
-        // has none). Clearing their children therefore detaches all of them without
-        // touching the live tree. Measure functions can hold on to anything, so they're
-        // dropped now rather than when the node is reused or removed.
+        // requested this frame, so an unrequested node's parent is unrequested too, kept in a
+        // retired scope, or it has none. Clearing their children and taking them out of a
+        // retired parent therefore detaches all of them without touching the live tree.
+        // Measure functions can hold on to anything, so they're dropped now rather than when
+        // the node is reused or removed.
         for &id in &self.free_nodes {
             contexts.remove(node_key(id));
             if taffy.child_count(id) > 0 {
                 taffy.set_children(id, &[]).expect(EXPECT_MESSAGE);
+            }
+            if let Some(parent) = taffy.parent(id) {
+                taffy.remove_child(parent, id).expect(EXPECT_MESSAGE);
             }
         }
         debug_assert!(self.free_nodes.iter().all(|&id| taffy.parent(id).is_none()));
@@ -2257,6 +2323,68 @@ mod tests {
     }
 
     #[crate::test]
+    fn an_element_back_after_frames_away_finds_its_layout(cx: &mut TestAppContext) {
+        // The element with an id leaves for two frames and comes back as it was, so its
+        // retired scope still holds every node it needs.
+        let tree = |shown: bool| {
+            frame(move |_| {
+                let mut root = div().flex().flex_col().child(
+                    div()
+                        .id("stays")
+                        .h(px(10.))
+                        .debug_selector(|| "stays".into()),
+                );
+                if shown {
+                    root = root.child(
+                        div()
+                            .id("away")
+                            .flex()
+                            .p(px(3.))
+                            .debug_selector(|| "away".into())
+                            .child(div().w(px(20.)).h(px(4.)))
+                            .child(MeasuredLeaf::new(size(px(7.), px(9.)))),
+                    );
+                }
+                root.into_any_element()
+            })
+        };
+        let fresh = assert_frames_match_uncached_with(
+            cx,
+            vec![tree(true), tree(false), tree(false), tree(true)],
+            |_| {},
+            |window| window.fresh_layout_nodes(),
+        );
+        assert_eq!(fresh[3], fresh[2], "the element back finds its nodes");
+    }
+
+    #[crate::test]
+    fn an_element_leaving_every_other_frame_keeps_the_retired_queue_bounded(
+        cx: &mut TestAppContext,
+    ) {
+        let tree = |shown: bool| {
+            frame(move |_| {
+                let mut root = div().flex().debug_selector(|| "root".into());
+                if shown {
+                    root = root.child(div().id("blinks").w(px(20.)).h(px(4.)));
+                }
+                root.into_any_element()
+            })
+        };
+        let frames = (0..400).map(|ix| tree(ix % 2 == 0)).collect();
+        let queued = assert_frames_match_uncached_with(
+            cx,
+            frames,
+            |_| {},
+            |window| window.retired_queue_len(),
+        );
+        assert!(
+            queued.iter().all(|&len| len <= 2 * 2 + 64 + 1),
+            "{:?}",
+            &queued[queued.len() - 10..]
+        );
+    }
+
+    #[crate::test]
     fn stretched_root_style_is_restored_when_its_node_is_reused(cx: &mut TestAppContext) {
         // Elements without IDs are matched by request order, and children request first,
         // so the second frame's child reuses the first frame's root node.
@@ -2551,7 +2679,7 @@ mod tests {
         });
         let root = window.root(cx).expect("window should have a root");
         let mut node_counts = Vec::new();
-        for _ in 0..20 {
+        for _ in 0..120 {
             root.update(cx, |tree, cx| tree.churn_element_ids(cx));
             let node_count = cx
                 .update_window(window.into(), |_, window, cx| {
@@ -2561,11 +2689,19 @@ mod tests {
                 .expect("window should remain open");
             node_counts.push(node_count);
         }
-        // Each frame's evicted nodes are kept for the next frame to reuse, and every node
-        // a frame doesn't reuse is removed, so the tree stays the size of one frame.
+        // Each frame's evicted nodes are kept for the next frame to reuse, the scopes of the
+        // last frames are retired up to `RETIRED_NODES`, and every other node is removed, so
+        // the tree stays within one frame, its free nodes and the retired ones.
+        let frame = node_counts[0];
         assert!(
-            node_counts.windows(2).all(|pair| pair[0] == pair[1]),
+            node_counts
+                .iter()
+                .all(|&count| count <= 2 * frame + RETIRED_NODES),
             "{node_counts:?}"
+        );
+        assert!(
+            node_counts[100..].iter().max() <= node_counts[40..100].iter().max(),
+            "the tree stops growing once the retired scopes fill up: {node_counts:?}"
         );
     }
 
