@@ -1923,15 +1923,22 @@ fn sort_in_place<T: Copy>(
     sort_keys: &mut SortKeys,
     key: impl Fn(&T) -> (u32, u32),
 ) {
-    if primitives.is_sorted_by_key(&key) {
-        return;
-    }
+    // The keys are read once, for the check and the sort both, since the primitives are
+    // large and reading them is most of the work when they are already in order.
     let keys = &mut sort_keys.keys;
     keys.clear();
+    let mut sorted = true;
+    let mut last = 0;
     keys.extend(primitives.iter().enumerate().map(|(index, primitive)| {
         let (major, minor) = key(primitive);
-        ((major as u64) << 32 | minor as u64, index as u32)
+        let joined = (major as u64) << 32 | minor as u64;
+        sorted &= joined >= last;
+        last = joined;
+        (joined, index as u32)
     }));
+    if sorted {
+        return;
+    }
     sort_keys.sort();
     let keys = &mut sort_keys.keys;
 
@@ -1982,8 +1989,8 @@ impl SortKeys {
 
     /// Sorts the keys by key, then by index. That is the order `sort_unstable` gives, since no
     /// two indices are equal, and a stable radix sort over the indices in rising order gives it
-    /// too. The radix sort runs over the bits the largest major and minor keys use, which is
-    /// two passes for a frame with fewer than 65536 orders and one texture.
+    /// too. The radix sort runs over the bits the largest major and minor keys use, in two
+    /// passes for keys of up to 22 bits.
     fn sort(&mut self) {
         let len = self.keys.len();
         if len < Self::RADIX_MIN {
@@ -2008,25 +2015,30 @@ impl SortKeys {
             .extend(self.keys.iter().map(|(key, index)| (pack(*key), *index)));
         self.scattered.clear();
         self.scattered.resize(len, (0, 0));
-        let mut shift = 0;
-        while shift < bits {
-            let mut starts = [0u32; 256];
+        // As few passes of at most 11 bits as cover the key, of equal width.
+        let passes = bits.div_ceil(11);
+        let width = bits.div_ceil(passes.max(1));
+        let mask = (1u32 << width) - 1;
+        let mut starts = [0u32; 1 << 11];
+        let starts = &mut starts[..1 << width];
+        for pass in 0..passes {
+            let shift = pass * width;
+            starts.fill(0);
             for (key, _) in &self.packed {
-                starts[((key >> shift) & 0xff) as usize] += 1;
+                starts[((key >> shift) & mask) as usize] += 1;
             }
             let mut sum = 0;
-            for start in &mut starts {
+            for start in starts.iter_mut() {
                 let count = *start;
                 *start = sum;
                 sum += count;
             }
             for entry in &self.packed {
-                let digit = ((entry.0 >> shift) & 0xff) as usize;
+                let digit = ((entry.0 >> shift) & mask) as usize;
                 self.scattered[starts[digit] as usize] = *entry;
                 starts[digit] += 1;
             }
             std::mem::swap(&mut self.packed, &mut self.scattered);
-            shift += 8;
         }
         for (key, (_, index)) in self.keys.iter_mut().zip(&self.packed) {
             key.1 = *index;
