@@ -507,10 +507,16 @@ impl WindowsPlatform {
                                 hwnd.frame_signal.take();
                             }
                         }
-                        unsafe {
-                            RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
-                                .ok()
-                                .log_err();
+                        // A window that can't be seen has nothing to paint, and
+                        // invalidating it only makes it handle a `WM_PAINT` that
+                        // draws nothing. The first vsync after it becomes
+                        // presentable invalidates it again.
+                        if presentable {
+                            unsafe {
+                                RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
+                                    .ok()
+                                    .log_err();
+                            }
                         }
                     }
                 }
