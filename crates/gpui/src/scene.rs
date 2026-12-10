@@ -602,6 +602,9 @@ pub struct Scene {
     /// Whether the next primitive goes in dormant whether it is clipped or not, as a glyph does
     /// whose culling box lies outside its clip.
     asleep: bool,
+    /// The buffers [`Scene::finish`] sorts the primitives of each kind with, kept to reuse
+    /// their allocations.
+    sort_keys: SortKeys,
 }
 
 #[expect(missing_docs)]
@@ -685,7 +688,7 @@ impl Scene {
     ) {
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
-        self.keep_primitive(sprite.into());
+        self.keep_primitive(&sprite.into());
         self.animations.push(animation);
     }
 
@@ -916,13 +919,20 @@ impl Scene {
         if layer.direct {
             return;
         }
-        for index in layer.primitives.into_iter().flatten() {
-            if let PaintOperation::Primitive(primitive) = &mut self.paint_operations[index] {
+        self.order_layered(layer.primitives.into_iter().flatten(), order);
+    }
+
+    /// Gives the paint operations at `indices` the order of the layer they were painted in, and
+    /// copies them into the lists of their kinds.
+    fn order_layered(&mut self, indices: impl IntoIterator<Item = usize>, order: DrawOrder) {
+        let mut operations = std::mem::take(&mut self.paint_operations);
+        for index in indices {
+            if let PaintOperation::Primitive(primitive) = &mut operations[index] {
                 primitive.set_order(order);
-                let primitive = primitive.clone();
                 self.push_primitive(primitive, order);
             }
         }
+        self.paint_operations = operations;
     }
 
     /// Inserts a layer that a native view was painted in.
@@ -969,13 +979,7 @@ impl Scene {
         let order = self
             .primitive_bounds
             .insert(bounds, max_kind, max_shared_kind);
-        for index in indices {
-            if let PaintOperation::Primitive(primitive) = &mut self.paint_operations[index] {
-                primitive.set_order(order);
-                let primitive = primitive.clone();
-                self.push_primitive(primitive, order);
-            }
-        }
+        self.order_layered(indices, order);
     }
 
     /// Starts a layer that is drawn offscreen, put through the given filter, and composited back.
@@ -1195,7 +1199,7 @@ impl Scene {
                     .insert(clipped_bounds, kind, kind.max_shared_kind()),
             };
             primitive.set_order(order);
-            self.push_primitive(primitive.clone(), order);
+            self.push_primitive(&primitive, order);
         }
         self.paint_operations
             .push(PaintOperation::Primitive(primitive));
@@ -1224,7 +1228,7 @@ impl Scene {
     /// Inserts a primitive replayed from a scene whose history matched this one's where the
     /// replay began, with the order it was drawn at there.
     #[inline]
-    fn keep_primitive(&mut self, primitive: Primitive) {
+    fn keep_primitive(&mut self, primitive: &Primitive) {
         let index = self.paint_operations.len();
         if let Some(layer) = self
             .layer_stack
@@ -1235,10 +1239,10 @@ impl Scene {
             let direct = layer.direct;
             Self::extend_layer(layer, index);
             if direct {
-                self.push_primitive(primitive.clone(), order);
+                self.push_primitive(primitive, order);
             }
             self.paint_operations
-                .push(PaintOperation::Primitive(primitive));
+                .push(PaintOperation::Primitive(primitive.clone()));
             return;
         }
         let clipped_bounds = primitive.clipped_bounds();
@@ -1251,10 +1255,10 @@ impl Scene {
             if let Some(reach) = reach {
                 self.primitive_bounds.insert_read(reach, order);
             }
-            self.push_primitive(primitive.clone(), order);
+            self.push_primitive(primitive, order);
         }
         self.paint_operations
-            .push(PaintOperation::Primitive(primitive));
+            .push(PaintOperation::Primitive(primitive.clone()));
     }
 
     /// Inserts a dormant primitive a replay moved where it shows, as a render there would, and
@@ -1295,35 +1299,40 @@ impl Scene {
         }
     }
 
-    fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
+    /// Copies `primitive` at `order` into the list of its kind, the one place the renderers read
+    /// it from. Taking it by reference spares a replay the copies a move through here costs.
+    fn push_primitive(&mut self, primitive: &Primitive, order: DrawOrder) {
         match primitive {
-            Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
-            Primitive::Backdrop(backdrop) => self.backdrops.push(Backdrop { order, ..backdrop }),
-            Primitive::Quad(quad) => self.quads.push(Quad { order, ..quad }),
-            Primitive::Shader(shader) => self.shaders.push(ShaderQuad { order, ..shader }),
-            Primitive::Path(mut path) => {
+            Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..*shadow }),
+            Primitive::Backdrop(backdrop) => self.backdrops.push(Backdrop { order, ..*backdrop }),
+            Primitive::Quad(quad) => self.quads.push(Quad { order, ..*quad }),
+            Primitive::Shader(shader) => self.shaders.push(ShaderQuad { order, ..*shader }),
+            Primitive::Path(path) => {
+                let mut path = path.clone();
                 path.order = order;
                 self.paths.push(path);
             }
-            Primitive::Underline(underline) => {
-                self.underlines.push(Underline { order, ..underline })
-            }
+            Primitive::Underline(underline) => self.underlines.push(Underline {
+                order,
+                ..*underline
+            }),
             Primitive::MonochromeSprite(sprite) => self
                 .monochrome_sprites
-                .push(MonochromeSprite { order, ..sprite }),
+                .push(MonochromeSprite { order, ..*sprite }),
             Primitive::SubpixelSprite(sprite) => self
                 .subpixel_sprites
-                .push(SubpixelSprite { order, ..sprite }),
+                .push(SubpixelSprite { order, ..*sprite }),
             Primitive::PolychromeSprite(sprite) => self
                 .polychrome_sprites
-                .push(PolychromeSprite { order, ..sprite }),
-            Primitive::Surface(mut surface) => {
+                .push(PolychromeSprite { order, ..*sprite }),
+            Primitive::Surface(surface) => {
+                let mut surface = surface.clone();
                 surface.order = order;
                 self.surfaces.push(surface);
             }
             Primitive::NativeView(native_view) => self.native_views.push(PaintNativeView {
                 order,
-                ..native_view
+                ..*native_view
             }),
         }
     }
@@ -1358,7 +1367,7 @@ impl Scene {
             && prev_scene.marks.get(first_mark) == Some(&(range.start, self.history));
         // A paint layer gets its order when the outermost one closes, so a layer keeps its
         // order only when the replay opens every layer around it and closes it again.
-        let layers_kept = keep && closes_its_layers(&prev_scene.paint_operations[range.clone()]);
+        let layers_kept = keep && prev_scene.closes_its_layers(&range);
         let mut marks = prev_scene.marks[first_mark..]
             .iter()
             .map(|(index, _)| *index)
@@ -1385,7 +1394,7 @@ impl Scene {
                         }
                     } else {
                         match (keep, shift) {
-                            (true, _) => self.keep_primitive(primitive.clone()),
+                            (true, _) => self.keep_primitive(primitive),
                             (false, None) => self.insert_primitive(primitive.clone()),
                             (false, Some(shift)) => {
                                 self.insert_primitive(shift.primitive(primitive.clone()))
@@ -1620,7 +1629,7 @@ impl Scene {
                         top_kind = top_kind.max(primitive.kind());
                     }
                     primitive.set_order(order);
-                    self.push_primitive(primitive.clone(), order);
+                    self.push_primitive(&primitive, order);
                     self.paint_operations
                         .push(PaintOperation::Primitive(primitive));
                 }
@@ -1665,6 +1674,18 @@ impl Scene {
         true
     }
 
+    /// Whether every paint layer the operations `range` open closes inside it, and none of them
+    /// closes a layer opened before it: no outermost layer reaches across either end.
+    fn closes_its_layers(&self, range: &Range<usize>) -> bool {
+        let cut = |at: usize| {
+            let after = self.layered.partition_point(|layer| layer.end <= at);
+            self.layered
+                .get(after)
+                .is_some_and(|layer| layer.start < at)
+        };
+        !cut(range.start) && !cut(range.end)
+    }
+
     /// Folds one event into the history.
     fn record(&mut self, event: TreeEvent, bounds: Bounds<ScaledPixels>) {
         let pair = |a: ScaledPixels, b: ScaledPixels| {
@@ -1687,7 +1708,7 @@ impl Scene {
             log::warn!("scene: a filtered layer was left open");
             self.effects[index].end = self.effects[index].start;
         }
-        let keys = &mut Vec::new();
+        let keys = &mut std::mem::take(&mut self.sort_keys);
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.backdrops, keys, |backdrop| (backdrop.order, 0));
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
@@ -1705,6 +1726,7 @@ impl Scene {
         sort_in_place(&mut self.polychrome_sprites, keys, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
         });
+        self.sort_keys = std::mem::take(keys);
         self.surfaces.sort_by_key(|surface| surface.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
@@ -1801,18 +1823,20 @@ impl Scene {
 /// does, because the index is part of what is sorted.
 fn sort_in_place<T: Copy>(
     primitives: &mut [T],
-    keys: &mut Vec<(u64, u32)>,
+    sort_keys: &mut SortKeys,
     key: impl Fn(&T) -> (u32, u32),
 ) {
     if primitives.is_sorted_by_key(&key) {
         return;
     }
+    let keys = &mut sort_keys.keys;
     keys.clear();
     keys.extend(primitives.iter().enumerate().map(|(index, primitive)| {
         let (major, minor) = key(primitive);
         ((major as u64) << 32 | minor as u64, index as u32)
     }));
-    keys.sort_unstable();
+    sort_keys.sort();
+    let keys = &mut sort_keys.keys;
 
     // `keys[target].1` is the source index for `target`. Follow each cycle of that
     // permutation, marking visited slots by pointing them at themselves.
@@ -1831,6 +1855,76 @@ fn sort_in_place<T: Copy>(
             }
             primitives[target] = primitives[source];
             target = source;
+        }
+    }
+}
+
+/// Sort keys of one kind of primitive with the buffers a radix sort of them needs, kept from
+/// frame to frame.
+#[derive(Default)]
+struct SortKeys {
+    /// Each primitive's key, its major key in the high half, with its index.
+    keys: Vec<(u64, u32)>,
+    /// The keys packed into the bits they use, with their indices, and the buffer each radix
+    /// pass scatters them into.
+    packed: Vec<(u32, u32)>,
+    scattered: Vec<(u32, u32)>,
+}
+
+impl SortKeys {
+    /// Below this many keys a comparison sort is cheaper than the radix passes.
+    const RADIX_MIN: usize = 128;
+
+    /// Sorts the keys by key, then by index. That is the order `sort_unstable` gives, since no
+    /// two indices are equal, and a stable radix sort over the indices in rising order gives it
+    /// too. The radix sort runs over the bits the largest major and minor keys use, which is
+    /// two passes for a frame with fewer than 65536 orders and one texture.
+    fn sort(&mut self) {
+        let len = self.keys.len();
+        if len < Self::RADIX_MIN {
+            self.keys.sort_unstable();
+            return;
+        }
+        let (major_max, minor_max) = self
+            .keys
+            .iter()
+            .fold((0u32, 0u32), |(major, minor), (key, _)| {
+                (major.max((key >> 32) as u32), minor.max(*key as u32))
+            });
+        let minor_bits = u32::BITS - minor_max.leading_zeros();
+        let bits = minor_bits + (u32::BITS - major_max.leading_zeros());
+        if bits > u32::BITS {
+            self.keys.sort_unstable();
+            return;
+        }
+        let pack = |key: u64| (((key >> 32) << minor_bits) | (key & u64::from(u32::MAX))) as u32;
+        self.packed.clear();
+        self.packed
+            .extend(self.keys.iter().map(|(key, index)| (pack(*key), *index)));
+        self.scattered.clear();
+        self.scattered.resize(len, (0, 0));
+        let mut shift = 0;
+        while shift < bits {
+            let mut starts = [0u32; 256];
+            for (key, _) in &self.packed {
+                starts[((key >> shift) & 0xff) as usize] += 1;
+            }
+            let mut sum = 0;
+            for start in &mut starts {
+                let count = *start;
+                *start = sum;
+                sum += count;
+            }
+            for entry in &self.packed {
+                let digit = ((entry.0 >> shift) & 0xff) as usize;
+                self.scattered[starts[digit] as usize] = *entry;
+                starts[digit] += 1;
+            }
+            std::mem::swap(&mut self.packed, &mut self.scattered);
+            shift += 8;
+        }
+        for (key, (_, index)) in self.keys.iter_mut().zip(&self.packed) {
+            key.1 = *index;
         }
     }
 }
@@ -2257,20 +2351,6 @@ pub(crate) fn scale_bounds_around(
 }
 
 /// Whether `operations` close every paint layer they open and no other.
-fn closes_its_layers(operations: &[PaintOperation]) -> bool {
-    let mut depth = 0usize;
-    for operation in operations {
-        match operation {
-            PaintOperation::StartLayer(_) => depth += 1,
-            PaintOperation::EndLayer => match depth.checked_sub(1) {
-                Some(outer) => depth = outer,
-                None => return false,
-            },
-            _ => {}
-        }
-    }
-    depth == 0
-}
 
 #[cfg(test)]
 mod layer_filter_tests {
@@ -4328,6 +4408,31 @@ impl From<PaintedPath> for Primitive {
 mod tests {
     use super::*;
     use crate::{point, size};
+
+    #[test]
+    fn the_radix_sort_orders_keys_as_a_comparison_sort_does() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |limit: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % limit
+        };
+        for (len, orders, textures) in
+            [(300, 40, 1), (2000, 5000, 3), (700, 70_000, 2), (129, 1, 1)]
+        {
+            let mut sort_keys = SortKeys::default();
+            sort_keys.keys = (0..len)
+                .map(|index| ((next(orders) << 32) | next(textures), index as u32))
+                .collect();
+            let mut expected = sort_keys.keys.clone();
+            expected.sort_unstable();
+            sort_keys.sort();
+            let indices =
+                |keys: &[(u64, u32)]| keys.iter().map(|(_, index)| *index).collect::<Vec<_>>();
+            assert_eq!(indices(&sort_keys.keys), indices(&expected), "{len} keys");
+        }
+    }
 
     /// A box 10 wide spanning `top` to `bottom` down the y axis.
     fn band(top: f32, bottom: f32) -> Bounds<ScaledPixels> {
