@@ -7759,6 +7759,17 @@ impl Window {
         children: impl IntoIterator<Item = LayoutId>,
         cx: &mut App,
     ) -> LayoutId {
+        self.request_layout_for(&style, children, cx)
+    }
+
+    /// [`Window::request_layout`] for a borrowed style, so a caller that hands the style down
+    /// through closures does not copy it into each of them.
+    pub fn request_layout_for(
+        &mut self,
+        style: &Style,
+        children: impl IntoIterator<Item = LayoutId>,
+        cx: &mut App,
+    ) -> LayoutId {
         self.invalidator.debug_assert_prepaint();
 
         cx.layout_id_buffer.clear();
@@ -7769,7 +7780,7 @@ impl Window {
         let scope = self.element_id_stack.hash();
         self.layout_engine.as_mut().unwrap().request_layout(
             scope,
-            &style,
+            style,
             rem_size,
             scale_factor,
             snapping,
