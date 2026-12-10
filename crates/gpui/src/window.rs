@@ -1073,6 +1073,35 @@ impl ElementIdStack {
     }
 }
 
+/// The [`GlobalElementId`]s handed out so far, by path hash, for as long as anything else holds
+/// them, as the element states of an element that keeps state do. An element that draws again,
+/// even after its view replayed for a while, takes the id it had instead of copying its whole id
+/// path into a new allocation. The map never holds more ids than are alive anyway.
+#[derive(Default)]
+pub(crate) struct GlobalIdInterner {
+    ids: FxHashMap<PathHash, GlobalElementId>,
+}
+
+impl GlobalIdInterner {
+    /// The id of the path on `stack`, shared with any earlier request for the same path.
+    fn get(&mut self, stack: &ElementIdStack) -> GlobalElementId {
+        let hash = stack.hash();
+        if let Some(id) = self.ids.get(&hash)
+            && **id == **stack
+        {
+            return id.clone();
+        }
+        let id = stack.global_id();
+        self.ids.insert(hash, id.clone());
+        id
+    }
+
+    /// Lets go of the ids nothing else holds any more, once a frame is drawn.
+    fn finish_frame(&mut self) {
+        self.ids.retain(|_, id| id.is_shared());
+    }
+}
+
 impl std::ops::Deref for ElementIdStack {
     type Target = [ElementId];
 
@@ -1810,6 +1839,7 @@ pub struct Window {
     layout_engine: Option<TaffyLayoutEngine>,
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
+    global_ids: GlobalIdInterner,
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
@@ -3097,6 +3127,7 @@ impl Window {
             layout_engine: Some(TaffyLayoutEngine::new()),
             root: None,
             element_id_stack: ElementIdStack::default(),
+            global_ids: GlobalIdInterner::default(),
             text_style_stack: Vec::new(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
@@ -4244,10 +4275,15 @@ impl Window {
         f: impl FnOnce(&GlobalElementId, &mut Self) -> R,
     ) -> R {
         self.with_id(element_id, |this| {
-            let global_id = this.element_id_stack.global_id();
+            let global_id = this.current_global_id();
 
             f(&global_id, this)
         })
+    }
+
+    /// The [`GlobalElementId`] of the path on the element id stack.
+    pub(crate) fn current_global_id(&mut self) -> GlobalElementId {
+        self.global_ids.get(&self.element_id_stack)
     }
 
     /// Calls the provided closure with the element ID pushed on the stack.
@@ -4750,6 +4786,7 @@ impl Window {
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
+        self.global_ids.finish_frame();
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
         self.next_frame.clear();
@@ -10826,6 +10863,28 @@ mod tests {
         Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
         prelude::FluentBuilder as _, px, size,
     };
+
+    #[test]
+    fn interned_ids_are_shared_while_held_and_let_go_after() {
+        let mut stack = super::ElementIdStack::default();
+        stack.push("row".into());
+        stack.push(crate::ElementId::Integer(7));
+        let mut interner = super::GlobalIdInterner::default();
+
+        let first = interner.get(&stack);
+        let again = interner.get(&stack);
+        assert!(std::ptr::eq(first.as_ptr(), again.as_ptr()));
+        drop(again);
+
+        // A frame later the id is still held by `first`, as element state would hold it.
+        interner.finish_frame();
+        assert!(std::ptr::eq(interner.get(&stack).as_ptr(), first.as_ptr()));
+
+        // Once nothing else holds it, the interner lets it go rather than keeping it forever.
+        drop(first);
+        interner.finish_frame();
+        assert!(interner.ids.is_empty());
+    }
 
     #[gpui::test]
     async fn test_focus_handle_release(cx: &mut TestAppContext) {

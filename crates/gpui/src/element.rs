@@ -265,6 +265,11 @@ impl GlobalElementId {
         }
     }
 
+    /// Whether another clone of this id is still alive.
+    pub(crate) fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.ids) > 1
+    }
+
     pub(crate) fn accesskit_node_id(&self) -> accesskit::NodeId {
         accesskit::NodeId(self.hash.0)
     }
@@ -863,7 +868,7 @@ impl Element for Empty {
 #[inline(never)]
 fn prepare_element_id(element_id: ElementId, window: &mut Window) -> GlobalElementId {
     window.element_id_stack.push(element_id);
-    window.element_id_stack.global_id()
+    window.current_global_id()
 }
 
 #[cfg(any(feature = "inspector", debug_assertions))]
