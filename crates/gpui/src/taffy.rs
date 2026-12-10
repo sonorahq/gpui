@@ -570,7 +570,7 @@ impl TaffyLayoutEngine {
             // left alone keep rounding.
             let continuous = node.laid_out + 1 == frame && same;
             let changed = match motion && continuous && snapping {
-                true => node.style.changed_lengths(style),
+                true => node.style.changed_lengths(style, rem_size, scale_factor),
                 false => 0,
             };
             let was = node.springing;
@@ -1024,9 +1024,14 @@ impl TaffyLayoutEngine {
         ];
         let shifts = [shift.x, shift.y];
         let rest = |edge: usize| round_half_toward_zero(edges[edge]) - edges[edge];
+        // An edge an animation carries to where it rests on the grid, as one a scroll moves by
+        // whole pixels on a frame something else animates, is drawn where it rests and so does
+        // not glide, which leaves the view drawing it free to replay.
         let eased: [Option<f32>; 4] = std::array::from_fn(|edge| match shifts[edge % 2] {
             Some(_) => None,
-            None => moved.offset(edge, rest(edge), self.ease),
+            None => moved
+                .offset(edge, rest(edge), self.ease)
+                .filter(|offset| (offset - rest(edge)).abs() > MOTION_SLACK),
         });
         let gliding = eased.map(|offset| offset.is_some());
         let offset: [f32; 4] = std::array::from_fn(|edge| match shifts[edge % 2] {
@@ -1638,17 +1643,20 @@ impl Loose {
     const GAP: u32 = 1 << 18;
     const FLEX_BASIS: u32 = 1 << 20;
 
-    /// The bits of the sides of `edges` that differ from `was`, from `first` on.
-    fn edges<T: PartialEq + Clone + Debug + Default>(
+    /// The bits of the sides of `edges` that differ from `was` by other than whole device pixels
+    /// of `(rem_size, scale_factor)`, from `first` on.
+    fn edges<T: PartialEq + Clone + Debug + Default + Step>(
         edges: &Edges<T>,
         was: &Edges<T>,
         first: u32,
+        (rem_size, scale_factor): (Pixels, f32),
     ) -> u32 {
+        let moved = |now: &T, was: &T| now != was && !now.steps_whole(was, rem_size, scale_factor);
         [
-            edges.top != was.top,
-            edges.right != was.right,
-            edges.bottom != was.bottom,
-            edges.left != was.left,
+            moved(&edges.top, &was.top),
+            moved(&edges.right, &was.right),
+            moved(&edges.bottom, &was.bottom),
+            moved(&edges.left, &was.left),
         ]
         .into_iter()
         .enumerate()
@@ -1656,21 +1664,61 @@ impl Loose {
         .fold(0, |bits, (side, _)| bits | first << side)
     }
 
-    /// The bits of the axes of `size` that differ from `was`, from `first` on.
-    fn size<T: PartialEq + Clone + Debug + Default>(
+    /// The bits of the axes of `size` that differ from `was` by other than whole device pixels
+    /// of `(rem_size, scale_factor)`, from `first` on.
+    fn size<T: PartialEq + Clone + Debug + Default + Step>(
         size: &Size<T>,
         was: &Size<T>,
         first: u32,
+        (rem_size, scale_factor): (Pixels, f32),
     ) -> u32 {
-        let width = match size.width != was.width {
+        let moved = |now: &T, was: &T| now != was && !now.steps_whole(was, rem_size, scale_factor);
+        let width = match moved(&size.width, &was.width) {
             true => first,
             false => 0,
         };
-        let height = match size.height != was.height {
+        let height = match moved(&size.height, &was.height) {
             true => first << 1,
             false => 0,
         };
         width | height
+    }
+}
+
+/// A length that can tell whether it moved from another by whole device pixels.
+trait Step {
+    /// Whether the length differs from `was` by a whole number of device pixels at
+    /// `scale_factor`, so it keeps its fraction and rounds where it did, only moved. A length
+    /// that is or was a fraction of the parent or `auto` never does.
+    fn steps_whole(&self, was: &Self, rem_size: Pixels, scale_factor: f32) -> bool;
+}
+
+impl Step for AbsoluteLength {
+    fn steps_whole(&self, was: &Self, rem_size: Pixels, scale_factor: f32) -> bool {
+        let step = (self.to_pixels(rem_size) - was.to_pixels(rem_size)).0 * scale_factor;
+        (step - step.round()).abs() <= MOTION_SLACK
+    }
+}
+
+impl Step for DefiniteLength {
+    fn steps_whole(&self, was: &Self, rem_size: Pixels, scale_factor: f32) -> bool {
+        match (self, was) {
+            (DefiniteLength::Absolute(now), DefiniteLength::Absolute(was)) => {
+                now.steps_whole(was, rem_size, scale_factor)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Step for Length {
+    fn steps_whole(&self, was: &Self, rem_size: Pixels, scale_factor: f32) -> bool {
+        match (self, was) {
+            (Length::Definite(now), Length::Definite(was)) => {
+                now.steps_whole(was, rem_size, scale_factor)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1863,20 +1911,27 @@ impl LayoutStyle {
             && length(&self.flex_basis) == length(&style.flex_basis)
     }
 
-    /// Which authored lengths, the ones that round to the grid before layout, `style` changes,
-    /// as `Loose` bits.
-    fn changed_lengths(&self, style: &Style) -> u32 {
-        let basis = match self.flex_basis != style.flex_basis {
+    /// Which authored lengths, the ones that round to the grid before layout, `style` changes
+    /// by other than whole device pixels, as `Loose` bits. A length that moves by whole device
+    /// pixels, as a sticky offset a scroll moves does, keeps its fraction and rounds as before,
+    /// so it has nothing to keep.
+    fn changed_lengths(&self, style: &Style, rem_size: Pixels, scale_factor: f32) -> u32 {
+        let grid = (rem_size, scale_factor);
+        let basis = match self.flex_basis != style.flex_basis
+            && !style
+                .flex_basis
+                .steps_whole(&self.flex_basis, rem_size, scale_factor)
+        {
             true => Loose::FLEX_BASIS,
             false => 0,
         };
-        Loose::size(&style.size, &self.size, Loose::SIZE)
-            | Loose::size(&style.min_size, &self.min_size, Loose::MIN_SIZE)
-            | Loose::size(&style.max_size, &self.max_size, Loose::MAX_SIZE)
-            | Loose::edges(&style.inset, &self.inset, Loose::INSET)
-            | Loose::edges(&style.margin, &self.margin, Loose::MARGIN)
-            | Loose::edges(&style.padding, &self.padding, Loose::PADDING)
-            | Loose::size(&style.gap, &self.gap, Loose::GAP)
+        Loose::size(&style.size, &self.size, Loose::SIZE, grid)
+            | Loose::size(&style.min_size, &self.min_size, Loose::MIN_SIZE, grid)
+            | Loose::size(&style.max_size, &self.max_size, Loose::MAX_SIZE, grid)
+            | Loose::edges(&style.inset, &self.inset, Loose::INSET, grid)
+            | Loose::edges(&style.margin, &self.margin, Loose::MARGIN, grid)
+            | Loose::edges(&style.padding, &self.padding, Loose::PADDING, grid)
+            | Loose::size(&style.gap, &self.gap, Loose::GAP, grid)
             | basis
     }
 
@@ -2166,7 +2221,7 @@ mod tests {
     use crate::{
         AnyElement, AnyWindowHandle, AppContext as _, Context, Element, ElementId, GlobalElementId,
         InspectorElementId, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-        Styled as _, TestAppContext, div, px,
+        Styled as _, TestAppContext, canvas, div, px,
         randomized_element_tree::{RandomizedElementTree, RandomizedElementTreeConfig},
         rems,
     };
@@ -2921,6 +2976,77 @@ mod tests {
         }
         // nothing asked for this frame, so a change jumps to whole pixels
         assert_eq!(draw(12.2, 20.0, false), (12.0, 32.0));
+    }
+
+    /// A box held at the top by a `top` a scroll moves by whole device pixels, as a sticky table
+    /// head, while something else in the window asks for every frame. It notes whether it was drawn gliding
+    /// and whether any view was left to settle.
+    struct Stuck {
+        top: Rc<Cell<f32>>,
+        seen: Rc<Cell<(bool, bool)>>,
+    }
+
+    impl Render for Stuck {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            window.request_animation_frame();
+            let seen = self.seen.clone();
+            div().size_full().child(
+                div()
+                    .absolute()
+                    .top(px(self.top.get()))
+                    .w(px(20.))
+                    .h(px(10.))
+                    .debug_selector(|| "stuck".into())
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |_, _, window, _| seen.set(window.motion_state()),
+                        )
+                        .size_full(),
+                    ),
+            )
+        }
+    }
+
+    #[crate::test]
+    fn a_box_moved_by_whole_pixels_while_something_animates_stays_on_the_grid(
+        cx: &mut TestAppContext,
+    ) {
+        let top = Rc::new(Cell::new(10.25));
+        let seen = Rc::new(Cell::new((false, false)));
+        let window = cx.open_window(size(px(800.), px(600.)), {
+            let (top, seen) = (top.clone(), seen.clone());
+            move |_, _| Stuck { top, seen }
+        });
+        let window = AnyWindowHandle::from(window);
+        let mut draw = |at: f32| {
+            top.set(at);
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.update_window(window, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                window.rendered_frame.debug_bounds["stuck"].top().0
+            })
+            .expect("window should remain open")
+        };
+
+        // The test window draws at scale 2, so the box starts half a device pixel off the grid,
+        // rounds onto it, and then moves by whole device pixels, keeping that half.
+        for (at, drawn) in [
+            (10.25, 10.0),
+            (12.25, 12.0),
+            (15.75, 15.5),
+            (15.75, 15.5),
+            (9.25, 9.0),
+        ] {
+            assert_eq!(draw(at), drawn, "at {at}");
+            // nothing to glide or keep, so the view holding it is free to replay next frame
+            assert_eq!(seen.get(), (false, false), "at {at}");
+        }
+        // a move by a fraction of a device pixel is still motion, which glides off the grid
+        let glided = draw(9.4);
+        assert!((glided - 9.4).abs() < 1e-4, "{glided}");
+        assert_eq!(seen.get(), (true, true));
     }
 
     /// A box without an ID that shows up in front of another, and takes over the layout node the

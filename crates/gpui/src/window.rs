@@ -8057,6 +8057,16 @@ impl Window {
         self.layout_engine.as_ref().unwrap().gliding(layout_id)
     }
 
+    /// Whether the element painting now glides, and whether any view or the window was left to
+    /// settle onto the grid this frame.
+    #[cfg(test)]
+    pub(crate) fn motion_state(&self) -> (bool, bool) {
+        (
+            self.gliding,
+            !self.unsettled_views.is_empty() || self.unsettled_window,
+        )
+    }
+
     /// Where the layout scopes a view renders from here on begin. See
     /// [`Window::layout_scopes_since`].
     pub(crate) fn layout_scope_mark(&self) -> crate::taffy::ScopeMark {
