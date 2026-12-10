@@ -90,18 +90,38 @@ pub(crate) struct BoundsTree {
     search_stack: Vec<(usize, Key)>,
     /// An ordering every insert has to stay above, raised while a layer is open.
     floor: u32,
-    /// The ordering each open layer starts at and the floor it raised, innermost last.
-    open: Vec<(u32, u32)>,
+    /// Each open layer or group, innermost last.
+    open: Vec<Open>,
     /// The orderings closed layers hold, inclusive, sorted, with nested ones folded into the
     /// layer around them and back-to-back ones joined. An insert that lands in one is lifted
     /// past it.
     reserved: Vec<(u32, u32)>,
+    /// Bounds whose orderings are known, stored only once a search has to see them. A search
+    /// inside an open layer or group sees nothing at or below its floor, so it only needs the
+    /// bounds that came in since that layer opened, and a frame that replays whole with its
+    /// orderings kept may never fill the tree at all.
+    pending: Vec<(NodeBounds, Key)>,
+    /// The highest key that went into `pending` since the tree was cleared. Each of those is
+    /// pending still or stored, so with the highest stored key it gives the highest key of all.
+    pending_max: Option<Key>,
+    /// The ordering the last closed group ended at, which nothing inserted after it goes
+    /// below in [`BoundsTree::highest`].
+    ceiling: u32,
     /// How many orderings were searched for since the tree was made.
     #[cfg(test)]
     pub(crate) searches: usize,
     /// How many bounds went in through [`BoundsTree::insert_known`] since the tree was made.
     #[cfg(test)]
     pub(crate) known_inserts: usize,
+}
+
+/// A layer or group that is open: the ordering it starts at, the floor it raised, and how many
+/// bounds were pending when it opened, the ones a search inside it can leave pending.
+#[derive(Clone, Copy, Debug)]
+struct Open {
+    start: u32,
+    floor: u32,
+    pending: usize,
 }
 
 #[derive(Debug, Default)]
@@ -759,6 +779,9 @@ impl BoundsTree {
         self.floor = 0;
         self.open.clear();
         self.reserved.clear();
+        self.pending.clear();
+        self.pending_max = None;
+        self.ceiling = 0;
         self.insert_path.clear();
         self.search_stack.clear();
     }
@@ -767,9 +790,40 @@ impl BoundsTree {
     /// inserted so far, and holds every insert above it until [`BoundsTree::close`].
     pub fn open(&mut self) -> u32 {
         let start = self.highest() + 1;
-        self.open.push((start, self.floor));
+        self.open.push(Open {
+            start,
+            floor: self.floor,
+            pending: self.pending.len(),
+        });
         self.floor = start;
         start
+    }
+
+    /// Opens a group: everything inserted until [`BoundsTree::close_group`] goes above all that
+    /// came before it, as in a layer, and the group then holds a fixed run of orderings, so what
+    /// comes after it is ordered the same whatever the group holds.
+    pub fn open_group(&mut self) -> u32 {
+        self.open()
+    }
+
+    /// Closes the innermost group, opened by [`BoundsTree::open_group`], and returns how many
+    /// orderings it held: `span`, or more when its contents reach further. `footprint` has to
+    /// hold every bounds inserted inside the group. A later insert that meets it goes above the
+    /// group, so the group's contents never decide a later ordering, and one that does not meet
+    /// it orders as if the group were not there.
+    pub fn close_group(&mut self, footprint: Bounds<ScaledPixels>, span: u32) -> u32 {
+        let Some(open) = self.open.pop() else {
+            return 0;
+        };
+        let end = (open.start + span).max(self.highest() + 1);
+        self.floor = open.floor;
+        self.ceiling = self.ceiling.max(end);
+        if !footprint.is_empty() {
+            // Its kind sorts last, so nothing shares the ordering the group ends at.
+            let key = Key::new(end, PrimitiveKind::NativeView);
+            self.defer(NodeBounds::from_bounds(&footprint), key);
+        }
+        end - open.start
     }
 
     /// Closes the innermost open layer and returns the ordering it ends at. `footprint` is
@@ -778,7 +832,7 @@ impl BoundsTree {
     /// layer opened for a press does not lift the rest of the frame over what it was drawn on.
     pub fn close(&mut self, footprint: Bounds<ScaledPixels>) -> u32 {
         let end = self.highest() + 1;
-        let Some((start, floor)) = self.open.pop() else {
+        let Some(Open { start, floor, .. }) = self.open.pop() else {
             return end;
         };
         self.floor = floor;
@@ -787,7 +841,7 @@ impl BoundsTree {
         if !footprint.is_empty() {
             // Its kind sorts last, so nothing shares the ordering the layer ends at.
             let key = Key::new(end, PrimitiveKind::NativeView);
-            self.store(NodeBounds::from_bounds(&footprint), key);
+            self.defer(NodeBounds::from_bounds(&footprint), key);
         }
         // Ranges closed inside this one start after it, so they sit at the end, in order.
         let inner = self.reserved.partition_point(|(from, _)| *from < start);
@@ -806,8 +860,30 @@ impl BoundsTree {
             .as_ref()
             .map(|(_, key)| key.ordering())
             .unwrap_or_default()
+            .max(self.pending_max.map_or(0, Key::ordering))
             .max(self.floor)
+            .max(self.ceiling)
             .max(self.reserved.last().map_or(0, |(_, end)| *end))
+    }
+
+    /// Notes bounds whose key is known, for the tree to store once a search needs them.
+    fn defer(&mut self, bounds: NodeBounds, key: Key) {
+        self.pending_max = self.pending_max.max(Some(key));
+        self.pending.push((bounds, key));
+    }
+
+    /// Stores the pending bounds a search inside the innermost open layer or group can meet
+    /// above its floor. Those that came before it all lie at or below the floor.
+    fn take_pending(&mut self) {
+        let from = self.open.last().map_or(0, |open| open.pending);
+        if self.pending.len() <= from {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.pending);
+        for (bounds, key) in pending.drain(from..) {
+            self.store(bounds, key);
+        }
+        self.pending = pending;
     }
 
     /// Moves an ordering that landed in a closed layer's range just past it, since nothing
@@ -934,7 +1010,7 @@ impl BoundsTree {
         {
             self.known_inserts += 1;
         }
-        self.store(
+        self.defer(
             NodeBounds::from_bounds(&new_bounds),
             Key::new(ordering, kind),
         );
@@ -1009,6 +1085,7 @@ impl BoundsTree {
         {
             self.searches += 1;
         }
+        self.take_pending();
         let (global_max_bounds, global_max_key) = self.max_leaf.as_ref()?;
         if global_max_bounds.intersects(query) {
             return Some((*global_max_key, WinnerLocation::MaxLeaf));

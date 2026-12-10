@@ -898,7 +898,10 @@ fn paint_view(
                         }
                     } else if let Some(element) = element {
                         let ((), accessed_entities) =
-                            cx.detect_accessed_entities(|cx| element.paint(window, cx));
+                            cx.detect_accessed_entities(|cx| match island {
+                                true => window.paint_group(|window| element.paint(window, cx)),
+                                false => element.paint(window, cx),
+                            });
                         element_state.accessed_entities.extend(accessed_entities);
                         element_state.cache_key.opacity = opacity;
                     } else {

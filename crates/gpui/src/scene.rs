@@ -26,6 +26,10 @@ const RUN_SEAL: u64 = 0x9e37_79b9_7f4a_7c15;
 /// again.
 pub type SpanId = u64;
 
+/// How many orderings a group holds, which its contents almost never fill. A group whose
+/// contents reach past it ends just above them instead, and what follows it orders afresh.
+const GROUP_SPAN: u32 = 512;
+
 /// The multiplier of the Fx hash, which folds what the bounds tree was told into
 /// [`Scene::history`].
 const HISTORY_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
@@ -46,6 +50,8 @@ enum TreeEvent {
     /// A run of primitives replayed moved, going in as one box at the ordering and kind of its
     /// highest primitive.
     Run(u32, PrimitiveKind),
+    /// A group closed after holding this many orderings, standing for everything inside it.
+    Group(u32),
 }
 
 impl TreeEvent {
@@ -58,6 +64,7 @@ impl TreeEvent {
             Self::Close => 5,
             Self::Reach => 6,
             Self::Run(ordering, kind) => 7 | (kind as u64) << 8 | u64::from(ordering) << 16,
+            Self::Group(span) => 8 | u64::from(span) << 16,
         }
     }
 }
@@ -557,8 +564,9 @@ pub struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
     primitive_bounds: BoundsTree,
     /// A running hash of every insert into the bounds tree this frame, a primitive's or a closed
-    /// paint layer's, and of every layer and filter it opened and closed, in order. Two scenes
-    /// with the same history hand out the same orders from there on.
+    /// paint layer's, and of every layer and filter it opened and closed, in order. A closed
+    /// group counts as one event in place of everything inside it. Two scenes with the same
+    /// history hand out the same orders from there on.
     history: u64,
     /// The history at chosen paint operation indices, in rising index order, so a later frame
     /// that replays from one of them can tell whether its orders still hold.
@@ -605,6 +613,18 @@ pub struct Scene {
     /// The buffers [`Scene::finish`] sorts the primitives of each kind with, kept to reuse
     /// their allocations.
     sort_keys: SortKeys,
+    /// The groups open now, innermost last.
+    groups: Vec<OpenGroup>,
+}
+
+/// A group that is open, see [`Scene::push_group`].
+struct OpenGroup {
+    /// The history when the group opened, which it puts back as it closes.
+    history: u64,
+    /// The bounds the group was given, which its contents are expected to stay inside.
+    footprint: Bounds<ScaledPixels>,
+    /// Where the contents went into the bounds tree, joined.
+    reach: Option<Bounds<ScaledPixels>>,
 }
 
 #[expect(missing_docs)]
@@ -613,6 +633,7 @@ impl Scene {
         self.paint_operations.clear();
         self.primitive_bounds.clear();
         self.history = 0;
+        self.groups.clear();
         self.marks.clear();
         self.layer_stack.clear();
         self.layers.clear();
@@ -816,7 +837,9 @@ impl Scene {
                 | PaintOperation::EndLayer
                 | PaintOperation::EndFilter
                 | PaintOperation::StartSpan(..)
-                | PaintOperation::EndSpan => {}
+                | PaintOperation::EndSpan
+                | PaintOperation::StartGroup(_)
+                | PaintOperation::EndGroup => {}
             }
         }
         footprint
@@ -1036,6 +1059,43 @@ impl Scene {
         self.paint_operations.push(PaintOperation::EndFilter);
     }
 
+    /// Opens a group, which paints what follows until [`Scene::pop_group`] above everything painted
+    /// before it and then holds a fixed run of orders, so whatever is painted after it gets the
+    /// orders it would get whatever the group holds. `footprint` is where the group's contents
+    /// stay, the device mask they are painted under. A view that redraws alone every frame
+    /// paints into a group, so the cached views around it keep their orders as they replay. No
+    /// paint layer may be open.
+    pub(crate) fn push_group(&mut self, footprint: Bounds<ScaledPixels>) {
+        debug_assert!(
+            self.layer_stack.is_empty(),
+            "a group opened inside a paint layer"
+        );
+        self.groups.push(OpenGroup {
+            history: self.history,
+            footprint,
+            reach: None,
+        });
+        self.primitive_bounds.open_group();
+        self.paint_operations
+            .push(PaintOperation::StartGroup(footprint));
+    }
+
+    /// Closes the innermost group. The history goes on from where it was when the group opened,
+    /// with the group in place of everything inside it. Contents that reached past the group's
+    /// footprint widen it, which keeps every later order right but makes the history differ.
+    pub(crate) fn pop_group(&mut self) {
+        if let Some(group) = self.groups.pop() {
+            let footprint = match group.reach {
+                Some(reach) if !holds(group.footprint, reach) => group.footprint.join(&reach),
+                _ => group.footprint,
+            };
+            let span = self.primitive_bounds.close_group(footprint, GROUP_SPAN);
+            self.history = group.history;
+            self.record(TreeEvent::Group(span), footprint);
+        }
+        self.paint_operations.push(PaintOperation::EndGroup);
+    }
+
     /// Starts a named span. Everything painted until [`Scene::pop_span`] can be found again under
     /// `id`, in this scene and in the next one that replays it.
     pub fn push_span(&mut self, id: SpanId, bounds: Bounds<Pixels>) {
@@ -1070,7 +1130,7 @@ impl Scene {
         // it did not open. The replay keeps count, so it never closes the caller's and never
         // leaves one of its own open. A paint layer opens only inside a filter, so the layers
         // left open close first.
-        let (mut layers, mut filters) = (0usize, 0usize);
+        let (mut layers, mut filters, mut groups) = (0usize, 0usize, 0usize);
         for operation in &prev_scene.paint_operations[span.operations.clone()] {
             match operation {
                 PaintOperation::Primitive(primitive) => {
@@ -1099,14 +1159,26 @@ impl Scene {
                 PaintOperation::Dormant(primitive) => self
                     .paint_operations
                     .push(PaintOperation::Dormant(primitive.clone())),
+                PaintOperation::StartGroup(footprint) => {
+                    groups += 1;
+                    self.push_group(*footprint);
+                }
+                PaintOperation::EndGroup if groups > 0 => {
+                    groups -= 1;
+                    self.pop_group();
+                }
                 PaintOperation::EndLayer
                 | PaintOperation::EndFilter
+                | PaintOperation::EndGroup
                 | PaintOperation::StartSpan(..)
                 | PaintOperation::EndSpan => {}
             }
         }
         for _ in 0..layers {
             self.pop_layer();
+        }
+        for _ in 0..groups {
+            self.pop_group();
         }
         for _ in 0..filters {
             self.pop_filter();
@@ -1427,6 +1499,11 @@ impl Scene {
                     }
                 }
                 PaintOperation::EndFilter => self.pop_filter(),
+                PaintOperation::StartGroup(footprint) => match shift {
+                    None => self.push_group(*footprint),
+                    Some(shift) => self.push_group(shift.mask(*footprint)),
+                },
+                PaintOperation::EndGroup => self.pop_group(),
                 PaintOperation::StartSpan(id, bounds) => match shift {
                     None => self.push_span(*id, *bounds),
                     Some(shift) => {
@@ -1520,7 +1597,10 @@ impl Scene {
                     }
                     continue;
                 }
-                PaintOperation::StartSpan(..) | PaintOperation::EndSpan => continue,
+                PaintOperation::StartSpan(..)
+                | PaintOperation::EndSpan
+                | PaintOperation::StartGroup(_)
+                | PaintOperation::EndGroup => continue,
                 PaintOperation::StartFilter(..) | PaintOperation::EndFilter => {
                     return refuse(self, run);
                 }
@@ -1661,6 +1741,12 @@ impl Scene {
                     self.push_span(*id, Bounds::new(bounds.origin + shift.logical, bounds.size))
                 }
                 PaintOperation::EndSpan => self.pop_span(),
+                // The run goes in as one box above all it holds, so a group inside it orders
+                // nothing and only travels along.
+                PaintOperation::StartGroup(footprint) => self
+                    .paint_operations
+                    .push(PaintOperation::StartGroup(shift.mask(*footprint))),
+                PaintOperation::EndGroup => self.paint_operations.push(PaintOperation::EndGroup),
                 PaintOperation::StartFilter(..) | PaintOperation::EndFilter => {}
             }
         }
@@ -1686,8 +1772,18 @@ impl Scene {
         !cut(range.start) && !cut(range.end)
     }
 
-    /// Folds one event into the history.
+    /// Folds one event into the history, and the bounds it put into the tree into the reach of
+    /// the innermost open group.
     fn record(&mut self, event: TreeEvent, bounds: Bounds<ScaledPixels>) {
+        if let Some(group) = self.groups.last_mut()
+            && !matches!(
+                event,
+                TreeEvent::PushLayer | TreeEvent::PopLayer | TreeEvent::Open
+            )
+            && !bounds.is_empty()
+        {
+            group.reach = Some(group.reach.map_or(bounds, |reach| reach.join(&bounds)));
+        }
         let pair = |a: ScaledPixels, b: ScaledPixels| {
             (u64::from(a.0.to_bits()) << 32) | u64::from(b.0.to_bits())
         };
@@ -1859,6 +1955,14 @@ fn sort_in_place<T: Copy>(
     }
 }
 
+/// Whether `inner` lies inside `outer`.
+fn holds(outer: Bounds<ScaledPixels>, inner: Bounds<ScaledPixels>) -> bool {
+    inner.origin.x >= outer.origin.x
+        && inner.origin.y >= outer.origin.y
+        && inner.origin.x + inner.size.width <= outer.origin.x + outer.size.width
+        && inner.origin.y + inner.size.height <= outer.origin.y + outer.size.height
+}
+
 /// Sort keys of one kind of primitive with the buffers a radix sort of them needs, kept from
 /// frame to frame.
 #[derive(Default)]
@@ -2008,6 +2112,9 @@ pub(crate) enum PaintOperation {
     EndFilter,
     StartSpan(SpanId, Bounds<Pixels>),
     EndSpan,
+    /// A group opens, given these bounds. See [`Scene::push_group`].
+    StartGroup(Bounds<ScaledPixels>),
+    EndGroup,
 }
 
 /// A run of primitives that is drawn offscreen, put through [`Effect`], and composited back.
@@ -2573,6 +2680,66 @@ mod layer_filter_tests {
             "over at {over}, layer ends at {}",
             layer.end
         );
+    }
+
+    /// The orders of the primitives painted from paint operation `from` on.
+    fn orders_from(scene: &Scene, from: usize) -> Vec<DrawOrder> {
+        scene.paint_operations[from..]
+            .iter()
+            .filter_map(|operation| match operation {
+                PaintOperation::Primitive(primitive) => Some(primitive.order()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Paints a quad under a group holding `inside`, then two quads after the group, one over
+    /// its footprint and one beside it over the first quad. Returns where the two begin.
+    fn paint_around_group(scene: &mut Scene, inside: &[Bounds<ScaledPixels>]) -> usize {
+        scene.insert_primitive(quad(rect(0.0, 0.0, 300.0, 300.0)));
+        scene.push_group(rect(0.0, 0.0, 200.0, 200.0));
+        for bounds in inside {
+            scene.insert_primitive(quad(*bounds));
+        }
+        scene.pop_group();
+        let after = scene.paint_operations.len();
+        scene.insert_primitive(quad(rect(150.0, 150.0, 100.0, 100.0)));
+        scene.insert_primitive(quad(rect(250.0, 0.0, 40.0, 40.0)));
+        after
+    }
+
+    #[test]
+    fn what_follows_a_group_orders_the_same_whatever_the_group_holds() {
+        let mut few = Scene::default();
+        let after_few = paint_around_group(&mut few, &[rect(10.0, 10.0, 20.0, 20.0)]);
+        let stack: Vec<_> = (0..5)
+            .map(|step| rect(100.0 + step as f32, 100.0, 90.0, 90.0))
+            .collect();
+        let mut many = Scene::default();
+        let after_many = paint_around_group(&mut many, &stack);
+
+        assert_eq!(few.history, many.history);
+        assert_eq!(orders_from(&few, after_few), orders_from(&many, after_many));
+        let inside = orders_from(&many, 0);
+        let [under, group @ .., over, beside] = inside.as_slice() else {
+            panic!("seven quads");
+        };
+        assert!(group.iter().all(|order| order > under));
+        assert!(group.iter().all(|order| order < over));
+        // Two quads that meet share an order, as they would with no group between them.
+        assert_eq!(
+            beside, under,
+            "a quad beside the group orders as without it"
+        );
+    }
+
+    #[test]
+    fn a_group_whose_contents_reach_past_it_still_orders_what_meets_them_above() {
+        let mut scene = Scene::default();
+        let after = paint_around_group(&mut scene, &[rect(240.0, 10.0, 20.0, 20.0)]);
+        let reaching = orders_from(&scene, 0)[1];
+        let beside = orders_from(&scene, after)[1];
+        assert!(beside > reaching, "{beside} over {reaching}");
     }
 
     /// Asks the scene's bounds tree for the order of a quad at `bounds`.

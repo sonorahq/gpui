@@ -5629,6 +5629,18 @@ impl Window {
         }
     }
 
+    /// Paints `f` as a group of the scene over the device mask it paints under, so the orders of
+    /// whatever is painted after it never depend on what `f` paints. Islands paint this way,
+    /// which lets the cached views around one keep their orders as they replay. See
+    /// [`Scene::push_group`].
+    pub(crate) fn paint_group<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let footprint = self.primitive_mask();
+        self.next_frame.scene.push_group(footprint);
+        let result = f(self);
+        self.next_frame.scene.pop_group();
+        result
+    }
+
     /// Moves the accessibility action listeners in `range` of last frame to this one.
     fn reuse_a11y_action_listeners(&mut self, range: Range<usize>) {
         self.next_frame.a11y.action_listeners.extend(

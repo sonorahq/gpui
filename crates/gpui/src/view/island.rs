@@ -535,8 +535,9 @@ fn paint_island(window: &mut Window, cx: &mut App, hole: &Hole) {
             let culled_start = window.next_frame.scene.clipped_away();
             let shown_start = window.next_frame.scene.shown_count();
             let opacity = window.element_opacity();
-            let ((), accessed_entities) =
-                cx.detect_accessed_entities(|cx| element.paint(window, cx));
+            let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
+                window.paint_group(|window| element.paint(window, cx))
+            });
             state.accessed_entities.extend(accessed_entities);
             state.cache_key.opacity = opacity;
             let end = window.paint_index();
