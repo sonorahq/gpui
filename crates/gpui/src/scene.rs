@@ -2470,8 +2470,6 @@ pub(crate) fn scale_bounds_around(
     )
 }
 
-/// Whether `operations` close every paint layer they open and no other.
-
 #[cfg(test)]
 mod layer_filter_tests {
     use super::*;
