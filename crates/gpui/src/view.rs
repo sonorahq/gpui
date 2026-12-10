@@ -984,7 +984,7 @@ fn paint_component(
     window: &mut Window,
     cx: &mut App,
 ) {
-    window.with_id(ElementId::Name(name.into()), |window| {
+    window.with_id(ElementId::from(name), |window| {
         element.as_mut().unwrap().paint(window, cx);
     });
 }
