@@ -1486,13 +1486,30 @@ impl Frame {
             .unwrap_or_default()
     }
 
-    pub(crate) fn finish(&mut self, prev_frame: &mut Self) {
-        for element_state_key in &self.accessed_element_states {
-            if let Some((element_state_key, element_state)) =
-                prev_frame.element_states.remove_entry(element_state_key)
-            {
-                self.element_states.insert(element_state_key, element_state);
+    /// Ends drawing the frame `frame` after `prev_frame`: keeps the element states it took or
+    /// replayed, drops the rest of `prev_frame`'s, and sorts the scene.
+    pub(crate) fn finish(&mut self, prev_frame: &mut Self, frame: u64) {
+        if prev_frame.element_states.len() <= self.element_states.len() {
+            for element_state_key in &self.accessed_element_states {
+                if let Some((element_state_key, element_state)) =
+                    prev_frame.element_states.remove_entry(element_state_key)
+                {
+                    self.element_states.insert(element_state_key, element_state);
+                }
             }
+        } else {
+            // Most states came through a replay and still sit in last frame's map, so that map
+            // is kept, takes the states drawn this frame, and drops those nothing reached.
+            mem::swap(&mut self.element_states, &mut prev_frame.element_states);
+            self.element_states
+                .extend(prev_frame.element_states.drain());
+            for element_state_key in &self.accessed_element_states {
+                if let Some(element_state) = self.element_states.get_mut(element_state_key) {
+                    element_state.frame = frame;
+                }
+            }
+            self.element_states
+                .retain(|_, element_state| element_state.frame == frame);
         }
 
         self.scene.finish();
@@ -2218,6 +2235,9 @@ pub(crate) struct ElementStateBox {
     pub(crate) inner: Box<dyn Any>,
     #[cfg(debug_assertions)]
     pub(crate) type_name: &'static str,
+    /// The last frame that drew or replayed the element, which [`Frame::finish`] keeps the
+    /// state through.
+    pub(crate) frame: u64,
 }
 
 fn default_bounds(
@@ -4780,7 +4800,8 @@ impl Window {
 
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
-        self.next_frame.finish(&mut self.rendered_frame);
+        self.next_frame
+            .finish(&mut self.rendered_frame, self.drawn_frames);
 
         self.invalidator.set_phase(DrawPhase::Focus);
         let previous_focus_path = self.rendered_frame.focus_path();
@@ -6472,6 +6493,7 @@ impl Window {
                 inner,
                 #[cfg(debug_assertions)]
                 type_name,
+                ..
             } = any;
             // Using the extra inner option to avoid needing to reallocate a new box.
             let mut state_box = inner
@@ -6507,6 +6529,7 @@ impl Window {
                     inner: state_box,
                     #[cfg(debug_assertions)]
                     type_name,
+                    frame: self.drawn_frames,
                 },
             );
             result
@@ -6518,6 +6541,7 @@ impl Window {
                     inner: Box::new(Some(state)),
                     #[cfg(debug_assertions)]
                     type_name: std::any::type_name::<S>(),
+                    frame: self.drawn_frames,
                 },
             );
             result
