@@ -272,22 +272,35 @@ impl DispatchTree {
         self.node_stack.pop();
     }
 
+    /// Pushes a node built from `source` as [`Self::push_node`], [`Self::set_key_context`],
+    /// [`Self::set_focus_id`] and [`Self::set_view_id`] would build it, taking its listeners.
+    /// It writes the node once instead of pushing a blank one and filling it in.
     fn move_node(&mut self, source: &mut DispatchNode) {
-        self.push_node();
-        if let Some(context) = source.context.clone() {
-            self.set_key_context(context);
+        let node_id = DispatchNodeId(self.nodes.len());
+        let parent = self.node_stack.last().copied();
+        if let Some(context) = &source.context {
+            self.context_stack.push(context.clone());
         }
         if let Some(focus_id) = source.focus_id {
-            self.set_focus_id(focus_id);
+            self.focusable_node_ids.insert(focus_id, node_id);
         }
-        if let Some(view_id) = source.view_id {
-            self.set_view_id(view_id);
+        let view_id = source
+            .view_id
+            .filter(|view_id| self.view_stack.last() != Some(view_id));
+        if let Some(view_id) = view_id {
+            self.view_node_ids.insert(view_id, node_id);
+            self.view_stack.push(view_id);
         }
-
-        let target = self.active_node();
-        target.key_listeners = mem::take(&mut source.key_listeners);
-        target.action_listeners = mem::take(&mut source.action_listeners);
-        target.modifiers_changed_listeners = mem::take(&mut source.modifiers_changed_listeners);
+        self.nodes.push(DispatchNode {
+            key_listeners: mem::take(&mut source.key_listeners),
+            action_listeners: mem::take(&mut source.action_listeners),
+            modifiers_changed_listeners: mem::take(&mut source.modifiers_changed_listeners),
+            context: source.context.clone(),
+            focus_id: source.focus_id,
+            view_id,
+            parent,
+        });
+        self.node_stack.push(node_id);
     }
 
     pub fn reuse_subtree(
