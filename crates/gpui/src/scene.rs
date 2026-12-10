@@ -50,8 +50,9 @@ enum TreeEvent {
     /// A run of primitives replayed moved, going in as one box at the ordering and kind of its
     /// highest primitive.
     Run(u32, PrimitiveKind),
-    /// A group closed after holding this many orderings, standing for everything inside it.
-    Group(u32),
+    /// A group closed after holding this many orderings, standing for everything inside it,
+    /// and whether it reserved them for layers closed inside it.
+    Group(u32, bool),
 }
 
 impl TreeEvent {
@@ -64,7 +65,7 @@ impl TreeEvent {
             Self::Close => 5,
             Self::Reach => 6,
             Self::Run(ordering, kind) => 7 | (kind as u64) << 8 | u64::from(ordering) << 16,
-            Self::Group(span) => 8 | u64::from(span) << 16,
+            Self::Group(span, reserved) => 8 | u64::from(reserved) << 8 | u64::from(span) << 16,
         }
     }
 }
@@ -987,13 +988,13 @@ impl Scene {
         let PaintOperation::Primitive(first) = &self.paint_operations[first_index] else {
             return;
         };
-        let mut bounds = first.clipped_bounds();
+        let mut bounds = first.reached_bounds(first.clipped_bounds());
         let mut max_kind = PrimitiveKind::Shadow;
         let mut max_shared_kind = PrimitiveKind::NativeView;
         for &index in &indices {
             if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
                 let kind = primitive.kind();
-                bounds = bounds.join(&primitive.clipped_bounds());
+                bounds = bounds.join(&primitive.reached_bounds(primitive.clipped_bounds()));
                 max_kind = max_kind.max(kind);
                 max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
             }
@@ -1089,9 +1090,9 @@ impl Scene {
                 Some(reach) if !holds(group.footprint, reach) => group.footprint.join(&reach),
                 _ => group.footprint,
             };
-            let span = self.primitive_bounds.close_group(footprint, GROUP_SPAN);
+            let (span, reserved) = self.primitive_bounds.close_group(footprint, GROUP_SPAN);
             self.history = group.history;
-            self.record(TreeEvent::Group(span), footprint);
+            self.record(TreeEvent::Group(span, reserved), footprint);
         }
         self.paint_operations.push(PaintOperation::EndGroup);
     }
@@ -1254,7 +1255,7 @@ impl Scene {
         }
 
         let kind = primitive.kind();
-        if !self.add_to_layer(clipped_bounds, kind) {
+        if !self.add_to_layer(primitive.reached_bounds(clipped_bounds), kind) {
             let reach = self.record_insert(&primitive, clipped_bounds);
             let order = match reach {
                 // A backdrop never paints over the backdrops it only reaches, so it blurs in one
@@ -1320,7 +1321,7 @@ impl Scene {
         let clipped_bounds = primitive.clipped_bounds();
         let kind = primitive.kind();
         let order = primitive.order();
-        if !self.add_to_layer(clipped_bounds, kind) {
+        if !self.add_to_layer(primitive.reached_bounds(clipped_bounds), kind) {
             let reach = self.record_insert(&primitive, clipped_bounds);
             self.primitive_bounds
                 .insert_known(clipped_bounds, order, kind);
@@ -3146,11 +3147,11 @@ mod layer_filter_tests {
     fn backdrops_of_another_radius_blur_in_a_batch_of_their_own() {
         let content_mask = rect(0.0, 0.0, 500.0, 500.0);
         let mut scene = Scene::default();
-        // A faint haze of thin strips along the top and a frosted menu further down, apart, so
-        // nothing else orders between them.
+        // A faint haze of thin strips along the top and a frosted menu further down, apart by
+        // more than their blurs read, so nothing else orders between them.
         for (bounds, blur) in [
             (rect(0.0, 0.0, 500.0, 10.0), 1.0),
-            (rect(0.0, 10.0, 500.0, 10.0), 1.0),
+            (rect(0.0, 20.0, 500.0, 10.0), 1.0),
             (rect(300.0, 200.0, 150.0, 200.0), 8.0),
         ] {
             scene.insert_primitive(Backdrop {
@@ -3176,6 +3177,36 @@ mod layer_filter_tests {
             })
             .collect();
         assert_eq!(batches, vec![vec![1.0, 1.0], vec![8.0]]);
+    }
+
+    #[test]
+    fn a_backdrop_draws_after_what_was_painted_within_its_blur_and_before_what_follows() {
+        let content_mask = ContentMask {
+            bounds: rect(0.0, 0.0, 500.0, 500.0),
+        };
+        let mut scene = Scene::default();
+        // A row just under a frosted header, which blurs it in along its lower edge, and a quad
+        // painted after the header just under it, which the blur must not read.
+        scene.insert_primitive(quad(rect(0.0, 0.0, 500.0, 500.0)));
+        scene.insert_primitive(quad(rect(0.0, 104.0, 500.0, 20.0)));
+        scene.insert_primitive(Backdrop {
+            blur: 4.0,
+            opacity: 1.0,
+            bounds: rect(0.0, 0.0, 500.0, 100.0),
+            content_mask,
+            ..Default::default()
+        });
+        scene.insert_primitive(quad(rect(0.0, 110.0, 500.0, 20.0)));
+        let orders = orders_from(&scene, 0);
+        assert!(
+            orders[1] < orders[2],
+            "the row draws before the blur reads it: {orders:?}"
+        );
+        // A quad sharing the backdrop's order still draws after it, since backdrops draw first.
+        assert!(
+            orders[3] >= orders[2],
+            "the later quad draws over the blur: {orders:?}"
+        );
     }
 
     #[test]
@@ -3580,6 +3611,13 @@ impl Primitive {
             Primitive::Backdrop(backdrop) => Some(backdrop.reach(clipped_bounds)),
             _ => None,
         }
+    }
+
+    /// The `clipped_bounds` of a primitive painted in a paint layer, grown by its
+    /// [`Primitive::reach`]. The layer takes one order for everything in it, so a backdrop in it
+    /// lifts the whole layer over what its blur reads.
+    fn reached_bounds(&self, clipped_bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        self.reach(clipped_bounds).unwrap_or(clipped_bounds)
     }
 
     pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {

@@ -807,23 +807,36 @@ impl BoundsTree {
     }
 
     /// Closes the innermost group, opened by [`BoundsTree::open_group`], and returns how many
-    /// orderings it held: `span`, or more when its contents reach further. `footprint` has to
-    /// hold every bounds inserted inside the group. A later insert that meets it goes above the
-    /// group, so the group's contents never decide a later ordering, and one that does not meet
-    /// it orders as if the group were not there.
-    pub fn close_group(&mut self, footprint: Bounds<ScaledPixels>, span: u32) -> u32 {
+    /// orderings it held, `span` or more when its contents reach further, and whether it
+    /// reserves them. `footprint` has to hold every bounds inserted inside the group. A later
+    /// insert that meets it goes above the group, so the group's contents never decide a later
+    /// ordering, and one that does not meet it orders as if the group were not there. The
+    /// ranges layers closed inside the group reserved become the group's whole range, since
+    /// where they lay depends on what the group holds.
+    pub fn close_group(&mut self, footprint: Bounds<ScaledPixels>, span: u32) -> (u32, bool) {
         let Some(open) = self.open.pop() else {
-            return 0;
+            return (0, false);
         };
         let end = (open.start + span).max(self.highest() + 1);
         self.floor = open.floor;
         self.ceiling = self.ceiling.max(end);
+        let inner = self
+            .reserved
+            .partition_point(|(from, _)| *from < open.start);
+        let reserved = inner < self.reserved.len();
+        if reserved {
+            self.reserved.truncate(inner);
+            match self.reserved.last_mut() {
+                Some((_, last)) if *last + 1 == open.start => *last = end,
+                _ => self.reserved.push((open.start, end)),
+            }
+        }
         if !footprint.is_empty() {
             // Its kind sorts last, so nothing shares the ordering the group ends at.
             let key = Key::new(end, PrimitiveKind::NativeView);
             self.defer(NodeBounds::from_bounds(&footprint), key);
         }
-        end - open.start
+        (end - open.start, reserved)
     }
 
     /// Closes the innermost open layer and returns the ordering it ends at. `footprint` is
