@@ -596,6 +596,12 @@ pub struct Scene {
     /// The primitives of a moved replay on their way in, by paint operation index, kept to
     /// reuse the allocation.
     run: Vec<(usize, Primitive)>,
+    /// How many movable views are painting or replaying, whose clipped away primitives stay
+    /// as dormant paint operations a later move can bring into view.
+    dormant: usize,
+    /// Whether the next primitive goes in dormant whether it is clipped or not, as a glyph does
+    /// whose culling box lies outside its clip.
+    asleep: bool,
 }
 
 #[expect(missing_docs)]
@@ -627,6 +633,28 @@ impl Scene {
         self.culled.clear();
         self.shown.clear();
         self.layered.clear();
+        self.dormant = 0;
+        self.asleep = false;
+    }
+
+    /// Opens or closes a stretch of painting inside a movable view whose clipped away
+    /// primitives stay dormant. Every open is matched by a close.
+    pub(crate) fn set_keeping_dormant(&mut self, keeping: bool) {
+        match keeping {
+            true => self.dormant += 1,
+            false => self.dormant -= 1,
+        }
+    }
+
+    /// Whether primitives clipped away now stay as dormant paint operations.
+    pub(crate) fn keeps_dormant(&self) -> bool {
+        self.dormant > 0
+    }
+
+    /// Has the primitives inserted while `asleep` go in dormant even where they show, as the
+    /// glyphs a render leaves out by their culling box do.
+    pub(crate) fn set_asleep(&mut self, asleep: bool) {
+        self.asleep = asleep;
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -638,7 +666,12 @@ impl Scene {
     ) {
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
-        if self.try_insert_primitive(sprite.into()) {
+        // An animation indexes the sprite it moves, so an animated sprite is never kept dormant.
+        let (dormant, asleep) = (self.dormant, self.asleep);
+        (self.dormant, self.asleep) = (0, false);
+        let kept = self.try_insert_primitive(sprite.into());
+        (self.dormant, self.asleep) = (dormant, asleep);
+        if kept {
             self.animations.push(animation);
         }
     }
@@ -749,25 +782,27 @@ impl Scene {
         }
         for operation in &self.paint_operations[range] {
             match operation {
-                PaintOperation::Primitive(primitive) => match primitive {
-                    Primitive::Path(_) | Primitive::Surface(_) | Primitive::NativeView(_) => {
-                        footprint.fixed = true;
+                PaintOperation::Primitive(primitive) | PaintOperation::Dormant(primitive) => {
+                    match primitive {
+                        Primitive::Path(_) | Primitive::Surface(_) | Primitive::NativeView(_) => {
+                            footprint.fixed = true;
+                        }
+                        primitive => {
+                            let solid = matches!(
+                                primitive,
+                                Primitive::Quad(quad) if quad.background.as_solid().is_some()
+                            );
+                            footprint.include(
+                                primitive
+                                    .transformation()
+                                    .transform_bounds(*primitive.bounds()),
+                                primitive.content_mask().bounds,
+                                outer,
+                                solid,
+                            )
+                        }
                     }
-                    primitive => {
-                        let solid = matches!(
-                            primitive,
-                            Primitive::Quad(quad) if quad.background.as_solid().is_some()
-                        );
-                        footprint.include(
-                            primitive
-                                .transformation()
-                                .transform_bounds(*primitive.bounds()),
-                            primitive.content_mask().bounds,
-                            outer,
-                            solid,
-                        )
-                    }
-                },
+                }
                 PaintOperation::StartFilter(bounds, _, content_mask, _) => {
                     footprint.include(*bounds, *content_mask, outer, true);
                     footprint.edged = footprint
@@ -1057,6 +1092,9 @@ impl Scene {
                     filters -= 1;
                     self.pop_filter();
                 }
+                PaintOperation::Dormant(primitive) => self
+                    .paint_operations
+                    .push(PaintOperation::Dormant(primitive.clone())),
                 PaintOperation::EndLayer
                 | PaintOperation::EndFilter
                 | PaintOperation::StartSpan(..)
@@ -1125,6 +1163,11 @@ impl Scene {
     /// Returns whether the primitive was kept, rather than clipped away.
     fn try_insert_primitive(&mut self, mut primitive: Primitive) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
+        if self.asleep || (clipped_bounds.is_empty() && self.dormant > 0) {
+            self.paint_operations
+                .push(PaintOperation::Dormant(primitive));
+            return false;
+        }
         if clipped_bounds.is_empty() {
             let mask = primitive.content_mask().bounds;
             let bounds = primitive
@@ -1212,6 +1255,17 @@ impl Scene {
         }
         self.paint_operations
             .push(PaintOperation::Primitive(primitive));
+    }
+
+    /// Inserts a dormant primitive a replay moved where it shows, as a render there would, and
+    /// keeps it dormant where it is still clipped away.
+    fn wake(&mut self, primitive: Primitive) {
+        match primitive.clipped_bounds().is_empty() {
+            true => self
+                .paint_operations
+                .push(PaintOperation::Dormant(primitive)),
+            false => self.insert_primitive(primitive),
+        }
     }
 
     /// Adds the primitive that becomes the next paint operation to the innermost open paint
@@ -1339,6 +1393,12 @@ impl Scene {
                         }
                     }
                 }
+                PaintOperation::Dormant(primitive) => match shift {
+                    None => self
+                        .paint_operations
+                        .push(PaintOperation::Dormant(primitive.clone())),
+                    Some(shift) => self.wake(shift.primitive(primitive.clone())),
+                },
                 PaintOperation::StartLayer(key) => match layers_kept {
                     true => self.open_layer(*key),
                     false => self.push_layer(),
@@ -1428,6 +1488,18 @@ impl Scene {
         for (index, operation) in (range.start..).zip(&prev_scene.paint_operations[range.clone()]) {
             let primitive = match operation {
                 PaintOperation::Primitive(primitive) => primitive,
+                // One the move brings into view goes in where a render would put it, which
+                // the run's orders cannot tell.
+                PaintOperation::Dormant(primitive) => {
+                    match shift
+                        .primitive(primitive.clone())
+                        .clipped_bounds()
+                        .is_empty()
+                    {
+                        true => continue,
+                        false => return refuse(self, run),
+                    }
+                }
                 PaintOperation::StartLayer(_) => {
                     open.push(layers.len());
                     layers.push(None);
@@ -1458,9 +1530,11 @@ impl Scene {
             let moved = shift.primitive(primitive.clone());
             let clipped = moved.clipped_bounds();
             if clipped.is_empty() {
-                let mask = moved.content_mask().bounds;
-                let whole = moved.transformation().transform_bounds(*moved.bounds());
-                culled.push(Culled::new(whole, whole, mask, mask));
+                if self.dormant == 0 {
+                    let mask = moved.content_mask().bounds;
+                    let whole = moved.transformation().transform_bounds(*moved.bounds());
+                    culled.push(Culled::new(whole, whole, mask, mask));
+                }
                 continue;
             }
             let join = |bounds: Option<Bounds<ScaledPixels>>| {
@@ -1527,10 +1601,18 @@ impl Scene {
                 }
             }
             match operation {
-                PaintOperation::Primitive(_) => {
-                    // A primitive the move clipped away is left out.
+                PaintOperation::Dormant(primitive) => self
+                    .paint_operations
+                    .push(PaintOperation::Dormant(shift.primitive(primitive.clone()))),
+                PaintOperation::Primitive(primitive) => {
+                    // A primitive the move clipped away is left out, or kept dormant inside a
+                    // movable view.
                     let Some((_, mut primitive)) = primitives.next_if(|(at, _)| *at == index)
                     else {
+                        if self.dormant > 0 {
+                            self.paint_operations
+                                .push(PaintOperation::Dormant(shift.primitive(primitive.clone())));
+                        }
                         continue;
                     };
                     let order = start + (primitive.order() - lowest);
@@ -1816,6 +1898,10 @@ impl PrimitiveKind {
 
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
+    /// A primitive a movable view painted clipped away, or a glyph its line left out, kept in
+    /// the paint operations without going into the scene. A replay that moves it to where it
+    /// shows inserts it as a render there would.
+    Dormant(Primitive),
     /// A paint layer opens, with how it went into the tree once it closed.
     StartLayer(Option<LayerKey>),
     EndLayer,

@@ -868,6 +868,11 @@ fn paint_view(
                     if island {
                         island::record_paint(window, entity_id);
                     }
+                    // What a movable view's clip leaves out stays as dormant paint operations,
+                    // so a replay that moves it into view shows it instead of rendering.
+                    if movable {
+                        window.next_frame.scene.set_keeping_dormant(true);
+                    }
 
                     let paint_start = window.paint_index();
                     let opacity = window.element_opacity();
@@ -959,6 +964,9 @@ fn paint_view(
                     }
                     element_state.paint_range = paint_start..paint_end;
                     element_state.painted = Some(window.drawn_frames);
+                    if movable {
+                        window.next_frame.scene.set_keeping_dormant(false);
+                    }
 
                     ((), element_state)
                 },
@@ -1810,6 +1818,72 @@ mod tests {
                     })),
             )
         }
+    }
+
+    #[crate::test]
+    fn a_movable_cached_view_replays_what_its_clip_left_out_as_it_comes_into_view(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx.open_window(size(px(200.), px(200.)), |_, cx| List {
+            rows: [red(), green(), blue(), red(), green(), blue()]
+                .into_iter()
+                .map(|color| {
+                    cx.new(|_| Row {
+                        color,
+                        across: true,
+                        renders: 0,
+                    })
+                })
+                .collect(),
+            scroll: crate::ScrollHandle::new(),
+            wrapped: false,
+        });
+        let list = window.root(cx).expect("the window has a root");
+        let rows = list.read_with(cx, |list, _| list.rows.clone());
+        let renders = |cx: &mut TestAppContext| -> Vec<usize> {
+            rows.iter()
+                .map(|row| row.read_with(cx, |row, _| row.renders))
+                .collect()
+        };
+        let scroll = |offset: f32, cx: &mut TestAppContext| {
+            list.update(cx, |list, cx| {
+                list.scroll.set_offset(crate::point(px(0.), px(offset)));
+                cx.notify();
+            });
+        };
+        // Every quad of the frame drawn last, with its mask.
+        let drawn = |cx: &mut TestAppContext| -> Vec<String> {
+            cx.update_window(window.into(), |_, window, _| {
+                window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .map(|quad| format!("{:?} {:?}", quad.bounds, quad.content_mask))
+                    .collect()
+            })
+            .expect("the window is open")
+        };
+        let refreshed = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("the window is open");
+            drawn(cx)
+        };
+
+        // The first row stands 3 px above the clip, which cuts its stripe away whole. It comes
+        // back into view by replaying the stripe it left out, as a render would draw it.
+        scroll(-3., cx);
+        let left_out = renders(cx);
+        refreshed(cx);
+        let before = renders(cx);
+        assert!(before[0] > left_out[0], "the refresh renders every row");
+        scroll(0., cx);
+        assert_eq!(renders(cx)[0], before[0], "the first row replays into view");
+        let moved = drawn(cx);
+        assert_eq!(moved, refreshed(cx));
     }
 
     #[crate::test]

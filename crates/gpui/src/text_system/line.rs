@@ -777,7 +777,10 @@ fn paint_line(
 
                 let content_mask = window.content_mask();
                 let shown = max_glyph_bounds.intersects(&content_mask.bounds);
-                if !shown {
+                // Inside a movable view a glyph left out is painted dormant, so a move that
+                // brings it into view shows it as a render would.
+                let asleep = !shown && window.next_frame.scene.keeps_dormant();
+                if !shown && !asleep {
                     let culled = Culled::new(
                         max_glyph_bounds,
                         max_glyph_bounds.scale(window.scale_factor()),
@@ -786,27 +789,29 @@ fn paint_line(
                     );
                     window.next_frame.scene.note_clipped_away(culled);
                 }
-                if shown {
+                if shown || asleep {
                     let vertical_offset = point(px(0.0), glyph.position.y);
-                    if glyph.is_emoji {
-                        if tint.is_some() {
-                            continue;
-                        }
-                        window.paint_emoji(
+                    if glyph.is_emoji && tint.is_some() {
+                        continue;
+                    }
+                    window.next_frame.scene.set_asleep(asleep);
+                    let painted = match glyph.is_emoji {
+                        true => window.paint_emoji(
                             glyph_origin + baseline_offset + vertical_offset,
                             run.font_id,
                             glyph.id,
                             layout.font_size,
-                        )?;
-                    } else {
-                        window.paint_glyph(
+                        ),
+                        false => window.paint_glyph(
                             glyph_origin + baseline_offset + vertical_offset,
                             run.font_id,
                             glyph.id,
                             layout.font_size,
                             color,
-                        )?;
-                    }
+                        ),
+                    };
+                    window.next_frame.scene.set_asleep(false);
+                    painted?;
                     note_drawn(&mut drawn, max_glyph_bounds, window);
                 }
             }
@@ -1137,7 +1142,9 @@ fn paint_bidi_line(
                     size: text_system.bounding_box(run.font_id, layout.font_size).size,
                 };
                 let clip = window.content_mask().bounds;
-                if !max_glyph_bounds.intersects(&clip) {
+                // Inside a movable view a glyph left out is painted dormant, as above.
+                let asleep = !max_glyph_bounds.intersects(&clip);
+                if asleep && !window.next_frame.scene.keeps_dormant() {
                     let culled = Culled::new(
                         max_glyph_bounds,
                         max_glyph_bounds.scale(window.scale_factor()),
@@ -1149,13 +1156,14 @@ fn paint_bidi_line(
                 }
                 window.last_glyph = None;
                 let at = glyph_origin + baseline + point(px(0.), glyph.position.y);
-                match glyph.is_emoji {
-                    true if tint.is_some() => {}
-                    true => window.paint_emoji(at, run.font_id, glyph.id, layout.font_size)?,
-                    false => {
-                        window.paint_glyph(at, run.font_id, glyph.id, layout.font_size, color)?
-                    }
-                }
+                window.next_frame.scene.set_asleep(asleep);
+                let painted = match glyph.is_emoji {
+                    true if tint.is_some() => Ok(()),
+                    true => window.paint_emoji(at, run.font_id, glyph.id, layout.font_size),
+                    false => window.paint_glyph(at, run.font_id, glyph.id, layout.font_size, color),
+                };
+                window.next_frame.scene.set_asleep(false);
+                painted?;
                 note_drawn(&mut drawn, max_glyph_bounds, window);
             }
             if let Some((from, to, style)) = underline {
