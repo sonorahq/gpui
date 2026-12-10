@@ -572,6 +572,10 @@ enum Lift {
     /// A narrow gaussian with this standard deviation, whose pass across lands in the lift
     /// across target and whose composite runs the pass down.
     Folded(f32),
+    /// A narrow gaussian a clip cuts, which reads short of the frame's edges, so the composite
+    /// cannot run its pass down. Its pass across lands in the lift across target and its pass
+    /// down back in the lift target, where it is composited from.
+    Gaussian(f32),
     /// A wide blur, which runs down the blur levels and back up into the lift target, where it
     /// is composited from.
     Pyramid(Pyramid),
@@ -3947,7 +3951,7 @@ impl WgpuRendererCore {
                 (Some(sigma), _) => Lift::Folded(sigma),
                 (None, _) if !layer.filter.blurs() => Lift::Plain,
                 (None, BlurPasses::Pyramid(pyramid)) => Lift::Pyramid(pyramid),
-                (None, BlurPasses::Gaussian(_)) => continue,
+                (None, BlurPasses::Gaussian(sigma)) => Lift::Gaussian(sigma),
             };
             let blurred = layer.blur_bounds(layer_cache::group_clip(scene, group));
             // What the group's passes write and read in the targets it shares with the other
@@ -3958,7 +3962,7 @@ impl WgpuRendererCore {
                     [0; 4],
                     SmallVec::<[(usize, [u32; 4]); 8]>::new(),
                 ),
-                Lift::Folded(sigma) => {
+                Lift::Folded(sigma) | Lift::Gaussian(sigma) => {
                     // As in `gaussian_across`: the pass covers what the pass down in the
                     // composite reads, and reads its kernel's reach along its rows.
                     let reach = (sigma * GAUSSIAN_REACH).ceil() + 1.;
@@ -4123,8 +4127,10 @@ impl WgpuRendererCore {
         drop(pass);
 
         let mut acrosses: SmallVec<[(InstanceBinding, [u32; 4]); 8]> = SmallVec::new();
+        let mut downs: SmallVec<[(InstanceBinding, [u32; 4]); 8]> = SmallVec::new();
         for lifted in lifted.iter().filter(|lifted| lifted.slot == slot) {
-            if let Lift::Folded(sigma) = lifted.lift {
+            if let Lift::Folded(sigma) | Lift::Gaussian(sigma) = lifted.lift {
+                let reach = corners_of(lifted.reach);
                 let params = self.write_params(
                     "gaussian_across_bind_group",
                     instance_offset,
@@ -4132,10 +4138,27 @@ impl WgpuRendererCore {
                         direction: [1., 0.],
                         radius: sigma,
                         level: 0,
-                        reach: corners_of(lifted.reach),
+                        reach,
                     },
                 )?;
                 acrosses.push((params, lifted.across));
+                if let Lift::Gaussian(_) = lifted.lift {
+                    // As in `gaussian_blur`: the pass down covers the blurred area and a pixel.
+                    let params = self.write_params(
+                        "gaussian_down_bind_group",
+                        instance_offset,
+                        &BlurParams {
+                            direction: [0., 1.],
+                            radius: sigma,
+                            level: 0,
+                            reach,
+                        },
+                    )?;
+                    downs.push((
+                        params,
+                        self.scissor(lifted.blurred.dilate(ScaledPixels(1.)), 1),
+                    ));
+                }
             }
         }
         let across = match acrosses.is_empty() {
@@ -4152,6 +4175,9 @@ impl WgpuRendererCore {
                 across,
                 &acrosses,
             );
+            if !downs.is_empty() {
+                self.lift_pass(encoder, "lift_down", &gaussian, across, &target, &downs);
+            }
         }
 
         let mut depths: SmallVec<[usize; 4]> = lifted
@@ -4179,7 +4205,9 @@ impl WgpuRendererCore {
                 (Lift::Folded(_), Some(across)) => {
                     self.keep_layer(encoder, across, hash, key, region)
                 }
-                (Lift::Pyramid(_), _) => self.keep_layer(encoder, &target, hash, key, region),
+                (Lift::Gaussian(_) | Lift::Pyramid(_), _) => {
+                    self.keep_layer(encoder, &target, hash, key, region)
+                }
                 _ => {}
             }
         }
@@ -4356,7 +4384,9 @@ impl WgpuRendererCore {
     ) -> Result<()> {
         let mut mask = mask_params(layer, clip, self.frame_size);
         let (target, composite) = match lift {
-            Lift::Plain | Lift::Pyramid(_) => (FilterTarget::Lift(slot), Composite::of(layer)),
+            Lift::Plain | Lift::Gaussian(_) | Lift::Pyramid(_) => {
+                (FilterTarget::Lift(slot), Composite::of(layer))
+            }
             Lift::Folded(sigma) => {
                 mask.pad = sigma;
                 (FilterTarget::LiftAcross(slot), Composite::Blurred)
@@ -6997,25 +7027,26 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn headless_renderer_lifts_blurs_a_clip_cuts() -> anyhow::Result<()> {
-        let size = device_size(240, 120);
+        let size = device_size(360, 120);
         let frame = Bounds {
             origin: point(ScaledPixels(0.), ScaledPixels(0.)),
-            size: gpui::size(ScaledPixels(240.), ScaledPixels(120.)),
+            size: gpui::size(ScaledPixels(360.), ScaledPixels(120.)),
         };
         let mut scene = Scene::default();
-        scene.insert_primitive(solid_quad(0.0, 0.0, 240.0, 120.0, gpui::white()));
-        for (x, cut) in [(30.0, true), (150.0, false)] {
+        scene.insert_primitive(solid_quad(0.0, 0.0, 360.0, 120.0, gpui::white()));
+        // Two wide blurs, one cut, and a narrow one cut, which cannot fold its pass down.
+        for (x, cut, blur) in [(30.0, true, 12.0), (150.0, false, 12.0), (290.0, true, 2.0)] {
             let square = Bounds {
                 origin: point(ScaledPixels(x), ScaledPixels(40.)),
                 size: gpui::size(ScaledPixels(40.), ScaledPixels(40.)),
             };
-            let source = square.dilate(ScaledPixels(36.));
+            let source = square.dilate(ScaledPixels(blur * 3.));
             let mask = match cut {
-                true => square.dilate(ScaledPixels(6.)),
+                true => square.dilate(ScaledPixels(blur / 2.)),
                 false => frame,
             };
             let filter = gpui::Filter {
-                blur: 12.0,
+                blur,
                 ..Default::default()
             };
             scene.push_filter(source, source.center(), mask, filter);
@@ -7031,7 +7062,7 @@ mod tests {
                 WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, software)?;
             let expected = drawn.render_scene_to_image(&scene, size)?;
             let actual = lifted.render_scene_to_image(&scene, size)?;
-            assert_eq!(lifted.core.lifts.iter().flatten().count(), 2);
+            assert_eq!(lifted.core.lifts.iter().flatten().count(), 3);
             assert!(
                 actual == expected,
                 "software {software}: lifted blurs stop where drawn ones do"
