@@ -26,7 +26,7 @@ use std::{
 };
 use thiserror::Error;
 
-use super::{Stateful, StatefulInteractiveElement};
+use super::{InteractivityBox, Stateful, StatefulInteractiveElement, located_interactivity};
 
 /// The delay before showing the loading state.
 pub const LOADING_DELAY: Duration = Duration::from_millis(200);
@@ -201,7 +201,9 @@ impl StyledImage for Stateful<Img> {
 
 /// An image element.
 pub struct Img {
-    interactivity: Interactivity,
+    // Out of line for the reason `Div` keeps it there: builder methods move the element by
+    // value, and `Interactivity` is over a kilobyte.
+    interactivity: InteractivityBox,
     source: ImageSource,
     style: ImageStyle,
     image_cache: Option<AnyImageCache>,
@@ -211,7 +213,7 @@ pub struct Img {
 #[track_caller]
 pub fn img(source: impl Into<ImageSource>) -> Img {
     Img {
-        interactivity: Interactivity::new(),
+        interactivity: located_interactivity(),
         source: source.into(),
         style: ImageStyle::default(),
         image_cache: None,

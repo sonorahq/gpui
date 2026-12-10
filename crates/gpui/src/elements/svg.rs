@@ -15,9 +15,13 @@ use crate::{
 };
 use gpui_util::ResultExt;
 
+use super::{InteractivityBox, located_interactivity};
+
 /// An SVG element.
 pub struct Svg {
-    interactivity: Interactivity,
+    // Out of line for the reason `Div` keeps it there: builder methods move the element by
+    // value, and `Interactivity` is over a kilobyte.
+    interactivity: InteractivityBox,
     transformation: Option<TimedTransformation>,
     path: Option<SharedString>,
     external_path: Option<SharedString>,
@@ -29,7 +33,7 @@ pub struct Svg {
 #[track_caller]
 pub fn svg() -> Svg {
     Svg {
-        interactivity: Interactivity::new(),
+        interactivity: located_interactivity(),
         transformation: None,
         path: None,
         external_path: None,
