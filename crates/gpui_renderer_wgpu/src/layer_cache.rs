@@ -2,8 +2,9 @@
 //! a layer that stands still is composited from its copy instead of being drawn and blurred again.
 
 use gpui::{
-    AtlasTextureId, Bounds, DrawOrder, LayerEffect, MonochromeSprite, PolychromeSprite, Quad,
-    ScaledPixels, Scene, Shadow, Size, SpriteAnimationId, SubpixelSprite, Underline, point,
+    AtlasTextureId, Bounds, DrawOrder, LayerEffect, MonochromeSprite, PolychromeSprite,
+    PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, SpriteAnimationId, SubpixelSprite,
+    Underline, point,
 };
 use gpui_util::collections::{FxHashMap, FxHashSet, FxHasher};
 use smallvec::{SmallVec, smallvec};
@@ -52,6 +53,9 @@ pub(crate) struct LayerCache {
     /// second frame draws it unchanged, so layers that move every frame cost no copies.
     seen: FxHashSet<u64>,
     seen_now: FxHashSet<u64>,
+    /// The key and hash each group had the last time a frame planned it, by the group's place in
+    /// the frame, so a group that did not change is not hashed again.
+    last: Vec<(Vec<u8>, u64)>,
     /// The pixels every entry holds together.
     held_px: u64,
 }
@@ -66,18 +70,28 @@ impl LayerCache {
         }
     }
 
-    /// Decides what the frame does with a group whose key is `key`, its composite reading
-    /// `region` of the frame. A copy is kept only while all copies together hold no more than
+    /// Decides what the frame does with the `index`th group of the frame, whose key is `key`, its
+    /// composite reading `region` of the frame. A copy is kept only while all copies together hold no more than
     /// `budget_px` pixels. A group whose key `rises` holds its vertical places relative to its
     /// region, so its copy serves it moved up or down by whole pixels as well.
     pub(crate) fn plan(
         &mut self,
+        index: usize,
         key: &[u8],
         region: [u32; 4],
         rises: bool,
         budget_px: u64,
     ) -> Plan {
-        let hash = hash(key);
+        if self.last.len() <= index {
+            self.last.resize_with(index + 1, Default::default);
+        }
+        let last = &mut self.last[index];
+        if last.0 != key {
+            last.0.clear();
+            last.0.extend_from_slice(key);
+            last.1 = hash(key);
+        }
+        let hash = last.1;
         self.seen_now.insert(hash);
         if let Some(entry) = self.entries.get_mut(&hash)
             && entry.key == key
@@ -154,6 +168,7 @@ impl LayerCache {
         self.entries.clear();
         self.seen.clear();
         self.seen_now.clear();
+        self.last.clear();
         self.held_px = 0;
     }
 }
@@ -163,6 +178,7 @@ impl LayerCache {
 /// deeply layers can nest, `extent` the size of the frame their blurs read within.
 pub(crate) fn plan_groups(
     scene: &Scene,
+    batches: &[PrimitiveBatch],
     depth: usize,
     extent: Size<ScaledPixels>,
     groups: &mut Vec<Group>,
@@ -172,9 +188,9 @@ pub(crate) fn plan_groups(
     // reads.
     let mut stack: SmallVec<[(usize, usize, Bounds<ScaledPixels>); 8]> = SmallVec::new();
     let mut wanted: SmallVec<[usize; 8]> = SmallVec::new();
-    for batch in scene.batches() {
+    for batch in batches {
         wanted.clear();
-        if let Some(index) = scene.filtered(scene.batch_order(&batch)) {
+        if let Some(index) = scene.filtered(scene.batch_order(batch)) {
             filter_chain(scene, index, &mut wanted);
         }
         let shared = stack
@@ -428,6 +444,12 @@ fn hash(key: &[u8]) -> u64 {
 fn push_layer(key: &mut Vec<u8>, layer: &LayerEffect, start: DrawOrder, rise: f32) {
     push(key, &(layer.start - start));
     push(key, &(layer.end.saturating_sub(start)));
+    push_layer_look(key, layer, rise);
+}
+
+/// Appends what a layer does to its contents on the way back, its orders left out, with every
+/// vertical place less `rise`.
+pub(crate) fn push_layer_look(key: &mut Vec<u8>, layer: &LayerEffect, rise: f32) {
     for bounds in [
         layer.source_bounds,
         layer.destination_bounds,
@@ -464,7 +486,7 @@ fn push_layer(key: &mut Vec<u8>, layer: &LayerEffect, start: DrawOrder, rise: f3
     }
 }
 
-fn push_bounds(key: &mut Vec<u8>, bounds: Bounds<ScaledPixels>) {
+pub(crate) fn push_bounds(key: &mut Vec<u8>, bounds: Bounds<ScaledPixels>) {
     for value in [
         bounds.origin.x.0,
         bounds.origin.y.0,
@@ -503,5 +525,43 @@ fn within_range<T>(
 fn note_texture(textures: &mut SmallVec<[AtlasTextureId; 4]>, id: AtlasTextureId) {
     if !textures.contains(&id) {
         textures.push(id);
+    }
+}
+
+/// Finds the innermost layer that holds each of a run of draw orders that only grow, in one sweep
+/// over the scene's layers, which are sorted by where they open. `Scene::filtered` answers the
+/// same for one order by walking back over every layer before it.
+#[derive(Default)]
+pub(crate) struct Innermost {
+    /// The layers open at the last order asked about, outermost first.
+    open: SmallVec<[usize; 8]>,
+    /// The first layer not opened yet.
+    next: usize,
+}
+
+impl Innermost {
+    /// The innermost layer holding `order`, which is at least the order asked about last.
+    pub(crate) fn at(&mut self, scene: &Scene, order: DrawOrder) -> Option<usize> {
+        while let Some(layer) = scene.effects.get(self.next)
+            && layer.start <= order
+        {
+            while self
+                .open
+                .last()
+                .is_some_and(|open| scene.effects[*open].end <= layer.start)
+            {
+                self.open.pop();
+            }
+            self.open.push(self.next);
+            self.next += 1;
+        }
+        while self
+            .open
+            .last()
+            .is_some_and(|open| scene.effects[*open].end <= order)
+        {
+            self.open.pop();
+        }
+        self.open.last().copied()
     }
 }

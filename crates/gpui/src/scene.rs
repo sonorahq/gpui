@@ -3597,7 +3597,7 @@ impl<'a> Iterator for BatchIterator<'a> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     all(
         any(target_os = "linux", target_os = "freebsd"),
@@ -4207,6 +4207,11 @@ impl PaintedPath {
     /// Where the path is drawn among the scene's other primitives.
     pub fn order(&self) -> DrawOrder {
         self.order
+    }
+
+    /// The area the path paints, in device pixels.
+    pub fn bounds(&self) -> Bounds<ScaledPixels> {
+        self.bounds
     }
 
     pub fn append_to(
