@@ -430,6 +430,20 @@ impl Shift {
         }
     }
 
+    /// The `clipped_bounds` of `primitive` moved along, without moving the rest of it.
+    fn clipped_bounds(&self, primitive: &Primitive) -> Bounds<ScaledPixels> {
+        let mask = match primitive {
+            Primitive::Path(_) | Primitive::Surface(_) | Primitive::NativeView(_) => {
+                return primitive.clipped_bounds();
+            }
+            Primitive::Backdrop(backdrop) => self.backdrop_mask(backdrop.content_mask.bounds),
+            _ => self.mask(primitive.content_mask().bounds),
+        };
+        self.transformation(primitive.transformation())
+            .transform_bounds(self.bounds(*primitive.bounds()))
+            .intersect(&mask)
+    }
+
     pub(crate) fn sprite(&self, sprite: MonochromeSprite) -> MonochromeSprite {
         MonochromeSprite {
             bounds: self.bounds(sprite.bounds),
@@ -644,9 +658,9 @@ pub struct Scene {
     /// The paint operations of each outermost paint layer, in rising order. Primitives in a
     /// layer share its order, so a later frame cannot take their orders apart.
     layered: Vec<Range<usize>>,
-    /// The primitives of a moved replay on their way in, by paint operation index, kept to
+    /// The paint operation indices of the primitives a moved replay keeps in view, kept to
     /// reuse the allocation.
-    run: Vec<(usize, Primitive)>,
+    run: Vec<usize>,
     /// How many movable views are painting or replaying, whose clipped away primitives stay
     /// as dormant paint operations a later move can bring into view.
     dormant: usize,
@@ -1619,6 +1633,8 @@ impl Scene {
         let mut open = SmallVec::<[usize; 4]>::new();
         let mut bounds: Option<Bounds<ScaledPixels>> = None;
         let (mut lowest, mut highest) = (DrawOrder::MAX, 0);
+        // What the run's lowest primitives may share an order with: what all of them may.
+        let mut lowest_shared = PrimitiveKind::Shadow;
         let refuse = |this: &mut Self, run| {
             this.run = run;
             false
@@ -1629,11 +1645,7 @@ impl Scene {
                 // One the move brings into view goes in where a render would put it, which
                 // the run's orders cannot tell.
                 PaintOperation::Dormant(primitive) => {
-                    match shift
-                        .primitive(primitive.clone())
-                        .clipped_bounds()
-                        .is_empty()
-                    {
+                    match shift.clipped_bounds(primitive).is_empty() {
                         true => continue,
                         false => return refuse(self, run),
                     }
@@ -1668,10 +1680,10 @@ impl Scene {
             if !plain || (has_animations && prev_scene.animated_sprite(primitive).is_some()) {
                 return refuse(self, run);
             }
-            let moved = shift.primitive(primitive.clone());
-            let clipped = moved.clipped_bounds();
+            let clipped = shift.clipped_bounds(primitive);
             if clipped.is_empty() {
                 if self.dormant == 0 {
+                    let moved = shift.primitive(primitive.clone());
                     let mask = moved.content_mask().bounds;
                     let whole = moved.transformation().transform_bounds(*moved.bounds());
                     culled.push(Culled::new(whole, whole, mask, mask));
@@ -1685,9 +1697,14 @@ impl Scene {
             if let Some(&layer) = open.last() {
                 layers[layer] = join(layers[layer]);
             }
-            lowest = lowest.min(moved.order());
-            highest = highest.max(moved.order());
-            run.push((index, moved));
+            let (order, shared) = (primitive.order(), primitive.kind().max_shared_kind());
+            if run.is_empty() || order < lowest {
+                (lowest, lowest_shared) = (order, shared);
+            } else if order == lowest {
+                lowest_shared = lowest_shared.min(shared);
+            }
+            highest = highest.max(order);
+            run.push(index);
         }
         if !open.is_empty() {
             return refuse(self, run);
@@ -1695,14 +1712,7 @@ impl Scene {
         let start = match bounds {
             None => 0,
             Some(bounds) => {
-                // The run's lowest primitives share an ordering only with what all of them may.
-                let max_shared_kind = run
-                    .iter()
-                    .filter(|(_, primitive)| primitive.order() == lowest)
-                    .map(|(_, primitive)| primitive.kind().max_shared_kind())
-                    .min()
-                    .unwrap_or(PrimitiveKind::Shadow);
-                let start = self.primitive_bounds.run_start(bounds, max_shared_kind);
+                let start = self.primitive_bounds.run_start(bounds, lowest_shared);
                 match start.filter(|start| {
                     self.primitive_bounds
                         .clear_of_layers(*start, start + (highest - lowest))
@@ -1748,14 +1758,14 @@ impl Scene {
                 PaintOperation::Primitive(primitive) => {
                     // A primitive the move clipped away is left out, or kept dormant inside a
                     // movable view.
-                    let Some((_, mut primitive)) = primitives.next_if(|(at, _)| *at == index)
-                    else {
+                    if primitives.next_if_eq(&index).is_none() {
                         if self.dormant > 0 {
                             self.paint_operations
                                 .push(PaintOperation::Dormant(shift.primitive(primitive.clone())));
                         }
                         continue;
-                    };
+                    }
+                    let mut primitive = shift.primitive(primitive.clone());
                     let order = start + (primitive.order() - lowest);
                     if order == start + (highest - lowest) {
                         top_kind = top_kind.max(primitive.kind());
