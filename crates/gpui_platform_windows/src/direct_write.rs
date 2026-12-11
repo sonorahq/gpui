@@ -2441,12 +2441,12 @@ mod tests {
             )
             .width;
         // Each case lists the logical character positions in left-to-right visual
-        // order. Lines have a left-to-right base direction.
+        // order. A line takes the direction of its first strong character.
         for (text, visual_char_order) in [
             ("abc", vec![0, 1, 2]),
             ("שלום", vec![3, 2, 1, 0]),
             ("ab שלום cd", vec![0, 1, 2, 6, 5, 4, 3, 7, 8, 9]),
-            ("שלום abc", vec![3, 2, 1, 0, 4, 5, 6, 7]),
+            ("שלום abc", vec![5, 6, 7, 4, 3, 2, 1, 0]),
             ("aאבb", vec![0, 2, 1, 3]),
             ("a\tאב\tb", vec![0, 1, 3, 2, 4, 5]),
         ] {
