@@ -364,6 +364,60 @@ impl Drop for WindowFrameSource {
     }
 }
 
+/// Runs `callback(data)` on the main queue whenever a [`FrameWaker`] asks, from any thread.
+/// Requests that arrive before the main queue gets to them run the callback once.
+pub struct FrameDoneSource(DispatchRetained<DispatchSource>);
+
+impl FrameDoneSource {
+    pub fn new(data: *mut c_void, callback: extern "C" fn(*mut c_void)) -> Self {
+        let source = unsafe {
+            let source = DispatchSource::new(
+                &raw const _dispatch_source_type_data_add as *mut _,
+                0,
+                0,
+                Some(DispatchQueue::main()),
+            );
+            source.set_context(data);
+            source.set_event_handler_f(callback);
+            // Destroying a suspended dispatch source is undefined behavior.
+            source.resume();
+            source
+        };
+        Self(source)
+    }
+
+    /// Stops the callback for good, before its context goes away.
+    pub fn cancel(&self) {
+        self.0.cancel();
+    }
+
+    /// Returns a handle that runs the callback from any thread. Asking after this source is
+    /// cancelled does nothing.
+    pub fn waker(&self) -> FrameWaker {
+        FrameWaker(self.0.clone())
+    }
+}
+
+impl Drop for FrameDoneSource {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Asks a [`FrameDoneSource`] to run its callback on the main queue, from any thread.
+pub struct FrameWaker(DispatchRetained<DispatchSource>);
+
+// SAFETY: dispatch sources are thread safe, and `dispatch_source_merge_data` may be called from
+// any thread. A cancelled source drops the merge.
+unsafe impl Send for FrameWaker {}
+unsafe impl Sync for FrameWaker {}
+
+impl FrameWaker {
+    pub fn wake(&self) {
+        self.0.merge_data(1);
+    }
+}
+
 mod sys {
     //! Derived from display-link crate under the following license:
     //! <https://github.com/BrainiumLLC/display-link/blob/master/LICENSE-MIT>

@@ -9,6 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::TextureFormat;
 
+/// The sizes of the memory blocks the allocator carves textures and buffers out of, from the
+/// first block of a memory type to the most any later one grows to. The allocator always keeps
+/// the last block of a type, and a block stays as long as any allocation lives in it, so with
+/// `MemoryHints::MemoryUsage` an idle window held an empty 64 MiB block of VRAM, and every
+/// full-window offscreen target left the block around it pinned by whatever small allocation
+/// shared it. Anything larger than the block gets an allocation of its own, freed with it.
+/// Host-visible memory, where uploads are staged, gets wgpu's floor of 4 MiB blocks.
+const MEMORY_BLOCKS: std::ops::Range<u64> = (4 << 20)..(8 << 20);
+
 #[derive(Clone)]
 pub struct WgpuContext {
     pub instance: wgpu::Instance,
@@ -472,7 +481,9 @@ impl WgpuContext {
                 label: Some("gpui_device"),
                 required_features,
                 required_limits,
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                memory_hints: wgpu::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: MEMORY_BLOCKS,
+                },
                 trace: wgpu::Trace::Off,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 default_queue: wgpu::QueueDescriptor::default(),

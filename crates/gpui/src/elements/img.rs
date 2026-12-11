@@ -1,9 +1,9 @@
 use crate::{
     AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
     Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId, InteractiveElement,
-    Interactivity, LayoutId, Length, ObjectFit, Pixels, RenderImage, Resource, SharedString,
-    SharedUri, StyleRefinement, Styled, Task, Window, decode_gif_image, decode_static_image,
-    decode_webp_image, px,
+    Interactivity, LayoutId, Length, MAX_DECODED_ANIMATION_FRAME_BYTES, MAX_DECODED_IMAGE_BYTES,
+    ObjectFit, Pixels, RenderImage, Resource, SharedString, SharedUri, StyleRefinement, Styled,
+    Task, Window, decode_gif_image, decode_static_image, decode_webp_image, px,
 };
 use anyhow::{Result, anyhow};
 
@@ -26,7 +26,7 @@ use std::{
 };
 use thiserror::Error;
 
-use super::{Stateful, StatefulInteractiveElement};
+use super::{InteractivityBox, Stateful, StatefulInteractiveElement, located_interactivity};
 
 /// The delay before showing the loading state.
 pub const LOADING_DELAY: Duration = Duration::from_millis(200);
@@ -201,7 +201,9 @@ impl StyledImage for Stateful<Img> {
 
 /// An image element.
 pub struct Img {
-    interactivity: Interactivity,
+    // Out of line for the reason `Div` keeps it there: builder methods move the element by
+    // value, and `Interactivity` is over a kilobyte.
+    interactivity: InteractivityBox,
     source: ImageSource,
     style: ImageStyle,
     image_cache: Option<AnyImageCache>,
@@ -211,7 +213,7 @@ pub struct Img {
 #[track_caller]
 pub fn img(source: impl Into<ImageSource>) -> Img {
     Img {
-        interactivity: Interactivity::new(),
+        interactivity: located_interactivity(),
         source: source.into(),
         style: ImageStyle::default(),
         image_cache: None,
@@ -654,9 +656,15 @@ impl Asset for ImageAssetLoader {
 
             if let Ok(format) = image::guess_format(&bytes) {
                 let data = match format {
-                    ImageFormat::Gif => decode_gif_image(&bytes)?,
-                    ImageFormat::WebP => decode_webp_image(&bytes)?,
-                    _ => decode_static_image(&bytes, format)?,
+                    ImageFormat::Gif => {
+                        decode_gif_image(&bytes, MAX_DECODED_ANIMATION_FRAME_BYTES)?
+                    }
+                    ImageFormat::WebP => decode_webp_image(
+                        &bytes,
+                        MAX_DECODED_IMAGE_BYTES,
+                        MAX_DECODED_ANIMATION_FRAME_BYTES,
+                    )?,
+                    _ => decode_static_image(&bytes, format, MAX_DECODED_IMAGE_BYTES)?,
                 };
 
                 Ok(Arc::new(RenderImage::new(data)))

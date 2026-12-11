@@ -604,7 +604,8 @@ struct TextLayoutInner {
 /// painting.
 pub(crate) struct TextMeasure {
     text: SharedString,
-    runs: Vec<TextRun>,
+    /// Inline for the single run of plain text, which would otherwise allocate on every frame.
+    runs: SmallVec<[TextRun; 1]>,
     text_style: TextStyle,
     font_size: Pixels,
     line_height: Pixels,
@@ -847,10 +848,9 @@ impl TextLayout {
                 .to_pixels(font_size.into(), window.rem_size()),
         );
 
-        let runs = if let Some(runs) = runs {
-            runs
-        } else {
-            vec![text_style.to_run(text.len())]
+        let runs = match runs {
+            Some(runs) => SmallVec::from_vec(runs),
+            None => smallvec::smallvec![text_style.to_run(text.len())],
         };
         TextMeasure {
             text,

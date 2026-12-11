@@ -1918,6 +1918,10 @@ struct Mask {
     clip: Bounds,
     corners: Corners,
     corner_smoothing: f32,
+    // Where the sampled texture starts in the frame, and its size in texels. A layer's own target
+    // holds the whole frame, a kept copy of a blurred layer only the part its composite reads.
+    texture_origin: vec2<f32>,
+    texture_size: vec2<f32>,
 }
 
 @fragment
@@ -1945,7 +1949,7 @@ fn fs_mask_gaussian(input: BlurVarying) -> @location(0) vec4<f32> {
     }
     let size = vec2<f32>(textureDimensions(t_sprite));
     let centre = mask_texel(mask, source_point);
-    let uv = centre / globals.viewport_size;
+    let uv = mask_uv(mask, centre);
     let texel = vec2<f32>(0.0, 1.0) / size;
     let sigma = max(mask.pad, 0.0001);
     let reach = min(ceil(sigma * 3.0), 24.0);
@@ -1981,6 +1985,11 @@ fn mask_destination(mask: Mask, source_point: vec2<f32>) -> vec2<f32> {
         + mask.translation;
 }
 
+// Where a point of the frame lies in the texture a composite samples.
+fn mask_uv(mask: Mask, frame_point: vec2<f32>) -> vec2<f32> {
+    return (frame_point - mask.texture_origin) / mask.texture_size;
+}
+
 // Where a layer's source is sampled for a source point: held half a texel inside the texels the
 // layer covers and inside the frame, so a stretched edge repeats the layer's last texels rather
 // than blending them with whatever lies past it. A pixel centre of an untransformed layer is
@@ -2002,7 +2011,7 @@ fn mask_sample(mask: Mask, source_point: vec2<f32>) -> vec4<f32> {
     let footprint = 1.0 / mask.scale;
     let taps = clamp(ceil(footprint * 0.5), 1.0, MASK_TAPS);
     if (taps <= 1.0) {
-        let uv = mask_texel(mask, source_point) / globals.viewport_size;
+        let uv = mask_uv(mask, mask_texel(mask, source_point));
         return textureSampleLevel(t_sprite, s_sprite, uv, 0.0);
     }
     let spacing = footprint / taps;
@@ -2010,7 +2019,7 @@ fn mask_sample(mask: Mask, source_point: vec2<f32>) -> vec4<f32> {
     for (var row = 0.0; row < taps; row += 1.0) {
         for (var column = 0.0; column < taps; column += 1.0) {
             let offset = (vec2<f32>(column, row) + 0.5 - taps * 0.5) * spacing;
-            let uv = mask_texel(mask, source_point + offset) / globals.viewport_size;
+            let uv = mask_uv(mask, mask_texel(mask, source_point + offset));
             total += textureSampleLevel(t_sprite, s_sprite, uv, 0.0);
         }
     }

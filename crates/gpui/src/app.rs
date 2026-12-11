@@ -1618,23 +1618,35 @@ impl App {
     ) {
         let mut tracked_entities =
             std::mem::take(self.tracked_entities.entry(window_handle.id).or_default());
+        // An entity the window read last frame and reads again keeps the invalidator it was
+        // given then, which only its release takes away, so only the entities the window
+        // stopped or started reading change.
+        let mut changed = false;
         for entity in tracked_entities.iter() {
-            self.window_invalidators_by_entity
-                .entry(*entity)
-                .and_modify(|windows| {
-                    windows.remove(&window_handle.id);
-                });
+            if !entities.contains(entity) {
+                changed = true;
+                self.window_invalidators_by_entity
+                    .entry(*entity)
+                    .and_modify(|windows| {
+                        windows.remove(&window_handle.id);
+                    });
+            }
         }
         for entity in entities.iter() {
-            self.window_invalidators_by_entity
-                .entry(*entity)
-                .or_default()
-                .insert(window_handle.id, invalidator.clone());
+            if !tracked_entities.contains(entity) {
+                changed = true;
+                self.window_invalidators_by_entity
+                    .entry(*entity)
+                    .or_default()
+                    .insert(window_handle.id, invalidator.clone());
+            }
             self.current_window_by_entity
                 .insert(*entity, window_handle.id);
         }
-        tracked_entities.clear();
-        tracked_entities.extend(entities.iter().copied());
+        if changed {
+            tracked_entities.clear();
+            tracked_entities.extend(entities.iter().copied());
+        }
         self.tracked_entities
             .insert(window_handle.id, tracked_entities);
     }

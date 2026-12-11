@@ -112,6 +112,35 @@ impl ReusedSubtree {
     }
 }
 
+/// Nodes of the last frame moved into this one a run at a time, with fresh nodes added between
+/// the runs. A node a run leaves open stays the parent of whatever comes next, fresh or moved,
+/// as it would have in a subtree moved whole.
+#[derive(Default)]
+pub(crate) struct SplicedReuse {
+    /// The moved nodes still open, by their ids in the last frame.
+    open: Vec<DispatchNodeId>,
+    /// Each run by its ids in the last frame, and where it starts in this one.
+    runs: SmallVec<[(Range<usize>, usize); 4]>,
+    contains_focus: bool,
+}
+
+impl SplicedReuse {
+    /// The id in this frame of a node of the last frame that one of the runs moved.
+    pub fn refresh_node_id(&self, node_id: DispatchNodeId) -> DispatchNodeId {
+        let (old, new) = self
+            .runs
+            .iter()
+            .rev()
+            .find(|(old, _)| old.contains(&node_id.0))
+            .expect("a node refreshed after its run was moved");
+        DispatchNodeId(node_id.0 - old.start + new)
+    }
+
+    pub fn contains_focus(&self) -> bool {
+        self.contains_focus
+    }
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct Replay {
     pub(crate) keystroke: Keystroke,
@@ -243,22 +272,35 @@ impl DispatchTree {
         self.node_stack.pop();
     }
 
+    /// Pushes a node built from `source` as [`Self::push_node`], [`Self::set_key_context`],
+    /// [`Self::set_focus_id`] and [`Self::set_view_id`] would build it, taking its listeners.
+    /// It writes the node once instead of pushing a blank one and filling it in.
     fn move_node(&mut self, source: &mut DispatchNode) {
-        self.push_node();
-        if let Some(context) = source.context.clone() {
-            self.set_key_context(context);
+        let node_id = DispatchNodeId(self.nodes.len());
+        let parent = self.node_stack.last().copied();
+        if let Some(context) = &source.context {
+            self.context_stack.push(context.clone());
         }
         if let Some(focus_id) = source.focus_id {
-            self.set_focus_id(focus_id);
+            self.focusable_node_ids.insert(focus_id, node_id);
         }
-        if let Some(view_id) = source.view_id {
-            self.set_view_id(view_id);
+        let view_id = source
+            .view_id
+            .filter(|view_id| self.view_stack.last() != Some(view_id));
+        if let Some(view_id) = view_id {
+            self.view_node_ids.insert(view_id, node_id);
+            self.view_stack.push(view_id);
         }
-
-        let target = self.active_node();
-        target.key_listeners = mem::take(&mut source.key_listeners);
-        target.action_listeners = mem::take(&mut source.action_listeners);
-        target.modifiers_changed_listeners = mem::take(&mut source.modifiers_changed_listeners);
+        self.nodes.push(DispatchNode {
+            key_listeners: mem::take(&mut source.key_listeners),
+            action_listeners: mem::take(&mut source.action_listeners),
+            modifiers_changed_listeners: mem::take(&mut source.modifiers_changed_listeners),
+            context: source.context.clone(),
+            focus_id: source.focus_id,
+            view_id,
+            parent,
+        });
+        self.node_stack.push(node_id);
     }
 
     pub fn reuse_subtree(
@@ -270,7 +312,9 @@ impl DispatchTree {
         let new_range = self.nodes.len()..self.nodes.len() + old_range.len();
 
         let mut contains_focus = false;
-        let mut source_stack = vec![];
+        // The ancestors of the node being moved, which a replayed view keeps well inside the
+        // inline capacity, so reusing a subtree allocates nothing.
+        let mut source_stack = SmallVec::<[DispatchNodeId; 32]>::new();
         for (source_node_id, source_node) in source
             .nodes
             .iter_mut()
@@ -304,6 +348,103 @@ impl DispatchTree {
             old_range,
             new_range,
             contains_focus,
+        }
+    }
+
+    /// Moves the nodes `old_range` of `source` here as the next run of `reuse`, leaving the
+    /// nodes they open open for whatever follows the run. A node the run opens and closes
+    /// again never reaches the stacks of open nodes, contexts and views. Only those still open
+    /// at the end of the run are pushed there, so a node costs one write and its parent is
+    /// worked out from its place in the run.
+    pub fn reuse_run(
+        &mut self,
+        reuse: &mut SplicedReuse,
+        old_range: Range<usize>,
+        source: &mut Self,
+        focus: Option<FocusId>,
+    ) {
+        /// A node the run opened, by its id last frame and now, with the view open after it.
+        struct Opened {
+            source: DispatchNodeId,
+            target: DispatchNodeId,
+            view: Option<EntityId>,
+        }
+        let base = self.nodes.len();
+        reuse.runs.push((old_range.clone(), base));
+        self.nodes.reserve(old_range.len());
+        let mut opened = SmallVec::<[Opened; 32]>::new();
+        for (offset, source_node) in source.nodes[old_range.clone()].iter_mut().enumerate() {
+            let source_node_id = DispatchNodeId(old_range.start + offset);
+            while opened
+                .last()
+                .is_some_and(|open| source_node.parent != Some(open.source))
+            {
+                opened.pop();
+            }
+            if opened.is_empty() {
+                while let Some(source_ancestor) = reuse.open.last() {
+                    if source_node.parent == Some(*source_ancestor) {
+                        break;
+                    }
+                    reuse.open.pop();
+                    self.pop_node();
+                }
+            }
+            if source_node.focus_id.is_some() && source_node.focus_id == focus {
+                reuse.contains_focus = true;
+            }
+
+            let node_id = DispatchNodeId(base + offset);
+            let (parent, view_open) = match opened.last() {
+                Some(open) => (Some(open.target), open.view),
+                None => (
+                    self.node_stack.last().copied(),
+                    self.view_stack.last().copied(),
+                ),
+            };
+            if let Some(focus_id) = source_node.focus_id {
+                self.focusable_node_ids.insert(focus_id, node_id);
+            }
+            let view_id = source_node
+                .view_id
+                .filter(|view_id| view_open != Some(*view_id));
+            if let Some(view_id) = view_id {
+                self.view_node_ids.insert(view_id, node_id);
+            }
+            self.nodes.push(DispatchNode {
+                key_listeners: mem::take(&mut source_node.key_listeners),
+                action_listeners: mem::take(&mut source_node.action_listeners),
+                modifiers_changed_listeners: mem::take(
+                    &mut source_node.modifiers_changed_listeners,
+                ),
+                context: source_node.context.clone(),
+                focus_id: source_node.focus_id,
+                view_id,
+                parent,
+            });
+            opened.push(Opened {
+                source: source_node_id,
+                target: node_id,
+                view: view_id.or(view_open),
+            });
+        }
+        for open in opened {
+            let node = &self.nodes[open.target.0];
+            if let Some(context) = &node.context {
+                self.context_stack.push(context.clone());
+            }
+            if let Some(view_id) = node.view_id {
+                self.view_stack.push(view_id);
+            }
+            self.node_stack.push(open.target);
+            reuse.open.push(open.source);
+        }
+    }
+
+    /// Closes every node the runs of `reuse` left open.
+    pub fn finish_reuse(&mut self, reuse: &mut SplicedReuse) {
+        while reuse.open.pop().is_some() {
+            self.pop_node();
         }
     }
 

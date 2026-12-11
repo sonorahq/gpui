@@ -9,7 +9,7 @@ use crate::{
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
-use std::{any::Any, fmt::Debug, ops::Range, time::Duration};
+use std::{any::Any, collections::hash_map::Entry, fmt::Debug, ops::Range, time::Duration};
 use taffy::{
     TaffyTree, TraversePartialTree as _,
     geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
@@ -168,6 +168,26 @@ pub struct TaffyLayoutEngine {
     gliding: FxHashMap<LayoutId, Point<Option<f32>>>,
     /// The nodes an animation moved or resized lately, which need frames until they settle.
     unsettled: FxHashSet<LayoutId>,
+    /// Leaf nodes that stand for a node of an earlier frame, which [`Self::stand_in_place`] lays
+    /// a root out in place of. They are never attached to a tree and are reused every frame.
+    phantoms: Vec<NodeId>,
+    /// How many of `phantoms` this frame took.
+    phantoms_used: usize,
+    /// Where each phantom taken this frame stands.
+    phantom_places: FxHashMap<LayoutId, Place>,
+}
+
+/// Where a laid out node stood, kept so that a later frame that does not lay the node out can
+/// still lay a root out in its place with every edge rounding as it would inside it.
+#[derive(Clone, Debug)]
+pub(crate) struct Place {
+    /// The node itself before rounding.
+    unrounded: Unrounded,
+    /// The node's bounds after rounding.
+    bounds: Bounds<Pixels>,
+    /// The origin and size, in device pixels, of each box above the node, nearest first, as far
+    /// as a root laid out inside it could look for the grid.
+    above: SmallVec<[(Point<f32>, Size<f32>); 4]>,
 }
 
 /// Layout nodes requested by elements under one element ID path, in request order.
@@ -182,11 +202,33 @@ struct LayoutScope {
     nodes: SmallVec<[NodeId; 4]>,
 }
 
+/// Nodes `start..end` of a scope, in request order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScopeRun {
+    scope: PathHash,
+    start: usize,
+    end: usize,
+}
+
+/// Where the runs of [`ScopeRun`]s requested this frame stood at some point: how many there were
+/// and where the last one ended.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ScopeMark {
+    runs: usize,
+    end: usize,
+}
+
 struct CachedNode {
     /// What the node's Taffy style was converted from, compared before converting again.
     style: LayoutStyle,
-    /// The last frame the node was requested in.
-    frame: u64,
+    /// The last frame its element requested the node in. A frame that only kept it laid nothing
+    /// out, so an animation's motion carries on only from a frame that laid it out.
+    laid_out: u64,
+    /// The scope the node was last handed out in and its ordinal there. It is requested this
+    /// frame while that scope still holds it there and has requested or kept that far, see
+    /// [`LayoutCache::requested`], so keeping a run of nodes touches none of them.
+    scope: PathHash,
+    ordinal: usize,
     /// Whether `stretch_auto_size_to_fill` changed the Taffy style since it was converted.
     stretched: bool,
     /// Where the node was placed in the latest frame that placed it.
@@ -218,14 +260,41 @@ struct Placed {
 #[derive(Default)]
 struct LayoutCache {
     scopes: FxHashMap<PathHash, LayoutScope>,
+    /// Scopes no element requested lately, kept whole with their nodes still linked and
+    /// measured, so that an element coming back, as a row of a list scrolled back does, finds
+    /// the layout Taffy cached for it. See [`RETIRED_NODES`].
+    retired: FxHashMap<PathHash, (u64, LayoutScope)>,
+    /// The scopes in `retired`, oldest first, with the stamp each was retired under. A scope
+    /// taken back leaves its entry behind, which no longer matches its stamp.
+    retired_order: std::collections::VecDeque<(u64, PathHash)>,
+    /// How many nodes `retired` holds.
+    retired_nodes: usize,
+    /// Counts retirements, which stamps them.
+    retired_clock: u64,
     nodes: SecondaryMap<DefaultKey, CachedNode>,
     /// Nodes no element requested last frame, detached from the tree. A request that
     /// misses reuses one before allocating, and those still unused at the end of this
     /// frame are removed.
     free_nodes: Vec<NodeId>,
+    /// The nodes requested or kept this frame, as runs of ordinals within a scope in the order
+    /// they were.
+    requests: Vec<ScopeRun>,
     frame: u64,
+    /// How many requests found no node of their own kept from the frame before.
+    #[cfg(test)]
+    fresh: usize,
     /// Scale factor Taffy's cached device-pixel styles and measurements were computed at.
     scale_factor: Option<f32>,
+}
+
+impl LayoutCache {
+    /// Whether an element requested the node `id`, cached as `node`, this frame, or a view
+    /// that replayed kept it.
+    fn requested(&self, id: NodeId, node: &CachedNode) -> bool {
+        self.scopes.get(&node.scope).is_some_and(|scope| {
+            node.ordinal < scope.requested && scope.nodes.get(node.ordinal) == Some(&id)
+        })
+    }
 }
 
 fn node_key(id: NodeId) -> DefaultKey {
@@ -233,6 +302,9 @@ fn node_key(id: NodeId) -> DefaultKey {
 }
 
 const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by construction if possible";
+/// How many layout nodes the scopes no element requested lately may hold before the oldest of
+/// them are freed.
+const RETIRED_NODES: usize = 2048;
 /// How far apart the distances of a box's two edges to the device pixel grid may sit and still
 /// count as one, which covers the error layout arithmetic leaves in them.
 const WHOLE_SLACK: f32 = 1e-3;
@@ -272,6 +344,9 @@ impl TaffyLayoutEngine {
             ease: 0.,
             gliding: FxHashMap::default(),
             unsettled: FxHashSet::default(),
+            phantoms: Vec::new(),
+            phantoms_used: 0,
+            phantom_places: FxHashMap::default(),
         }
     }
 
@@ -301,6 +376,9 @@ impl TaffyLayoutEngine {
     /// tree from scratch.
     pub(crate) fn clear_layout_cache(&mut self) {
         self.taffy.clear();
+        self.phantoms.clear();
+        self.phantoms_used = 0;
+        self.phantom_places.clear();
         self.contexts.clear();
         self.cache = LayoutCache::default();
         self.absolute_layout_bounds.clear();
@@ -332,10 +410,24 @@ impl TaffyLayoutEngine {
         self.taffy.total_node_count()
     }
 
+    /// How many entries the queue of retired scopes holds, stale ones included.
+    #[cfg(test)]
+    pub(crate) fn retired_queue_len(&self) -> usize {
+        self.cache.retired_order.len()
+    }
+
+    /// How many layout requests so far found no node kept for them.
+    #[cfg(test)]
+    pub(crate) fn fresh_node_count(&self) -> usize {
+        self.cache.fresh
+    }
+
     /// Ends the frame: nodes that weren't requested during it are evicted.
     pub fn clear(&mut self) {
         self.cache
             .evict_unrequested(&mut self.taffy, &mut self.contexts);
+        self.phantoms_used = 0;
+        self.phantom_places.clear();
         self.absolute_layout_bounds.clear();
         self.absolute_outer_origins.clear();
         self.stand_ins.clear();
@@ -438,13 +530,31 @@ impl TaffyLayoutEngine {
         let motion = self.motion;
 
         let frame = cache.frame;
-        let scope = cache.scopes.entry(scope).or_default();
+        let hash = scope;
+        let scope = match cache.scopes.entry(scope) {
+            Entry::Occupied(scope) => scope.into_mut(),
+            Entry::Vacant(vacant) => {
+                let retired = cache.retired.remove(&hash).map(|(_, retired)| retired);
+                if let Some(retired) = &retired {
+                    cache.retired_nodes -= retired.nodes.len();
+                }
+                vacant.insert(retired.unwrap_or_default())
+            }
+        };
         let ordinal = scope.requested;
+        match cache.requests.last_mut() {
+            Some(run) if run.scope == hash && run.end == ordinal => run.end += 1,
+            _ => cache.requests.push(ScopeRun {
+                scope: hash,
+                start: ordinal,
+                end: ordinal + 1,
+            }),
+        }
         scope.requested += 1;
         let id = if let Some(&id) = scope.nodes.get(ordinal) {
             let node = &mut cache.nodes[node_key(id)];
             debug_assert_ne!(
-                node.frame, frame,
+                node.laid_out, frame,
                 "layout node requested twice in one frame"
             );
             // A node an element of another kind takes over, as one without an ID does when an
@@ -458,9 +568,9 @@ impl TaffyLayoutEngine {
             // A length an animation changed lately keeps its fractions, or a size springing
             // through layout would round to whole pixels before layout placed it. The lengths it
             // left alone keep rounding.
-            let continuous = node.frame + 1 == frame && same;
+            let continuous = node.laid_out + 1 == frame && same;
             let changed = match motion && continuous && snapping {
-                true => node.style.changed_lengths(style),
+                true => node.style.changed_lengths(style, rem_size, scale_factor),
                 false => 0,
             };
             let was = node.springing;
@@ -486,6 +596,10 @@ impl TaffyLayoutEngine {
             }
             id
         } else {
+            #[cfg(test)]
+            {
+                cache.fresh += 1;
+            }
             let style = LayoutStyle::new(style, rem_size, grid);
             let taffy_style = style.to_taffy();
             let id = if let Some(id) = cache.free_nodes.pop() {
@@ -502,7 +616,9 @@ impl TaffyLayoutEngine {
                 let id = taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
                 let node = CachedNode {
                     style,
-                    frame,
+                    laid_out: frame,
+                    scope: hash,
+                    ordinal,
                     stretched: false,
                     placed: None,
                     before: None,
@@ -520,7 +636,10 @@ impl TaffyLayoutEngine {
             id
         };
 
-        cache.nodes[node_key(id)].frame = frame;
+        let node = &mut cache.nodes[node_key(id)];
+        node.laid_out = frame;
+        node.scope = hash;
+        node.ordinal = ordinal;
         self.note_pixel_snap(id.into(), snap);
         id
     }
@@ -634,7 +753,7 @@ impl TaffyLayoutEngine {
             && cache
                 .nodes
                 .get(node_key(parent))
-                .is_none_or(|node| node.frame != cache.frame)
+                .is_none_or(|node| !cache.requested(parent, node))
         {
             self.taffy.remove_child(parent, id.0).expect(EXPECT_MESSAGE);
         }
@@ -673,7 +792,8 @@ impl TaffyLayoutEngine {
         );
         // A root standing in for a node fills the box that node has before rounding.
         let available_space = match self.stand_ins.get(&id) {
-            Some(node) => Size::from(self.taffy.layout(node.0).expect(EXPECT_MESSAGE).size)
+            Some(node) => self
+                .device_size(*node)
                 .map(|length: f32| AvailableSpace::Definite(Pixels(length))),
             None => available_space,
         };
@@ -904,9 +1024,14 @@ impl TaffyLayoutEngine {
         ];
         let shifts = [shift.x, shift.y];
         let rest = |edge: usize| round_half_toward_zero(edges[edge]) - edges[edge];
+        // An edge an animation carries to where it rests on the grid, as one a scroll moves by
+        // whole pixels on a frame something else animates, is drawn where it rests and so does
+        // not glide, which leaves the view drawing it free to replay.
         let eased: [Option<f32>; 4] = std::array::from_fn(|edge| match shifts[edge % 2] {
             Some(_) => None,
-            None => moved.offset(edge, rest(edge), self.ease),
+            None => moved
+                .offset(edge, rest(edge), self.ease)
+                .filter(|offset| (offset - rest(edge)).abs() > MOTION_SLACK),
         });
         let gliding = eased.map(|offset| offset.is_some());
         let offset: [f32; 4] = std::array::from_fn(|edge| match shifts[edge % 2] {
@@ -1034,6 +1159,174 @@ impl TaffyLayoutEngine {
         self.stand_ins.insert(root, node);
     }
 
+    /// Where the runs a view requests from here on begin, for [`Self::scopes_since`].
+    pub(crate) fn scope_mark(&self) -> ScopeMark {
+        ScopeMark {
+            runs: self.cache.requests.len(),
+            end: self.cache.requests.last().map_or(0, |run| run.end),
+        }
+    }
+
+    /// The nodes requested or kept this frame from `mark` on, in request order. A request that
+    /// continued the run before the mark counts from where that run stood then. The runs of one
+    /// scope follow each other in ordinal order, as [`Self::keep_scopes`] needs.
+    pub(crate) fn scopes_since(&self, mark: ScopeMark) -> Vec<ScopeRun> {
+        let requests = &self.cache.requests;
+        let continued = mark
+            .runs
+            .checked_sub(1)
+            .map(|at| requests[at])
+            .filter(|run| run.end > mark.end)
+            .map(|run| ScopeRun {
+                start: mark.end,
+                ..run
+            });
+        continued
+            .into_iter()
+            .chain(requests[mark.runs..].iter().copied())
+            .collect()
+    }
+
+    /// Keeps the nodes of `runs` through this frame as if their elements had requested them
+    /// again, for a cached view that replays what they laid out. Its next render then finds
+    /// its nodes with their styles, children and Taffy's cached sizes, so a layout that did not
+    /// change costs nothing to compute. A run is kept only where the scope's requests this
+    /// frame have reached its start and no further, as they had when the view rendered.
+    pub(crate) fn keep_scopes(&mut self, runs: &[ScopeRun]) {
+        for run in runs {
+            self.keep_run(*run);
+        }
+    }
+
+    /// [`Self::keep_scopes`] for a view that replays around islands which render this frame and
+    /// request the nodes of `islands` themselves. Those are left out of `runs`. The answer is
+    /// what could not be kept yet because the scope's requests have not reached it, which is
+    /// kept with [`Self::keep_scopes`] once the islands have rendered.
+    pub(crate) fn keep_scopes_around(
+        &mut self,
+        runs: &[ScopeRun],
+        islands: &[ScopeRun],
+    ) -> Vec<ScopeRun> {
+        let mut cut = FxHashMap::<PathHash, SmallVec<[(usize, usize); 2]>>::default();
+        for island in islands {
+            cut.entry(island.scope)
+                .or_default()
+                .push((island.start, island.end));
+        }
+        for ranges in cut.values_mut() {
+            ranges.sort_unstable();
+        }
+        let mut pending = Vec::new();
+        let mut keep = |this: &mut Self, run: ScopeRun| {
+            if run.start < run.end
+                && !this.keep_run(run)
+                && this
+                    .cache
+                    .scopes
+                    .get(&run.scope)
+                    .is_some_and(|scope| scope.requested < run.start)
+            {
+                pending.push(run);
+            }
+        };
+        for run in runs {
+            let Some(ranges) = cut.get(&run.scope) else {
+                keep(self, *run);
+                continue;
+            };
+            let mut start = run.start;
+            for &(from, to) in ranges {
+                if to <= start || from >= run.end {
+                    continue;
+                }
+                keep(
+                    self,
+                    ScopeRun {
+                        end: from.max(start),
+                        start,
+                        ..*run
+                    },
+                );
+                start = start.max(to);
+            }
+            keep(self, ScopeRun { start, ..*run });
+        }
+        pending
+    }
+
+    /// Keeps one run as [`Self::keep_scopes`] does, answering whether it could.
+    fn keep_run(&mut self, run: ScopeRun) -> bool {
+        let cache = &mut self.cache;
+        let Some(scope) = cache.scopes.get_mut(&run.scope) else {
+            return false;
+        };
+        if scope.requested != run.start || scope.nodes.len() < run.end {
+            return false;
+        }
+        scope.requested = run.end;
+        match cache.requests.last_mut() {
+            Some(last) if last.scope == run.scope && last.end == run.start => last.end = run.end,
+            _ => cache.requests.push(run),
+        }
+        true
+    }
+
+    /// Where `id` stands this frame, with the boxes above it a root laid out in its place could
+    /// look at for the grid. `None` before [`Self::layout_bounds`] has placed it.
+    pub(crate) fn place(&self, id: LayoutId) -> Option<Place> {
+        let unrounded = self.unrounded(id)?;
+        let bounds = *self.absolute_layout_bounds.get(&id)?;
+        let mut above = SmallVec::new();
+        let mut node = self.above(id);
+        while let Some(at) = node
+            && let Some(origin) = self.absolute_outer_origins.get(&at)
+        {
+            above.push((*origin, self.device_size(at)));
+            node = self.above(at);
+        }
+        Some(Place {
+            unrounded,
+            bounds,
+            above,
+        })
+    }
+
+    /// Lays `root` out in place of the node that stood at `place` on an earlier frame, which
+    /// this frame does not lay out. Every edge of the root's subtree rounds where it would
+    /// have inside the node. Call it before [`Self::compute_layout`] computes `root`.
+    pub(crate) fn stand_in_place(&mut self, root: LayoutId, place: &Place) {
+        let phantom = match self.phantoms.get(self.phantoms_used) {
+            Some(&node) => node,
+            None => {
+                let node = self
+                    .taffy
+                    .new_leaf(taffy::Style::default())
+                    .expect(EXPECT_MESSAGE);
+                self.phantoms.push(node);
+                node
+            }
+        };
+        self.phantoms_used += 1;
+        let phantom = LayoutId(phantom);
+        self.absolute_layout_bounds.insert(phantom, place.bounds);
+        self.absolute_outer_origins
+            .insert(phantom, place.unrounded.origin);
+        let shift = place.unrounded.shift;
+        if shift.x.is_some() || shift.y.is_some() {
+            self.grid_shifts.insert(phantom, shift);
+        }
+        self.phantom_places.insert(phantom, place.clone());
+        self.stand_ins.insert(root, phantom);
+    }
+
+    /// The size of a node in device pixels, a phantom's being that of the node it stands for.
+    fn device_size(&self, id: LayoutId) -> Size<f32> {
+        match self.phantom_places.get(&id) {
+            Some(place) => place.unrounded.size,
+            None => Size::from(self.taffy.layout(id.into()).expect(EXPECT_MESSAGE).size),
+        }
+    }
+
     /// Where a node was placed before rounding. `None` before [`Self::layout_bounds`] has placed
     /// it this frame.
     pub(crate) fn unrounded(&self, id: LayoutId) -> Option<Unrounded> {
@@ -1059,17 +1352,31 @@ impl TaffyLayoutEngine {
     fn grid_shift(&self, id: LayoutId) -> Point<f32> {
         let residual = |at: f32| round_half_toward_zero(at) - at;
         let (mut x, mut y) = (None, None);
-        let mut node = Some(id);
-        while let Some(at) = node
-            && (x.is_none() || y.is_none())
-            && let Some(origin) = self.absolute_outer_origins.get(&at)
-        {
-            let size = self.taffy.layout(at.into()).expect(EXPECT_MESSAGE).size;
+        let mut look = |origin: &Point<f32>, size: &Size<f32>| {
             if x.is_none() && spans_whole(origin.x, size.width) {
                 x = Some(residual(origin.x));
             }
             if y.is_none() && spans_whole(origin.y, size.height) {
                 y = Some(residual(origin.y));
+            }
+            x.is_some() && y.is_some()
+        };
+        let mut node = Some(id);
+        while let Some(at) = node
+            && let Some(origin) = self.absolute_outer_origins.get(&at)
+        {
+            if look(origin, &self.device_size(at)) {
+                break;
+            }
+            // A phantom has no parent of its own, so the boxes the node it stands for had above
+            // it are looked at in their place.
+            if let Some(place) = self.phantom_places.get(&at) {
+                for (origin, size) in &place.above {
+                    if look(origin, size) {
+                        break;
+                    }
+                }
+                break;
             }
             node = self.above(at);
         }
@@ -1114,6 +1421,32 @@ pub(crate) struct Unrounded {
     pub(crate) size: Size<f32>,
     /// How far the node and its subtree are shifted off the grid along each axis.
     pub(crate) shift: Point<Option<f32>>,
+}
+
+impl Place {
+    /// The node's bounds after rounding.
+    pub(crate) fn bounds(&self) -> Bounds<Pixels> {
+        self.bounds
+    }
+}
+
+impl Unrounded {
+    /// Whether a root laid out in place of a node standing at `self` rounds every edge where it
+    /// would at `other`, moved along with the node. It does when the node keeps its size and
+    /// shift and moved a whole number of device pixels, so its edges keep their place on the
+    /// grid.
+    pub(crate) fn lands_alike(&self, other: &Self) -> bool {
+        let residual = |at: f32| round_half_toward_zero(at) - at;
+        let alike = |a: f32, b: f32| {
+            let moved = a - b;
+            (moved - moved.round()).abs() < WHOLE_SLACK
+                && (residual(a) - residual(b)).abs() < WHOLE_SLACK
+        };
+        self.size == other.size
+            && self.shift == other.shift
+            && alike(self.origin.x, other.origin.x)
+            && alike(self.origin.y, other.origin.y)
+    }
 }
 
 /// How the edges of a node moved since the last frame: across and down at its origin, then
@@ -1172,21 +1505,59 @@ impl LayoutCache {
         }
 
         let free_nodes = &mut self.free_nodes;
-        self.scopes.retain(|_, scope| {
+        let retired = &mut self.retired;
+        let retired_order = &mut self.retired_order;
+        let retired_nodes = &mut self.retired_nodes;
+        let retired_clock = &mut self.retired_clock;
+        self.scopes.retain(|hash, scope| {
             let requested = std::mem::take(&mut scope.requested);
-            free_nodes.extend(scope.nodes.drain(requested..));
-            requested > 0
+            if requested > 0 {
+                free_nodes.extend(scope.nodes.drain(requested..));
+                return true;
+            }
+            // A scope nobody requested is kept whole, linked as it was laid out last.
+            *retired_clock += 1;
+            *retired_nodes += scope.nodes.len();
+            retired_order.push_back((*retired_clock, *hash));
+            retired.insert(*hash, (*retired_clock, std::mem::take(scope)));
+            false
         });
+        // A scope taken back leaves its entry behind, so the queue is compacted once stale
+        // entries outnumber live ones.
+        if self.retired_order.len() > 2 * self.retired.len() + 64 {
+            let retired = &self.retired;
+            self.retired_order
+                .retain(|(stamp, hash)| retired.get(hash).is_some_and(|(kept, _)| kept == stamp));
+        }
+        while self.retired_nodes > RETIRED_NODES {
+            let Some((stamp, hash)) = self.retired_order.pop_front() else {
+                break;
+            };
+            if self
+                .retired
+                .get(&hash)
+                .is_some_and(|(kept, _)| *kept == stamp)
+                && let Some((_, scope)) = self.retired.remove(&hash)
+            {
+                self.retired_nodes -= scope.nodes.len();
+                self.free_nodes.extend(scope.nodes);
+            }
+        }
+        self.requests.clear();
 
         // Every node an element requested this frame had its children set to nodes also
-        // requested this frame, so an unrequested node's parent is unrequested too (or it
-        // has none). Clearing their children therefore detaches all of them without
-        // touching the live tree. Measure functions can hold on to anything, so they're
-        // dropped now rather than when the node is reused or removed.
+        // requested this frame, so an unrequested node's parent is unrequested too, kept in a
+        // retired scope, or it has none. Clearing their children and taking them out of a
+        // retired parent therefore detaches all of them without touching the live tree.
+        // Measure functions can hold on to anything, so they're dropped now rather than when
+        // the node is reused or removed.
         for &id in &self.free_nodes {
             contexts.remove(node_key(id));
             if taffy.child_count(id) > 0 {
                 taffy.set_children(id, &[]).expect(EXPECT_MESSAGE);
+            }
+            if let Some(parent) = taffy.parent(id) {
+                taffy.remove_child(parent, id).expect(EXPECT_MESSAGE);
             }
         }
         debug_assert!(self.free_nodes.iter().all(|&id| taffy.parent(id).is_none()));
@@ -1272,17 +1643,20 @@ impl Loose {
     const GAP: u32 = 1 << 18;
     const FLEX_BASIS: u32 = 1 << 20;
 
-    /// The bits of the sides of `edges` that differ from `was`, from `first` on.
-    fn edges<T: PartialEq + Clone + Debug + Default>(
+    /// The bits of the sides of `edges` that differ from `was` by other than whole device pixels
+    /// of `(rem_size, scale_factor)`, from `first` on.
+    fn edges<T: PartialEq + Clone + Debug + Default + Step>(
         edges: &Edges<T>,
         was: &Edges<T>,
         first: u32,
+        (rem_size, scale_factor): (Pixels, f32),
     ) -> u32 {
+        let moved = |now: &T, was: &T| now != was && !now.steps_whole(was, rem_size, scale_factor);
         [
-            edges.top != was.top,
-            edges.right != was.right,
-            edges.bottom != was.bottom,
-            edges.left != was.left,
+            moved(&edges.top, &was.top),
+            moved(&edges.right, &was.right),
+            moved(&edges.bottom, &was.bottom),
+            moved(&edges.left, &was.left),
         ]
         .into_iter()
         .enumerate()
@@ -1290,21 +1664,61 @@ impl Loose {
         .fold(0, |bits, (side, _)| bits | first << side)
     }
 
-    /// The bits of the axes of `size` that differ from `was`, from `first` on.
-    fn size<T: PartialEq + Clone + Debug + Default>(
+    /// The bits of the axes of `size` that differ from `was` by other than whole device pixels
+    /// of `(rem_size, scale_factor)`, from `first` on.
+    fn size<T: PartialEq + Clone + Debug + Default + Step>(
         size: &Size<T>,
         was: &Size<T>,
         first: u32,
+        (rem_size, scale_factor): (Pixels, f32),
     ) -> u32 {
-        let width = match size.width != was.width {
+        let moved = |now: &T, was: &T| now != was && !now.steps_whole(was, rem_size, scale_factor);
+        let width = match moved(&size.width, &was.width) {
             true => first,
             false => 0,
         };
-        let height = match size.height != was.height {
+        let height = match moved(&size.height, &was.height) {
             true => first << 1,
             false => 0,
         };
         width | height
+    }
+}
+
+/// A length that can tell whether it moved from another by whole device pixels.
+trait Step {
+    /// Whether the length differs from `was` by a whole number of device pixels at
+    /// `scale_factor`, so it keeps its fraction and rounds where it did, only moved. A length
+    /// that is or was a fraction of the parent or `auto` never does.
+    fn steps_whole(&self, was: &Self, rem_size: Pixels, scale_factor: f32) -> bool;
+}
+
+impl Step for AbsoluteLength {
+    fn steps_whole(&self, was: &Self, rem_size: Pixels, scale_factor: f32) -> bool {
+        let step = (self.to_pixels(rem_size) - was.to_pixels(rem_size)).0 * scale_factor;
+        (step - step.round()).abs() <= MOTION_SLACK
+    }
+}
+
+impl Step for DefiniteLength {
+    fn steps_whole(&self, was: &Self, rem_size: Pixels, scale_factor: f32) -> bool {
+        match (self, was) {
+            (DefiniteLength::Absolute(now), DefiniteLength::Absolute(was)) => {
+                now.steps_whole(was, rem_size, scale_factor)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Step for Length {
+    fn steps_whole(&self, was: &Self, rem_size: Pixels, scale_factor: f32) -> bool {
+        match (self, was) {
+            (Length::Definite(now), Length::Definite(was)) => {
+                now.steps_whole(was, rem_size, scale_factor)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1497,20 +1911,27 @@ impl LayoutStyle {
             && length(&self.flex_basis) == length(&style.flex_basis)
     }
 
-    /// Which authored lengths, the ones that round to the grid before layout, `style` changes,
-    /// as `Loose` bits.
-    fn changed_lengths(&self, style: &Style) -> u32 {
-        let basis = match self.flex_basis != style.flex_basis {
+    /// Which authored lengths, the ones that round to the grid before layout, `style` changes
+    /// by other than whole device pixels, as `Loose` bits. A length that moves by whole device
+    /// pixels, as a sticky offset a scroll moves does, keeps its fraction and rounds as before,
+    /// so it has nothing to keep.
+    fn changed_lengths(&self, style: &Style, rem_size: Pixels, scale_factor: f32) -> u32 {
+        let grid = (rem_size, scale_factor);
+        let basis = match self.flex_basis != style.flex_basis
+            && !style
+                .flex_basis
+                .steps_whole(&self.flex_basis, rem_size, scale_factor)
+        {
             true => Loose::FLEX_BASIS,
             false => 0,
         };
-        Loose::size(&style.size, &self.size, Loose::SIZE)
-            | Loose::size(&style.min_size, &self.min_size, Loose::MIN_SIZE)
-            | Loose::size(&style.max_size, &self.max_size, Loose::MAX_SIZE)
-            | Loose::edges(&style.inset, &self.inset, Loose::INSET)
-            | Loose::edges(&style.margin, &self.margin, Loose::MARGIN)
-            | Loose::edges(&style.padding, &self.padding, Loose::PADDING)
-            | Loose::size(&style.gap, &self.gap, Loose::GAP)
+        Loose::size(&style.size, &self.size, Loose::SIZE, grid)
+            | Loose::size(&style.min_size, &self.min_size, Loose::MIN_SIZE, grid)
+            | Loose::size(&style.max_size, &self.max_size, Loose::MAX_SIZE, grid)
+            | Loose::edges(&style.inset, &self.inset, Loose::INSET, grid)
+            | Loose::edges(&style.margin, &self.margin, Loose::MARGIN, grid)
+            | Loose::edges(&style.padding, &self.padding, Loose::PADDING, grid)
+            | Loose::size(&style.gap, &self.gap, Loose::GAP, grid)
             | basis
     }
 
@@ -1800,7 +2221,7 @@ mod tests {
     use crate::{
         AnyElement, AnyWindowHandle, AppContext as _, Context, Element, ElementId, GlobalElementId,
         InspectorElementId, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-        Styled as _, TestAppContext, div, px,
+        Styled as _, TestAppContext, canvas, div, px,
         randomized_element_tree::{RandomizedElementTree, RandomizedElementTreeConfig},
         rems,
     };
@@ -1962,6 +2383,68 @@ mod tests {
             _: &mut App,
         ) {
         }
+    }
+
+    #[crate::test]
+    fn an_element_back_after_frames_away_finds_its_layout(cx: &mut TestAppContext) {
+        // The element with an id leaves for two frames and comes back as it was, so its
+        // retired scope still holds every node it needs.
+        let tree = |shown: bool| {
+            frame(move |_| {
+                let mut root = div().flex().flex_col().child(
+                    div()
+                        .id("stays")
+                        .h(px(10.))
+                        .debug_selector(|| "stays".into()),
+                );
+                if shown {
+                    root = root.child(
+                        div()
+                            .id("away")
+                            .flex()
+                            .p(px(3.))
+                            .debug_selector(|| "away".into())
+                            .child(div().w(px(20.)).h(px(4.)))
+                            .child(MeasuredLeaf::new(size(px(7.), px(9.)))),
+                    );
+                }
+                root.into_any_element()
+            })
+        };
+        let fresh = assert_frames_match_uncached_with(
+            cx,
+            vec![tree(true), tree(false), tree(false), tree(true)],
+            |_| {},
+            |window| window.fresh_layout_nodes(),
+        );
+        assert_eq!(fresh[3], fresh[2], "the element back finds its nodes");
+    }
+
+    #[crate::test]
+    fn an_element_leaving_every_other_frame_keeps_the_retired_queue_bounded(
+        cx: &mut TestAppContext,
+    ) {
+        let tree = |shown: bool| {
+            frame(move |_| {
+                let mut root = div().flex().debug_selector(|| "root".into());
+                if shown {
+                    root = root.child(div().id("blinks").w(px(20.)).h(px(4.)));
+                }
+                root.into_any_element()
+            })
+        };
+        let frames = (0..400).map(|ix| tree(ix % 2 == 0)).collect();
+        let queued = assert_frames_match_uncached_with(
+            cx,
+            frames,
+            |_| {},
+            |window| window.retired_queue_len(),
+        );
+        assert!(
+            queued.iter().all(|&len| len <= 2 * 2 + 64 + 1),
+            "{:?}",
+            &queued[queued.len() - 10..]
+        );
     }
 
     #[crate::test]
@@ -2259,7 +2742,7 @@ mod tests {
         });
         let root = window.root(cx).expect("window should have a root");
         let mut node_counts = Vec::new();
-        for _ in 0..20 {
+        for _ in 0..120 {
             root.update(cx, |tree, cx| tree.churn_element_ids(cx));
             let node_count = cx
                 .update_window(window.into(), |_, window, cx| {
@@ -2269,11 +2752,19 @@ mod tests {
                 .expect("window should remain open");
             node_counts.push(node_count);
         }
-        // Each frame's evicted nodes are kept for the next frame to reuse, and every node
-        // a frame doesn't reuse is removed, so the tree stays the size of one frame.
+        // Each frame's evicted nodes are kept for the next frame to reuse, the scopes of the
+        // last frames are retired up to `RETIRED_NODES`, and every other node is removed, so
+        // the tree stays within one frame, its free nodes and the retired ones.
+        let frame = node_counts[0];
         assert!(
-            node_counts.windows(2).all(|pair| pair[0] == pair[1]),
+            node_counts
+                .iter()
+                .all(|&count| count <= 2 * frame + RETIRED_NODES),
             "{node_counts:?}"
+        );
+        assert!(
+            node_counts[100..].iter().max() <= node_counts[40..100].iter().max(),
+            "the tree stops growing once the retired scopes fill up: {node_counts:?}"
         );
     }
 
@@ -2322,6 +2813,32 @@ mod tests {
                 with_snap(None, None, 2.0),
             ],
         );
+    }
+
+    /// A node a replaying view kept was laid out in no frame since its last render, so a length
+    /// that changed by then rounds onto the grid at once, as it would for a node made afresh,
+    /// rather than springing as if an animation had moved it.
+    #[test]
+    fn a_node_kept_by_a_replay_does_not_spring_on_its_next_render() {
+        let mut engine = TaffyLayoutEngine::new();
+        let scope = PathHash::EMPTY.extend(&ElementId::Name("kept".into()));
+        let style = |width: f32| Style {
+            size: Size {
+                width: px(width).into(),
+                height: px(10.).into(),
+            },
+            ..Style::default()
+        };
+        let mark = engine.scope_mark();
+        let id = engine.request_layout(scope, &style(10.), px(16.), 1., true, &[]);
+        let runs = engine.scopes_since(mark);
+        engine.clear();
+        engine.keep_scopes(&runs);
+        engine.clear();
+        engine.set_motion(true, Duration::from_millis(16));
+        let again = engine.request_layout(scope, &style(10.5), px(16.), 1., true, &[]);
+        assert_eq!(again, id, "the kept node is found again");
+        assert_eq!(engine.cache.nodes[node_key(id.0)].springing, 0);
     }
 
     #[test]
@@ -2459,6 +2976,77 @@ mod tests {
         }
         // nothing asked for this frame, so a change jumps to whole pixels
         assert_eq!(draw(12.2, 20.0, false), (12.0, 32.0));
+    }
+
+    /// A box held at the top by a `top` a scroll moves by whole device pixels, as a sticky table
+    /// head, while something else in the window asks for every frame. It notes whether it was drawn gliding
+    /// and whether any view was left to settle.
+    struct Stuck {
+        top: Rc<Cell<f32>>,
+        seen: Rc<Cell<(bool, bool)>>,
+    }
+
+    impl Render for Stuck {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            window.request_animation_frame();
+            let seen = self.seen.clone();
+            div().size_full().child(
+                div()
+                    .absolute()
+                    .top(px(self.top.get()))
+                    .w(px(20.))
+                    .h(px(10.))
+                    .debug_selector(|| "stuck".into())
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |_, _, window, _| seen.set(window.motion_state()),
+                        )
+                        .size_full(),
+                    ),
+            )
+        }
+    }
+
+    #[crate::test]
+    fn a_box_moved_by_whole_pixels_while_something_animates_stays_on_the_grid(
+        cx: &mut TestAppContext,
+    ) {
+        let top = Rc::new(Cell::new(10.25));
+        let seen = Rc::new(Cell::new((false, false)));
+        let window = cx.open_window(size(px(800.), px(600.)), {
+            let (top, seen) = (top.clone(), seen.clone());
+            move |_, _| Stuck { top, seen }
+        });
+        let window = AnyWindowHandle::from(window);
+        let mut draw = |at: f32| {
+            top.set(at);
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.update_window(window, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                window.rendered_frame.debug_bounds["stuck"].top().0
+            })
+            .expect("window should remain open")
+        };
+
+        // The test window draws at scale 2, so the box starts half a device pixel off the grid,
+        // rounds onto it, and then moves by whole device pixels, keeping that half.
+        for (at, drawn) in [
+            (10.25, 10.0),
+            (12.25, 12.0),
+            (15.75, 15.5),
+            (15.75, 15.5),
+            (9.25, 9.0),
+        ] {
+            assert_eq!(draw(at), drawn, "at {at}");
+            // nothing to glide or keep, so the view holding it is free to replay next frame
+            assert_eq!(seen.get(), (false, false), "at {at}");
+        }
+        // a move by a fraction of a device pixel is still motion, which glides off the grid
+        let glided = draw(9.4);
+        assert!((glided - 9.4).abs() < 1e-4, "{glided}");
+        assert_eq!(seen.get(), (true, true));
     }
 
     /// A box without an ID that shows up in front of another, and takes over the layout node the

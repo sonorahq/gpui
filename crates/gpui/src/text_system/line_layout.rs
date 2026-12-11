@@ -809,6 +809,9 @@ impl WrappedLineLayout {
     }
 }
 
+/// How many lines [`Retired`] keeps.
+const RETIRED_LINES: usize = 2048;
+
 /// Moves the layouts in `unused` that are held outside the cache into `cache`, and drops
 /// the rest. The two never share a key, so only the smaller map's entries are moved.
 fn keep_held_layouts<V>(
@@ -820,6 +823,59 @@ fn keep_held_layouts<V>(
         std::mem::swap(cache, unused);
     }
     cache.extend(unused.drain());
+}
+
+/// Moves the lines in `unused` that are held outside the cache into `cache`, and retires the
+/// rest. The two never share a key, so only the smaller map's entries are moved.
+fn keep_held_lines(
+    cache: &mut FxHashMap<Arc<CacheKey>, Arc<LineLayout>>,
+    unused: &mut FxHashMap<Arc<CacheKey>, Arc<LineLayout>>,
+    retired: &mut Retired,
+) {
+    unused.retain(|key, layout| {
+        let held = Arc::strong_count(layout) > 1;
+        if !held {
+            retired.keep(key.clone(), layout.clone());
+        }
+        held
+    });
+    if unused.len() > cache.len() {
+        std::mem::swap(cache, unused);
+    }
+    cache.extend(unused.drain());
+}
+
+/// Shaped lines no frame used lately, kept for a while so that text coming back into view, as
+/// the rows of a list scrolled back do, is not shaped again. Shaping gives the same layout for
+/// the same key while the fonts stay, so a retired line is exactly what shaping would give.
+/// Wrapped lines are not kept, since wrapping a shaped line again is cheap and a kept wrapped
+/// line would hold its shaped line in the frame caches.
+#[derive(Default)]
+struct Retired {
+    layouts: FxHashMap<Arc<CacheKey>, (u64, Arc<LineLayout>)>,
+    /// Counts the lines retired, which orders them by age.
+    clock: u64,
+}
+
+impl Retired {
+    /// Keeps `layout`, dropping the older half of what it holds once it holds more than
+    /// [`RETIRED_LINES`].
+    fn keep(&mut self, key: Arc<CacheKey>, layout: Arc<LineLayout>) {
+        self.clock += 1;
+        self.layouts.insert(key, (self.clock, layout));
+        if self.layouts.len() > RETIRED_LINES {
+            let oldest_kept = self.clock - (RETIRED_LINES / 2) as u64;
+            self.layouts
+                .retain(|_, (retired, _)| *retired > oldest_kept);
+        }
+    }
+
+    /// Takes the line retired under `key`, if any.
+    fn take(&mut self, key: &dyn AsCacheKeyRef) -> Option<(Arc<CacheKey>, Arc<LineLayout>)> {
+        self.layouts
+            .remove_entry(key)
+            .map(|(key, (_, layout))| (key, layout))
+    }
 }
 
 pub(crate) struct LineLayoutCache {
@@ -842,6 +898,7 @@ struct WrapScratch {
 struct LineLayoutCacheState {
     previous_frame: FrameCache,
     current_frame: FrameCache,
+    retired_lines: Retired,
 }
 
 #[derive(Default)]
@@ -857,6 +914,35 @@ pub(crate) struct LineLayoutIndex {
     font_generation: usize,
     lines_index: usize,
     wrapped_lines_index: usize,
+}
+
+impl LineLayoutIndex {
+    /// Whether `inner` lies within `outer`, in the same font generation.
+    pub(crate) fn within(inner: &Range<Self>, outer: &Range<Self>) -> bool {
+        inner.start.font_generation == outer.start.font_generation
+            && inner.end.font_generation == outer.end.font_generation
+            && outer.start.lines_index <= inner.start.lines_index
+            && inner.end.lines_index <= outer.end.lines_index
+            && outer.start.wrapped_lines_index <= inner.start.wrapped_lines_index
+            && inner.end.wrapped_lines_index <= outer.end.wrapped_lines_index
+    }
+
+    /// Whether two indices come from the same font generation, which is all a reuse carries
+    /// layouts across.
+    pub(crate) fn same_generation(&self, other: &Self) -> bool {
+        self.font_generation == other.font_generation
+    }
+
+    /// This index moved along with a run of reused layouts that started at `from` and starts at
+    /// `to` now.
+    pub(crate) fn moved(&self, from: &Self, to: &Self) -> Self {
+        Self {
+            font_generation: to.font_generation,
+            lines_index: self.lines_index - from.lines_index + to.lines_index,
+            wrapped_lines_index: self.wrapped_lines_index - from.wrapped_lines_index
+                + to.wrapped_lines_index,
+        }
+    }
 }
 
 impl LineLayoutCache {
@@ -896,6 +982,7 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            ..
         } = &mut *state;
 
         for key in &previous_frame.used_lines[range.start.lines_index..range.end.lines_index] {
@@ -933,6 +1020,7 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            retired_lines,
         } = &mut *self.state.borrow_mut();
         std::mem::swap(previous_frame, current_frame);
         // Text that kept its measurement isn't shaped again, so the layouts it holds must
@@ -941,7 +1029,11 @@ impl LineLayoutCache {
             &mut previous_frame.wrapped_lines,
             &mut current_frame.wrapped_lines,
         );
-        keep_held_layouts(&mut previous_frame.lines, &mut current_frame.lines);
+        keep_held_lines(
+            &mut previous_frame.lines,
+            &mut current_frame.lines,
+            retired_lines,
+        );
         current_frame.used_lines.clear();
         current_frame.used_wrapped_lines.clear();
     }
@@ -1058,8 +1150,14 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            retired_lines,
+            ..
         } = &mut *state;
-        if let Some((key, layout)) = previous_frame.lines.remove_entry(key) {
+        let kept = match previous_frame.lines.remove_entry(key) {
+            Some(entry) => Some(entry),
+            None => retired_lines.take(key),
+        };
+        if let Some((key, layout)) = kept {
             current_frame.lines.insert(key.clone(), layout.clone());
             current_frame.used_lines.push(key);
             layout
@@ -1406,7 +1504,50 @@ mod tests {
         }
 
         assert!(Arc::ptr_eq(&shape("held"), &held));
+        assert!(dropped.upgrade().is_some(), "an unused layout is retired");
+        // Every other text retires after it, so it is among the oldest when the store overflows.
+        for ix in 0..RETIRED_LINES {
+            let runs = [TextRun {
+                len: 1,
+                font: font(".ZedMono"),
+                ..Default::default()
+            }];
+            let text =
+                SharedString::from(format!("{}", char::from_u32(0x4e00 + ix as u32).unwrap()));
+            text_system
+                .shape_text(text, px(14.), &runs, None, None)
+                .unwrap();
+            text_system.finish_frame();
+            text_system.finish_frame();
+        }
         assert!(dropped.upgrade().is_none());
+    }
+
+    #[test]
+    fn text_no_frame_used_lately_comes_back_without_shaping_again() {
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let shape = |text: &'static str| {
+            let runs = [TextRun {
+                len: text.len(),
+                font: font(".ZedMono"),
+                ..Default::default()
+            }];
+            text_system.shape_line(text.into(), px(14.), &runs, None)
+        };
+
+        let first = Arc::downgrade(&shape("a row scrolled away").layout);
+        for _ in 0..5 {
+            text_system.finish_frame();
+        }
+
+        let again = shape("a row scrolled away");
+        assert!(
+            first
+                .upgrade()
+                .is_some_and(|first| Arc::ptr_eq(&first, &again.layout)),
+            "the line is not shaped again"
+        );
     }
 
     fn glyph_at(x: f32, index: usize) -> ShapedGlyph {
