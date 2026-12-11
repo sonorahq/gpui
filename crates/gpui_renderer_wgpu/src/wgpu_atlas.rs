@@ -832,8 +832,9 @@ mod tests {
                 .storage
                 .get(wide_tile.texture_id)
                 .context("wide texture should exist")?;
-            assert_eq!(wide_texture.texture.width(), 1400);
-            assert_eq!(wide_texture.texture.height(), 300);
+            // The image keeps a texel of its own edge on every side.
+            assert_eq!(wide_texture.texture.width(), 1402);
+            assert_eq!(wide_texture.texture.height(), 302);
         }
 
         assert!(!atlas.take_dropped_textures());

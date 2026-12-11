@@ -2061,6 +2061,11 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                         let tile = self.backend.insert(kind, is_image, padded_size, &padded)?;
                         inset_tile(tile, SVG_TILE_PADDING)
                     }
+                    AtlasKey::Image(_) => {
+                        let (padded_size, padded) = pad_image(size, &bytes);
+                        let tile = self.backend.insert(kind, is_image, padded_size, &padded)?;
+                        inset_tile(tile, IMAGE_TILE_PADDING)
+                    }
                     _ => self.backend.insert(kind, is_image, size, &bytes)?,
                 };
                 entry.insert(tile);
@@ -2118,6 +2123,50 @@ fn pad_alpha_mask(size: Size<DevicePixels>, bytes: &[u8]) -> (Size<DevicePixels>
         for (row, source) in bytes.chunks_exact(width).take(height).enumerate() {
             let start = (row + pad) * padded_width + pad;
             padded[start..start + width].copy_from_slice(source);
+        }
+    }
+    let padded_size = Size {
+        width: DevicePixels(padded_width as i32),
+        height: DevicePixels(padded_height as i32),
+    };
+    (padded_size, padded)
+}
+
+/// Texels kept around every image tile, each a copy of the image's nearest edge texel. An image
+/// drawn scaled or at a fractional offset makes the linear sampler read up to one texel past
+/// the tile's edge, which would otherwise blend in the image packed next to it. Copies of the
+/// edge keep the border as opaque as the image, where transparent texels would fade it.
+const IMAGE_TILE_PADDING: i32 = 1;
+
+/// Copies a four-bytes-per-texel image into the middle of a buffer that is
+/// [`IMAGE_TILE_PADDING`] larger on every side, filling the border with its edge texels.
+fn pad_image(size: Size<DevicePixels>, bytes: &[u8]) -> (Size<DevicePixels>, Vec<u8>) {
+    const TEXEL: usize = 4;
+    let width = size.width.0.max(0) as usize;
+    let height = size.height.0.max(0) as usize;
+    let pad = IMAGE_TILE_PADDING as usize;
+    let padded_width = width + 2 * pad;
+    let padded_height = height + 2 * pad;
+    let stride = padded_width * TEXEL;
+    let mut padded = vec![0u8; stride * padded_height];
+    if width > 0 && height > 0 {
+        for (row, source) in bytes.chunks_exact(width * TEXEL).take(height).enumerate() {
+            let line = &mut padded[(row + pad) * stride..(row + pad + 1) * stride];
+            line[pad * TEXEL..(pad + width) * TEXEL].copy_from_slice(source);
+            let (first, last) = (&source[..TEXEL], &source[(width - 1) * TEXEL..]);
+            for texel in 0..pad {
+                line[texel * TEXEL..(texel + 1) * TEXEL].copy_from_slice(first);
+                let right = pad + width + texel;
+                line[right * TEXEL..(right + 1) * TEXEL].copy_from_slice(last);
+            }
+        }
+        for row in 0..pad {
+            padded.copy_within(pad * stride..(pad + 1) * stride, row * stride);
+            let bottom = pad + height + row;
+            padded.copy_within(
+                (pad + height - 1) * stride..(pad + height) * stride,
+                bottom * stride,
+            );
         }
     }
     let padded_size = Size {

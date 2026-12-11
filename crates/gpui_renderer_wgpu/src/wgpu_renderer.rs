@@ -7062,6 +7062,64 @@ mod tests {
         Ok(())
     }
 
+    /// An image drawn scaled at a fractional offset keeps its edge, where the linear sampler
+    /// would otherwise blend in the image the atlas packed next to it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_moving_image_never_samples_its_neighbour() -> anyhow::Result<()> {
+        use gpui::{AtlasKey, AtlasTile, ImageId, RenderImageParams};
+        use std::borrow::Cow;
+
+        const SIDE: i32 = 16;
+        let mut renderer = WgpuHeadlessRenderer::with_alpha_mode(wgpu::CompositeAlphaMode::Opaque)?;
+        let atlas = renderer.sprite_atlas();
+        let insert = |id: usize, texel: u8| -> anyhow::Result<AtlasTile> {
+            let key = AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            });
+            let bytes = vec![texel; (SIDE * SIDE * 4) as usize];
+            atlas
+                .get_or_insert_with(key, &mut || {
+                    Ok(Some((device_size(SIDE, SIDE), Cow::Owned(bytes.clone()))))
+                })?
+                .context("the image gets a tile")
+        };
+        // The atlas packs the white image first, so the black one lies right beside it.
+        insert(1, 0xff)?;
+        let black = insert(2, 0x00)?;
+
+        let bounds = Bounds {
+            origin: point(ScaledPixels(10.4), ScaledPixels(10.6)),
+            size: gpui::size(ScaledPixels(40.), ScaledPixels(40.)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::black()));
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile: black,
+            grayscale: false.into(),
+            opacity: 1.,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+        });
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+
+        let brightest = image
+            .pixels()
+            .map(|pixel| pixel.0[..3].iter().copied().max().unwrap_or(0))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            brightest <= 2,
+            "the black image's edge picked up {brightest}/255 from its neighbour"
+        );
+        Ok(())
+    }
+
     /// Backdrops over content that did not change sample the blur an earlier frame kept, and
     /// match a renderer that blurs it, on the software adapter's blur and the pyramid alike. A
     /// change elsewhere keeps the kept blurs, and a change under a backdrop blurs again.
