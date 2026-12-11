@@ -143,6 +143,8 @@ pub(crate) struct Shift {
     pub(crate) outer: (Bounds<ScaledPixels>, Bounds<ScaledPixels>),
     /// The same two masks as hitboxes take them, in logical pixels and cut to the window.
     pub(crate) hitbox_outer: (Bounds<Pixels>, Bounds<Pixels>),
+    /// The window in device pixels, which a backdrop's mask is cut to.
+    pub(crate) visible: Bounds<ScaledPixels>,
 }
 
 /// What a replay that moves a run of paint operations has to know about them, gathered once
@@ -161,6 +163,9 @@ pub(crate) struct Footprint {
     /// Along each axis, whether a mask took the outer span there while it cut narrower along
     /// the other axis. Such a mask follows the outer one along this axis when the view moves.
     pub(crate) partial: [bool; 2],
+    /// Along each axis, whether a backdrop took the span of the outer mask cut to the window
+    /// there, which it follows when the view moves as other masks follow the outer one.
+    pub(crate) windowed: [bool; 2],
     /// Along each axis, how far the things left out whole before the start of the mask around
     /// the run reach, which stay out while they do not reach its start after a move.
     pub(crate) before: [Option<f32>; 2],
@@ -388,6 +393,19 @@ impl Shift {
         remask(mask, self.outer, self.device)
     }
 
+    /// The mask a backdrop moved along clips to. A backdrop clips to the mask around it cut to
+    /// the window, so along an axis where it spanned that cut mask it takes the mask around the
+    /// view now, and it is cut to the window again, as painting it there would.
+    fn backdrop_mask(&self, mask: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        let from = self.outer.0;
+        let uncut = remask(
+            mask,
+            (from.intersect(&self.visible), from),
+            Point::default(),
+        );
+        self.mask(uncut).intersect(&self.visible)
+    }
+
     fn content_mask(&self, mask: ContentMask<ScaledPixels>) -> ContentMask<ScaledPixels> {
         ContentMask {
             bounds: self.mask(mask.bounds),
@@ -444,7 +462,9 @@ impl Shift {
             }),
             Primitive::Backdrop(backdrop) => Primitive::Backdrop(Backdrop {
                 bounds: self.bounds(backdrop.bounds),
-                content_mask: self.content_mask(backdrop.content_mask),
+                content_mask: ContentMask {
+                    bounds: self.backdrop_mask(backdrop.content_mask.bounds),
+                },
                 ..backdrop
             }),
             Primitive::Quad(quad) => Primitive::Quad(Quad {
@@ -517,7 +537,29 @@ impl Footprint {
                 None => (bounds, size),
             });
         }
+        self.include_mask(same_along(&mask, &outer), mask);
+    }
+
+    /// Takes in a backdrop drawing inside `mask`, which is the mask it was painted in cut to
+    /// `visible`, the window. Along an axis where it spans the outer mask cut to the window it
+    /// follows the outer mask, since a replay cuts it to the window again.
+    fn include_backdrop(
+        &mut self,
+        mask: Bounds<ScaledPixels>,
+        outer: Bounds<ScaledPixels>,
+        visible: Bounds<ScaledPixels>,
+    ) {
         let same = same_along(&mask, &outer);
+        let cut = same_along(&mask, &outer.intersect(&visible));
+        for axis in 0..2 {
+            self.windowed[axis] |= cut[axis] && !same[axis];
+        }
+        self.include_mask([0, 1].map(|axis| same[axis] || cut[axis]), mask);
+    }
+
+    /// Notes a mask that follows the outer one along the axes `same` and cuts narrower along
+    /// the others.
+    fn include_mask(&mut self, same: [bool; 2], mask: Bounds<ScaledPixels>) {
         for axis in 0..2 {
             match same[axis] {
                 true => self.partial[axis] |= !same[1 - axis],
@@ -794,12 +836,14 @@ impl Scene {
     }
 
     /// What a replay that moves the paint operations `range` has to know about them, with
-    /// `culled` what they left out whole and `outer` the device mask they were painted inside.
+    /// `culled` what they left out whole, `outer` the device mask they were painted inside and
+    /// `visible` the window in device pixels.
     pub(crate) fn footprint(
         &self,
         range: Range<usize>,
         culled: &[Culled],
         outer: Bounds<ScaledPixels>,
+        visible: Bounds<ScaledPixels>,
     ) -> Footprint {
         let mut footprint = Footprint::default();
         for culled in culled {
@@ -811,6 +855,13 @@ impl Scene {
                     match primitive {
                         Primitive::Path(_) | Primitive::Surface(_) | Primitive::NativeView(_) => {
                             footprint.fixed = true;
+                        }
+                        Primitive::Backdrop(backdrop) => {
+                            footprint.include_backdrop(
+                                backdrop.content_mask.bounds,
+                                outer,
+                                visible,
+                            );
                         }
                         primitive => {
                             let solid = matches!(
@@ -2910,6 +2961,7 @@ mod layer_filter_tests {
             device: point(ScaledPixels(0.0), ScaledPixels(30.0)),
             outer: (mask, mask),
             hitbox_outer: (logical, logical),
+            visible: mask,
         };
         let mut replayed = Scene::default();
         replayed.insert_primitive(ground());
@@ -2936,6 +2988,51 @@ mod layer_filter_tests {
         assert_eq!(bounds(&replayed), bounds(&fresh));
         assert!(drawn_as_painted(&fresh));
         assert!(drawn_as_painted(&replayed));
+    }
+
+    /// A backdrop clipped by the mask around its view cut to the window follows that mask when
+    /// the view moves, as one spanning the mask around it does, and comes back cut to the window
+    /// as painting it at the new place cuts it.
+    #[test]
+    fn a_moved_backdrop_follows_the_mask_around_its_view_cut_to_the_window() {
+        // The frame runs 64 pixels past the bottom of a 400 pixel tall window.
+        let outer = rect(0.0, 36.0, 300.0, 428.0);
+        let visible = rect(0.0, 0.0, 300.0, 400.0);
+        let backdrop = |y: f32| Backdrop {
+            bounds: rect(20.0, y, 200.0, 32.0),
+            content_mask: ContentMask {
+                bounds: outer.intersect(&visible),
+            },
+            blur: 8.0,
+            opacity: 1.0,
+            ..Default::default()
+        };
+        let mut painted = Scene::default();
+        let start = painted.len();
+        painted.insert_primitive(backdrop(100.0));
+        let range = start..painted.len();
+        let footprint = painted.footprint(range, &[], outer, visible);
+        assert_eq!(footprint.inner, [None, None]);
+        assert_eq!(footprint.windowed, [false, true]);
+
+        let logical = Bounds::new(
+            Point::default(),
+            crate::size(crate::px(300.0), crate::px(400.0)),
+        );
+        let shift = Shift {
+            logical: point(crate::px(0.0), crate::px(-30.0)),
+            device: point(ScaledPixels(0.0), ScaledPixels(-30.0)),
+            outer: (outer, outer),
+            hitbox_outer: (logical, logical),
+            visible,
+        };
+        let Primitive::Backdrop(moved) = shift.primitive(Primitive::Backdrop(backdrop(100.0)))
+        else {
+            panic!("a moved backdrop stays a backdrop");
+        };
+        let fresh = backdrop(70.0);
+        assert_eq!(moved.bounds, fresh.bounds);
+        assert_eq!(moved.content_mask, fresh.content_mask);
     }
 
     /// The order of every primitive, in paint order.

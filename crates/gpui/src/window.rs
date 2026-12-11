@@ -5759,6 +5759,18 @@ impl Window {
         );
     }
 
+    /// The window in device pixels, without the overscan past its right and bottom edges.
+    pub(crate) fn device_viewport(&self) -> Bounds<ScaledPixels> {
+        let scale_factor = self.scale_factor();
+        Bounds::new(
+            Point::default(),
+            size(
+                ScaledPixels((self.viewport_size.width.0 * scale_factor).round()),
+                ScaledPixels((self.viewport_size.height.0 * scale_factor).round()),
+            ),
+        )
+    }
+
     /// The device mask a primitive painted here gets.
     pub(crate) fn primitive_mask(&self) -> Bounds<ScaledPixels> {
         self.cover_bounds(self.content_mask().bounds)
@@ -5839,6 +5851,19 @@ impl Window {
             !rigid[axis]
                 && footprint.partial[axis]
                 && (holds_along(was, from, axis) || holds_along(now, to, axis))
+        }) {
+            return None;
+        }
+        // A backdrop that took the outer mask cut to the window follows it, unless the view
+        // holds that cut mask along an axis it moves along or the mask around it changed, where
+        // an element of its own could have cut it.
+        let viewport = self.device_viewport();
+        let moves = [device.x.0 != 0., device.y.0 != 0.];
+        if (0..2).any(|axis| {
+            footprint.windowed[axis]
+                && (moves[axis] || !rigid[axis])
+                && (holds_along(was, from.intersect(&viewport), axis)
+                    || holds_along(now, to.intersect(&viewport), axis))
         }) {
             return None;
         }
@@ -5971,6 +5996,7 @@ impl Window {
             device,
             outer: (from, to),
             hitbox_outer: (hitbox_from, hitbox_to),
+            visible: viewport,
         };
         // The view shows the pointer only through its hitboxes, so it replays as long as the
         // move keeps the pointer over the same ones, as rows of a list scrolled under a pointer
@@ -7048,13 +7074,7 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         // A backdrop shows only in the window, never in the overscan another one reads.
-        let visible = Bounds::new(
-            Point::default(),
-            size(
-                ScaledPixels((self.viewport_size.width.0 * scale_factor).round()),
-                ScaledPixels((self.viewport_size.height.0 * scale_factor).round()),
-            ),
-        );
+        let visible = self.device_viewport();
         self.next_frame.scene.insert_primitive(Backdrop {
             order: 0,
             corner_smoothing,

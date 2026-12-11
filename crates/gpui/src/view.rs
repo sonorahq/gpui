@@ -958,6 +958,7 @@ fn paint_view(
                                 paint_start.scene_index..paint_end.scene_index,
                                 culled,
                                 window.primitive_mask(),
+                                window.device_viewport(),
                             ));
                         }
                         element_state.culled.clear();
