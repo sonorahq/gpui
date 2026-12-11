@@ -10,7 +10,7 @@ use crate::{
     taffy::Unrounded,
 };
 use anyhow::Result;
-use collections::FxHashSet;
+use gpui_util::collections::FxHashSet;
 use refineable::Refineable;
 use std::{
     any::{TypeId, type_name},

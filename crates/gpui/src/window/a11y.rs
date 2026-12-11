@@ -1,6 +1,8 @@
 //! Accessibility support, provided by [AccessKit][accesskit].
 //!
-//! There are user-facing guide-level docs [here](crate::_accessibility).
+//! For a guide to making your app accessible, see the
+//! [Accessibility chapter](https://gpui.rs/docs/app/accessibility/) of the GPUI
+//! documentation.
 //!
 //! ## Architecture
 //!
@@ -116,7 +118,7 @@ pub(crate) mod debug;
 use crate::scene::Shift;
 use crate::{App, Bounds, FocusId, Pixels, SharedString, Window};
 use accesskit::{Action, NodeId, TreeUpdate};
-use collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;

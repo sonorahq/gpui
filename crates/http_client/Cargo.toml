@@ -1,9 +1,10 @@
 [package]
-name = "http_client"
-version = "0.1.0"
+name = "gpui_http_client"
+version = "0.3.0"
 edition.workspace = true
-publish = false
+publish = true
 license = "Apache-2.0"
+repository.workspace = true
 description = "A HTTP client library for Zed and GPUI"
 
 [lints]
@@ -16,6 +17,7 @@ test-support = ["dep:log"]
 path = "src/http_client.rs"
 test = false
 doctest = false
+name = "http_client"
 
 [dependencies]
 anyhow.workspace = true

@@ -2,7 +2,7 @@ name: shaders
 
 # Compiles the Metal and HLSL shaders with Apple's and Microsoft's own compilers, which only run
 # on their systems, builds the squircle example on each so the shapes can be checked by eye, and
-# runs the renderer tests there. The WGSL shaders are validated by the gpui_wgpu tests instead.
+# runs the renderer tests there. The WGSL shaders are validated by the gpui_renderer_wgpu tests instead.
 # Each job uploads the render fixture's PNGs, so a change can be compared with an earlier run.
 on:
   pull_request:
@@ -13,9 +13,10 @@ on:
       - "crates/gpui/src/shader/**"
       - "crates/gpui/src/window.rs"
       - "crates/gpui/examples/squircle.rs"
-      - "crates/gpui_apple/**"
-      - "crates/gpui_macos/**"
-      - "crates/gpui_windows/**"
+      - "crates/gpui_platform_apple/**"
+      - "crates/gpui_platform_macos/**"
+      - "crates/gpui_platform_windows/**"
+      - "crates/gpui_renderer_d3d11/**"
       - ".github/workflows/shaders.yml"
   workflow_dispatch:
 
@@ -34,7 +35,7 @@ jobs:
       # The validation layer rejects wrong load actions, texture usage and scissors outside the
       # target, which a compiler cannot catch. Shader validation adds out of bounds reads and
       # writes inside the shaders.
-      - run: cargo test --package gpui_apple --package gpui_macos
+      - run: cargo test --package gpui_platform_apple --package gpui_platform_macos
         env:
           MTL_DEBUG_LAYER: "1"
           MTL_SHADER_VALIDATION: "1"
@@ -50,14 +51,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      # The build script compiles shaders.hlsl with fxc from the Windows SDK, in release builds
-      # only. Debug builds compile them when the app starts.
+      # The build script compiles shaders.hlsl with fxc from the Windows SDK.
       - run: cargo build --release --package gpui --example squircle
       - uses: actions/upload-artifact@v4
         with:
           name: squircle-windows
           path: target/release/examples/squircle.exe
-      - run: cargo test --package gpui_windows
+      - run: cargo test --package gpui_platform_windows --package gpui_renderer_d3d11
         env:
           GPUI_RENDER_FIXTURE_OUT: ${{ runner.temp }}/render-fixture
       - uses: actions/upload-artifact@v4
