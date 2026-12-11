@@ -416,7 +416,7 @@ impl Shift {
     /// the sprite about the same point of it, so the translation takes up what the rotation and
     /// scale make of the move.
     fn transformation(&self, matrix: TransformationMatrix) -> TransformationMatrix {
-        if matrix == TransformationMatrix::unit() {
+        if matrix.is_unit() {
             return matrix;
         }
         let [[xx, xy], [yx, yy]] = matrix.rotation_scale;
@@ -4351,6 +4351,15 @@ impl TransformationMatrix {
         }
     }
 
+    /// Whether this is the unit matrix, as `== Self::unit()` answers, compared field by field
+    /// since the comparison of the nested arrays is slow on the replay path.
+    #[inline]
+    pub(crate) fn is_unit(&self) -> bool {
+        let [[xx, xy], [yx, yy]] = self.rotation_scale;
+        let [x, y] = self.translation;
+        xx == 1.0 && xy == 0.0 && yx == 0.0 && yy == 1.0 && x == 0.0 && y == 0.0
+    }
+
     /// Move the origin by a given point
     pub fn translate(self, point: Point<ScaledPixels>) -> Self {
         self.compose(Self {
@@ -4383,7 +4392,7 @@ impl TransformationMatrix {
     /// applying both transformations: first, `other`, then `self`.
     #[inline]
     pub fn compose(self, other: TransformationMatrix) -> TransformationMatrix {
-        if other == Self::unit() {
+        if other.is_unit() {
             return self;
         }
         // Perform matrix multiplication
@@ -4415,7 +4424,7 @@ impl TransformationMatrix {
 
     /// The smallest bounds that contain `bounds` once it is transformed.
     pub(crate) fn transform_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
-        if *self == Self::unit() {
+        if self.is_unit() {
             return bounds;
         }
         let [[xx, xy], [yx, yy]] = self.rotation_scale;
