@@ -46,7 +46,7 @@ use std::{
     ptr, slice,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -189,6 +189,12 @@ pub struct MetalRenderer {
     opaque: bool,
     /// Whether the last scene drawn to the layer let native views show through it.
     shows_native_views: bool,
+    /// When the last `draw` asked `nextDrawable` for a drawable and when it
+    /// got one, or `None` if it got none.
+    drawable_wait: Option<Range<Instant>>,
+    /// GPU time of the last frame `draw` rendered that finished, in
+    /// nanoseconds; zero until one has. Written by its completion handler.
+    last_gpu_time: Arc<AtomicU64>,
     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -588,6 +594,8 @@ impl MetalRenderer {
             is_unified_memory,
             opaque,
             shows_native_views: false,
+            drawable_wait: None,
+            last_gpu_time: Arc::default(),
             command_queue,
             path_tiles_pipeline_state,
             shadows_pipeline_state,
@@ -640,6 +648,19 @@ impl MetalRenderer {
 
     pub fn presents_with_transaction(&self) -> bool {
         self.presents_with_transaction
+    }
+
+    /// When the last [`Self::draw`] asked `nextDrawable` for a drawable and
+    /// when it got one, or `None` if it got none.
+    pub fn drawable_wait(&self) -> Option<Range<Instant>> {
+        self.drawable_wait.clone()
+    }
+
+    /// GPU time of the last frame [`Self::draw`] rendered that finished, once
+    /// one has.
+    pub fn last_gpu_time(&self) -> Option<Duration> {
+        let nanos = self.last_gpu_time.load(Ordering::Relaxed);
+        (nanos > 0).then_some(Duration::from_nanos(nanos))
     }
 
     pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
@@ -749,7 +770,10 @@ impl MetalRenderer {
             self.shows_native_views = shows_native_views;
             layer.setOpaque(self.opaque && !shows_native_views);
         }
-        let Some(drawable) = layer.nextDrawable() else {
+        let asked_at = Instant::now();
+        let drawable = layer.nextDrawable();
+        self.drawable_wait = drawable.is_some().then(|| asked_at..Instant::now());
+        let Some(drawable) = drawable else {
             log::error!(
                 "failed to retrieve next drawable, drawable size: {:?}",
                 layer.drawableSize()
@@ -771,6 +795,24 @@ impl MetalRenderer {
                 return;
             }
         };
+        let last_gpu_time = self.last_gpu_time.clone();
+        let block = RcBlock::new(
+            move |command_buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // SAFETY: Metal passes a non-null command buffer that stays valid
+                // for the duration of the call, and the block doesn't keep it.
+                let command_buffer = unsafe { command_buffer.as_ref() };
+                let (start, end) = (command_buffer.GPUStartTime(), command_buffer.GPUEndTime());
+                // Metal leaves GPUStartTime at 0.0 when GPU timing data is unavailable.
+                if start > 0.0 && end > start {
+                    last_gpu_time.store(((end - start) * 1e9) as u64, Ordering::Relaxed);
+                }
+            },
+        );
+        // SAFETY: Metal copies the block and invokes it once after this frame completes.
+        // It only stores to an atomic it holds a reference to.
+        unsafe {
+            command_buffer.addCompletedHandler(RcBlock::as_ptr(&block));
+        }
 
         self.frame_pacing.in_flight.fetch_add(1, Ordering::SeqCst);
         let pacing = self.frame_pacing.clone();
