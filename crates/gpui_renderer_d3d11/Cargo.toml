@@ -34,5 +34,8 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dxgi_Common",
 ] }
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+image.workspace = true
+
 [target.'cfg(target_os = "windows")'.build-dependencies]
 find-msvc-tools.workspace = true
