@@ -6988,6 +6988,80 @@ mod tests {
         scene
     }
 
+    /// A frame that asks for coarse backdrops blurs a wide backdrop a level shallower on a hardware
+    /// adapter's path, and the glass still looks like the full blur.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn coarse_backdrops_blur_a_level_shallower_and_look_alike() -> anyhow::Result<()> {
+        const SIGMA: f32 = 24.;
+        // High-contrast stripes under the glass differ by 7/255 at most, where Sonora's glass
+        // over real rows differs by 2/255.
+        let size = device_size(240, 200);
+        let bar = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(120.)),
+            size: gpui::size(ScaledPixels(240.), ScaledPixels(80.)),
+        };
+        let scene = |coarse: bool| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 240.0, 200.0, gpui::white()));
+            for (index, x) in (0..240).step_by(30).enumerate() {
+                let color = match index % 3 {
+                    0 => gpui::red(),
+                    1 => gpui::blue(),
+                    _ => gpui::green(),
+                };
+                scene.insert_primitive(solid_quad(x as f32, 100.0, 15.0, 100.0, color));
+            }
+            scene.insert_primitive(gpui::Backdrop {
+                blur: SIGMA,
+                opacity: 1.,
+                bounds: bar,
+                content_mask: ContentMask { bounds: bar },
+                saturation: 1.,
+                ..Default::default()
+            });
+            scene.coarse_backdrops = coarse;
+            scene.finish();
+            scene
+        };
+        let draw = |coarse: bool| -> anyhow::Result<(image::RgbaImage, usize)> {
+            let mut renderer =
+                WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, false)?;
+            let image = renderer.render_scene_to_image(&scene(coarse), size)?;
+            let level = renderer
+                .core
+                .backdrop_plans
+                .first()
+                .map_or(0, |plan| plan.level);
+            Ok((image, level))
+        };
+        let (exact, exact_level) = draw(false)?;
+        let (coarse, coarse_level) = draw(true)?;
+        let shallower = SoftBlur::coarse(SIGMA).context("a wide blur has a coarse form")?;
+        assert_eq!(exact_level, 0, "the full blur passes back up to the frame");
+        assert_eq!(
+            coarse_level, shallower.levels,
+            "the coarse blur samples its deepest level"
+        );
+        let widest = (0..240)
+            .flat_map(|x| (124..196).map(move |y| (x, y)))
+            .map(|(x, y)| {
+                let (a, b) = (exact.get_pixel(x, y).0, coarse.get_pixel(x, y).0);
+                a.iter()
+                    .zip(b)
+                    .map(|(a, b)| a.abs_diff(b))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            widest <= 10,
+            "coarse glass differs from the full blur by {widest}/255"
+        );
+        Ok(())
+    }
+
     /// Backdrops over content that did not change sample the blur an earlier frame kept, and
     /// match a renderer that blurs it, on the software adapter's blur and the pyramid alike. A
     /// change elsewhere keeps the kept blurs, and a change under a backdrop blurs again.
