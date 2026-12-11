@@ -1858,6 +1858,9 @@ pub struct Window {
     pub(crate) backdrop_overscan: Size<DevicePixels>,
     /// Frames left before a wider overscan than the last frame needed shrinks.
     overscan_hold_frames: u8,
+    /// Until when frames may blur backdrops a level shallower, see [`Self::coarsen_backdrops`].
+    /// `None` once the window has drawn the frame that ends it.
+    coarse_backdrops_until: Option<Instant>,
     /// Where the glyph painted last landed in device pixels, `None` when it drew nothing, so
     /// text can tell how far its glyphs reach past the boxes it culls them with.
     pub(crate) last_glyph: Option<Bounds<ScaledPixels>>,
@@ -3152,6 +3155,7 @@ impl Window {
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
             backdrop_overscan: Size::default(),
+            coarse_backdrops_until: None,
             overscan_hold_frames: 0,
             overscan_suppressed: 0,
             last_glyph: None,
@@ -3477,6 +3481,44 @@ impl Window {
             self.refreshing = true;
             self.invalidator.set_dirty(true);
         }
+    }
+
+    /// Lets the frames drawn over the next `hold` blur backdrops a level shallower, which costs
+    /// fewer passes and cannot be seen while the content under them moves. Call it on every
+    /// frame that moves such content. Once the hold ends the window draws again, so it comes to
+    /// rest with the full blur. Only the wgpu renderer has the shallower blur.
+    pub fn coarsen_backdrops(&mut self, hold: Duration, cx: &mut App) {
+        let settling = self.coarse_backdrops_until.is_some();
+        self.coarse_backdrops_until = Some(Instant::now() + hold);
+        if settling {
+            return;
+        }
+        let handle = self.handle;
+        cx.spawn(async move |cx| {
+            let mut wait = hold;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let Ok(left) = handle.update(cx, |_, window, _| {
+                    let left = window
+                        .coarse_backdrops_until
+                        .map_or(Duration::ZERO, |until| {
+                            until.saturating_duration_since(Instant::now())
+                        });
+                    if left.is_zero() {
+                        window.coarse_backdrops_until = None;
+                        window.refresh();
+                    }
+                    left
+                }) else {
+                    return;
+                };
+                if left.is_zero() {
+                    return;
+                }
+                wait = left;
+            }
+        })
+        .detach();
     }
 
     /// Close this window.
@@ -4728,6 +4770,9 @@ impl Window {
         }
         self.settle_backdrop_overscan();
         self.next_frame.scene.overscan = self.backdrop_overscan;
+        self.next_frame.scene.coarse_backdrops = self
+            .coarse_backdrops_until
+            .is_some_and(|until| Instant::now() < until);
         if !cx.mode.skip_drawing() {
             let resized =
                 self.drawn_viewport.replace(self.viewport_size) != Some(self.viewport_size);

@@ -649,6 +649,11 @@ pub struct Scene {
     /// so a backdrop blur near those edges reads what lies there instead of nothing. The
     /// renderer draws the frame this much larger and shows only the window's part of it.
     pub overscan: Size<DevicePixels>,
+    /// Whether the frame's backdrops may blur a level shallower than usual, because what lies
+    /// under them moves and the difference cannot be seen. See [`Window::coarsen_backdrops`].
+    ///
+    /// [`Window::coarsen_backdrops`]: crate::Window::coarsen_backdrops
+    pub coarse_backdrops: bool,
     animations: Vec<SpriteAnimation>,
     /// What this frame left out whole because it lay outside its clip, in the order it was
     /// left out.
@@ -710,6 +715,7 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.overscan = Size::default();
+        self.coarse_backdrops = false;
         self.animations.clear();
         self.culled.clear();
         self.shown.clear();

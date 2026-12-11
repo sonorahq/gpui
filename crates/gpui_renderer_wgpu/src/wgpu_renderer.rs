@@ -167,7 +167,8 @@ struct WgpuPipelines {
     gaussian: wgpu::RenderPipeline,
     pyramid_down: wgpu::RenderPipeline,
     pyramid_up: wgpu::RenderPipeline,
-    /// The backdrop draw over a [`SoftBlur`], made only for a software adapter.
+    /// The backdrop draw over a [`SoftBlur`]. It reads instances from a storage buffer, so an
+    /// adapter that takes them from a texture has none and always blurs through the pyramid.
     soft_backdrops: Option<wgpu::RenderPipeline>,
     blit: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
@@ -514,6 +515,25 @@ impl SoftBlur {
         })
     }
 
+    /// A blur one level shallower than [`Self::for_sigma`], for a frame whose backdrops cover
+    /// content that moves. The gaussian at the deepest level runs up to twice as wide to keep
+    /// the same spread. `None` when that leaves no level to blur at.
+    fn coarse(sigma: f32) -> Option<Self> {
+        let BlurPasses::Pyramid(pyramid) = BlurPasses::for_sigma(sigma) else {
+            return None;
+        };
+        let levels = pyramid.levels.checked_sub(1).filter(|levels| *levels > 0)?;
+        let down: f32 = (1..=levels)
+            .map(|level| DOWN_VARIANCE * texel(level - 1).powi(2))
+            .sum();
+        let sampled = texel(levels).powi(2) / 3.;
+        let rest = (sigma * sigma - down - sampled).max(0.);
+        Some(Self {
+            levels,
+            sigma: (rest.sqrt() / texel(levels)).min(SOFT_SIGMA_MOST * 2.),
+        })
+    }
+
     /// How far the gaussian reads past a texel, in texels of the deepest level.
     fn spread(self) -> f32 {
         (self.sigma * GAUSSIAN_REACH).ceil() + 1.
@@ -554,7 +574,8 @@ struct BackdropBlur {
     sigma: f32,
     /// The union of the run's bounds, which the blur covers. `None` for an empty run.
     clip: Option<Bounds<ScaledPixels>>,
-    /// The software adapter's blur, when the run needs one.
+    /// The blur without passes back up, on a software adapter or in a frame that asks for
+    /// coarse backdrops, when the run needs one.
     soft: Option<SoftBlur>,
     /// How far around `clip` the blur reads what lies under it.
     margin: ScaledPixels,
@@ -1375,7 +1396,6 @@ impl WgpuRendererCore {
         alpha_mode: wgpu::CompositeAlphaMode,
         dual_source_blending: bool,
         uses_texture_instance_data: bool,
-        software: bool,
     ) -> WgpuPipelines {
         // Diagnostic guard: verify the device actually has
         // DUAL_SOURCE_BLENDING. We have a crash report (ZED-5G1) where a
@@ -1603,7 +1623,7 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
-        let soft_backdrops = software.then(|| {
+        let soft_backdrops = (!uses_texture_instance_data).then(|| {
             create_pipeline(
                 "backdrops_soft",
                 "vs_backdrop_soft",
@@ -2761,7 +2781,6 @@ impl WgpuRendererCore {
             alpha_mode,
             dual_source_blending,
             uses_texture_instance_data,
-            software,
         );
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas_sampler"),
@@ -2934,7 +2953,6 @@ impl WgpuRendererCore {
             alpha_mode,
             self.dual_source_blending,
             self.uses_texture_instance_data,
-            self.software,
         );
         // Kept layers and backdrops were drawn and blended by the old pipelines.
         self.resources.layer_cache.clear();
@@ -3374,7 +3392,8 @@ impl WgpuRendererCore {
                             clip,
                             soft,
                             margin,
-                        } = self.backdrop_blur(&scene.backdrops[range.clone()]);
+                        } = self
+                            .backdrop_blur(&scene.backdrops[range.clone()], scene.coarse_backdrops);
                         let planned = self
                             .backdrop_plans
                             .iter_mut()
@@ -4435,8 +4454,9 @@ impl WgpuRendererCore {
         Ok(())
     }
 
-    /// How a run of backdrops blurs what lies under it.
-    fn backdrop_blur(&self, backdrops: &[Backdrop]) -> BackdropBlur {
+    /// How a run of backdrops blurs what lies under it. A `coarse` frame blurs a level
+    /// shallower where the adapter can, see [`Scene::coarse_backdrops`].
+    fn backdrop_blur(&self, backdrops: &[Backdrop], coarse: bool) -> BackdropBlur {
         let sigma = backdrops
             .iter()
             .fold(0., |widest: f32, backdrop| widest.max(backdrop.blur));
@@ -4447,7 +4467,13 @@ impl WgpuRendererCore {
             .iter()
             .map(|backdrop| backdrop.bounds)
             .reduce(|union, bounds| union.union(&bounds));
-        let soft = self.software.then(|| SoftBlur::for_sigma(sigma)).flatten();
+        let soft = match (self.software, coarse) {
+            (true, _) => SoftBlur::for_sigma(sigma),
+            (false, true) if self.resources().pipelines.soft_backdrops.is_some() => {
+                SoftBlur::coarse(sigma)
+            }
+            (false, _) => None,
+        };
         let margin = match soft {
             Some(soft) => ScaledPixels(soft.source_margin()),
             None => BlurPasses::for_sigma(sigma).source_margin(),
@@ -4480,7 +4506,7 @@ impl WgpuRendererCore {
                 continue;
             };
             let range = range.clone();
-            let blur = self.backdrop_blur(&scene.backdrops[range.clone()]);
+            let blur = self.backdrop_blur(&scene.backdrops[range.clone()], scene.coarse_backdrops);
             let (level, region) = match blur.soft {
                 // The B-spline reads two texels of the deepest level past the one a pixel falls
                 // in, as far as the blur's last pass writes.
