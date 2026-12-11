@@ -3804,7 +3804,6 @@ impl WgpuRendererCore {
         plans: &mut Vec<Plan>,
     ) {
         let extent = self.frame_extent();
-        let whole = self.whole_frame();
         layer_cache::plan_groups(scene, batches, LAYER_DEPTH, extent, groups);
         self.resources.layer_cache.begin();
         // The copies together hold at most a frame's worth of pixels.
@@ -3821,28 +3820,33 @@ impl WgpuRendererCore {
             // Merged layers share the reach of the first, which decides how far the blur reads.
             let reach = scene.effects[*first].blur_reach(extent);
             let region = self.cache_region(layer, blurred, reach);
-            let folded = folded_sigma(layer, reach, whole).is_some();
-            let rises = layer_cache::rises(scene, group, folded);
-            let rise = match rises {
-                true => region[1] as f32,
-                false => 0.,
-            };
+            let grid = self
+                .rise_grid(layer, blurred, reach)
+                .filter(|_| layer_cache::rises(scene, group));
+            let rises = grid.is_some();
+            // The key holds vertical places from the grid line at or above the region, so two
+            // frames share a key only when the group moved by whole steps of the grid.
+            let rise = grid.map_or(0., |grid| (region[1] - region[1] % grid) as f32);
+            let lingers = grid.is_some_and(|grid| grid > 1);
             if !layer_cache::write_key(scene, group, blurred, rise, &mut textures, &mut key) {
                 plans.push(Plan::Draw);
                 continue;
             }
             layer_cache::push(&mut key, &u32::from(rises));
-            // A group that rises folds its blur, which only a blur reading the whole frame does,
-            // so its reach never moves with it.
-            layer_cache::push(
-                &mut key,
-                &[
-                    reach.left().0,
-                    reach.top().0,
-                    reach.right().0,
-                    reach.bottom().0,
-                ],
-            );
+            // A group that rises on a grid reads nowhere near the top and bottom of its reach, so
+            // only the sides of its reach decide its result. One that follows every pixel blurs
+            // within the whole frame, so its reach never moves with it.
+            let sides = [reach.left().0, reach.right().0];
+            let reach = [
+                reach.left().0,
+                reach.top().0,
+                reach.right().0,
+                reach.bottom().0,
+            ];
+            match lingers {
+                true => layer_cache::push(&mut key, &sides),
+                false => layer_cache::push(&mut key, &reach),
+            }
             let generations = textures
                 .iter()
                 .map(|id| self.atlas.get_texture_info(*id).map(|info| info.generation))
@@ -3858,10 +3862,39 @@ impl WgpuRendererCore {
             plans.push(
                 self.resources
                     .layer_cache
-                    .plan(index, &key, region, rises, budget),
+                    .plan(index, &key, region, rises, lingers, budget),
             );
         }
         self.layer_key = key;
+    }
+
+    /// The steps, in device pixels, by which a layer's blurred result follows its contents when they
+    /// move up or down, or `None` when it does not. A gaussian the composite finishes follows every
+    /// whole pixel, since its pass across runs along the rows. A pyramid follows whole texels of
+    /// its deepest level, since its passes halve on a grid fixed to the frame, as long as none of
+    /// its passes reads as far up or down as the edges of its reach, where reads are clamped. A
+    /// move up or down leaves every clamp at the left and right edges as it was.
+    fn rise_grid(
+        &self,
+        layer: LayerEffect,
+        blurred: Bounds<ScaledPixels>,
+        reach: Bounds<ScaledPixels>,
+    ) -> Option<u32> {
+        let whole = self.whole_frame();
+        if folded_sigma(layer, reach, whole).is_some() {
+            return Some(1);
+        }
+        let BlurPasses::Pyramid(pyramid) = BlurPasses::for_sigma(layer.filter.blur) else {
+            return None;
+        };
+        if !layer.filter.blurs() {
+            return None;
+        }
+        let reads = blurred.dilate(ScaledPixels(
+            pyramid.source_margin() + 2. + 2. * texel(pyramid.levels),
+        ));
+        let inside = reads.top() >= reach.top() && reads.bottom() <= reach.bottom();
+        inside.then_some(1 << pyramid.levels)
     }
 
     /// Writes `bytes` at `offset` of the staged globals.
@@ -6794,6 +6827,73 @@ mod tests {
                 reused == fresh,
                 "a layer at {red:?} translated by {drift:?} is composited from the kept copy as drawn"
             );
+        }
+        Ok(())
+    }
+
+    /// A scene of a white frame with a red square at height `top` in a layer blurred by a
+    /// pyramid that halves twice, clipped at `left`.
+    #[cfg(target_os = "linux")]
+    fn pyramid_square(top: f32, left: f32) -> Scene {
+        let clip = Bounds {
+            origin: point(ScaledPixels(left), ScaledPixels(0.)),
+            size: gpui::size(ScaledPixels(320. - left), ScaledPixels(320.)),
+        };
+        let square = Bounds {
+            origin: point(ScaledPixels(140.), ScaledPixels(top)),
+            size: gpui::size(ScaledPixels(40.), ScaledPixels(24.)),
+        };
+        let source = square.dilate(ScaledPixels(27.));
+        let filter = gpui::Filter {
+            blur: 9.0,
+            ..Default::default()
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 320.0, 320.0, gpui::white()));
+        scene.push_filter(source, source.center(), clip, filter);
+        scene.insert_primitive(solid_quad(140.0, top, 40.0, 24.0, gpui::red()));
+        scene.pop_filter();
+        scene.finish();
+        scene
+    }
+
+    /// A layer blurred by a pyramid is composited from a kept copy once it moves by whole texels
+    /// of the pyramid's deepest level, and each place it takes on that grid keeps a copy for a
+    /// few frames, exactly as a renderer that never saw it draws it. A clip that stops the blur
+    /// at a side changes nothing about that.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_reuses_pyramid_blurred_layers_moved_by_whole_texels() -> anyhow::Result<()>
+    {
+        let size = device_size(320, 320);
+        let reused = |renderer: &WgpuHeadlessRenderer| {
+            renderer
+                .core
+                .layer_plans
+                .iter()
+                .any(|plan| matches!(plan, Plan::Reuse { .. }))
+        };
+        for left in [0., 150.] {
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            // Two places half a texel of the deepest level apart, visited in turn.
+            for top in [148., 150., 152., 154.] {
+                renderer.render_scene_to_image(&pyramid_square(top, left), size)?;
+            }
+            assert_eq!(renderer.core.resources.layer_cache.len(), 2);
+            for (top, kept) in [(156., true), (162., true), (165., false), (140., true)] {
+                let scene = pyramid_square(top, left);
+                let drawn = renderer.render_scene_to_image(&scene, size)?;
+                let fresh = WgpuHeadlessRenderer::new()?.render_scene_to_image(&scene, size)?;
+                assert_eq!(
+                    reused(&renderer),
+                    kept,
+                    "a layer at {top} clipped at {left} reuses a copy only on its grid"
+                );
+                assert!(
+                    drawn == fresh,
+                    "a layer at {top} clipped at {left} is drawn as a fresh renderer draws it"
+                );
+            }
         }
         Ok(())
     }

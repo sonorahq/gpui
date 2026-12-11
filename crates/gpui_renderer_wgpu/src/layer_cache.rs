@@ -10,6 +10,11 @@ use gpui_util::collections::{FxHashMap, FxHashSet, FxHasher};
 use smallvec::{SmallVec, smallvec};
 use std::hash::Hasher as _;
 
+/// How many frames the copy of a group that rises on a grid coarser than a pixel outlives the last
+/// frame that used it. A pyramid blur repeats only after a move by a whole number of its deepest
+/// texels, so a layer scrolling by a few pixels a frame comes back to each copy every few frames.
+const LINGER_FRAMES: u32 = 8;
+
 /// The layers a frame composites through one target, as effect indices in the order the frame
 /// opens them: a layer and the siblings with the same filter that merge into it.
 pub(crate) type Group = SmallVec<[usize; 2]>;
@@ -41,18 +46,26 @@ pub(crate) struct Entry {
     /// The part of the frame the copy holds: left, top, width and height in device pixels.
     region: [u32; 4],
     /// Whether the frame being recorded reused or recorded the entry. Entries no frame used are
-    /// dropped once it is submitted.
+    /// dropped once it is submitted, unless they linger.
     used: bool,
+    /// Whether the entry outlives frames that do not use it, for up to `LINGER_FRAMES`.
+    lingers: bool,
+    /// How many frames in a row have not used the entry.
+    idle: u32,
 }
 
 /// The copies kept between frames, with the keys of the groups the last frame drew.
 #[derive(Default)]
 pub(crate) struct LayerCache {
     entries: FxHashMap<u64, Entry>,
-    /// The keys of every group the previous frame could have kept. A group is copied only once a
-    /// second frame draws it unchanged, so layers that move every frame cost no copies.
-    seen: FxHashSet<u64>,
-    seen_now: FxHashSet<u64>,
+    /// The frame each key a group could have kept was last planned in. A group is copied only
+    /// once a second frame draws it unchanged, the frame right after for most groups and within
+    /// `LINGER_FRAMES` for one that lingers, so layers that change every frame cost no copies.
+    seen: FxHashMap<u64, u32>,
+    /// Counts the frames planned, for `seen`.
+    frame: u32,
+    /// The keys this frame records for groups that linger, until their copies come in.
+    lingering: FxHashSet<u64>,
     /// The key and hash each group had the last time a frame planned it, by the group's place in
     /// the frame, so a group that did not change is not hashed again.
     last: Vec<(Vec<u8>, u64)>,
@@ -63,8 +76,11 @@ pub(crate) struct LayerCache {
 impl LayerCache {
     /// Starts a frame: no entry is used yet.
     pub(crate) fn begin(&mut self) {
-        std::mem::swap(&mut self.seen, &mut self.seen_now);
-        self.seen_now.clear();
+        self.frame = self.frame.wrapping_add(1);
+        let frame = self.frame;
+        self.seen
+            .retain(|_, seen| frame.wrapping_sub(*seen) <= LINGER_FRAMES);
+        self.lingering.clear();
         for entry in self.entries.values_mut() {
             entry.used = false;
         }
@@ -73,13 +89,16 @@ impl LayerCache {
     /// Decides what the frame does with the `index`th group of the frame, whose key is `key`, its
     /// composite reading `region` of the frame. A copy is kept only while all copies together hold no more than
     /// `budget_px` pixels. A group whose key `rises` holds its vertical places relative to its
-    /// region, so its copy serves it moved up or down by whole pixels as well.
+    /// region, so its copy serves it moved up or down by whole pixels as well. A group that
+    /// `lingers` keeps its copy through frames that do not use it, since its key holds where it
+    /// stands on a grid and it comes back to that place every few frames.
     pub(crate) fn plan(
         &mut self,
         index: usize,
         key: &[u8],
         region: [u32; 4],
         rises: bool,
+        lingers: bool,
         budget_px: u64,
     ) -> Plan {
         if self.last.len() <= index {
@@ -92,7 +111,15 @@ impl LayerCache {
             last.1 = hash(key);
         }
         let hash = last.1;
-        self.seen_now.insert(hash);
+        let frame = self.frame;
+        let window = match lingers {
+            true => LINGER_FRAMES,
+            false => 1,
+        };
+        let seen = self
+            .seen
+            .insert(hash, frame)
+            .is_some_and(|seen| seen != frame && frame.wrapping_sub(seen) <= window);
         if let Some(entry) = self.entries.get_mut(&hash)
             && entry.key == key
             && same_place(entry.region, region, rises)
@@ -104,12 +131,17 @@ impl LayerCache {
             };
         }
         let area = region[2] as u64 * region[3] as u64;
-        match self.seen.contains(&hash) && area > 0 && self.held_px + area <= budget_px {
-            true => Plan::Record {
-                hash,
-                key: key.to_vec(),
-                region,
-            },
+        match seen && area > 0 && self.held_px + area <= budget_px {
+            true => {
+                if lingers {
+                    self.lingering.insert(hash);
+                }
+                Plan::Record {
+                    hash,
+                    key: key.to_vec(),
+                    region,
+                }
+            }
             false => Plan::Draw,
         }
     }
@@ -146,20 +178,28 @@ impl LayerCache {
                 bind_group,
                 region,
                 used: true,
+                lingers: self.lingering.remove(&hash),
+                idle: 0,
             },
         ) {
             self.held_px -= old.region[2] as u64 * old.region[3] as u64;
         }
     }
 
-    /// Ends a frame: drops every entry it neither reused nor recorded.
+    /// Ends a frame: drops every entry it neither reused nor recorded, except one that lingers
+    /// and has not been idle for longer than `LINGER_FRAMES`.
     pub(crate) fn finish(&mut self) {
         let held_px = &mut self.held_px;
         self.entries.retain(|_, entry| {
-            if !entry.used {
+            entry.idle = match entry.used {
+                true => 0,
+                false => entry.idle + 1,
+            };
+            let kept = entry.used || (entry.lingers && entry.idle <= LINGER_FRAMES);
+            if !kept {
                 *held_px -= entry.region[2] as u64 * entry.region[3] as u64;
             }
-            entry.used
+            kept
         });
     }
 
@@ -167,7 +207,7 @@ impl LayerCache {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.seen.clear();
-        self.seen_now.clear();
+        self.lingering.clear();
         self.last.clear();
         self.held_px = 0;
     }
@@ -387,10 +427,10 @@ pub(crate) fn write_key(
     true
 }
 
-/// Whether a group's blurred result is the same however far it moves up or down by whole pixels:
-/// a gaussian the composite finishes, whose pass across runs along the rows, over a group that
-/// holds only glyphs and plain quads, none of which reads where it lands on the frame.
-pub(crate) fn rises(scene: &Scene, group: &[usize], folded: bool) -> bool {
+/// Whether a group's contents draw the same wherever they land on the frame: a group that holds
+/// no other layer and only glyphs and plain quads, none of which reads where it lands. Whether
+/// its blurred result moves with them is up to the caller, which knows its blur.
+pub(crate) fn rises(scene: &Scene, group: &[usize]) -> bool {
     let (Some(first), Some(last)) = (group.first(), group.last()) else {
         return false;
     };
@@ -401,8 +441,7 @@ pub(crate) fn rises(scene: &Scene, group: &[usize], folded: bool) -> bool {
         .enumerate()
         .take_while(|(_, layer)| (start..end).contains(&layer.start))
         .any(|(index, _)| !group.contains(&(layers + index)));
-    folded
-        && !nested
+    !nested
         && within_range(&scene.shadows, |item| item.order, start, end).is_empty()
         && within_range(&scene.underlines, |item| item.order, start, end).is_empty()
         && within_range(&scene.polychrome_sprites, |item| item.order, start, end).is_empty()
