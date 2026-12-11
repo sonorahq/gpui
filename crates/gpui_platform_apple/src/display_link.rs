@@ -241,6 +241,11 @@ impl DisplayLinkFrames {
         self.link.borrow_mut().recreate(create);
     }
 
+    /// Whether the owner currently lets the link tick, which it stops while the window is hidden.
+    pub fn is_active(&self) -> bool {
+        self.demand.active.get()
+    }
+
     pub fn wake(&self) {
         if self.demand.wake() {
             self.link.borrow().set_paused(false);

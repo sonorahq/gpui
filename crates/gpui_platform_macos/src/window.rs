@@ -1,5 +1,5 @@
 use crate::{
-    BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
+    BoolExt, FrameDoneSource, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
     TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     ns_string, renderer,
@@ -668,6 +668,9 @@ struct MacWindowState {
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
+    /// Draws the frame a display tick held back while the GPU was still on the last one, once
+    /// that frame completes.
+    frame_done: FrameDoneSource,
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
@@ -1143,6 +1146,9 @@ impl MacWindow {
             assert!(!native_view.is_null());
 
             let native_view_ptr = NonNull::new_unchecked(native_view);
+            let frame_done = FrameDoneSource::new(native_view.cast(), frame_finished);
+            let frame_waker = frame_done.waker();
+            renderer.set_frame_waker(move || frame_waker.wake());
             let mut view_link = None;
             let state = Rc::new_cyclic(|weak_state| {
                 let frames = is_macos_version_at_least(NSOperatingSystemVersion {
@@ -1185,6 +1191,7 @@ impl MacWindow {
                     cursor_style: CursorStyle::Arrow,
                     cursor_visible,
                     frame_source,
+                    frame_done,
                     renderer,
                     request_frame_callback: None,
                     event_callback: None,
@@ -1481,6 +1488,7 @@ impl Drop for MacWindow {
             FrameSource::View(link) => link.invalidate(),
             FrameSource::DisplayLink(frame_source) => drop(frame_source.take()),
         }
+        this.frame_done.cancel();
         unsafe {
             let _: () = msg_send![this.native_window, setDelegate: ptr::null_mut::<AnyObject>()];
         }
@@ -3749,6 +3757,11 @@ extern "C" fn step(view: *mut c_void) {
     let view = view as *mut AnyObject;
     let window_state = unsafe { get_window_state(&*view) };
     let mut lock = window_state.lock();
+    // A frame still on the GPU means this tick would block in `nextDrawable`. The frame's
+    // completion asks again, and the window stays dirty until then.
+    if lock.renderer.gpu_behind() {
+        return;
+    }
 
     if let Some(mut callback) = lock.request_frame_callback.take() {
         let signal = match &lock.frame_source {
@@ -3776,6 +3789,11 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let FrameSource::View(frames) = &lock.frame_source else {
         return;
     };
+    // A frame still on the GPU means this tick would block in `nextDrawable`. The link keeps
+    // ticking, and the frame's completion draws as soon as the GPU is done.
+    if lock.renderer.gpu_behind() {
+        return;
+    }
     let frames = frames.clone();
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
@@ -3792,6 +3810,22 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     native_views::check_pointer_after_frame(window_state);
 }
 
+/// Draws the frame a display tick skipped because the GPU was behind, now that the GPU has
+/// finished. It runs on the main queue from `MacWindowState::frame_done`.
+extern "C" fn frame_finished(view: *mut c_void) {
+    let view = view as *mut AnyObject;
+    let window_state = unsafe { get_window_state(&*view) };
+    let view_link = match &window_state.lock().frame_source {
+        FrameSource::View(frames) => Some(frames.clone()),
+        FrameSource::DisplayLink(_) => None,
+    };
+    match view_link {
+        Some(frames) if frames.is_active() => display_link_frame(&window_state),
+        Some(_) => {}
+        None => step(view.cast()),
+    }
+}
+
 /// Draws immediately after a key press instead of waiting up to a full refresh
 /// for the next `CADisplayLink` tick, as long as GPUI has not already presented
 /// since the previous tick.
@@ -3802,7 +3836,7 @@ fn draw_after_input(this: &AnyObject) {
     let FrameSource::View(view_link) = &lock.frame_source else {
         return;
     };
-    if !view_link.has_pending_wake() || !view_link.can_draw_early() {
+    if !view_link.has_pending_wake() || !view_link.can_draw_early() || lock.renderer.gpu_behind() {
         return;
     }
     let view_link = view_link.clone();

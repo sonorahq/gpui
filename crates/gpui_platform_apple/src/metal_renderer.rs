@@ -44,7 +44,10 @@ use std::{
     mem::MaybeUninit,
     ops::Range,
     ptr, slice,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -69,6 +72,13 @@ const LAYER_DEPTH: usize = 8;
 /// The widest and tallest the overscan may grow a frame drawn offscreen to, which every Metal GPU
 /// can allocate. A window already larger keeps its size and gets no overscan.
 const MAX_FRAME: i32 = 16384;
+/// How long a frame may stay on the GPU before the window draws again without waiting for it, so a
+/// completion that never arrives cannot freeze the window.
+const FRAME_STALL: Duration = Duration::from_millis(250);
+/// How many frames may run on the GPU while the next one is encoded. One lets the CPU work of a
+/// frame overlap the GPU work of the last, and with three drawables in the layer it still leaves
+/// one free, so taking it never blocks.
+const FRAMES_AHEAD: usize = 1;
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -210,12 +220,42 @@ pub struct MetalRenderer {
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     filter_targets: FilterTargets,
+    /// Frames `draw` has committed that the GPU has not finished yet, and what wakes the window
+    /// once they are done.
+    frame_pacing: Arc<FramePacing>,
+    /// When `draw` last committed a frame.
+    committed_at: Instant,
     /// When the frame being encoded started, which stamps every offscreen target it touches.
     frame_time: Instant,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+}
+
+/// Frames on the GPU and the window's request for one more. The window skips a display tick
+/// while the GPU is more than [`FRAMES_AHEAD`] frames behind, and the frame that finishes asks
+/// for the one it held back.
+#[derive(Default)]
+struct FramePacing {
+    in_flight: AtomicUsize,
+    waiting: AtomicBool,
+    wake: Mutex<Option<FrameWaker>>,
+}
+
+/// Asks the window for a frame from a Metal completion thread.
+type FrameWaker = Box<dyn Fn() + Send + Sync>;
+
+impl FramePacing {
+    /// Counts a frame off the GPU and asks for the frame a skipped display tick held back.
+    fn frame_done(&self) {
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if self.waiting.swap(false, Ordering::SeqCst)
+            && let Some(wake) = self.wake.lock().as_ref()
+        {
+            wake();
+        }
+    }
 }
 
 impl MetalRenderer {
@@ -575,6 +615,8 @@ impl MetalRenderer {
             sprite_atlas,
             core_video_texture_cache,
             filter_targets: FilterTargets::default(),
+            frame_pacing: Arc::default(),
+            committed_at: Instant::now(),
             frame_time: Instant::now(),
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
             headless_render_target: None,
@@ -730,6 +772,17 @@ impl MetalRenderer {
             }
         };
 
+        self.frame_pacing.in_flight.fetch_add(1, Ordering::SeqCst);
+        let pacing = self.frame_pacing.clone();
+        let block = RcBlock::new(
+            move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| pacing.frame_done(),
+        );
+        // SAFETY: Metal copies the live block and invokes it once after this frame completes.
+        unsafe {
+            command_buffer.addCompletedHandler(RcBlock::as_ptr(&block));
+        }
+        self.committed_at = Instant::now();
+
         if self.presents_with_transaction {
             command_buffer.commit();
             command_buffer.waitUntilScheduled();
@@ -738,6 +791,29 @@ impl MetalRenderer {
             command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command_buffer.commit();
         }
+    }
+
+    /// Whether the GPU is still running more than [`FRAMES_AHEAD`] frames `draw` committed.
+    /// Drawing another one now would block in `nextDrawable` until the layer gets a drawable
+    /// back, which holds the main thread and every input behind it. A `true` arms the waker set with `set_frame_waker`, so
+    /// the window draws as soon as the GPU is done rather than a whole display tick later.
+    pub fn gpu_behind(&self) -> bool {
+        if self.committed_at.elapsed() >= FRAME_STALL {
+            return false;
+        }
+        let pacing = &self.frame_pacing;
+        pacing.waiting.store(true, Ordering::SeqCst);
+        if pacing.in_flight.load(Ordering::SeqCst) <= FRAMES_AHEAD {
+            pacing.waiting.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// Sets what asks the window for a frame once a frame `gpu_behind` held back has finished on
+    /// the GPU. It runs on a Metal completion thread.
+    pub fn set_frame_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
+        *self.frame_pacing.wake.lock() = Some(Box::new(wake));
     }
 
     fn render_frame(
