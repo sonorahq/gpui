@@ -2061,7 +2061,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                         let tile = self.backend.insert(kind, is_image, padded_size, &padded)?;
                         inset_tile(tile, SVG_TILE_PADDING)
                     }
-                    AtlasKey::Image(_) => {
+                    AtlasKey::Image(_) if packs_with_border(size) => {
                         let (padded_size, padded) = pad_image(size, &bytes);
                         let tile = self.backend.insert(kind, is_image, padded_size, &padded)?;
                         inset_tile(tile, IMAGE_TILE_PADDING)
@@ -2137,6 +2137,16 @@ fn pad_alpha_mask(size: Size<DevicePixels>, bytes: &[u8]) -> (Size<DevicePixels>
 /// the tile's edge, which would otherwise blend in the image packed next to it. Copies of the
 /// edge keep the border as opaque as the image, where transparent texels would fade it.
 const IMAGE_TILE_PADDING: i32 = 1;
+
+/// The longest side every backend still packs into a texture it shares with other tiles. A
+/// longer image gets a texture of its own, where the sampler clamps at the image's edge, so it
+/// needs no border and keeps fitting up to the largest texture the device allows.
+const PACKED_IMAGE_SIDE: i32 = 512;
+
+/// Whether an image of `size` would be packed beside others and so needs a border.
+fn packs_with_border(size: Size<DevicePixels>) -> bool {
+    size.width.0.max(size.height.0) <= PACKED_IMAGE_SIDE
+}
 
 /// Copies a four-bytes-per-texel image into the middle of a buffer that is
 /// [`IMAGE_TILE_PADDING`] larger on every side, filling the border with its edge texels.

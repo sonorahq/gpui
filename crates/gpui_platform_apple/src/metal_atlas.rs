@@ -760,12 +760,11 @@ mod tests {
         let wide_texture = atlas
             .metal_texture(wide_tile.texture_id)
             .expect("wide texture should exist");
-        // The image keeps a texel of its own edge on every side.
-        assert_eq!(wide_texture.width(), 1402);
-        assert_eq!(wide_texture.height(), 302);
+        assert_eq!(wide_texture.width(), 1400);
+        assert_eq!(wide_texture.height(), 300);
         assert_eq!(
             atlas.texture_bytes(wide_tile.texture_id),
-            wide_texture.allocatedSize().max(1402 * 302 * 4)
+            wide_texture.allocatedSize().max(1400 * 300 * 4)
         );
 
         atlas.remove(&wide_key);
