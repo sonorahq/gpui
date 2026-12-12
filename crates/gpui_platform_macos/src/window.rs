@@ -3795,6 +3795,9 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
         return;
     }
     let frames = frames.clone();
+    if frames.take_skip_tick() {
+        return;
+    }
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
@@ -3805,7 +3808,14 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
         signal_source: FrameRequestSource::NativeCallback,
         ..Default::default()
     });
-    window_state.lock().request_frame_callback = Some(callback);
+    let mut lock = window_state.lock();
+    lock.request_frame_callback = Some(callback);
+    let drawable_wait = lock.renderer.drawable_wait();
+    let gpu_time = lock.renderer.last_gpu_time();
+    drop(lock);
+    if let Some(wait) = drawable_wait {
+        frames.did_wait_for_drawable(wait, gpu_time);
+    }
     frames.end_frame();
     native_views::check_pointer_after_frame(window_state);
 }
