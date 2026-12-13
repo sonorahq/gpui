@@ -3,7 +3,7 @@ use crate::{
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayerFilter, LayoutId,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
     TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
-    WrappedLineLayout, px, register_tooltip_mouse_handlers, set_tooltip_on_window,
+    WrappedLineLayout, is_covered, px, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -1408,12 +1408,18 @@ impl Element for InteractiveText {
                         }
                     });
 
+                    let check_is_covered = Rc::new({
+                        let hitbox = hitbox.clone();
+                        move |window: &Window| is_covered(&hitbox, window)
+                    });
+
                     register_tooltip_mouse_handlers(
                         &active_tooltip,
                         self.tooltip_id,
                         build_tooltip,
                         check_is_hovered,
                         check_is_hovered_during_prepaint,
+                        check_is_covered,
                         interactive_state.long_press_tooltip_active.clone(),
                         None,
                         window,
