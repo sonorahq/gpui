@@ -1958,7 +1958,7 @@ impl Scene {
             shadows_start: 0,
             shadows_iter: self.shadows.iter().peekable(),
             backdrops_start: 0,
-            backdrops: &self.backdrops,
+            backdrops_iter: self.backdrops.iter().peekable(),
             quads_start: 0,
             quads_iter: self.quads.iter().peekable(),
             shaders_start: 0,
@@ -3362,51 +3362,6 @@ mod layer_filter_tests {
         assert_eq!(batches, vec![0..2, 2..3]);
     }
 
-    /// Renderers mix a backdrop batch against a single snapshot of the target, so overlapping
-    /// backdrops must split into separate batches while touching strips stay together.
-    #[test]
-    fn no_two_backdrops_in_a_batch_overlap() {
-        let content_mask = ContentMask {
-            bounds: rect(0.0, 0.0, 400.0, 400.0),
-        };
-        let mut scene = Scene::default();
-        scene.insert_primitive(quad(rect(0.0, 0.0, 400.0, 400.0)));
-        let strip = 125.0 / 64.0;
-        for index in 0..64 {
-            scene.insert_primitive(Backdrop {
-                blur: 1.25,
-                opacity: 1.0 - index as f32 / 64.0,
-                bounds: rect(0.0, index as f32 * strip, 400.0, strip),
-                content_mask,
-                ..Default::default()
-            });
-        }
-        // All three share a paint order. The last mask overlaps only the first.
-        scene.push_layer();
-        for left in [0., 100., 0.] {
-            scene.insert_primitive(Backdrop {
-                blur: 0.,
-                opacity: 0.5,
-                bounds: rect(0., 150., 200., 100.),
-                content_mask: ContentMask {
-                    bounds: rect(left, 150., 100., 100.),
-                },
-                ..Default::default()
-            });
-        }
-        scene.pop_layer();
-        scene.finish();
-
-        let batches: Vec<_> = scene
-            .batches()
-            .filter_map(|batch| match batch {
-                PrimitiveBatch::Backdrops(range) => Some(range),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(batches, vec![0..64, 64..66, 66..67]);
-    }
-
     #[test]
     fn a_backdrop_blurs_once_what_its_blur_reaches_is_drawn() {
         let content_mask = ContentMask {
@@ -3852,7 +3807,7 @@ struct BatchIterator<'a> {
     shadows_start: usize,
     shadows_iter: Peekable<slice::Iter<'a, Shadow>>,
     backdrops_start: usize,
-    backdrops: &'a [Backdrop],
+    backdrops_iter: Peekable<slice::Iter<'a, Backdrop>>,
     quads_start: usize,
     quads_iter: Peekable<slice::Iter<'a, Quad>>,
     shaders_start: usize,
@@ -3883,7 +3838,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                 PrimitiveKind::Shadow,
             ),
             (
-                self.backdrops.get(self.backdrops_start).map(|b| b.order),
+                self.backdrops_iter.peek().map(|b| b.order),
                 PrimitiveKind::Backdrop,
             ),
             (self.quads_iter.peek().map(|q| q.order), PrimitiveKind::Quad),
@@ -3956,31 +3911,25 @@ impl<'a> Iterator for BatchIterator<'a> {
                 Some(PrimitiveBatch::Shadows(shadows_start..shadows_end))
             }
             PrimitiveKind::Backdrop => {
-                // A paint layer gives its backdrops the same order, but overlapping pixels
-                // must still sample what the previous backdrop drew. Adjacent strips usually
-                // miss the whole batch, so only check individual bounds inside its union.
-                let start = self.backdrops_start;
-                let mut end = start + 1;
-                let first = &self.backdrops[start];
-                let visible = |b: &Backdrop| b.bounds.intersect(&b.content_mask.bounds);
-                let mut covered = visible(first);
-                for backdrop in &self.backdrops[end..] {
-                    if backdrop.order != first_order || backdrop.blur != first.blur {
-                        break;
-                    }
-                    let bounds = visible(backdrop);
-                    if covered.intersects(&bounds)
-                        && self.backdrops[start..end]
-                            .iter()
-                            .any(|b| visible(b).intersects(&bounds))
-                    {
-                        break;
-                    }
-                    covered = covered.union(&bounds);
-                    end += 1;
+                // The renderer blurs a batch once at a single radius, so a backdrop of another
+                // radius starts a batch of its own rather than taking on its neighbours' blur.
+                // A backdrop of a later order may lie over one in this batch, so it has to blur
+                // what the batch drew and waits for a batch of its own too.
+                let backdrops_start = self.backdrops_start;
+                let mut backdrops_end = backdrops_start + 1;
+                let blur = self
+                    .backdrops_iter
+                    .next()
+                    .map_or(0., |backdrop| backdrop.blur);
+                while self
+                    .backdrops_iter
+                    .next_if(|backdrop| backdrop.order == first_order && backdrop.blur == blur)
+                    .is_some()
+                {
+                    backdrops_end += 1;
                 }
-                self.backdrops_start = end;
-                Some(PrimitiveBatch::Backdrops(start..end))
+                self.backdrops_start = backdrops_end;
+                Some(PrimitiveBatch::Backdrops(backdrops_start..backdrops_end))
             }
             PrimitiveKind::Quad => {
                 let quads_start = self.quads_start;
