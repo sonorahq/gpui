@@ -1475,15 +1475,21 @@ vertex BackdropVertexOutput backdrop_vertex(
 // over it: `dst = mix(dst, blurred, k)`, k being the coverage times the instance's opacity.
 // Over an opaque frame the two are one picture, since a copy of alpha one hides whatever it
 // covers; over a see-through window they are not, and laying it over left `a + a(1 - a)`
-// where the window asked for `a`. The mix is two draws over one instance buffer:
-// `backdrop_punch_fragment` for `dst *= (1 - k)`, then this one, added on top.
+// where the window asked for `a`. The mix is one dual-source blend,
+// `dst = blurred * k + dst * (1 - k)`, colour and alpha alike, so the target rounds it once. A
+// punch draw and an additive draw rounded twice and left lines across a flat colour.
 //
 // The tint mixes the copy towards its colour by its amount, alpha and all, so a surface whose
 // tint carries the window's own alpha comes out as see-through as the window over whatever it
 // covers. The frame holds premultiplied colour, so the tint is premultiplied before the mix.
 // Saturation scales the copy's colour away from its grey at the same luma. The scale is linear,
 // so it applies to premultiplied colour as it stands, clamped to what the alpha can hold.
-fragment float4 backdrop_fragment(
+struct BackdropFragmentOutput {
+  float4 color [[color(0), index(0)]];
+  float4 amount [[color(0), index(1)]];
+};
+
+fragment BackdropFragmentOutput backdrop_fragment(
     BackdropFragmentInput input [[stage_in]],
     constant Backdrop *backdrops [[buffer(FilterInputIndex_Backdrops)]],
     constant Size_DevicePixels *viewport_size
@@ -1501,24 +1507,9 @@ fragment float4 backdrop_fragment(
   float3 vivid = clamp(mix(float3(luma), sampled.rgb, backdrop.saturation), float3(0.0), float3(sampled.a));
   float4 tint = hsla_to_rgba(backdrop.tint);
   float4 tinted = mix(float4(vivid, sampled.a), float4(tint.rgb * tint.a, tint.a), backdrop.tint_amount);
+  float amount = saturate(coverage * backdrop.opacity);
 
-  return tinted * coverage * backdrop.opacity;
-}
-
-// The hole the blurred copy lands in: alpha alone, blended so what it covers keeps `1 - k` of
-// itself, colour and alpha together.
-fragment float4 backdrop_punch_fragment(
-    BackdropFragmentInput input [[stage_in]],
-    constant Backdrop *backdrops [[buffer(FilterInputIndex_Backdrops)]],
-    constant Size_DevicePixels *viewport_size
-    [[buffer(FilterInputIndex_ViewportSize)]],
-    texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
-  Backdrop backdrop = backdrops[input.backdrop_id];
-  float2 position = input.position.xy;
-  float distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
-  float coverage = saturate(0.5 - distance);
-
-  return float4(0.0, 0.0, 0.0, coverage * backdrop.opacity);
+  return BackdropFragmentOutput{tinted * amount, float4(amount)};
 }
 
 // How much of a texel wide footprint centred at `at`, in texels, lies within `start..end` on

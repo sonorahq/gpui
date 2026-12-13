@@ -57,12 +57,14 @@ const WEBGL_SHADERS: &str = concat!(
     include_str!("shaders_webgl.wgsl"),
 );
 
-/// Subpixel text rendering requires dual-source blending, so it gets its own variants.
+/// Subpixel text and the one-draw backdrop mix require dual-source blending, so they get their
+/// own variants.
 const SUBPIXEL_STORAGE_BUFFER_SHADERS: &str = concat!(
     "enable dual_source_blending;\n",
     include_str!("shaders.wgsl"),
     include_str!("shaders_storage.wgsl"),
     include_str!("shaders_subpixel.wgsl"),
+    include_str!("shaders_backdrop_mix.wgsl"),
 );
 
 /// How custom shaders read their instances on WebGL2, in place of the storage buffer transport.
@@ -73,6 +75,7 @@ const SUBPIXEL_WEBGL_SHADERS: &str = concat!(
     include_str!("shaders.wgsl"),
     include_str!("shaders_webgl.wgsl"),
     include_str!("shaders_subpixel.wgsl"),
+    include_str!("shaders_backdrop_mix.wgsl"),
 );
 
 fn least_common_multiple(left: u64, right: u64) -> u64 {
@@ -163,7 +166,10 @@ pub struct WgpuSurfaceConfig {
 
 struct WgpuPipelines {
     backdrops: wgpu::RenderPipeline,
-    backdrop_punch: wgpu::RenderPipeline,
+    /// The first half of a backdrop's mix on an adapter without dual-source blending, which
+    /// `backdrops` then completes additively. With dual-source blending `backdrops` mixes in one
+    /// draw and this is `None`.
+    backdrop_punch: Option<wgpu::RenderPipeline>,
     gaussian: wgpu::RenderPipeline,
     pyramid_down: wgpu::RenderPipeline,
     pyramid_up: wgpu::RenderPipeline,
@@ -1514,68 +1520,70 @@ impl WgpuRendererCore {
             })
         };
 
-        // A backdrop mixes the blurred copy into what it covers instead of laying it over:
-        // the punch pass scales the destination by `1 - k` and the draw over it adds
-        // `blurred * k`. Laying it over cost a see-through window its transparency, since a
-        // copy of alpha `a` over the same `a` leaves `a + a(1 - a)`.
-        let backdrop_punch_target = wgpu::ColorTargetState {
+        // A backdrop mixes the blurred copy into what it covers instead of laying it over, since
+        // a copy of alpha `a` over the same `a` leaves `a + a(1 - a)` in a see-through window.
+        // With dual-source blending the mix is one draw, `dst = src0 + dst * (1 - src1.a)`,
+        // which the target rounds once. Without it the punch pass scales the destination by
+        // `1 - k` and the draw over it adds `blurred * k`, rounding twice, which can leave lines
+        // a level off across a flat colour.
+        let blend_both = |src_factor, dst_factor| wgpu::ColorTargetState {
             format: surface_format,
             blend: Some(wgpu::BlendState {
                 color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Zero,
-                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    src_factor,
+                    dst_factor,
                     operation: wgpu::BlendOperation::Add,
                 },
                 alpha: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Zero,
-                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    src_factor,
+                    dst_factor,
                     operation: wgpu::BlendOperation::Add,
                 },
             }),
             write_mask: wgpu::ColorWrites::ALL,
         };
-
-        let backdrop_target = wgpu::ColorTargetState {
-            format: surface_format,
-            blend: Some(wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                },
-            }),
-            write_mask: wgpu::ColorWrites::ALL,
+        let (backdrop_module, backdrop_entries, backdrop_target) = match &subpixel_shader_module {
+            Some(module) => (
+                module,
+                ("fs_backdrop_mix", "fs_backdrop_soft_mix"),
+                blend_both(wgpu::BlendFactor::One, wgpu::BlendFactor::OneMinusSrc1Alpha),
+            ),
+            None => (
+                &shader_module,
+                ("fs_backdrop", "fs_backdrop_soft"),
+                blend_both(wgpu::BlendFactor::One, wgpu::BlendFactor::One),
+            ),
         };
 
-        let backdrop_punch = create_pipeline(
-            "backdrop_punch",
-            "vs_backdrop",
-            "fs_backdrop_punch",
-            &layouts.globals,
-            &layouts.instances,
-            Some(&layouts.texture),
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(backdrop_punch_target)],
-            false,
-            &shader_module,
-        );
+        let backdrop_punch = subpixel_shader_module.is_none().then(|| {
+            create_pipeline(
+                "backdrop_punch",
+                "vs_backdrop",
+                "fs_backdrop_punch",
+                &layouts.globals,
+                &layouts.instances,
+                Some(&layouts.texture),
+                wgpu::PrimitiveTopology::TriangleStrip,
+                &[Some(blend_both(
+                    wgpu::BlendFactor::Zero,
+                    wgpu::BlendFactor::OneMinusSrcAlpha,
+                ))],
+                false,
+                &shader_module,
+            )
+        });
 
         let backdrops = create_pipeline(
             "backdrops",
             "vs_backdrop",
-            "fs_backdrop",
+            backdrop_entries.0,
             &layouts.globals,
             &layouts.instances,
             Some(&layouts.texture),
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(backdrop_target.clone())],
             false,
-            &shader_module,
+            backdrop_module,
         );
 
         let opaque_target = wgpu::ColorTargetState {
@@ -1627,14 +1635,14 @@ impl WgpuRendererCore {
             create_pipeline(
                 "backdrops_soft",
                 "vs_backdrop_soft",
-                "fs_backdrop_soft",
+                backdrop_entries.1,
                 &layouts.globals,
                 &layouts.instances,
                 Some(&layouts.texture),
                 wgpu::PrimitiveTopology::TriangleStrip,
                 &[Some(backdrop_target)],
                 false,
-                &shader_module,
+                backdrop_module,
             )
         });
 
@@ -2402,10 +2410,12 @@ impl WgpuRendererCore {
         pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
         pass.set_bind_group(1, &binding.bind_group, &[]);
         pass.set_bind_group(2, &texture, &[]);
-        // The hole first, the blurred copy into it second: together they are
-        // `dst = mix(dst, blurred, k)`, which leaves a see-through window as clear as it was.
-        pass.set_pipeline(&pipelines.backdrop_punch);
-        pass.draw(0..4, instances.clone());
+        // Without dual-source blending the hole goes first and the blurred copy into it second,
+        // together `dst = mix(dst, blurred, k)`.
+        if let Some(punch) = &pipelines.backdrop_punch {
+            pass.set_pipeline(punch);
+            pass.draw(0..4, instances.clone());
+        }
         pass.set_pipeline(copy);
         pass.draw(0..4, instances);
     }
