@@ -3399,10 +3399,20 @@ fn with_test_renderer<T>(f: impl FnOnce(&mut D3D11Renderer) -> Result<T>) -> Res
 fn render_fixture_cases() -> anyhow::Result<()> {
     with_test_renderer(|renderer| {
         // The DirectX renderer ignores `Scene::overscan`, so a backdrop at the right or bottom
-        // edge blurs only what lies inside the window. WARP blends into an 8-bit target one
-        // rounded product at a time, so even a single dual-source mix leaves a veil over a flat
-        // page a level off in places there.
-        let known_failures: &[&str] = match renderer.gpu_specs()?.is_software_emulated {
+        // edge blurs only what lies inside the window. Microsoft's own adapters (WARP and the
+        // Basic Render Driver, vendor 0x1414) blend into an 8-bit target one rounded product at
+        // a time, so even a single dual-source mix leaves a veil over a flat page a level off in
+        // places there.
+        let devices = renderer.devices.as_ref().context("devices missing")?;
+        let adapter = unsafe { devices.adapter.GetDesc1() }?;
+        eprintln!(
+            "adapter {:#x}: {}",
+            adapter.VendorId,
+            String::from_utf16_lossy(&adapter.Description).trim_end_matches('\0')
+        );
+        let known_failures: &[&str] = match adapter.VendorId == 0x1414
+            || adapter.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+        {
             true => &["overscan", "flat_veil_light", "flat_veil_clear"],
             false => &["overscan"],
         };
