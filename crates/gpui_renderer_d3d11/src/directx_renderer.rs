@@ -1003,16 +1003,15 @@ impl D3D11Renderer {
             first as u32,
             count as u32,
         );
-        // Unbind the copy SRV before a later batch binds `FilterTarget::Backdrop` as an RTV.
+        // The next batch may draw into the same texture.
         unsafe {
             device_context.PSSetShaderResources(2, Some(&[None]));
         }
         drawn
     }
 
-    /// Copies the active target within `clip` into the backdrop target so the batch can mix
-    /// directly in the shader. Overlapping backdrops never share a batch, so one copy covers
-    /// the whole batch.
+    /// Saves the pixels under the batch. The blur has finished reading the backdrop target,
+    /// so we can reuse it for the copy.
     fn copy_under(
         &mut self,
         depth: usize,
@@ -2058,7 +2057,6 @@ impl DirectXResources {
 
 impl DirectXRenderPipelines {
     pub fn new(device: &ID3D11Device) -> Result<Self> {
-        // Backdrops mix against a copy of the target in the shader and write the result directly.
         let backdrop_pipeline = PipelineState::new(
             device,
             "backdrop_pipeline",
@@ -3543,7 +3541,6 @@ mod backdrop_mix {
             .collect()
     }
 
-    /// A faded backdrop veil over a flat dark surface must not darken rows via 8-bit blend rounding.
     #[::core::prelude::v1::test]
     fn flat_colour_veil_leaves_pixels_unchanged() -> Result<()> {
         let (width, band) = (48., 125.);

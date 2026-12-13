@@ -1557,7 +1557,6 @@ struct BackdropFragmentInput {
 };
 
 StructuredBuffer<Backdrop> backdrops: register(t1);
-// Copy of what the batch covers, sampled to mix in float precision.
 Texture2D<float4> t_under: register(t2);
 
 BackdropFragmentInput backdrop_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
@@ -1572,12 +1571,9 @@ BackdropFragmentInput backdrop_vertex(uint vertex_id: SV_VertexID, uint instance
     return output;
 }
 
-// A backdrop replaces what it covers with the blurred copy of it rather than laying that copy
-// over it: `dst = mix(dst, blurred, k)`, k being the coverage times the instance's opacity.
-// Over an opaque frame the two are one picture, since a copy of alpha one hides what it
-// covers; over a see-through window laying it over left `a + a(1 - a)` where the window asked
-// for `a`. Mixing in the shader from `t_under` avoids 8-bit blend rounding loss across
-// separate punch and additive draws, which darkened faded strips over flat dark colours.
+// Mix the original and blurred pixels once, including alpha. Drawing the blur over the
+// original would make transparent windows more opaque. Two separate draws rounded each
+// contribution to 8 bits and left dark lines across a flat colour.
 //
 // The tint mixes the copy towards its colour by its amount, alpha and all, so a surface whose
 // tint carries the window's own alpha comes out as see-through as the window over whatever it
