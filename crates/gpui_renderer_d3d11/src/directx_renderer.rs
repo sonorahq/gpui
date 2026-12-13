@@ -101,7 +101,7 @@ struct DirectXResources {
 /// A texture the renderer can both draw into and sample from.
 #[derive(Clone)]
 struct RenderTexture {
-    texture: ID3D11Texture2D,
+    _texture: ID3D11Texture2D,
     view: Option<ID3D11RenderTargetView>,
     source: Option<ID3D11ShaderResourceView>,
 }
@@ -125,7 +125,7 @@ enum FilterTarget {
     /// One blur level, the frame's size halved as many times as its index and rounded up, so the
     /// last texel of a level can hang past the frame's edge. Level zero holds a finished blur.
     Level(usize),
-    /// Holds the horizontal gaussian pass, then the frame pixels under a backdrop batch.
+    /// Where a gaussian keeps its pass across before the pass down.
     Scratch,
     /// Where the gaussian at the deepest level of a pyramid keeps its pass across, at that
     /// level's size.
@@ -970,9 +970,10 @@ impl D3D11Renderer {
         Ok(target.source)
     }
 
-    /// Blurs the frame within `clip`, the union of the batch's backdrops grown by the kernel
-    /// inside `blur_source`, and draws the batch over it. A backdrop samples only within its
-    /// own bounds, so nothing outside the union is worth blurring.
+    /// Blurs the frame within `clip`, the union of what each backdrop's mask leaves visible,
+    /// grown by the kernel inside `blur_source`, and mixes the batch into it. A backdrop samples
+    /// only where it is drawn, so nothing outside the union is worth blurring, and a batch
+    /// with nothing on screen draws nothing.
     fn draw_backdrops(
         &mut self,
         first: usize,
@@ -982,20 +983,16 @@ impl D3D11Renderer {
         mirrored: bool,
         stack: &[usize],
     ) -> Result<()> {
-        let Some(region) = self.scissor(clip, 1)? else {
+        if self.scissor(clip, 1)?.is_none() {
             return Ok(());
-        };
+        }
         let reach = clip.dilate(BlurPasses::for_sigma(sigma).source_margin());
         let frame = self.backdrop_source(stack.len(), Some(reach))?;
         let blurred = self.blur_source(frame, None, sigma, Some(clip), None)?;
-        let under = self.copy_under(stack.len(), region)?;
         self.resume_target(stack, mirrored)?;
 
         let (_, device_context, sampler, batch_params) = self.pipeline_handles()?;
-        unsafe {
-            device_context.PSSetShaderResources(2, Some(slice::from_ref(&under)));
-        }
-        let drawn = self.pipelines.backdrop_pipeline.draw_range_with_texture(
+        self.pipelines.backdrop_pipeline.draw_range_with_texture(
             &device_context,
             None,
             slice::from_ref(&blurred),
@@ -1003,49 +1000,7 @@ impl D3D11Renderer {
             slice::from_ref(&Some(sampler)),
             first as u32,
             count as u32,
-        );
-        // The next batch may draw into the same texture.
-        unsafe {
-            device_context.PSSetShaderResources(2, Some(&[None]));
-        }
-        drawn
-    }
-
-    /// Saves the pixels under the batch in a target the blur has finished reading.
-    fn copy_under(
-        &mut self,
-        depth: usize,
-        [left, top, width, height]: [u32; 4],
-    ) -> Result<Option<ID3D11ShaderResourceView>> {
-        let (drawn, spare) = match depth.checked_sub(1) {
-            Some(level) => (FilterTarget::Layer(level), FilterTarget::Backdrop),
-            None => (FilterTarget::Frame, FilterTarget::Scratch),
-        };
-        let into = self.filter_target(spare)?;
-        let resources = self.resources.as_ref().context("resources missing")?;
-        let from = &resources.filters.get(drawn)?.texture;
-        let region = D3D11_BOX {
-            left,
-            top,
-            front: 0,
-            right: left + width,
-            bottom: top + height,
-            back: 1,
-        };
-        let devices = self.devices.as_ref().context("devices missing")?;
-        unsafe {
-            devices.device_context.CopySubresourceRegion(
-                &into.texture,
-                0,
-                left,
-                top,
-                0,
-                from,
-                0,
-                Some(&region),
-            );
-        }
-        Ok(into.source)
+        )
     }
 
     /// Points the pipeline back at what the frame is drawn into, offscreen or not.
@@ -2050,7 +2005,7 @@ impl DirectXRenderPipelines {
             "backdrop_pipeline",
             ShaderModule::Backdrop,
             16,
-            create_blend_state_opaque(device)?,
+            create_blend_state_backdrop(device)?,
         )?;
         let gaussian_pipeline = PipelineState::new(
             device,
@@ -2937,6 +2892,28 @@ fn create_blend_state_premultiplied(device: &ID3D11Device) -> Result<ID3D11Blend
     }
 }
 
+/// Mixes a backdrop into what it covers in one blend, `dst = src0 + dst * (1 - src1.a)`, with
+/// `src0` the blurred copy already scaled by the mix amount and `src1.a` that amount. Colour and
+/// alpha mix alike, so a see-through window stays as clear as it was. A punch draw and an
+/// additive draw would each round to the 8-bit target and leave lines across a flat colour.
+#[inline]
+fn create_blend_state_backdrop(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = true.into();
+    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC1_ALPHA;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC1_ALPHA;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    unsafe {
+        let mut state = None;
+        device.CreateBlendState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
+}
+
 /// Blur and blit passes own every pixel they touch.
 #[inline]
 fn create_blend_state_opaque(device: &ID3D11Device) -> Result<ID3D11BlendState> {
@@ -2986,7 +2963,7 @@ fn create_render_texture(device: &ID3D11Device, width: u32, height: u32) -> Resu
     }
 
     Ok(RenderTexture {
-        texture,
+        _texture: texture,
         view,
         source,
     })
