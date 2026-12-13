@@ -16,6 +16,7 @@ members = [
     "crates/gpui_scheduler",
     "crates/gpui_shared_string",
     "crates/gpui_util",
+    "crates/gpui_visual_tests",
     "crates/http_client",
     "crates/refineable",
     "crates/refineable/derive_refineable",
