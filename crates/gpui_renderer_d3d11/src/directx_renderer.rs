@@ -3681,6 +3681,27 @@ mod backdrop_mix {
     }
 
     #[::core::prelude::v1::test]
+    fn transparent_backdrop_preserves_earlier_tint_in_a_paint_layer() -> Result<()> {
+        let full = rect(0., 0., 64., 64.);
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(full, rgb(0x000000).into()));
+        scene.push_layer();
+        scene.insert_primitive(Backdrop {
+            tint: rgb(0xff0000).into(),
+            tint_amount: 1.,
+            ..backdrop(full, 3., 1., full)
+        });
+        scene.insert_primitive(backdrop(full, 3., 0., full));
+        scene.pop_layer();
+        scene.finish();
+
+        let frame = size(DevicePixels(64), DevicePixels(64));
+        let images = render(&[(scene, frame, WindowBackgroundAppearance::Opaque)])?;
+        assert_eq!(images[0].get_pixel(32, 32).0, [255, 0, 0, 255]);
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
     fn overlapping_backdrops_blur_prior_batch() -> Result<()> {
         let full = rect(0., 0., 64., 64.);
         let frame = size(DevicePixels(64), DevicePixels(64));
