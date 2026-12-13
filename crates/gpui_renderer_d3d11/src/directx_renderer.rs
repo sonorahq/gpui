@@ -125,7 +125,7 @@ enum FilterTarget {
     /// One blur level, the frame's size halved as many times as its index and rounded up, so the
     /// last texel of a level can hang past the frame's edge. Level zero holds a finished blur.
     Level(usize),
-    /// Where a gaussian keeps its pass across before the pass down.
+    /// Holds the horizontal gaussian pass, then the frame pixels under a backdrop batch.
     Scratch,
     /// Where the gaussian at the deepest level of a pyramid keeps its pass across, at that
     /// level's size.
@@ -978,16 +978,17 @@ impl D3D11Renderer {
         first: usize,
         count: usize,
         sigma: f32,
-        clip: Option<Bounds<ScaledPixels>>,
+        clip: Bounds<ScaledPixels>,
         mirrored: bool,
         stack: &[usize],
     ) -> Result<()> {
-        let frame = self.backdrop_source(
-            stack.len(),
-            clip.map(|clip| clip.dilate(BlurPasses::for_sigma(sigma).source_margin())),
-        )?;
-        let blurred = self.blur_source(frame, None, sigma, clip, None)?;
-        let under = self.copy_under(stack.len(), clip)?;
+        let Some(region) = self.scissor(clip, 1)? else {
+            return Ok(());
+        };
+        let reach = clip.dilate(BlurPasses::for_sigma(sigma).source_margin());
+        let frame = self.backdrop_source(stack.len(), Some(reach))?;
+        let blurred = self.blur_source(frame, None, sigma, Some(clip), None)?;
+        let under = self.copy_under(stack.len(), region)?;
         self.resume_target(stack, mirrored)?;
 
         let (_, device_context, sampler, batch_params) = self.pipeline_handles()?;
@@ -1010,32 +1011,19 @@ impl D3D11Renderer {
         drawn
     }
 
-    /// Saves the pixels under the batch. The blur has finished reading the backdrop target,
-    /// so we can reuse it for the copy.
+    /// Saves the pixels under the batch in a target the blur has finished reading.
     fn copy_under(
         &mut self,
         depth: usize,
-        clip: Option<Bounds<ScaledPixels>>,
+        [left, top, width, height]: [u32; 4],
     ) -> Result<Option<ID3D11ShaderResourceView>> {
-        let drawn = match depth.checked_sub(1) {
-            Some(level) => FilterTarget::Layer(level),
-            None => FilterTarget::Frame,
+        let (drawn, spare) = match depth.checked_sub(1) {
+            Some(level) => (FilterTarget::Layer(level), FilterTarget::Backdrop),
+            None => (FilterTarget::Frame, FilterTarget::Scratch),
         };
-        let from = self.filter_target(drawn)?.texture;
-        let into = self.filter_target(FilterTarget::Backdrop)?;
-        let viewport = self
-            .resources
-            .as_ref()
-            .context("resources missing")?
-            .viewport;
-        let [left, top, width, height] = match clip.map(|clip| self.scissor(clip, 1)).transpose()? {
-            Some(Some(within)) => within,
-            Some(None) => return Ok(into.source),
-            None => [0, 0, viewport.Width as u32, viewport.Height as u32],
-        };
-        if width == 0 || height == 0 {
-            return Ok(into.source);
-        }
+        let into = self.filter_target(spare)?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let from = &resources.filters.get(drawn)?.texture;
         let region = D3D11_BOX {
             left,
             top,
@@ -1052,7 +1040,7 @@ impl D3D11Renderer {
                 left,
                 top,
                 0,
-                &from,
+                from,
                 0,
                 Some(&region),
             );
@@ -1424,15 +1412,15 @@ impl D3D11Renderer {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::Backdrops(range) => {
+                    let backdrops = &scene.backdrops[range.clone()];
+                    let sigma = backdrops
+                        .iter()
+                        .fold(0., |widest: f32, backdrop| widest.max(backdrop.blur));
+                    if let Some(clip) = backdrops
+                        .iter()
+                        .map(|backdrop| backdrop.bounds.intersect(&backdrop.content_mask.bounds))
+                        .reduce(|union, bounds| union.union(&bounds))
                     {
-                        let backdrops = &scene.backdrops[range.clone()];
-                        let sigma = backdrops
-                            .iter()
-                            .fold(0., |widest: f32, backdrop| widest.max(backdrop.blur));
-                        let clip = backdrops
-                            .iter()
-                            .map(|backdrop| backdrop.bounds)
-                            .reduce(|union, bounds| union.union(&bounds));
                         self.draw_backdrops(range.start, range.len(), sigma, clip, mirrored, &stack)?;
                     }
                     Ok(())
@@ -3486,7 +3474,7 @@ mod backdrop_mix {
         }
     }
 
-    /// 64 whole-pixel strips matching Sonora's steep header veil (`1 - (1 - t)^2.5`).
+    /// 64 whole-pixel strips with a steep opacity ramp (`1 - (1 - t)^2.5`).
     fn steep_veil(band: f32, width: f32, blur: f32, mask: Bounds<ScaledPixels>) -> Vec<Backdrop> {
         let edges: Vec<f32> = (0..=64).map(|i| (band * i as f32 / 64.).round()).collect();
         edges
@@ -3665,6 +3653,34 @@ mod backdrop_mix {
     }
 
     #[::core::prelude::v1::test]
+    fn clipped_backdrop_mixes_with_its_layer() -> Result<()> {
+        let full = rect(0., 0., 64., 64.);
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(full, rgb(0xff0000).into()));
+        scene.push_filter(full, full.center(), full, Filter::default());
+        scene.insert_primitive(quad(rect(0., 0., 32., 64.), rgb(0x0000ff).into()));
+        scene.insert_primitive(Backdrop {
+            corner_radii: Corners::all(ScaledPixels(8.)),
+            ..backdrop(rect(-8., -8., 80., 80.), 12., 0.5, rect(-4., 16., 52., 32.))
+        });
+        scene.pop_filter();
+        scene.finish();
+
+        let frame = size(DevicePixels(64), DevicePixels(64));
+        let images = render(&[(scene, frame, WindowBackgroundAppearance::Opaque)])?;
+        let image = &images[0];
+        assert_eq!(image.get_pixel(31, 8).0, [0, 0, 255, 255]);
+        assert_eq!(image.get_pixel(32, 8).0, [255, 0, 0, 255]);
+        // At the split, half the original blue remains and the blur supplies some red.
+        let [red, _, blue, _] = image.get_pixel(31, 32).0;
+        assert!(
+            red > 10 && blue > 128,
+            "expected blue mixed with red, got {red}, {blue}"
+        );
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
     fn overlapping_backdrops_blur_prior_batch() -> Result<()> {
         let full = rect(0., 0., 64., 64.);
         let frame = size(DevicePixels(64), DevicePixels(64));
@@ -3684,20 +3700,20 @@ mod backdrop_mix {
         };
         let under = rounded(rect(4., 4., 36., 36.), 0.6);
         let over = rounded(rect(22., 22., 38., 38.), 0.75);
-        let first = render(&[(scene(stripes(), [under]), frame, opaque)])?.remove(0);
-        let painted: Vec<_> = first
-            .enumerate_pixels()
-            .map(|(x, y, pixel)| {
+        let (both, expected, alone) = with_test_renderer(|renderer| {
+            renderer.resize(frame);
+            let mut draw = |scene| renderer.render_to_image(&scene, opaque);
+            let first = draw(scene(stripes(), [under]))?;
+            let painted = first.enumerate_pixels().map(|(x, y, pixel)| {
                 let [r, g, b, a] = pixel.0.map(|channel| channel as f32 / 255.);
                 quad(rect(x as f32, y as f32, 1., 1.), Rgba { r, g, b, a }.into())
-            })
-            .collect();
-        let images = render(&[
-            (scene(stripes(), [under, over]), frame, opaque),
-            (scene(painted, [over]), frame, opaque),
-            (scene(stripes(), [over]), frame, opaque),
-        ])?;
-        let (both, expected, alone) = (&images[0], &images[1], &images[2]);
+            });
+            Ok((
+                draw(scene(stripes(), [under, over]))?,
+                draw(scene(painted, [over]))?,
+                draw(scene(stripes(), [over]))?,
+            ))
+        })?;
         let worst = both
             .enumerate_pixels()
             .flat_map(|(x, y, pixel)| {

@@ -1592,7 +1592,7 @@ float4 backdrop_fragment(BackdropFragmentInput input): SV_Target {
     float4 tinted = lerp(float4(vivid, sampled.a), float4(tint.rgb * tint.a, tint.a), backdrop.tint_amount);
     float4 under = t_under.Load(int3(position, 0));
 
-    return lerp(under, tinted, coverage * backdrop.opacity);
+    return lerp(under, tinted, saturate(coverage * backdrop.opacity));
 }
 
 /*

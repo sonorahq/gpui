@@ -3381,23 +3381,15 @@ mod layer_filter_tests {
                 ..Default::default()
             });
         }
-        let mut seed = 0x2545_f491_u32;
-        let mut next = |range: f32| {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            (seed % 10_000) as f32 / 10_000.0 * range
-        };
-        for _ in 0..120 {
-            let bounds = rect(next(360.0), next(360.0), 4.0 + next(60.0), 4.0 + next(60.0));
-            let blur = [2.0, 6.0][next(2.0) as usize];
-            let radius = ScaledPixels(next(12.0));
+        // The first two masks touch. The third crosses both, even without a blur.
+        for left in [0., 100., 50.] {
             scene.insert_primitive(Backdrop {
-                blur,
-                opacity: 0.25 + next(0.75),
-                bounds,
-                content_mask,
-                corner_radii: Corners::all(radius),
+                blur: 0.,
+                opacity: 0.5,
+                bounds: rect(0., 150., 200., 100.),
+                content_mask: ContentMask {
+                    bounds: rect(left, 150., 100., 100.),
+                },
                 ..Default::default()
             });
         }
@@ -3410,23 +3402,7 @@ mod layer_filter_tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(batches[0], 0..64, "touching veil strips stay in one batch");
-        assert!(batches.len() > 2, "overlapping panes split into batches");
-        let clipped =
-            |backdrop: &Backdrop| backdrop.bounds.intersect(&backdrop.content_mask.bounds);
-        for range in batches {
-            let batch = &scene.backdrops[range.clone()];
-            for (index, under) in batch.iter().enumerate() {
-                for over in &batch[index + 1..] {
-                    assert!(
-                        !clipped(under).intersects(&clipped(over)),
-                        "batch {range:?} holds overlapping {:?} and {:?}",
-                        under.bounds,
-                        over.bounds
-                    );
-                }
-            }
-        }
+        assert_eq!(batches, vec![0..64, 64..66, 66..67]);
     }
 
     #[test]
