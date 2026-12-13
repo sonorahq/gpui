@@ -206,7 +206,6 @@ pub struct MetalRenderer {
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     backdrops_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    backdrop_punch_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     gaussian_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     pyramid_down_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     pyramid_up_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -478,9 +477,6 @@ impl MetalRenderer {
             false,
         )?;
 
-        // A backdrop mixes the blurred copy into what it covers rather than laying it over:
-        // the punch scales the destination by `1 - k`, the draw after it adds `blurred * k`.
-        // Laying it over cost a see-through window its transparency.
         let backdrops_pipeline_state = build_filter_pipeline_state(
             &device,
             &library,
@@ -488,16 +484,7 @@ impl MetalRenderer {
             "backdrop_vertex",
             "backdrop_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            FilterBlend::Add,
-        )?;
-        let backdrop_punch_pipeline_state = build_filter_pipeline_state(
-            &device,
-            &library,
-            "backdrop_punch",
-            "backdrop_vertex",
-            "backdrop_punch_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            FilterBlend::Punch,
+            FilterBlend::Mix,
         )?;
         let gaussian_pipeline_state = build_filter_pipeline_state(
             &device,
@@ -607,7 +594,6 @@ impl MetalRenderer {
             surfaces_pipeline_state,
             native_views_pipeline_state,
             backdrops_pipeline_state,
-            backdrop_punch_pipeline_state,
             gaussian_pipeline_state,
             pyramid_down_pipeline_state,
             pyramid_up_pipeline_state,
@@ -1869,7 +1855,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.backdrop_punch_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.backdrops_pipeline_state);
         // SAFETY: The scene's backdrop range matches the uploaded shader layouts and slots. Metal
         // retains the buffers and texture, writer.finish publishes their writes, and viewport
         // bytes are copied.
@@ -1896,19 +1882,6 @@ impl MetalRenderer {
             );
             command_encoder
                 .setFragmentTexture_atIndex(Some(source), FilterInputIndex::Source as usize);
-            // The hole first, the blurred copy into it second: together they are
-            // `dst = mix(dst, blurred, k)`, which leaves a see-through window as clear as it was.
-            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                MTLPrimitiveType::TriangleStrip,
-                0,
-                4,
-                backdrops.len(),
-                backdrops.start,
-            );
-        }
-        command_encoder.setRenderPipelineState(&self.backdrops_pipeline_state);
-        // SAFETY: The same bindings serve the second pipeline, which shares the backdrop shader's slots.
-        unsafe {
             command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 MTLPrimitiveType::TriangleStrip,
                 0,
@@ -2863,11 +2836,9 @@ enum FilterBlend {
     Replace,
     /// Premultiplied source-over.
     Over,
-    /// Adds itself to the destination, for the second half of a backdrop's mix.
-    Add,
-    /// Keeps `1 - src.a` of the destination and contributes nothing of its own, for the first
-    /// half of a backdrop's mix.
-    Punch,
+    /// Dual-source `src0 + dst * (1 - src1.a)`, which mixes a backdrop into what it covers in
+    /// one blend and so rounds to the 8-bit target once.
+    Mix,
 }
 
 fn build_filter_pipeline_state(
@@ -2897,8 +2868,7 @@ fn build_filter_pipeline_state(
     if let Some((source, destination)) = match blend {
         FilterBlend::Replace => None,
         FilterBlend::Over => Some((MTLBlendFactor::One, MTLBlendFactor::OneMinusSourceAlpha)),
-        FilterBlend::Add => Some((MTLBlendFactor::One, MTLBlendFactor::One)),
-        FilterBlend::Punch => Some((MTLBlendFactor::Zero, MTLBlendFactor::OneMinusSourceAlpha)),
+        FilterBlend::Mix => Some((MTLBlendFactor::One, MTLBlendFactor::OneMinusSource1Alpha)),
     } {
         color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
         color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);

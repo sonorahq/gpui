@@ -72,6 +72,9 @@ pub fn cases() -> Vec<Case> {
     cases.push(tinted_backdrop());
     cases.push(saturated_backdrop());
     cases.push(backdrop_beside_what_it_reaches());
+    cases.push(flat_veil("flat_veil_dark", 11, 1.));
+    cases.push(flat_veil("flat_veil_light", 250, 1.));
+    cases.push(flat_veil("flat_veil_clear", 11, 0.9));
     cases
 }
 
@@ -540,6 +543,45 @@ fn backdrop_beside_what_it_reaches() -> Case {
         })?;
         expect(image, 32, 44, "the image blurred", |[r, ..]| r > 200)?;
         expect_color(image, 32, 4, BLACK)
+    })
+}
+
+/// A veil of 64 strips fading out down the top of a flat page with a steep ramp
+/// (`1 - (1 - t)^2.5`), each strip blurring by 1.25 device pixels, like the header of a settings
+/// page at 125%. Blurring a flat colour gives back the same colour, so every row must match the
+/// page below the veil exactly. Mixing in two draws rounded twice and left rows a level off.
+fn flat_veil(name: &str, level: u8, alpha: f32) -> Case {
+    const BAND: f32 = 56.;
+    let gray = f32::from(level) / 255.;
+    let page = Hsla::from(gpui::Rgba {
+        r: gray,
+        g: gray,
+        b: gray,
+        a: alpha,
+    });
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad(frame(), page));
+    let edges: Vec<f32> = (0..=64)
+        .map(|strip| (BAND * strip as f32 / 64.).round())
+        .collect();
+    for span in edges.windows(2).filter(|span| span[1] > span[0]) {
+        let held = 1. - (span[0] + span[1]) / 2. / BAND;
+        scene.insert_primitive(Backdrop {
+            opacity: 1. - (1. - held).powf(2.5),
+            ..backdrop(rect(0., span[0], SIDE, span[1] - span[0]), 1.25, frame())
+        });
+    }
+    scene.finish();
+    Case::new(name, scene, |image| {
+        let page = image.get_pixel(32, 60).0;
+        let off: Vec<_> = (0..BAND as u32)
+            .filter(|&y| image.get_pixel(32, y).0 != page)
+            .map(|y| (y, image.get_pixel(32, y).0))
+            .collect();
+        match off.is_empty() {
+            true => Ok(()),
+            false => Err(format!("rows off the page's {page:?}: {off:?}")),
+        }
     })
 }
 
