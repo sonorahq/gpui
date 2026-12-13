@@ -166,6 +166,7 @@ unused_dependencies = "allow"
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "allow" }
+unreachable_pub = "warn"
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
