@@ -101,7 +101,7 @@ struct DirectXResources {
 /// A texture the renderer can both draw into and sample from.
 #[derive(Clone)]
 struct RenderTexture {
-    _texture: ID3D11Texture2D,
+    texture: ID3D11Texture2D,
     view: Option<ID3D11RenderTargetView>,
     source: Option<ID3D11ShaderResourceView>,
 }
@@ -304,7 +304,6 @@ enum Pass {
 
 struct DirectXRenderPipelines {
     backdrop_pipeline: PipelineState<Backdrop>,
-    backdrop_punch: Shading,
     gaussian_pipeline: PipelineState<FilterParams>,
     pyramid_down_pipeline: PipelineState<FilterParams>,
     pyramid_up_pipeline: PipelineState<FilterParams>,
@@ -988,22 +987,14 @@ impl D3D11Renderer {
             clip.map(|clip| clip.dilate(BlurPasses::for_sigma(sigma).source_margin())),
         )?;
         let blurred = self.blur_source(frame, None, sigma, clip, None)?;
+        let under = self.copy_under(stack.len(), clip)?;
         self.resume_target(stack, mirrored)?;
 
         let (_, device_context, sampler, batch_params) = self.pipeline_handles()?;
-
-        // The hole first, the blurred copy into it second: together they are
-        // `dst = mix(dst, blurred, k)`, which leaves a see-through window as clear as it was.
-        self.pipelines.backdrop_pipeline.draw_range_with_texture(
-            &device_context,
-            Some(&self.pipelines.backdrop_punch),
-            slice::from_ref(&blurred),
-            &batch_params,
-            slice::from_ref(&Some(sampler.clone())),
-            first as u32,
-            count as u32,
-        )?;
-        self.pipelines.backdrop_pipeline.draw_range_with_texture(
+        unsafe {
+            device_context.PSSetShaderResources(2, Some(slice::from_ref(&under)));
+        }
+        let drawn = self.pipelines.backdrop_pipeline.draw_range_with_texture(
             &device_context,
             None,
             slice::from_ref(&blurred),
@@ -1011,7 +1002,63 @@ impl D3D11Renderer {
             slice::from_ref(&Some(sampler)),
             first as u32,
             count as u32,
-        )
+        );
+        // Unbind the copy SRV before a later batch binds `FilterTarget::Backdrop` as an RTV.
+        unsafe {
+            device_context.PSSetShaderResources(2, Some(&[None]));
+        }
+        drawn
+    }
+
+    /// Copies the active target within `clip` into the backdrop target so the batch can mix
+    /// directly in the shader. Overlapping backdrops never share a batch, so one copy covers
+    /// the whole batch.
+    fn copy_under(
+        &mut self,
+        depth: usize,
+        clip: Option<Bounds<ScaledPixels>>,
+    ) -> Result<Option<ID3D11ShaderResourceView>> {
+        let drawn = match depth.checked_sub(1) {
+            Some(level) => FilterTarget::Layer(level),
+            None => FilterTarget::Frame,
+        };
+        let from = self.filter_target(drawn)?.texture;
+        let into = self.filter_target(FilterTarget::Backdrop)?;
+        let viewport = self
+            .resources
+            .as_ref()
+            .context("resources missing")?
+            .viewport;
+        let [left, top, width, height] = match clip.map(|clip| self.scissor(clip, 1)).transpose()? {
+            Some(Some(within)) => within,
+            Some(None) => return Ok(into.source),
+            None => [0, 0, viewport.Width as u32, viewport.Height as u32],
+        };
+        if width == 0 || height == 0 {
+            return Ok(into.source);
+        }
+        let region = D3D11_BOX {
+            left,
+            top,
+            front: 0,
+            right: left + width,
+            bottom: top + height,
+            back: 1,
+        };
+        let devices = self.devices.as_ref().context("devices missing")?;
+        unsafe {
+            devices.device_context.CopySubresourceRegion(
+                &into.texture,
+                0,
+                left,
+                top,
+                0,
+                &from,
+                0,
+                Some(&region),
+            );
+        }
+        Ok(into.source)
     }
 
     /// Points the pipeline back at what the frame is drawn into, offscreen or not.
@@ -2011,20 +2058,13 @@ impl DirectXResources {
 
 impl DirectXRenderPipelines {
     pub fn new(device: &ID3D11Device) -> Result<Self> {
-        // A backdrop mixes the blurred copy into what it covers instead of laying it over:
-        // the punch scales the destination by `1 - k`, the additive draw after it adds
-        // `blurred * k`. Laying it over cost a see-through window its transparency.
+        // Backdrops mix against a copy of the target in the shader and write the result directly.
         let backdrop_pipeline = PipelineState::new(
             device,
             "backdrop_pipeline",
             ShaderModule::Backdrop,
             16,
-            create_blend_state_additive(device)?,
-        )?;
-        let backdrop_punch = Shading::new(
-            device,
-            ShaderModule::BackdropPunch,
-            create_blend_state_punch(device)?,
+            create_blend_state_opaque(device)?,
         )?;
         let gaussian_pipeline = PipelineState::new(
             device,
@@ -2130,7 +2170,6 @@ impl DirectXRenderPipelines {
 
         Ok(Self {
             backdrop_pipeline,
-            backdrop_punch,
             gaussian_pipeline,
             pyramid_down_pipeline,
             pyramid_up_pipeline,
@@ -2912,46 +2951,6 @@ fn create_blend_state_premultiplied(device: &ID3D11Device) -> Result<ID3D11Blend
     }
 }
 
-/// The first half of a backdrop's mix: the source contributes nothing of its own and the
-/// destination keeps `1 - src.a` of itself, colour and alpha together, so the blurred copy
-/// drawn after it lands in a hole rather than on top of what it replaces.
-#[inline]
-fn create_blend_state_punch(device: &ID3D11Device) -> Result<ID3D11BlendState> {
-    let mut desc = D3D11_BLEND_DESC::default();
-    desc.RenderTarget[0].BlendEnable = true.into();
-    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
-    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
-    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
-    unsafe {
-        let mut state = None;
-        device.CreateBlendState(&desc, Some(&mut state))?;
-        Ok(state.unwrap())
-    }
-}
-
-/// The second half: the blurred copy is added into the hole the punch left.
-#[inline]
-fn create_blend_state_additive(device: &ID3D11Device) -> Result<ID3D11BlendState> {
-    let mut desc = D3D11_BLEND_DESC::default();
-    desc.RenderTarget[0].BlendEnable = true.into();
-    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
-    unsafe {
-        let mut state = None;
-        device.CreateBlendState(&desc, Some(&mut state))?;
-        Ok(state.unwrap())
-    }
-}
-
 /// Blur and blit passes own every pixel they touch.
 #[inline]
 fn create_blend_state_opaque(device: &ID3D11Device) -> Result<ID3D11BlendState> {
@@ -3001,7 +3000,7 @@ fn create_render_texture(device: &ID3D11Device, width: u32, height: u32) -> Resu
     }
 
     Ok(RenderTexture {
-        _texture: texture,
+        texture,
         view,
         source,
     })
@@ -3247,8 +3246,6 @@ pub(crate) mod shader_resources {
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
     pub(crate) enum ShaderModule {
         Backdrop,
-        /// Fragment only. `vertex_source` sends it to `Backdrop` for a vertex stage.
-        BackdropPunch,
         Gaussian,
         PyramidDown,
         /// Fragment only. `vertex_source` sends it to `PyramidDown` for a vertex stage.
@@ -3278,7 +3275,6 @@ pub(crate) mod shader_resources {
         /// another's, so asking it for a vertex shader answers with that one.
         fn vertex_source(self) -> ShaderModule {
             match self {
-                ShaderModule::BackdropPunch => ShaderModule::Backdrop,
                 ShaderModule::PyramidUp => ShaderModule::PyramidDown,
                 ShaderModule::SubpixelSpriteLayered => ShaderModule::SubpixelSprite,
                 module => module,
@@ -3300,9 +3296,6 @@ pub(crate) mod shader_resources {
         let bytes: &'static [u8] = match (module, stage) {
             (ShaderModule::Backdrop, ShaderStage::Vertex) => compiled_shader!("backdrop_vs"),
             (ShaderModule::Backdrop, ShaderStage::Fragment) => compiled_shader!("backdrop_ps"),
-            (ShaderModule::BackdropPunch, ShaderStage::Fragment) => {
-                compiled_shader!("backdrop_punch_ps")
-            }
             (ShaderModule::Gaussian, ShaderStage::Vertex) => compiled_shader!("gaussian_vs"),
             (ShaderModule::Gaussian, ShaderStage::Fragment) => compiled_shader!("gaussian_ps"),
             (ShaderModule::PyramidDown, ShaderStage::Vertex) => compiled_shader!("pyramid_down_vs"),
@@ -3346,9 +3339,7 @@ pub(crate) mod shader_resources {
                 compiled_shader!("polychrome_sprite_ps")
             }
             (
-                ShaderModule::BackdropPunch
-                | ShaderModule::PyramidUp
-                | ShaderModule::SubpixelSpriteLayered,
+                ShaderModule::PyramidUp | ShaderModule::SubpixelSpriteLayered,
                 ShaderStage::Vertex,
             ) => unreachable!("vertex_source sends a fragment-only module to its vertex stage"),
         };
@@ -3398,8 +3389,7 @@ fn level_size(viewport: &D3D11_VIEWPORT, shrink: u32) -> (u32, u32) {
 mod render_fixture;
 
 #[cfg(test)]
-#[::core::prelude::v1::test]
-fn render_fixture_cases() -> anyhow::Result<()> {
+fn with_test_renderer<T>(f: impl FnOnce(&mut D3D11Renderer) -> Result<T>) -> Result<T> {
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::w;
     let hwnd = unsafe {
@@ -3433,15 +3423,308 @@ fn render_fixture_cases() -> anyhow::Result<()> {
             font_rendering_params,
             Arc::new(AtomicBool::new(false)),
         )?;
+        f(&mut renderer)
+    })();
+    unsafe {
+        DestroyWindow(hwnd)?;
+    }
+    result
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn render_fixture_cases() -> anyhow::Result<()> {
+    with_test_renderer(|renderer| {
         // The DirectX renderer ignores `Scene::overscan`, so a backdrop at the right or bottom
         // edge blurs only what lies inside the window.
         render_fixture::run("", &["overscan"], |scene, size| {
             renderer.resize(size);
             renderer.render_to_image(scene, WindowBackgroundAppearance::Opaque)
         })
-    })();
-    unsafe {
-        DestroyWindow(hwnd)?;
+    })
+}
+
+#[cfg(test)]
+mod backdrop_mix {
+    use super::*;
+
+    const DARK_PAGE: u32 = 0x0b0b0b;
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds::new(
+            point(ScaledPixels(x), ScaledPixels(y)),
+            size(ScaledPixels(width), ScaledPixels(height)),
+        )
     }
-    result
+
+    fn quad(bounds: Bounds<ScaledPixels>, color: Hsla) -> Quad {
+        Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: color.into(),
+            border_color: color,
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+            corner_smoothing: 0.,
+            pad: 0,
+        }
+    }
+
+    fn backdrop(
+        bounds: Bounds<ScaledPixels>,
+        blur: f32,
+        opacity: f32,
+        mask: Bounds<ScaledPixels>,
+    ) -> Backdrop {
+        Backdrop {
+            blur,
+            opacity,
+            bounds,
+            content_mask: ContentMask { bounds: mask },
+            saturation: 1.,
+            ..Backdrop::default()
+        }
+    }
+
+    /// 64 whole-pixel strips matching Sonora's steep header veil (`1 - (1 - t)^2.5`).
+    fn steep_veil(band: f32, width: f32, blur: f32, mask: Bounds<ScaledPixels>) -> Vec<Backdrop> {
+        let edges: Vec<f32> = (0..=64).map(|i| (band * i as f32 / 64.).round()).collect();
+        edges
+            .windows(2)
+            .filter(|span| span[1] > span[0])
+            .map(|span| {
+                let held = 1. - (span[0] + (span[1] - span[0]) / 2.) / band;
+                let opacity = 1. - (1. - held).powf(2.5);
+                backdrop(
+                    rect(0., span[0], width, span[1] - span[0]),
+                    blur,
+                    opacity,
+                    mask,
+                )
+            })
+            .collect()
+    }
+
+    fn scene(
+        under: impl IntoIterator<Item = Quad>,
+        backdrops: impl IntoIterator<Item = Backdrop>,
+    ) -> Scene {
+        let mut scene = Scene::default();
+        for quad in under {
+            scene.insert_primitive(quad);
+        }
+        for backdrop in backdrops {
+            scene.insert_primitive(backdrop);
+        }
+        scene.finish();
+        scene
+    }
+
+    fn render(
+        scenes: &[(Scene, Size<DevicePixels>, WindowBackgroundAppearance)],
+    ) -> Result<Vec<image::RgbaImage>> {
+        with_test_renderer(|renderer| {
+            scenes
+                .iter()
+                .map(|(scene, size, appearance)| {
+                    renderer.resize(*size);
+                    renderer.render_to_image(scene, *appearance)
+                })
+                .collect()
+        })
+    }
+
+    fn off_rows(image: &image::RgbaImage, x: u32, expected: [u8; 4]) -> Vec<(u32, [u8; 4])> {
+        (0..image.height())
+            .map(|y| (y, image.get_pixel(x, y).0))
+            .filter(|(_, pixel)| *pixel != expected)
+            .collect()
+    }
+
+    /// A faded backdrop veil over a flat dark surface must not darken rows via 8-bit blend rounding.
+    #[::core::prelude::v1::test]
+    fn flat_colour_veil_leaves_pixels_unchanged() -> Result<()> {
+        let (width, band) = (48., 125.);
+        let full = rect(0., 0., width, band + 40.);
+        let frame = size(
+            DevicePixels(width as i32),
+            DevicePixels((band + 40.) as i32),
+        );
+        let mut names = Vec::new();
+        let mut drawn = Vec::new();
+        for (alpha, appearance) in [
+            (1., WindowBackgroundAppearance::Opaque),
+            (0.9, WindowBackgroundAppearance::Transparent),
+        ] {
+            let page: Hsla = rgb(DARK_PAGE).into();
+            for blur in [1.25, 0.] {
+                names.push(format!("alpha_{alpha}_blur_{blur}"));
+                let hazy = scene(
+                    [quad(full, page.opacity(alpha))],
+                    steep_veil(band, width, blur, full),
+                );
+                let plain = scene([quad(full, page.opacity(alpha))], []);
+                drawn.push((hazy, frame, appearance));
+                drawn.push((plain, frame, appearance));
+            }
+        }
+        let images = render(&drawn)?;
+        for (index, name) in names.iter().enumerate() {
+            let plain = images[index * 2 + 1].get_pixel(24, 4).0;
+            let off = off_rows(&images[index * 2], 24, plain);
+            anyhow::ensure!(off.is_empty(), "{name}: page {plain:?}, rows off {off:?}");
+        }
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn partial_opacity_backdrop_mixes_blur_linearly() -> Result<()> {
+        let full = rect(0., 0., 64., 64.);
+        let frame = size(DevicePixels(64), DevicePixels(64));
+        let split = |opacity: f32| {
+            let under = [
+                quad(rect(0., 0., 32., 64.), rgb(0x000000).into()),
+                quad(rect(32., 0., 32., 64.), rgb(0xffffff).into()),
+            ];
+            let haze = (opacity > 0.).then(|| backdrop(rect(0., 16., 64., 32.), 3., opacity, full));
+            (
+                scene(under, haze),
+                frame,
+                WindowBackgroundAppearance::Opaque,
+            )
+        };
+        let images = render(&[split(0.), split(1.), split(0.5)])?;
+        let (plain, blurred, half) = (&images[0], &images[1], &images[2]);
+        for y in 16..48 {
+            for x in 0..64 {
+                let (a, b, c) = (
+                    plain.get_pixel(x, y).0,
+                    blurred.get_pixel(x, y).0,
+                    half.get_pixel(x, y).0,
+                );
+                for channel in 0..4 {
+                    let mid = (f32::from(a[channel]) + f32::from(b[channel])) / 2.;
+                    anyhow::ensure!(
+                        (f32::from(c[channel]) - mid).abs() <= 1.,
+                        "({x}, {y}): half {c:?} is not halfway between {a:?} and {b:?}"
+                    );
+                }
+            }
+        }
+        let edge = blurred.get_pixel(31, 32).0[0];
+        anyhow::ensure!(
+            (40..216).contains(&edge),
+            "full blur left edge unblurred at {edge}"
+        );
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn rounded_backdrop_preserves_outside_corners() -> Result<()> {
+        let full = rect(0., 0., 64., 64.);
+        let frame = size(DevicePixels(64), DevicePixels(64));
+        let stripes = || {
+            (0..8).map(|stripe| {
+                let color = match stripe % 2 {
+                    0 => rgb(0x202020),
+                    _ => rgb(0xe0e0e0),
+                };
+                quad(rect(stripe as f32 * 8., 0., 8., 64.), color.into())
+            })
+        };
+        let rounded = Backdrop {
+            corner_radii: Corners::all(ScaledPixels(16.)),
+            ..backdrop(rect(8., 8., 48., 48.), 4., 1., full)
+        };
+        let images = render(&[
+            (
+                scene(stripes(), []),
+                frame,
+                WindowBackgroundAppearance::Opaque,
+            ),
+            (
+                scene(stripes(), [rounded]),
+                frame,
+                WindowBackgroundAppearance::Opaque,
+            ),
+        ])?;
+        let (plain, hazy) = (&images[0], &images[1]);
+        for (x, y) in [(9, 9), (54, 9), (9, 54), (54, 54)] {
+            anyhow::ensure!(
+                hazy.get_pixel(x, y) == plain.get_pixel(x, y),
+                "({x}, {y}) outside corner changed from {:?} to {:?}",
+                plain.get_pixel(x, y).0,
+                hazy.get_pixel(x, y).0
+            );
+        }
+        let inside = hazy.get_pixel(20, 32).0[0];
+        anyhow::ensure!(
+            plain.get_pixel(20, 32).0[0].abs_diff(inside) > 20,
+            "inside corner curve was not blurred ({inside})"
+        );
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn overlapping_backdrops_blur_prior_batch() -> Result<()> {
+        let full = rect(0., 0., 64., 64.);
+        let frame = size(DevicePixels(64), DevicePixels(64));
+        let opaque = WindowBackgroundAppearance::Opaque;
+        let stripes = || {
+            (0..16).map(|stripe| {
+                let color = match stripe % 2 {
+                    0 => rgb(0x000000),
+                    _ => rgb(0xffffff),
+                };
+                quad(rect(stripe as f32 * 4., 0., 4., 64.), color.into())
+            })
+        };
+        let rounded = |bounds, opacity| Backdrop {
+            corner_radii: Corners::all(ScaledPixels(12.)),
+            ..backdrop(bounds, 3., opacity, full)
+        };
+        let under = rounded(rect(4., 4., 36., 36.), 0.6);
+        let over = rounded(rect(22., 22., 38., 38.), 0.75);
+        let first = render(&[(scene(stripes(), [under]), frame, opaque)])?.remove(0);
+        let painted: Vec<_> = first
+            .enumerate_pixels()
+            .map(|(x, y, pixel)| {
+                let [r, g, b, a] = pixel.0.map(|channel| channel as f32 / 255.);
+                quad(rect(x as f32, y as f32, 1., 1.), Rgba { r, g, b, a }.into())
+            })
+            .collect();
+        let images = render(&[
+            (scene(stripes(), [under, over]), frame, opaque),
+            (scene(painted, [over]), frame, opaque),
+            (scene(stripes(), [over]), frame, opaque),
+        ])?;
+        let (both, expected, alone) = (&images[0], &images[1], &images[2]);
+        let worst = both
+            .enumerate_pixels()
+            .flat_map(|(x, y, pixel)| {
+                let want = expected.get_pixel(x, y).0;
+                (0..4).map(move |channel| (pixel.0[channel].abs_diff(want[channel]), x, y))
+            })
+            .max()
+            .unwrap_or_default();
+        anyhow::ensure!(
+            worst.0 <= 1,
+            "({}, {}) is {:?}, expected {:?}",
+            worst.1,
+            worst.2,
+            both.get_pixel(worst.1, worst.2).0,
+            expected.get_pixel(worst.1, worst.2).0
+        );
+        let apart = (26..36)
+            .flat_map(|y| (26..36).map(move |x| (x, y)))
+            .filter(|&(x, y)| both.get_pixel(x, y).0[0].abs_diff(alone.get_pixel(x, y).0[0]) > 8)
+            .count();
+        anyhow::ensure!(
+            apart > 50,
+            "only {apart} of 100 overlapping pixels differed from the top backdrop alone"
+        );
+        Ok(())
+    }
 }

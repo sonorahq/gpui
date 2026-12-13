@@ -1557,6 +1557,8 @@ struct BackdropFragmentInput {
 };
 
 StructuredBuffer<Backdrop> backdrops: register(t1);
+// Copy of what the batch covers, sampled to mix in float precision.
+Texture2D<float4> t_under: register(t2);
 
 BackdropFragmentInput backdrop_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
@@ -1574,8 +1576,8 @@ BackdropFragmentInput backdrop_vertex(uint vertex_id: SV_VertexID, uint instance
 // over it: `dst = mix(dst, blurred, k)`, k being the coverage times the instance's opacity.
 // Over an opaque frame the two are one picture, since a copy of alpha one hides what it
 // covers; over a see-through window laying it over left `a + a(1 - a)` where the window asked
-// for `a`. The mix is two draws over one instance buffer: `backdrop_punch_fragment` for
-// `dst *= (1 - k)`, then this one, added on top.
+// for `a`. Mixing in the shader from `t_under` avoids 8-bit blend rounding loss across
+// separate punch and additive draws, which darkened faded strips over flat dark colours.
 //
 // The tint mixes the copy towards its colour by its amount, alpha and all, so a surface whose
 // tint carries the window's own alpha comes out as see-through as the window over whatever it
@@ -1592,19 +1594,9 @@ float4 backdrop_fragment(BackdropFragmentInput input): SV_Target {
     float3 vivid = clamp(lerp(float3(luma, luma, luma), sampled.rgb, backdrop.saturation), 0.0, sampled.a);
     float4 tint = hsla_to_rgba(backdrop.tint);
     float4 tinted = lerp(float4(vivid, sampled.a), float4(tint.rgb * tint.a, tint.a), backdrop.tint_amount);
+    float4 under = t_under.Load(int3(position, 0));
 
-    return tinted * coverage * backdrop.opacity;
-}
-
-// The hole the blurred copy lands in: alpha alone, blended so what it covers keeps `1 - k` of
-// itself, colour and alpha together.
-float4 backdrop_punch_fragment(BackdropFragmentInput input): SV_Target {
-    Backdrop backdrop = backdrops[input.backdrop_id];
-    float2 position = input.position.xy;
-    float distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
-    float coverage = saturate(0.5 - distance);
-
-    return float4(0.0, 0.0, 0.0, coverage * backdrop.opacity);
+    return lerp(under, tinted, coverage * backdrop.opacity);
 }
 
 /*
