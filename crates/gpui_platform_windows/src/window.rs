@@ -92,7 +92,7 @@ pub(crate) struct WindowsWindowState {
     fullscreen: Cell<Option<StyleAndBounds>>,
     pending_show: Cell<Option<SHOW_WINDOW_CMD>>,
     hwnd: HWND,
-    pub(crate) a11y: RefCell<Option<A11yState>>,
+    pub(crate) a11y: A11yState,
     pub(crate) mouse_position: Cell<Point<Pixels>>,
     /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
@@ -204,7 +204,7 @@ impl WindowsWindowState {
             hwnd,
             draw_coordinator,
             direct_manipulation,
-            a11y: RefCell::new(None),
+            a11y: A11yState::default(),
             mouse_position: Cell::new(Point::default()),
             pending_external_drag: RefCell::new(None),
         })
@@ -1229,23 +1229,21 @@ impl PlatformWindow for WindowsWindow {
             callback: callbacks.activation,
         };
 
-        *self.state.a11y.borrow_mut() = Some(A11yState {
+        *self.state.a11y.adapter.borrow_mut() = Some(A11yAdapter {
             adapter,
             activation_handler,
         });
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
-        let events = {
-            let mut a11y = self.state.a11y.borrow_mut();
-            a11y.as_mut()
-                .and_then(|a11y| a11y.adapter.update_if_active(|| tree_update))
-        };
-        // The borrow must be dropped before raising events, because
+        let events = self
+            .state
+            .a11y
+            .with_adapter(|a11y| a11y.adapter.update_if_active(|| tree_update));
+        // Release the adapter before raising events, because
         // `events.raise()` calls `UiaRaiseAutomationPropertyChangedEvent`
         // which may send a nested `WM_GETOBJECT` back into this window
-        // procedure, re-entering `handle_wm_getobject` which also borrows
-        // `self.state.a11y`.
+        // procedure, re-entering `handle_wm_getobject` which also needs the adapter.
         if let Some(events) = events {
             events.raise();
         }
@@ -1256,7 +1254,55 @@ impl PlatformWindow for WindowsWindow {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct A11yState {
+    adapter: RefCell<Option<A11yAdapter>>,
+    pending_focus: Cell<Option<bool>>,
+}
+
+impl A11yState {
+    pub(crate) fn with_adapter<T>(
+        &self,
+        f: impl FnOnce(&mut A11yAdapter) -> Option<T>,
+    ) -> Option<T> {
+        let result = self.adapter.borrow_mut().as_mut().and_then(f);
+        self.flush_pending_focus();
+        result
+    }
+
+    #[cfg(all(test, feature = "d3d11"))]
+    pub(crate) fn hold_adapter(&self) -> impl Drop + '_ {
+        let adapter = self.adapter.borrow_mut();
+        gpui_util::defer(move || {
+            drop(adapter);
+            self.flush_pending_focus();
+        })
+    }
+
+    fn flush_pending_focus(&self) {
+        if let Some(focused) = self.pending_focus.take() {
+            self.update_window_focus(focused);
+        }
+    }
+
+    pub(crate) fn update_window_focus(&self, focused: bool) {
+        // A nested message loop can run the activation task while AccessKit is still
+        // building the tree. The outer borrow will apply the latest focus on return.
+        let Ok(mut adapter) = self.adapter.try_borrow_mut() else {
+            self.pending_focus.set(Some(focused));
+            return;
+        };
+        let events = adapter
+            .as_mut()
+            .and_then(|a11y| a11y.adapter.update_window_focus_state(focused));
+        drop(adapter);
+        if let Some(events) = events {
+            events.raise();
+        }
+    }
+}
+
+pub(crate) struct A11yAdapter {
     pub(crate) adapter: accesskit_windows::Adapter,
     pub(crate) activation_handler: A11yActivationHandler,
 }

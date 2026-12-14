@@ -73,5 +73,9 @@ windows-core.workspace = true
 windows-numerics = "0.3"
 windows-registry.workspace = true
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+# For a UI Automation client in tests, which sees what a screen reader sees.
+windows = { workspace = true, features = ["Win32_UI_Accessibility"] }
+
 [package.metadata.docs.rs]
 targets = ["x86_64-pc-windows-msvc"]

@@ -851,16 +851,6 @@ impl WindowsWindowInner {
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
 
-        let events = self
-            .state
-            .a11y
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut a11y| a11y.as_mut()?.adapter.update_window_focus_state(activated));
-        if let Some(events) = events {
-            events.raise();
-        }
-
         let this = self.clone();
 
         if !activated {
@@ -887,6 +877,7 @@ impl WindowsWindowInner {
 
         self.executor
             .spawn(async move {
+                this.state.a11y.update_window_focus(activated);
                 if let Some(mut func) = this.state.callbacks.active_status_change.take() {
                     func(activated);
                     this.state.callbacks.active_status_change.set(Some(func));
@@ -910,16 +901,14 @@ impl WindowsWindowInner {
         if let Some(result) = hidden_titlebar_getobject_result(self.hide_title_bar, lparam) {
             return Some(result);
         }
-        let result = {
-            let mut a11y = self.state.a11y.borrow_mut();
-            let a11y = a11y.as_mut()?;
+        let result = self.state.a11y.with_adapter(|a11y| {
             a11y.adapter.handle_wm_getobject(
                 accesskit_windows::WPARAM(wparam.0),
                 accesskit_windows::LPARAM(lparam.0),
                 &mut a11y.activation_handler,
-            )?
-        };
-        // The borrow above must be dropped before calling `.into()`, because
+            )
+        })?;
+        // Release the adapter before calling `.into()`, because
         // it calls `UiaReturnRawElementProvider` which may send a nested
         // `WM_GETOBJECT` back into this window procedure.
         let lresult: accesskit_windows::LRESULT = result.into();

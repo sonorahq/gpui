@@ -2082,6 +2082,140 @@ mod tests {
         Ok(())
     }
 
+    /// A window activated while its accessibility adapter is in use, as when a screen reader
+    /// asks for the tree just as the window comes up, still tells the adapter, so the screen
+    /// reader finds the focused element.
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn test_activation_reaches_a_busy_accessibility_adapter() -> anyhow::Result<()> {
+        use std::{cell::RefCell, rc::Rc};
+
+        use anyhow::Context as _;
+        use gpui::{Application, Empty, WindowOptions, prelude::*};
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance},
+            System::Variant::VARIANT,
+            UI::{
+                Accessibility::{
+                    CUIAutomation, IUIAutomation, TreeScope_Subtree, UIA_HasKeyboardFocusPropertyId,
+                },
+                WindowsAndMessaging::{
+                    PostQuitMessage, SendMessageW, WA_ACTIVE, WA_INACTIVE, WM_ACTIVATE,
+                },
+            },
+        };
+
+        use super::WindowsPlatform;
+        use crate::util::ComApartment;
+
+        /// Whether a UI Automation client, asking from another thread as screen readers do,
+        /// finds any element in the window with the keyboard focus.
+        fn screen_reader_finds_focus(hwnd: isize) -> anyhow::Result<bool> {
+            let _com = ComApartment::new(COINIT_MULTITHREADED)?;
+            // SAFETY: COM is initialized on this thread, and the window stays open while the
+            // UI thread waits for this thread's answer.
+            unsafe {
+                let automation: IUIAutomation =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+                let window = automation.ElementFromHandle(HWND(hwnd as _))?;
+                let has_focus = automation.CreatePropertyCondition(
+                    UIA_HasKeyboardFocusPropertyId,
+                    &VARIANT::from(true),
+                )?;
+                Ok(window.FindAll(TreeScope_Subtree, &has_focus)?.Length()? > 0)
+            }
+        }
+
+        let platform = Rc::new(WindowsPlatform::new(false)?);
+        let outcome = Rc::new(RefCell::new(None));
+        Application::with_platform(platform).run({
+            let outcome = outcome.clone();
+            move |cx| {
+                // Like the Windows window smoke test in CI, skip where no window can be shown.
+                if cx.graphical_environment().is_none() {
+                    *outcome.borrow_mut() = Some(Ok(None));
+                    // SAFETY: called on the thread whose message loop `run` drives.
+                    unsafe { PostQuitMessage(0) };
+                    return;
+                }
+                // Keep the window hidden so only the test sends WM_ACTIVATE.
+                let options = WindowOptions {
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, |_, cx| cx.new(|_| Empty));
+                cx.spawn(async move |cx| {
+                    let window = window.await;
+                    let result = async {
+                        let window = window
+                            .as_ref()
+                            .map_err(|error| anyhow::anyhow!("{error}"))?;
+                        let hwnd = window.update(cx, |_, window, _| {
+                            match window.window_handle().map(|handle| handle.as_raw()) {
+                                Ok(RawWindowHandle::Win32(handle)) => Some(handle.hwnd.get()),
+                                _ => None,
+                            }
+                        })?;
+                        let hwnd = hwnd.context("window has no HWND")?;
+                        let inner = crate::window::window_from_hwnd(HWND(hwnd as _))
+                            .context("no window state for the HWND")?;
+                        let activate = |state: u32| {
+                            // SAFETY: `hwnd` is the window just opened, which is still open.
+                            unsafe {
+                                SendMessageW(
+                                    HWND(hwnd as _),
+                                    WM_ACTIVATE,
+                                    Some(WPARAM(state as usize)),
+                                    Some(LPARAM(0)),
+                                )
+                            };
+                        };
+                        {
+                            // Let the activation tasks run while the adapter is still busy,
+                            // without recursively polling the foreground executor.
+                            let _in_use = inner.state.a11y.hold_adapter();
+                            activate(WA_INACTIVE);
+                            cx.spawn(async |_| {}).await;
+                            activate(WA_ACTIVE);
+                            cx.spawn(async |_| {}).await;
+                        }
+                        cx.background_executor()
+                            .dedicated()
+                            .name("screen-reader")
+                            .spawn(move |_| async move { screen_reader_finds_focus(hwnd) })
+                            .await
+                            .map(Some)
+                    }
+                    .await;
+                    *outcome.borrow_mut() = Some(result);
+                    // Destroy the window before the thread ends, so no message reaches its
+                    // accessibility adapter while thread-locals are torn down. Removing the
+                    // last window ends the app.
+                    match window {
+                        Ok(window) => {
+                            gpui_util::ResultExt::log_err(
+                                window.update(cx, |_, window, _| window.remove_window()),
+                            );
+                        }
+                        // SAFETY: called on the thread whose message loop `run` drives.
+                        Err(_) => unsafe { PostQuitMessage(0) },
+                    }
+                })
+                .detach();
+            }
+        });
+
+        let Some(found_focus) = outcome.take().context("launch task did not run")?? else {
+            eprintln!("skipped: the platform started headless, so no window can be shown");
+            return Ok(());
+        };
+        assert!(found_focus, "the screen reader found no focused element");
+        Ok(())
+    }
+
     #[test]
     fn test_read_credential_with_username() {
         assert_eq!(
