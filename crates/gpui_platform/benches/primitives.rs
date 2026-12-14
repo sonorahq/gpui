@@ -406,6 +406,68 @@ fn scene_ordering(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) 
     group.finish();
 }
 
+// Like line painting, give each row a single layer. Keep glyphs on one atlas
+// texture so sorting doesn't obscure the cost of recording and replaying them.
+fn insert_lines(scene: &mut Scene, lines: usize) {
+    let content_mask = scene_content_mask().scale(1.);
+    for row in 0..lines {
+        scene.push_layer();
+        for column in 0..80 {
+            let mut tile = glyph_tile(row * 80 + column);
+            tile.texture_id.index = 0;
+            scene.insert_primitive(gpui::MonochromeSprite {
+                order: 0,
+                animation: gpui::SpriteAnimationId::NONE,
+                tile,
+                bounds: Bounds::new(
+                    point(px(column as f32 * 8.), px(row as f32 * 16.)),
+                    size(px(8.), px(15.)),
+                )
+                .scale(1.),
+                content_mask,
+                color: Hsla::default(),
+                transformation: TransformationMatrix::unit(),
+            });
+        }
+        scene.pop_layer();
+    }
+}
+
+fn text_lines(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
+    let mut group = criterion.benchmark_group("Primitives/lines");
+    for lines in [4, 32, 64] {
+        for mode in ["record", "replay"] {
+            let report = bench_metrics::MetricReport::new();
+            group.bench_function(format!("{mode}-{lines}"), |bencher| {
+                let mut previous = Scene::default();
+                insert_lines(&mut previous, lines);
+                previous.finish();
+                let mut scene = Scene::default();
+                let mut build = || {
+                    scene.clear();
+                    if mode == "record" {
+                        insert_lines(&mut scene, lines);
+                    } else {
+                        scene.replay(0..previous.len(), &previous);
+                    }
+                    scene.finish();
+                    std::hint::black_box(&scene);
+                };
+                build(); // Warm the reusable frame buffers.
+                report.iter(bencher, build);
+                assert_eq!(scene.len(), lines * 82);
+                assert_eq!(scene.monochrome_sprites.len(), lines * 80);
+                for (index, sprite) in scene.monochrome_sprites.iter().enumerate() {
+                    assert_eq!(sprite.tile.tile_id, TileId(index as u32));
+                    assert_eq!(sprite.order, 1);
+                }
+            });
+            report.print("  ");
+        }
+    }
+    group.finish();
+}
+
 #[gpui::bench(inputs = cases(), input_name = "case", group = "Primitives/paint", fps = 120)]
 fn paint_rectangles(case: &Case, cx: &mut BenchAppContext) {
     let mut window = cx.add_empty_window();
@@ -438,6 +500,6 @@ gpui::bench_group!(
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(1))
         .sample_size(20);
-    targets = paint_rectangles, scene_ordering, scene_finish
+    targets = paint_rectangles, scene_ordering, scene_finish, text_lines
 );
 gpui::bench_main!(benches);

@@ -86,8 +86,8 @@ pub(crate) struct BoundsTree {
     max_leaf: Option<(NodeBounds, Key)>,
     /// Reusable stack of the internal pages and slots visited while inserting.
     insert_path: Vec<PathStep>,
-    /// Reusable stack of internal page indices and their max keys for searching.
-    search_stack: Vec<(usize, Key)>,
+    /// Internal pages with intersecting children still to visit.
+    search_stack: Vec<(usize, u8)>,
 }
 
 #[derive(Debug, Default)]
@@ -476,9 +476,7 @@ impl LeafPage {
 
     #[inline(always)]
     fn scan(&self, tier: usize, page_index: usize, query: &NodeBounds, best: &mut SearchResult) {
-        if self.max_key() <= best.key {
-            return;
-        }
+        debug_assert!(self.max_key() > best.key);
         let mask = self.intersection_mask(query);
         if mask == 0 {
             return;
@@ -569,9 +567,8 @@ impl PageTree {
         &self,
         tier: usize,
         query: &NodeBounds,
-        global_max_key: Key,
         best: &mut SearchResult,
-        search_stack: &mut Vec<(usize, Key)>,
+        search_stack: &mut Vec<(usize, u8)>,
     ) {
         let Some(root) = self.root else {
             return;
@@ -579,50 +576,46 @@ impl PageTree {
         if self.root_max_key <= best.key || !self.root_bounds.intersects(query) {
             return;
         }
-        search_stack.clear();
-        match root.page_index() {
+        let mut page_index = match root.page_index() {
             PageIndex::Leaf(page_index) => {
                 self.leaf_pages[page_index].scan(tier, page_index, query, best);
+                return;
             }
-            PageIndex::Internal(page_index) => {
-                search_stack.push((page_index, self.root_max_key));
-            }
-        }
-
-        while let Some((page_index, max_key)) = search_stack.pop() {
-            if max_key <= best.key {
-                continue;
-            }
+            PageIndex::Internal(index) => index,
+        };
+        let mut mask = self.internal_pages[page_index].intersection_mask(query);
+        'search: loop {
             let page = &self.internal_pages[page_index];
-            let mut mask = page.intersection_mask(query);
-            if mask == 0 {
-                continue;
-            }
-            if page.children[0].is_leaf_page() {
-                while mask != 0 {
-                    let slot = highest_slot(mask);
-                    mask &= !(1 << slot);
-                    if page.keys[slot] <= best.key {
-                        break;
-                    }
-                    let leaf_index = page.children[slot].index();
-                    self.leaf_pages[leaf_index].scan(tier, leaf_index, query, best);
+            while mask != 0 {
+                let slot = highest_slot(mask);
+                // A child's result may rule out all remaining siblings.
+                if page.keys[slot] <= best.key {
+                    break;
                 }
-            } else {
-                // Pushing in ascending key order pops the highest key first.
-                while mask != 0 {
-                    let slot = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    if page.keys[slot] > best.key {
-                        search_stack.push((page.children[slot].index(), page.keys[slot]));
+                mask &= !(1 << slot);
+                match page.children[slot].page_index() {
+                    PageIndex::Leaf(index) => self.leaf_pages[index].scan(tier, index, query, best),
+                    PageIndex::Internal(index) => {
+                        // Save one mask per branch, not one entry per child.
+                        // A single matching child needs no stack traffic.
+                        if mask != 0 {
+                            search_stack.push((page_index, mask));
+                        }
+                        page_index = index;
+                        mask = self.internal_pages[index].intersection_mask(query);
+                        continue 'search;
                     }
                 }
             }
-            if best.key == global_max_key {
-                break;
+            if best.key == self.root_max_key {
+                search_stack.clear();
+                return;
             }
+            let Some(parent) = search_stack.pop() else {
+                return;
+            };
+            (page_index, mask) = parent;
         }
-        search_stack.clear();
     }
 
     fn insert(&mut self, bounds: NodeBounds, key: Key, insert_path: &mut Vec<PathStep>) {
@@ -841,13 +834,7 @@ impl BoundsTree {
             location: None,
         };
         for (tier_index, tier) in self.tiers.iter().enumerate() {
-            tier.search(
-                tier_index,
-                query,
-                global_max_key,
-                &mut best,
-                &mut self.search_stack,
-            );
+            tier.search(tier_index, query, &mut best, &mut self.search_stack);
             if best.key == global_max_key {
                 break;
             }
