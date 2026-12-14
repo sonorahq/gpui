@@ -584,6 +584,9 @@ pub struct ThreadTimings {
     pub thread_id: ThreadId,
     pub timings: TaskTimings,
     pub running: Option<ActiveTiming>,
+    /// Polls interrupted by nested event loops, innermost last.
+    #[cfg(feature = "profiler")]
+    suspended: Vec<ActiveTiming>,
     pub stats: TaskStatistics,
     pub total_pushed: u64,
 }
@@ -597,6 +600,8 @@ impl ThreadTimings {
             stats: TaskStatistics::default(),
             total_pushed: 0,
             running: None,
+            #[cfg(feature = "profiler")]
+            suspended: Vec::new(),
         }
     }
 
@@ -607,11 +612,13 @@ impl ThreadTimings {
         location: &'static std::panic::Location<'_>,
         start: Instant,
     ) {
-        self.running = Some(ActiveTiming {
+        if let Some(outer) = self.running.replace(ActiveTiming {
             spawned,
             location,
             start,
-        });
+        }) {
+            self.suspended.push(outer);
+        }
     }
     #[cfg(not(feature = "profiler"))]
     pub fn update_running_task(
@@ -631,7 +638,8 @@ impl ThreadTimings {
         } = self
             .running
             .take()
-            .expect("this function is only ever called after register_task_start");
+            .expect("a task poll must start before it yields");
+        self.running = self.suspended.pop();
 
         let timing = TaskTiming {
             location,
@@ -1753,6 +1761,34 @@ impl FrameTimingCollector {
 mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard};
+
+    #[test]
+    fn nested_foreground_dispatch_restores_the_outer_poll() {
+        let _guard = TraceTestGuard::new();
+        let _trace = trace_scope();
+        let dispatcher = Arc::new(crate::ThreadedDispatcher::new());
+        let foreground = crate::ForegroundExecutor::new(dispatcher.clone());
+        let nested = dispatcher.clone();
+        let foreground_inside = foreground.clone();
+        foreground
+            .spawn(async move {
+                let outer = THREAD_TIMINGS.with(|timings| timings.lock().running.unwrap());
+                foreground_inside.spawn(async {}).detach();
+                assert!(nested.run_ready_main_tasks());
+                let resumed = THREAD_TIMINGS.with(|timings| timings.lock().running.unwrap());
+                assert_eq!(resumed.location, outer.location);
+                assert_eq!(resumed.start, outer.start);
+            })
+            .detach();
+        dispatcher.run_until_idle();
+
+        let snapshot = get_current_thread_task_timings(TasksIncluded::CompletedAndRunning);
+        let [inner, outer] = snapshot.timings.as_slice() else {
+            panic!("expected two polls, got {:?}", snapshot.timings);
+        };
+        assert_eq!(snapshot.total_pushed, 2);
+        assert_ne!(inner.location, outer.location);
+    }
 
     #[test]
     fn interruptions_drop_latency_samples_but_hiding_keeps_draw_work() {
