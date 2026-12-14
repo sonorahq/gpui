@@ -358,11 +358,16 @@ impl Element for Img {
 
                             let image_size = data.render_size(frame_index);
 
+                            // With one dimension and an explicit ratio, leave the other
+                            // dimension automatic so layout can resolve it against the parent.
+                            let use_intrinsic_size = style.aspect_ratio.is_none()
+                                || (style.size.width == Length::Auto
+                                    && style.size.height == Length::Auto);
                             if style.aspect_ratio.is_none() {
                                 style.aspect_ratio = Some(image_size.width / image_size.height);
                             }
 
-                            if let Length::Auto = style.size.width {
+                            if use_intrinsic_size && style.size.width == Length::Auto {
                                 style.size.width = match style.size.height {
                                     Length::Definite(DefiniteLength::Absolute(abs_length)) => {
                                         let height_px = abs_length.to_pixels(window.rem_size());
@@ -377,7 +382,7 @@ impl Element for Img {
                                 };
                             }
 
-                            if let Length::Auto = style.size.height {
+                            if use_intrinsic_size && style.size.height == Length::Auto {
                                 style.size.height = match style.size.width {
                                     Length::Definite(DefiniteLength::Absolute(abs_length)) => {
                                         let width_px = abs_length.to_pixels(window.rem_size());
@@ -837,7 +842,7 @@ mod tests {
     use super::*;
     use crate::{
         AppContext as _, Context, IntoElement, ParentElement as _, Render, TestAppContext, canvas,
-        div, point, px, size,
+        div, point, px, relative, size,
     };
     use image::{Frame, ImageBuffer, Rgba};
     use smallvec::SmallVec;
@@ -933,6 +938,39 @@ mod tests {
             ),
             (50, 0, 100, 100),
         );
+    }
+
+    #[gpui::test]
+    fn explicit_aspect_ratio_sizes_the_auto_axis(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(40, 80);
+        for element in [
+            img(ImageSource::Render(image.clone())).w(relative(0.5)),
+            img(ImageSource::Render(image.clone())).h(relative(0.5)),
+            img(ImageSource::Render(image.clone())).w(px(120.)),
+            img(ImageSource::Render(image)).h(px(90.)),
+        ] {
+            let container = size(px(240.), px(180.));
+            window.draw(point(px(0.), px(0.)), container, |_, _| {
+                div()
+                    .w(container.width)
+                    .h(container.height)
+                    .child(element.aspect_ratio(4. / 3.).object_fit(ObjectFit::Fill))
+                    .into_any_element()
+            });
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .expect("loaded image should paint a sprite");
+                assert_eq!(
+                    sprite.bounds.size,
+                    size(px(120.), px(90.)).scale(window.scale_factor())
+                );
+            });
+        }
     }
 
     #[gpui::test]
