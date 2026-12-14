@@ -1,4 +1,5 @@
 use crate::{Bounds, ScaledPixels, scene::PrimitiveKind};
+use gpui_util::canonical_float_bits;
 use std::cmp::{self, Ordering};
 
 /// Maximum entries per page. Eight lanes of each coordinate fit in two 16-byte
@@ -16,14 +17,10 @@ const LARGE_TIER_MIN_FRACTION: f32 = 0.25;
 const MEDIUM_TIER_MIN_FRACTION: f32 = 0.0625;
 
 /// Maps between `f32` bits and integers ordered exactly like
-/// [`f32::total_cmp`], which `ScaledPixels` uses for its ordering. The mapping
-/// is its own inverse.
+/// [`f32::total_cmp`]. The mapping is its own inverse.
 ///
 /// As `i32`, negative floats already sort below non-negative ones, but in
 /// reverse order; flipping their low 31 bits corrects that.
-///
-/// If `ScaledPixels` stops ordering by `total_cmp`, this must change with it,
-/// or the tree's intersections will disagree with [`Bounds::intersects`].
 #[inline]
 fn total_order_bits(bits: i32) -> i32 {
     bits ^ (((bits >> 31) as u32 >> 1) as i32)
@@ -31,7 +28,8 @@ fn total_order_bits(bits: i32) -> i32 {
 
 #[inline]
 fn encode_scaled_pixels(value: ScaledPixels) -> i32 {
-    total_order_bits(value.0.to_bits() as i32)
+    // Match ScaledPixels::cmp so edges at -0.0 and 0.0 touch rather than overlap.
+    total_order_bits(canonical_float_bits(value.0) as i32)
 }
 
 #[inline]
@@ -176,8 +174,8 @@ struct PathStep {
 
 /// Bounds stored as encoded corners.
 ///
-/// Coordinates are stored as [`total_order_bits`] integers so comparisons match
-/// `ScaledPixels`'s `Ord` (`f32::total_cmp`). The corners are not reordered for
+/// Coordinates are encoded by [`encode_scaled_pixels`] so comparisons match
+/// `ScaledPixels`'s `Ord`. The corners are not reordered for
 /// negative sizes, so `intersects` agrees with [`Bounds::intersects`] for every
 /// input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1412,6 +1410,14 @@ mod tests {
             "height {}",
             tree_height(&disjoint)
         );
+    }
+
+    #[test]
+    fn signed_zero_edges_touch_without_overlapping() {
+        let mut tree = BoundsTree::default();
+        let (quad, shadow) = (PrimitiveKind::Quad, PrimitiveKind::Shadow);
+        assert_eq!(tree.insert(bounds(-1.0, 0.0, 1.0, 1.0), quad, shadow), 1);
+        assert_eq!(tree.insert(bounds(-0.0, 0.0, 1.0, 1.0), quad, shadow), 1);
     }
 
     #[test]

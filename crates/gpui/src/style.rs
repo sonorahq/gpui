@@ -11,7 +11,7 @@ use crate::{
     PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun, Window, black, phi,
     point, px, quad, rems, size,
 };
-use gpui_util::collections::FxHashSet;
+use gpui_util::{canonical_float_bits, collections::FxHashSet};
 use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -576,7 +576,7 @@ impl TextStyle {
 
 /// A highlight style to apply, similar to a `TextStyle` except
 /// for a single font, uniformly sized and spaced text.
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct HighlightStyle {
     /// The color of the text
     pub color: Option<Hsla>,
@@ -600,10 +600,8 @@ pub struct HighlightStyle {
     pub fade_out: Option<f32>,
 }
 
-impl Eq for HighlightStyle {}
-
-impl Hash for HighlightStyle {
-    fn hash<H: Hasher>(&self, state: &mut H) {
+impl HighlightStyle {
+    fn key(&self) -> impl Eq + Hash {
         let Self {
             color,
             font_weight,
@@ -613,15 +611,29 @@ impl Hash for HighlightStyle {
             strikethrough,
             fade_out,
         } = self;
-        color.hash(state);
-        font_weight.hash(state);
-        font_style.hash(state);
-        background_color.hash(state);
-        underline.hash(state);
-        strikethrough.hash(state);
-        state.write_u32(u32::from_be_bytes(
-            fade_out.map(|f| f.to_be_bytes()).unwrap_or_default(),
-        ));
+        (
+            color,
+            font_weight,
+            font_style,
+            background_color,
+            underline,
+            strikethrough,
+            fade_out.map(canonical_float_bits),
+        )
+    }
+}
+
+impl PartialEq for HighlightStyle {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for HighlightStyle {}
+
+impl Hash for HighlightStyle {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
     }
 }
 

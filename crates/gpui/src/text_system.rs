@@ -1129,7 +1129,7 @@ impl DerefMut for LineWrapperHandle {
 
 /// The degree of blackness or stroke thickness of a font. This value ranges from 100.0 to 900.0,
 /// with 400.0 as normal.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize, Add, Sub, FromStr)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Add, Sub, FromStr)]
 #[serde(transparent)]
 pub struct FontWeight(pub f32);
 
@@ -1152,9 +1152,21 @@ impl Default for FontWeight {
     }
 }
 
+impl PartialEq for FontWeight {
+    fn eq(&self, other: &Self) -> bool {
+        canonical_float_bits(self.0) == canonical_float_bits(other.0)
+    }
+}
+
+impl PartialOrd for FontWeight {
+    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
+        Some(crate::geometry::canonical_float_cmp(self.0, other.0))
+    }
+}
+
 impl Hash for FontWeight {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u32(u32::from_be_bytes(self.0.to_be_bytes()));
+        canonical_float_bits(self.0).hash(state);
     }
 }
 
@@ -1265,7 +1277,7 @@ pub struct GlyphId(pub u32);
 /// This struct identifies a specific glyph rendering configuration including
 /// font, size, subpixel positioning, and scale factor. It's used to look up
 /// cached raster bounds and sprite atlas entries.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 #[expect(missing_docs)]
 pub struct RenderGlyphParams {
     pub font_id: FontId,
@@ -1278,10 +1290,8 @@ pub struct RenderGlyphParams {
     pub dilation: u8,
 }
 
-impl Eq for RenderGlyphParams {}
-
-impl Hash for RenderGlyphParams {
-    fn hash<H: Hasher>(&self, state: &mut H) {
+impl RenderGlyphParams {
+    fn key(&self) -> impl Eq + Hash {
         let Self {
             font_id,
             glyph_id,
@@ -1292,14 +1302,30 @@ impl Hash for RenderGlyphParams {
             subpixel_rendering,
             dilation,
         } = self;
-        font_id.0.hash(state);
-        glyph_id.0.hash(state);
-        font_size.hash(state);
-        subpixel_variant.hash(state);
-        canonical_float_bits(*scale_factor).hash(state);
-        is_emoji.hash(state);
-        subpixel_rendering.hash(state);
-        dilation.hash(state);
+        (
+            font_id,
+            glyph_id,
+            font_size,
+            subpixel_variant,
+            canonical_float_bits(*scale_factor),
+            is_emoji,
+            subpixel_rendering,
+            dilation,
+        )
+    }
+}
+
+impl PartialEq for RenderGlyphParams {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for RenderGlyphParams {}
+
+impl Hash for RenderGlyphParams {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
     }
 }
 

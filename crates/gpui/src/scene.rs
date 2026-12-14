@@ -9,6 +9,7 @@ use crate::{
     NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
     bounds_tree::BoundsTree,
 };
+use gpui_util::canonical_float_bits;
 use smallvec::SmallVec;
 use std::{
     collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
@@ -1039,7 +1040,7 @@ pub enum BorderStyle {
 }
 
 /// A data type representing a 2 dimensional transformation that can be applied to an element.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct TransformationMatrix {
     /// 2x2 matrix containing rotation and scale,
@@ -1047,6 +1048,20 @@ pub struct TransformationMatrix {
     pub rotation_scale: [[f32; 2]; 2],
     /// translation vector
     pub translation: [f32; 2],
+}
+
+impl PartialEq for TransformationMatrix {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            rotation_scale,
+            translation,
+        } = self;
+        rotation_scale.map(|row| row.map(canonical_float_bits))
+            == other
+                .rotation_scale
+                .map(|row| row.map(canonical_float_bits))
+            && translation.map(canonical_float_bits) == other.translation.map(canonical_float_bits)
+    }
 }
 
 impl Eq for TransformationMatrix {}

@@ -1,4 +1,5 @@
 use anyhow::{Context as _, bail};
+use gpui_util::canonical_float_bits;
 use schemars::{JsonSchema, json_schema};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -772,7 +773,7 @@ impl Display for ColorSpace {
 }
 
 /// A background color, which can be either a solid color or a linear gradient.
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[repr(C)]
 pub struct Background {
     pub(crate) tag: BackgroundTag,
@@ -804,6 +805,26 @@ impl std::fmt::Debug for Background {
                 self.solid, self.gradient_angle_or_pattern_height
             ),
         }
+    }
+}
+
+impl PartialEq for Background {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            tag,
+            color_space,
+            solid,
+            gradient_angle_or_pattern_height,
+            colors,
+            pad,
+        } = self;
+        *tag == other.tag
+            && *color_space == other.color_space
+            && *solid == other.solid
+            && canonical_float_bits(*gradient_angle_or_pattern_height)
+                == canonical_float_bits(other.gradient_angle_or_pattern_height)
+            && *colors == other.colors
+            && *pad == other.pad
     }
 }
 
@@ -876,13 +897,21 @@ pub fn linear_gradient(
 /// A color stop in a linear gradient.
 ///
 /// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/linear-gradient#linear-color-stop>
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
 #[repr(C)]
 pub struct LinearColorStop {
     /// The color of the color stop.
     pub color: Hsla,
     /// The percentage of the gradient, in the range 0.0 to 1.0.
     pub percentage: f32,
+}
+
+impl PartialEq for LinearColorStop {
+    fn eq(&self, other: &Self) -> bool {
+        let Self { color, percentage } = self;
+        *color == other.color
+            && canonical_float_bits(*percentage) == canonical_float_bits(other.percentage)
+    }
 }
 
 /// Creates a new linear color stop.

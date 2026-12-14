@@ -2759,7 +2759,6 @@ impl From<Percentage> for Radians {
     Neg,
     Div,
     DivAssign,
-    PartialEq,
     Serialize,
     Deserialize,
     JsonSchema,
@@ -2971,6 +2970,17 @@ impl Pixels {
     }
 }
 
+// Match canonical_float_bits: signed zeros compare equal, NaNs retain their bits.
+pub(crate) fn canonical_float_cmp(a: f32, b: f32) -> cmp::Ordering {
+    a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b))
+}
+
+impl PartialEq for Pixels {
+    fn eq(&self, other: &Self) -> bool {
+        canonical_float_bits(self.0) == canonical_float_bits(other.0)
+    }
+}
+
 impl Eq for Pixels {}
 
 impl PartialOrd for Pixels {
@@ -2981,9 +2991,7 @@ impl PartialOrd for Pixels {
 
 impl Ord for Pixels {
     fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.0
-            .partial_cmp(&other.0)
-            .unwrap_or_else(|| self.0.total_cmp(&other.0))
+        canonical_float_cmp(self.0, other.0)
     }
 }
 
@@ -3169,7 +3177,7 @@ impl From<usize> for DevicePixels {
 /// a single logical pixel may correspond to multiple physical pixels. By using `ScaledPixels`,
 /// dimensions and positions can be specified in a way that scales appropriately across different
 /// display resolutions.
-#[derive(Clone, Copy, Default, Add, AddAssign, Sub, SubAssign, Neg, Div, DivAssign, PartialEq)]
+#[derive(Clone, Copy, Default, Add, AddAssign, Sub, SubAssign, Neg, Div, DivAssign)]
 #[repr(transparent)]
 pub struct ScaledPixels(pub f32);
 
@@ -3207,6 +3215,12 @@ impl ScaledPixels {
     }
 }
 
+impl PartialEq for ScaledPixels {
+    fn eq(&self, other: &Self) -> bool {
+        canonical_float_bits(self.0) == canonical_float_bits(other.0)
+    }
+}
+
 impl Eq for ScaledPixels {}
 
 impl PartialOrd for ScaledPixels {
@@ -3215,11 +3229,11 @@ impl PartialOrd for ScaledPixels {
     }
 }
 
-// `BoundsTree` encodes this ordering as integers in `total_order_bits`, so
+// `BoundsTree` encodes this ordering as integers in `encode_scaled_pixels`, so
 // changing it must change that too.
 impl Ord for ScaledPixels {
     fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.0.total_cmp(&other.0)
+        canonical_float_cmp(self.0, other.0)
     }
 }
 
