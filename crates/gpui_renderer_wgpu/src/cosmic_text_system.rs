@@ -1077,7 +1077,7 @@ impl CosmicTextSystemState {
             offs = run_end;
         }
 
-        let line = ShapeLine::new(
+        let mut line = ShapeLine::new(
             &mut self.font_system,
             text,
             &attrs_list,
@@ -1085,6 +1085,14 @@ impl CosmicTextSystemState {
             4,
         );
         let line_is_rtl = line.rtl;
+        // Even a single partial span can split a word from the default attributes.
+        if attrs_list
+            .spans_iter()
+            .next()
+            .is_some_and(|(range, _)| *range != (0..text.len()))
+        {
+            order_runs_in_rtl_words(&mut line);
+        }
         let mut layout_lines = Vec::with_capacity(1);
         line.layout_to_buffer(
             &mut self.scratch,
@@ -1574,6 +1582,28 @@ fn font_face_info(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::I
     .unwrap_or_default()
 }
 
+/// cosmic-text 0.19 appends runs in source order even though each RTL run
+/// is shaped in visual order. Repair this before layout assigns positions.
+/// Remove this workaround once we use a version of cosmic-text that fixes
+/// <https://github.com/pop-os/cosmic-text/issues/564>.
+fn order_runs_in_rtl_words(line: &mut ShapeLine) {
+    for span in &mut line.spans {
+        if !span.level.is_rtl() {
+            continue;
+        }
+        for word in &mut span.words {
+            // ShapeSpan reverses each word on RTL lines. Restore that order
+            // across runs, keeping glyphs with the same cluster start together.
+            if line.rtl {
+                word.glyphs.sort_by_key(|glyph| glyph.start);
+            } else {
+                word.glyphs
+                    .sort_by_key(|glyph| std::cmp::Reverse(glyph.start));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1740,29 +1770,42 @@ mod tests {
     #[test]
     fn rtl_layout_preserves_glyph_order_within_a_cluster() -> Result<()> {
         let text_system = text_system()?;
-        text_system.add_fonts(vec![Cow::Borrowed(include_bytes!(
-            "../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf"
-        ))])?;
-        let text = "الأسطر";
-        let runs = [FontRun {
-            len: text.len(),
-            font_id: text_system.font_id(&Font {
-                fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Arabic".into()])),
-                ..gpui::font("IBM Plex Sans")
-            })?,
-        }];
-        let layout = text_system.layout_line(text, gpui::px(16.), &runs);
-        // Noto Sans Arabic shapes أ as a base followed by a raised hamza.
-        // Sorting by x or reversing all glyphs would put the mark first.
-        let alef = text.find('أ').unwrap();
-        let cluster = layout
-            .runs
-            .iter()
-            .flat_map(|run| &run.glyphs)
-            .filter(|glyph| glyph.index == alef)
-            .collect::<Vec<_>>();
-        assert_eq!(cluster.len(), 2);
-        assert!(cluster[0].position.y > cluster[1].position.y, "{cluster:?}");
+        text_system.add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf"
+            )),
+        ])?;
+        let font_id = text_system.font_id(&Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec![
+                "Noto Sans Arabic".into(),
+                "Noto Sans Hebrew".into(),
+            ])),
+            ..gpui::font("IBM Plex Sans")
+        })?;
+        // Exercise both a single shaping run and a switch to Hebrew mid-word.
+        for text in ["الأسطر", "الأسطرא"] {
+            let runs = [FontRun {
+                len: text.len(),
+                font_id,
+            }];
+            let layout = text_system.layout_line(text, gpui::px(16.), &runs);
+            let (last_index, _) = text.char_indices().next_back().unwrap();
+            assert_eq!(layout.runs[0].glyphs[0].index, last_index);
+            // Noto Sans Arabic shapes أ as a base followed by a raised hamza.
+            // Sorting by x or reversing all glyphs would put the mark first.
+            let alef = text.find('أ').unwrap();
+            let cluster = layout
+                .runs
+                .iter()
+                .flat_map(|run| &run.glyphs)
+                .filter(|glyph| glyph.index == alef)
+                .collect::<Vec<_>>();
+            assert_eq!(cluster.len(), 2);
+            assert!(cluster[0].position.y > cluster[1].position.y, "{cluster:?}");
+        }
         Ok(())
     }
 

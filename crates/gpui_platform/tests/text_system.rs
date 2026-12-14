@@ -22,6 +22,10 @@ const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVaria
 const WEIGHT_AXIS_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestWeightAxis.ttf");
 const IBM_PLEX: &[u8] =
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+const NOTO_ARABIC: &[u8] =
+    include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf");
+const NOTO_HEBREW: &[u8] =
+    include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf");
 const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
 const LILEX_BOLD: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf");
 const FEATURES_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf");
@@ -306,13 +310,49 @@ fn assert_visual_cluster_order(layout: &LineLayout) {
     );
 }
 
+/// Switching between Arabic and Hebrew forces real font changes within one
+/// RTL word, even on a machine with just one weight of each font.
+#[test]
+fn rtl_word_keeps_cluster_order_across_font_changes() -> Result<()> {
+    let system = text_system_with_ibm_plex()?;
+    system.add_fonts(vec![Cow::Borrowed(NOTO_ARABIC), Cow::Borrowed(NOTO_HEBREW)])?;
+    let font_id = system.font_id(&Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec![
+            "Noto Sans Arabic".into(),
+            "Noto Sans Hebrew".into(),
+        ])),
+        ..font("IBM Plex Sans")
+    })?;
+    for (text, expected) in [
+        ("אבأ", &[4, 2, 0][..]),
+        ("אבأגד 13", &[11, 12, 10, 8, 6, 4, 2, 0]),
+        ("ab אבأגד", &[0, 1, 2, 11, 9, 7, 5, 3]),
+    ] {
+        let runs = [FontRun {
+            len: text.len(),
+            font_id,
+        }];
+        let layout = system.layout_line(text, px(16.), &runs);
+        let hebrew = layout.font_id_for_index(text.find('א').unwrap()).unwrap();
+        let arabic = layout.font_id_for_index(text.find('أ').unwrap()).unwrap();
+        assert_ne!(hebrew, arabic);
+        assert_visual_cluster_order(&layout);
+        let mut indices = Vec::new();
+        for glyph in layout.runs.iter().flat_map(|run| &run.glyphs) {
+            assert_ne!(glyph.id, GlyphId(0));
+            indices.push(glyph.index);
+        }
+        indices.dedup();
+        assert_eq!(indices, expected, "{text:?}");
+    }
+    Ok(())
+}
+
 /// The wrapped paragraph from the text_scripts visual scene.
 #[test]
 fn wrapped_arabic_stays_inside_its_rows() -> Result<()> {
     let text_system = text_system_with_ibm_plex()?;
-    text_system.add_fonts(vec![Cow::Borrowed(include_bytes!(
-        "../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf"
-    ))])?;
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_ARABIC)])?;
     let system = WindowTextSystem::new(Arc::new(TextSystem::new(text_system)));
     let text = "هذا نص عربي طويل لاختبار التفاف الأسطر من اليمين إلى اليسار";
     let runs = [TextRun {
