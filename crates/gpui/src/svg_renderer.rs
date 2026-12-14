@@ -1,74 +1,18 @@
 use crate::{
-    AssetSource, DevicePixels, IsZero, RenderImage, Result, SharedString, Size,
-    swap_rgba_pa_to_bgra,
+    AssetSource, DevicePixels, FileSystem, Font, FontId, FontStyle, FontWeight, GenericFontFamily,
+    IsZero, ReadLimit, RenderImage, Result, SharedString, Size, TextSystem, swap_rgba_pa_to_bgra,
 };
 use gpui_util::collections::FxHashMap;
-use icu_properties::{CodePointSetData, props::EmojiPresentation};
 use image::Frame;
 use parking_lot::Mutex;
 use resvg::tiny_skia::Pixmap;
-use skrifa::{FontRef, MetadataProvider};
 use smallvec::SmallVec;
 use std::{
     hash::Hash,
-    path::PathBuf,
-    sync::{Arc, LazyLock, OnceLock},
+    path::Path,
+    sync::{Arc, LazyLock},
 };
-use usvg::{FontData, FontKey, FontResolver, fontdb};
-
-const EMOJI_FONT_FAMILIES: &[&str] = cfg_select! {
-    target_os = "macos" => &["Apple Color Emoji", ".AppleColorEmojiUI"],
-    target_os = "windows" => &["Segoe UI Emoji", "Segoe UI Symbol"],
-    any(target_os = "linux", target_os = "freebsd") => &[
-        "Noto Color Emoji",
-        "Emoji One",
-        "Twitter Color Emoji",
-        "JoyPixels",
-    ],
-    _ => &[],
-};
-
-fn is_emoji_presentation(c: char) -> bool {
-    CodePointSetData::new::<EmojiPresentation>().contains(c)
-}
-
-fn font_has_char(db: &usvg::fontdb::Database, id: usvg::fontdb::ID, ch: char) -> bool {
-    db.with_face_data(id, |font_data, face_index| {
-        FontRef::from_index(font_data, face_index)
-            .ok()
-            .and_then(|face| face.charmap().map(ch))
-            .is_some()
-    })
-    .unwrap_or(false)
-}
-
-fn select_emoji_font(
-    ch: char,
-    fonts: &[usvg::fontdb::ID],
-    db: &usvg::fontdb::Database,
-    families: &[&str],
-) -> Option<usvg::fontdb::ID> {
-    for family_name in families {
-        let query = usvg::fontdb::Query {
-            families: &[usvg::fontdb::Family::Name(family_name)],
-            weight: usvg::fontdb::Weight(400),
-            stretch: usvg::fontdb::Stretch::Normal,
-            style: usvg::fontdb::Style::Normal,
-        };
-
-        let Some(id) = db.query(&query) else {
-            continue;
-        };
-
-        if fonts.contains(&id) || !font_has_char(db, id, ch) {
-            continue;
-        }
-
-        return Some(id);
-    }
-
-    None
-}
+use usvg::{FontData, FontKey, FontResolver};
 
 /// When rendering SVGs, we render them at twice the size to get a higher-quality result.
 pub const SMOOTH_SVG_SCALE_FACTOR: f32 = 2.;
@@ -84,7 +28,7 @@ pub struct RenderSvgParams {
 /// A struct holding everything necessary to render SVGs.
 pub struct SvgRenderer {
     asset_source: Arc<dyn AssetSource>,
-    fonts: Arc<OnceLock<FontDatabase>>,
+    text_system: Arc<TextSystem>,
 }
 
 /// A parsed SVG document that can be rasterized at any scale.
@@ -94,6 +38,27 @@ pub struct SvgRenderer {
 /// to paths, so callers that need to rasterize the same SVG at multiple
 /// scales should retain this value to avoid re-paying the parse cost.
 pub struct ParsedSvg(usvg::Tree);
+
+#[derive(Clone, Copy)]
+pub(crate) enum SvgContent<'a> {
+    Embedded,
+    Bytes(&'a [u8]),
+    Parsed(&'a ParsedSvg),
+}
+
+impl SvgContent<'_> {
+    pub(crate) fn atlas_path(self, path: &SharedString) -> SharedString {
+        // Keep ordinary asset paths allocation-free, but escape the namespace
+        // reserved for generated keys even when the asset name is itself a key.
+        match self {
+            Self::Embedded if path.starts_with("__") => format!("__embedded_svg__{path}").into(),
+            Self::Bytes(_) if !path.starts_with("__binary_svg__") => {
+                format!("__bytes_svg__{path}").into()
+            }
+            Self::Embedded | Self::Bytes(_) | Self::Parsed(_) => path.clone(),
+        }
+    }
+}
 
 /// The font of an SVG `<text>` element, as the values of its presentation attributes.
 #[derive(Clone, Copy, Debug)]
@@ -126,52 +91,108 @@ impl From<f32> for SvgSize {
 }
 
 impl SvgRenderer {
-    /// Creates a new SVG renderer with the provided asset source.
-    pub fn new(asset_source: Arc<dyn AssetSource>) -> Self {
+    /// Creates a renderer using the application's assets and registered fonts.
+    pub fn new(asset_source: Arc<dyn AssetSource>, text_system: Arc<TextSystem>) -> Self {
         Self {
             asset_source,
-            fonts: Arc::new(OnceLock::new()),
+            text_system,
         }
-    }
-
-    /// Initializes this renderer and its clones with only the supplied fonts, in fallback
-    /// order, instead of system fonts. Call before parsing any SVG containing text.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn init_test_fonts(&self, fonts: &[&'static [u8]]) {
-        let mut db = fontdb::Database::new();
-        for &font in fonts {
-            db.load_font_source(fontdb::Source::Binary(Arc::new(font)));
-        }
-        fix_generic_font_families(&mut db);
-        assert!(
-            self.fonts.set(FontDatabase::new(db)).is_ok(),
-            "SVG fonts already initialized"
-        );
-    }
-
-    fn fonts(&self) -> &FontDatabase {
-        static SYSTEM_FONT_DB: LazyLock<fontdb::Database> = LazyLock::new(|| {
-            let mut db = fontdb::Database::new();
-            db.load_system_fonts();
-            db
-        });
-
-        self.fonts.get_or_init(|| {
-            let mut db = SYSTEM_FONT_DB.clone();
-            load_bundled_fonts(&*self.asset_source, &mut db);
-            fix_generic_font_families(&mut db);
-            FontDatabase::new(db)
-        })
     }
 
     /// Parses SVG data into a [`ParsedSvg`] that can be rasterized at any scale.
+    /// Images must be embedded as data URLs; file references are ignored.
     pub fn parse_svg(&self, bytes: &[u8]) -> Result<ParsedSvg, usvg::Error> {
+        self.parse_with_resolver(bytes, Box::new(|_, _, _| None))
+    }
+
+    fn parse_with_resolver(
+        &self,
+        bytes: &[u8],
+        resolve_string: usvg::ImageHrefStringResolverFn<'_>,
+    ) -> Result<ParsedSvg, usvg::Error> {
         let resolvers = usvg::Resolvers {
-            font: &SvgFonts(self),
-            ..Default::default()
+            font: &SvgFonts(&self.text_system),
+            image_href: usvg::ImageHrefResolver {
+                resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+                resolve_string,
+            },
         };
         static OPTIONS: LazyLock<usvg::Options> = LazyLock::new(usvg::Options::default);
         usvg::Tree::from_data(bytes, &OPTIONS, &resolvers).map(ParsedSvg)
+    }
+
+    /// Loads an SVG and its directly referenced images through `fs`. Relative
+    /// paths are resolved against the document's directory. Up to 64 distinct
+    /// paths are read, with a combined limit of 128 MiB. Missing, denied and
+    /// oversized images are omitted. Nested SVGs cannot request further files.
+    ///
+    /// Paths may be absolute or contain `..`. Use [`Self::parse_svg`] for
+    /// untrusted bytes that should not be able to request files.
+    pub(crate) async fn load_svg(&self, path: &Path, fs: &dyn FileSystem) -> Result<ParsedSvg> {
+        let bytes = fs.read(path, ReadLimit::Unlimited).await?;
+        Ok(self.prepare_svg(&bytes, path, fs).await?)
+    }
+
+    pub(crate) async fn prepare_svg(
+        &self,
+        bytes: &[u8],
+        path: &Path,
+        fs: &dyn FileSystem,
+    ) -> Result<ParsedSvg, usvg::Error> {
+        const MAX_REFERENCES: usize = 64;
+        const MAX_REFERENCED_BYTES: u64 = 128 * 1024 * 1024;
+
+        let directory = path.parent().unwrap_or(Path::new(""));
+        let paths = Mutex::new(Vec::new());
+        let parsed = self.parse_with_resolver(
+            bytes,
+            Box::new(|href, _, _| {
+                let mut paths = paths.lock();
+                if paths.len() >= MAX_REFERENCES || href.is_empty() || href.starts_with('#') {
+                    return None;
+                }
+                if !Path::new(href).is_absolute() && url::Url::parse(href).is_ok() {
+                    return None;
+                }
+                let path = directory.join(href);
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+                None
+            }),
+        )?;
+        let paths = paths.into_inner();
+        if paths.is_empty() {
+            return Ok(parsed);
+        }
+        drop(parsed);
+
+        // Read in document order so each request can enforce the remaining budget.
+        let mut remaining = MAX_REFERENCED_BYTES;
+        let mut images = FxHashMap::default();
+        for path in paths {
+            if remaining == 0 {
+                break;
+            }
+            let Ok(data) = fs.read(&path, ReadLimit::Bytes(remaining)).await else {
+                continue;
+            };
+            let Some(left) = remaining.checked_sub(data.len() as u64) else {
+                break;
+            };
+            remaining = left;
+            images.insert(path, Arc::new(data));
+        }
+
+        self.parse_with_resolver(
+            bytes,
+            Box::new(|href, options, resolvers| {
+                let data = images.get(&directory.join(href))?;
+                // usvg's text/plain resolver sniffs raster formats and otherwise
+                // parses a nested SVG with external references disabled.
+                (resolvers.image_href.resolve_data)("text/plain", data.clone(), options, resolvers)
+            }),
+        )
     }
 
     /// Returns the advance of `text` drawn by this renderer as a single line of SVG `<text>`.
@@ -237,34 +258,27 @@ impl SvgRenderer {
     pub(crate) fn render_alpha_mask(
         &self,
         params: &RenderSvgParams,
-        bytes: Option<&[u8]>,
+        content: SvgContent<'_>,
     ) -> Result<Option<(Size<DevicePixels>, Vec<u8>)>> {
         anyhow::ensure!(!params.size.is_zero(), "can't render at a zero size");
 
-        let render_pixmap = |bytes| {
-            let pixmap = self.render_pixmap(bytes, SvgSize::Size(params.size))?;
-
-            // Convert the pixmap's pixels into an alpha mask.
-            let size = Size::new(
-                DevicePixels(pixmap.width() as i32),
-                DevicePixels(pixmap.height() as i32),
-            );
-            let alpha_mask = pixmap
-                .pixels()
-                .iter()
-                .map(|p| p.alpha())
-                .collect::<Vec<_>>();
-
-            Ok(Some((size, alpha_mask)))
+        let size = SvgSize::Size(params.size);
+        let pixmap = match content {
+            SvgContent::Embedded => {
+                let Some(bytes) = self.asset_source.load(&params.path)? else {
+                    return Ok(None);
+                };
+                self.render_pixmap(&bytes, size)?
+            }
+            SvgContent::Bytes(bytes) => self.render_pixmap(bytes, size)?,
+            SvgContent::Parsed(svg) => rasterize_tree(&svg.0, size)?,
         };
-
-        if let Some(bytes) = bytes {
-            render_pixmap(bytes)
-        } else if let Some(bytes) = self.asset_source.load(&params.path)? {
-            render_pixmap(&bytes)
-        } else {
-            Ok(None)
-        }
+        let size = Size::new(
+            DevicePixels(pixmap.width() as i32),
+            DevicePixels(pixmap.height() as i32),
+        );
+        let alpha_mask = pixmap.pixels().iter().map(|p| p.alpha()).collect();
+        Ok(Some((size, alpha_mask)))
     }
 
     fn render_pixmap(&self, bytes: &[u8], size: SvgSize) -> Result<Pixmap, usvg::Error> {
@@ -312,158 +326,49 @@ fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Erro
     Ok(pixmap)
 }
 
-const MAX_OWNED_FONT_BYTES: u64 = 64 * 1024 * 1024;
-
-struct FontDatabase {
-    database: fontdb::Database,
-    // The database is immutable after initialization, so face indices are stable keys.
-    ids: Vec<fontdb::ID>,
-    files: Mutex<FontFiles>,
-    fallback_faces: Mutex<FxHashMap<(FontKey, char), Option<FontKey>>>,
-}
-
-struct FontFiles {
-    data: FxHashMap<PathBuf, Arc<Vec<u8>>>,
-    remaining_owned_bytes: u64,
-}
-
-impl FontDatabase {
-    fn new(database: fontdb::Database) -> Self {
-        Self {
-            ids: database.faces().map(|face| face.id).collect(),
-            database,
-            files: Mutex::new(FontFiles {
-                data: FxHashMap::default(),
-                remaining_owned_bytes: MAX_OWNED_FONT_BYTES,
-            }),
-            fallback_faces: Mutex::default(),
-        }
-    }
-
-    fn key(&self, id: fontdb::ID) -> Option<FontKey> {
-        self.ids
-            .iter()
-            .position(|&face| face == id)
-            .map(|i| FontKey(i as u64))
-    }
-
-    fn id(&self, key: FontKey) -> Option<fontdb::ID> {
-        self.ids.get(usize::try_from(key.0).ok()?).copied()
-    }
-}
-
-struct SvgFonts<'a>(&'a SvgRenderer);
+struct SvgFonts<'a>(&'a TextSystem);
 
 impl FontResolver for SvgFonts<'_> {
     fn select_font(&self, font: &usvg::Font) -> Option<FontKey> {
-        use fontdb::Family;
-        let fonts = self.0.fonts();
-        let mut families = SmallVec::<[Family; 4]>::new();
-        for family in font.families() {
-            families.push(match family {
-                usvg::FontFamily::Named(name) => Family::Name(name),
-                usvg::FontFamily::Serif => Family::Serif,
-                usvg::FontFamily::SansSerif => Family::SansSerif,
-                usvg::FontFamily::Monospace => Family::Monospace,
-                usvg::FontFamily::Cursive => Family::Cursive,
-                usvg::FontFamily::Fantasy => Family::Fantasy,
-            });
-        }
-        // Keep usvg's default serif fallback, then try sans-serif for system-ui.
-        families.extend([Family::Serif, Family::SansSerif]);
-        let id = fonts
-            .database
-            .query(&fontdb::Query {
-                families: &families,
-                weight: fontdb::Weight(font.weight()),
-                stretch: font.stretch().into(),
-                style: font.style().into(),
-            })
-            .or_else(|| fonts.ids.first().copied())?;
-        fonts.key(id)
+        let generic = |family| self.0.platform().generic_font_family(family);
+        let families = font.families().iter().filter_map(|family| match family {
+            usvg::FontFamily::Named(name) => Some(name.clone().into()),
+            usvg::FontFamily::Serif => generic(GenericFontFamily::Serif),
+            usvg::FontFamily::SansSerif => generic(GenericFontFamily::SansSerif),
+            usvg::FontFamily::Monospace => generic(GenericFontFamily::Monospace),
+            usvg::FontFamily::Cursive => generic(GenericFontFamily::Cursive),
+            usvg::FontFamily::Fantasy => generic(GenericFontFamily::Fantasy),
+        });
+        let descriptor = Font {
+            weight: FontWeight(f32::from(font.weight())),
+            style: match font.style() {
+                usvg::FontStyle::Normal => FontStyle::Normal,
+                usvg::FontStyle::Italic => FontStyle::Italic,
+                usvg::FontStyle::Oblique => FontStyle::Oblique,
+            },
+            ..Font::default()
+        };
+        self.0
+            .resolve_font_stack(descriptor, families)
+            .map(|id| FontKey(id.0 as u64))
     }
 
     fn select_fallback(&self, ch: char, _: &usvg::Font, used: &[FontKey]) -> Option<FontKey> {
-        let fonts = self.0.fonts();
-        let db = &fonts.database;
-        cached_fallback_face(fonts, ch, used, |excluded| {
-            let excluded = excluded
-                .iter()
-                .map(|&key| fonts.id(key))
-                .collect::<Option<SmallVec<[_; 4]>>>()?;
-            if is_emoji_presentation(ch)
-                && let Some(id) = select_emoji_font(ch, &excluded, db, EMOJI_FONT_FAMILIES)
-            {
-                return fonts.key(id);
-            }
-            // Match usvg's FontdbResolver: retain at least one style attribute.
-            let base = db.face(*excluded.first()?)?;
-            db.faces()
-                .find(|face| {
-                    !excluded.contains(&face.id)
-                        && (face.style == base.style
-                            || face.weight == base.weight
-                            || face.stretch == base.stretch)
-                        && font_has_char(db, face.id, ch)
-                })
-                .and_then(|face| fonts.key(face.id))
-        })
+        let excluded = used
+            .iter()
+            .map(|key| FontId(key.0 as usize))
+            .collect::<SmallVec<[_; 4]>>();
+        let id = self
+            .0
+            .platform()
+            .fallback_font(*excluded.first()?, ch, &excluded)?;
+        Some(FontKey(id.0 as u64))
     }
 
     fn load(&self, key: FontKey) -> Option<FontData> {
-        let fonts = self.0.fonts();
-        let (source, index) = fonts.database.face_source(fonts.id(key)?)?;
-        let data = match source {
-            fontdb::Source::Binary(data) | fontdb::Source::SharedFile(_, data) => data,
-            fontdb::Source::File(path) => {
-                // Cache by file so all faces of a collection share the same bytes.
-                let mut files = fonts.files.lock();
-                if let Some(data) = files.data.get(&path) {
-                    return Some(FontData {
-                        data: data.clone(),
-                        index,
-                    });
-                }
-                let data = Arc::new(std::fs::read(&path).ok()?);
-                let size = data.len() as u64;
-                if size <= files.remaining_owned_bytes {
-                    files.remaining_owned_bytes -= size;
-                    files.data.insert(path, data.clone());
-                }
-                data
-            }
-        };
+        let crate::FontData { data, index } =
+            self.0.platform().font_data(FontId(key.0 as usize))?;
         Some(FontData { data, index })
-    }
-}
-
-const MAX_CACHED_FALLBACK_FACES: usize = 16 * 1024;
-
-fn cached_fallback_face(
-    fontdb: &FontDatabase,
-    ch: char,
-    fonts: &[FontKey],
-    mut select: impl FnMut(&[FontKey]) -> Option<FontKey>,
-) -> Option<FontKey> {
-    let Some(base) = fonts.first() else {
-        return select(fonts);
-    };
-    let key = (*base, ch);
-    let cached_face = fontdb.fallback_faces.lock().get(&key).copied();
-    let face = match cached_face {
-        Some(face) => face,
-        None => {
-            let face = select(&fonts[..1]);
-            let mut fallback_faces = fontdb.fallback_faces.lock();
-            if fallback_faces.len() < MAX_CACHED_FALLBACK_FACES {
-                fallback_faces.insert(key, face);
-            }
-            face
-        }
-    };
-    match face {
-        Some(face) if fonts.contains(&face) => select(fonts),
-        face => face,
     }
 }
 
@@ -498,66 +403,139 @@ fn push_xml_escaped(xml: &mut String, text: &str) {
     }
 }
 
-fn load_bundled_fonts(asset_source: &dyn AssetSource, db: &mut usvg::fontdb::Database) {
-    let font_paths = [
-        "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf",
-        "fonts/lilex/Lilex-Regular.ttf",
-    ];
-    for path in font_paths {
-        match asset_source.load(path) {
-            Ok(Some(data)) => db.load_font_data(data.into_owned()),
-            Ok(None) => log::warn!("Bundled font not found: {path}"),
-            Err(error) => log::warn!("Failed to load bundled font {path}: {error}"),
-        }
-    }
-}
-
-// fontdb defaults generic families to Microsoft fonts ("Arial", "Times New Roman")
-// which aren't installed on most Linux systems. fontconfig normally overrides these,
-// but when it fails the defaults remain and all generic family queries return None.
-fn fix_generic_font_families(db: &mut usvg::fontdb::Database) {
-    use usvg::fontdb::{Family, Query};
-
-    let families_and_fallbacks: &[(Family<'_>, &str)] = &[
-        (Family::SansSerif, "IBM Plex Sans"),
-        // No serif font bundled; use sans-serif as best available fallback.
-        (Family::Serif, "IBM Plex Sans"),
-        (Family::Monospace, "Lilex"),
-        (Family::Cursive, "IBM Plex Sans"),
-        (Family::Fantasy, "IBM Plex Sans"),
-    ];
-
-    for (family, fallback_name) in families_and_fallbacks {
-        let query = Query {
-            families: &[*family],
-            ..Default::default()
-        };
-        if db.query(&query).is_none() {
-            match family {
-                Family::SansSerif => db.set_sans_serif_family(*fallback_name),
-                Family::Serif => db.set_serif_family(*fallback_name),
-                Family::Monospace => db.set_monospace_family(*fallback_name),
-                Family::Cursive => db.set_cursive_family(*fallback_name),
-                Family::Fantasy => db.set_fantasy_family(*fallback_name),
-                _ => {}
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{borrow::Cow, cell::Cell};
-    use usvg::fontdb::{Database, Family, Query};
+    use crate::{
+        Bounds, FontMetrics, FontRun, GlyphId, LineLayout, Pixels, PlatformTextSystem,
+        RenderGlyphParams, TextRenderingMode,
+    };
+    use std::borrow::Cow;
 
     const IBM_PLEX_REGULAR: &[u8] =
         include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
     const LILEX_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
 
+    #[derive(Default)]
+    struct TestFonts(Mutex<Vec<Cow<'static, [u8]>>>);
+
+    impl PlatformTextSystem for TestFonts {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            self.0.lock().extend(fonts);
+            Ok(())
+        }
+
+        fn font_id(&self, descriptor: &Font) -> Result<FontId> {
+            match descriptor.family.as_ref() {
+                ".SystemUIFont"
+                    if descriptor.weight == FontWeight::BOLD
+                        && descriptor.style == FontStyle::Italic =>
+                {
+                    Ok(FontId(0))
+                }
+                "IBM Plex Sans" => Ok(FontId(0)),
+                "Lilex" => Ok(FontId(1)),
+                name => anyhow::bail!("unknown font: {name}"),
+            }
+        }
+
+        fn generic_font_family(&self, family: GenericFontFamily) -> Option<SharedString> {
+            Some(
+                match family {
+                    GenericFontFamily::Monospace => "Lilex",
+                    GenericFontFamily::Serif
+                    | GenericFontFamily::SansSerif
+                    | GenericFontFamily::Cursive
+                    | GenericFontFamily::Fantasy => "IBM Plex Sans",
+                }
+                .into(),
+            )
+        }
+
+        fn font_data(&self, id: FontId) -> Option<crate::FontData> {
+            Some(crate::FontData {
+                data: Arc::new(self.0.lock().get(id.0)?.clone()),
+                index: 0,
+            })
+        }
+
+        fn fallback_font(&self, base: FontId, ch: char, excluded: &[FontId]) -> Option<FontId> {
+            (base == FontId(0) && ch == '\u{e000}' && excluded == [base]).then_some(FontId(2))
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            unreachable!()
+        }
+        fn font_metrics(&self, _: FontId) -> FontMetrics {
+            unreachable!()
+        }
+        fn typographic_bounds(&self, _: FontId, _: GlyphId) -> Result<Bounds<f32>> {
+            unreachable!()
+        }
+        fn advance(&self, _: FontId, _: GlyphId) -> Result<Size<f32>> {
+            unreachable!()
+        }
+        fn glyph_for_char(&self, _: FontId, _: char) -> Option<GlyphId> {
+            unreachable!()
+        }
+        fn glyph_raster_bounds(&self, _: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            unreachable!()
+        }
+        fn rasterize_glyph(
+            &self,
+            _: &RenderGlyphParams,
+            _: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            unreachable!()
+        }
+        fn layout_line(&self, _: &str, _: Pixels, _: &[FontRun]) -> LineLayout {
+            unreachable!()
+        }
+        fn recommended_rendering_mode(&self, _: FontId, _: Pixels) -> TextRenderingMode {
+            unreachable!()
+        }
+    }
+
+    fn test_renderer() -> SvgRenderer {
+        let system = Arc::new(TextSystem::new(Arc::new(TestFonts::default())));
+        let renderer = SvgRenderer::new(Arc::new(()), system.clone());
+        system
+            .add_fonts(vec![
+                Cow::Borrowed(IBM_PLEX_REGULAR),
+                Cow::Borrowed(LILEX_REGULAR),
+            ])
+            .unwrap();
+        renderer
+    }
+
+    #[test]
+    fn svg_images_only_resolve_inline_data() {
+        let renderer = test_renderer();
+        let image_count = |href: &str| {
+            let document = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
+                    <image href="{href}" width="10" height="10"/>
+                </svg>"#
+            );
+            let ParsedSvg(tree) = renderer.parse_svg(document.as_bytes()).unwrap();
+            tree.root().children().len()
+        };
+        assert_eq!(
+            image_count("data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="),
+            1
+        );
+        assert_eq!(
+            image_count(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/examples/image/app-icon.png"
+            )),
+            0
+        );
+    }
+
     #[test]
     fn renders_parsed_svg_at_requested_size() -> Result<()> {
-        let renderer = SvgRenderer::new(Arc::new(()));
+        let renderer = test_renderer();
         let svg = renderer.parse_svg(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24pt" height="12pt"></svg>"#,
         )?;
@@ -570,7 +548,7 @@ mod tests {
 
     #[test]
     fn preserves_aspect_ratio_for_width_constrained_size() -> Result<()> {
-        let renderer = SvgRenderer::new(Arc::new(()));
+        let renderer = test_renderer();
         let svg = renderer.parse_svg(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24pt" height="12pt"></svg>"#,
         )?;
@@ -585,7 +563,7 @@ mod tests {
 
     #[test]
     fn displacement_map_with_layer_wider_than_filter_region_does_not_panic() -> Result<()> {
-        let renderer = SvgRenderer::new(Arc::new(()));
+        let renderer = test_renderer();
         let image = renderer.render_single_frame(
             br##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="533.333"><filter id="f" x="-5" y="-5" width="100%" height="100%" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-color="#808080" result="map"/><feDisplacementMap in="SourceGraphic" in2="map" scale="5" xChannelSelector="R" yChannelSelector="G"/></filter><rect width="8" height="8" transform="translate(557.05 436.333)" filter="url(#f)"/></svg>"##,
             1.,
@@ -611,7 +589,7 @@ mod tests {
             0x32, 0x56, 0x52, 0xc8, 0x48, 0xcd, 0x4c, 0xcf, 0x28, 0xb1, 0x55, 0x32, 0x52, 0xd2,
             0xb7, 0x03, 0x00, 0x25, 0x08, 0xdc, 0x66, 0x3e, 0x00, 0x00, 0x00,
         ];
-        let image = SvgRenderer::new(Arc::new(())).render_single_frame(&svgz, 1.)?;
+        let image = test_renderer().render_single_frame(&svgz, 1.)?;
 
         assert_eq!(image.size(0), Size::new(DevicePixels(6), DevicePixels(4)));
         Ok(())
@@ -619,7 +597,7 @@ mod tests {
 
     #[test]
     fn measured_text_width_matches_rasterized_advance() -> Result<()> {
-        let renderer = SvgRenderer::new(Arc::new(BundledFonts));
+        let renderer = test_renderer();
         let font = SvgTextFont {
             family: "IBM Plex Sans",
             size: 40.,
@@ -646,74 +624,57 @@ mod tests {
     }
 
     #[test]
-    fn owns_font_bytes_within_budget() -> Result<()> {
-        let font_path = |name| {
-            std::env::temp_dir().join(format!(
-                "gpui-svg-renderer-{}-{name}.ttf",
-                std::process::id()
-            ))
-        };
-        let (plex_path, lilex_path) = (font_path("plex"), font_path("lilex"));
-        std::fs::write(&plex_path, IBM_PLEX_REGULAR)?;
-        std::fs::write(&lilex_path, LILEX_REGULAR)?;
-        let mut database = Database::new();
-        database.load_font_file(&plex_path)?;
-        database.load_font_file(&lilex_path)?;
-        let renderer = SvgRenderer::new(Arc::new(()));
-        let fonts = renderer.fonts.get_or_init(|| FontDatabase::new(database));
-        fonts.files.lock().remaining_owned_bytes = IBM_PLEX_REGULAR.len() as u64;
-        let resolver = SvgFonts(&renderer);
-        let plex = resolver.load(FontKey(0)).unwrap();
-        let lilex = resolver.load(FontKey(1)).unwrap();
-        std::fs::remove_file(&plex_path)?;
-        std::fs::remove_file(&lilex_path)?;
-
-        assert_eq!(plex.as_bytes().len(), IBM_PLEX_REGULAR.len());
-        assert_eq!(lilex.as_bytes().len(), LILEX_REGULAR.len());
-        assert_eq!(fonts.files.lock().remaining_owned_bytes, 0);
-        assert!(Arc::ptr_eq(
-            &plex.data,
-            &resolver.load(FontKey(0)).unwrap().data
+    fn parsed_svgs_leave_font_data_reuse_to_the_backend() -> Result<()> {
+        let renderer = test_renderer();
+        let document = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
+            <text y="25" font-family="IBM Plex Sans">A</text>
+        </svg>"#;
+        let ParsedSvg(first) = renderer.parse_svg(document)?;
+        let ParsedSvg(second) = renderer.parse_svg(document)?;
+        assert!(!Arc::ptr_eq(
+            &first.font(FontKey(0)).unwrap().data,
+            &second.font(FontKey(0)).unwrap().data
         ));
-        assert!(resolver.load(FontKey(1)).is_none());
         Ok(())
     }
 
     #[test]
-    fn fallback_faces_are_remembered_until_excluded() {
-        let (base, fallback) = (FontKey(0), FontKey(1));
-        let fontdb = FontDatabase::new(db_with_bundled_fonts());
-        let selections = Cell::new(0);
-        let fallback_face = |ch, fonts: &[FontKey]| {
-            cached_fallback_face(&fontdb, ch, fonts, |excluded| {
-                selections.set(selections.get() + 1);
-                (!excluded.contains(&fallback)).then_some(fallback)
-            })
+    fn missing_family_retains_weight_and_style() -> Result<()> {
+        let ParsedSvg(tree) = test_renderer().parse_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
+                <text id="line" y="25" font-family="Missing" font-weight="bold" font-style="italic">A</text>
+            </svg>"#,
+        )?;
+        let Some(usvg::Node::Text(line)) = tree.node_by_id("line") else {
+            panic!("expected a text node");
         };
-
-        assert_eq!(fallback_face('x', &[base]), Some(fallback));
-        assert_eq!(fallback_face('x', &[base]), Some(fallback));
-        assert_eq!(selections.get(), 1);
-        assert_eq!(fallback_face('x', &[base, fallback]), None);
-        assert_eq!(selections.get(), 2);
-        assert_eq!(fallback_face('y', &[base, fallback]), None);
-        assert_eq!(selections.get(), 4);
-        assert_eq!(fallback_face('y', &[base]), Some(fallback));
-        assert_eq!(selections.get(), 4);
+        let glyph = &line.layouted()[0].positioned_glyphs[0];
+        assert!(tree.font(glyph.font).unwrap().as_bytes() == IBM_PLEX_REGULAR);
+        Ok(())
     }
 
-    fn db_with_bundled_fonts() -> Database {
-        let mut db = Database::new();
-        db.load_font_data(IBM_PLEX_REGULAR.to_vec());
-        db.load_font_data(LILEX_REGULAR.to_vec());
-        db
+    #[test]
+    fn generic_family_uses_the_platform_mapping() -> Result<()> {
+        let ParsedSvg(tree) = test_renderer().parse_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
+                <text id="line" y="25" font-family="Missing, monospace">M</text>
+            </svg>"#,
+        )?;
+        let Some(usvg::Node::Text(line)) = tree.node_by_id("line") else {
+            panic!("expected a text node");
+        };
+        let glyph = &line.layouted()[0].positioned_glyphs[0];
+        assert!(tree.font(glyph.font).unwrap().as_bytes() == LILEX_REGULAR);
+        Ok(())
     }
 
     #[test]
     fn svg_text_falls_back_to_format_13_glyphs() -> Result<()> {
-        let renderer = SvgRenderer::new(Arc::new(()));
+        let renderer = test_renderer();
         let fallback = include_bytes!("../test_fonts/GpuiTestFormat13.ttf");
-        renderer.init_test_fonts(&[IBM_PLEX_REGULAR, fallback]);
+        renderer
+            .text_system
+            .add_fonts(vec![Cow::Borrowed(fallback)])?;
         // Only Plex covers Å and only the format 13 font covers U+E000.
         let ParsedSvg(tree) = renderer.parse_svg(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
@@ -737,10 +698,7 @@ mod tests {
 
     #[test]
     fn text_with_split_glyph_clusters_in_mixed_fonts_does_not_panic() {
-        let renderer = SvgRenderer::new(Arc::new(()));
-        renderer
-            .fonts
-            .get_or_init(|| FontDatabase::new(db_with_bundled_fonts()));
+        let renderer = test_renderer();
 
         // A base letter followed by a stack of combining marks. Under HarfBuzz's
         // default cluster merging every mark glyph shares the base's byte index,
@@ -756,142 +714,6 @@ mod tests {
         renderer
             .parse_svg(svg.as_bytes())
             .expect("SVG with mixed-font text should parse");
-    }
-
-    #[test]
-    fn test_is_emoji_presentation() {
-        let cases = [
-            ("a", false),
-            ("Z", false),
-            ("1", false),
-            ("#", false),
-            ("*", false),
-            ("漢", false),
-            ("中", false),
-            ("カ", false),
-            ("©", false),
-            ("♥", false),
-            ("😀", true),
-            ("✅", true),
-            ("🇺🇸", true),
-            // SVG fallback is not cluster-aware yet
-            ("©️", false),
-            ("♥️", false),
-            ("1️⃣", false),
-        ];
-        for (s, expected) in cases {
-            assert_eq!(
-                is_emoji_presentation(s.chars().next().unwrap()),
-                expected,
-                "for char {:?}",
-                s
-            );
-        }
-    }
-
-    #[test]
-    fn fix_generic_font_families_sets_all_families() {
-        let mut db = db_with_bundled_fonts();
-        fix_generic_font_families(&mut db);
-
-        let families = [
-            Family::SansSerif,
-            Family::Serif,
-            Family::Monospace,
-            Family::Cursive,
-            Family::Fantasy,
-        ];
-
-        for family in families {
-            let query = Query {
-                families: &[family],
-                ..Default::default()
-            };
-            assert!(
-                db.query(&query).is_some(),
-                "Expected generic family {family:?} to resolve after fix_generic_font_families"
-            );
-        }
-    }
-
-    #[test]
-    fn fallback_rejects_invalid_face_data() {
-        let mut db = db_with_bundled_fonts();
-        let mut face = db.faces().next().unwrap().clone();
-        assert!(font_has_char(&db, face.id, 'A'));
-
-        // Both bundled fonts are standalone, so only face zero exists.
-        face.index = 1;
-        let invalid_index = db.push_face_info(face.clone());
-        assert!(!font_has_char(&db, invalid_index, 'A'));
-
-        face.index = 0;
-        face.source = usvg::fontdb::Source::Binary(Arc::new(vec![0; 4]));
-        let truncated = db.push_face_info(face);
-        assert!(!font_has_char(&db, truncated, 'A'));
-    }
-
-    #[test]
-    fn test_select_emoji_font_skips_family_without_glyph() {
-        let db = db_with_bundled_fonts();
-
-        let ibm_plex_sans = db
-            .query(&usvg::fontdb::Query {
-                families: &[usvg::fontdb::Family::Name("IBM Plex Sans")],
-                weight: usvg::fontdb::Weight(400),
-                stretch: usvg::fontdb::Stretch::Normal,
-                style: usvg::fontdb::Style::Normal,
-            })
-            .unwrap();
-        let lilex = db
-            .query(&usvg::fontdb::Query {
-                families: &[usvg::fontdb::Family::Name("Lilex")],
-                weight: usvg::fontdb::Weight(400),
-                stretch: usvg::fontdb::Stretch::Normal,
-                style: usvg::fontdb::Style::Normal,
-            })
-            .unwrap();
-        let selected = select_emoji_font('│', &[], &db, &["IBM Plex Sans", "Lilex"]).unwrap();
-
-        assert_eq!(selected, lilex);
-        assert!(!font_has_char(&db, ibm_plex_sans, '│'));
-        assert!(font_has_char(&db, selected, '│'));
-    }
-
-    #[test]
-    fn fix_generic_font_families_monospace_resolves_to_lilex() {
-        let mut db = db_with_bundled_fonts();
-        fix_generic_font_families(&mut db);
-
-        let query = Query {
-            families: &[Family::Monospace],
-            ..Default::default()
-        };
-        let id = db.query(&query).expect("Monospace should resolve");
-        let face = db.face(id).expect("Face should exist");
-        assert!(
-            face.families.iter().any(|(name, _)| name.contains("Lilex")),
-            "Monospace should map to Lilex, got {:?}",
-            face.families
-        );
-    }
-
-    struct BundledFonts;
-
-    impl AssetSource for BundledFonts {
-        fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-            Ok(match path {
-                "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf" => {
-                    Some(Cow::Borrowed(IBM_PLEX_REGULAR))
-                }
-                "fonts/lilex/Lilex-Regular.ttf" => Some(Cow::Borrowed(LILEX_REGULAR)),
-                _ => None,
-            })
-        }
-
-        fn list(&self, _path: &str) -> Result<Vec<SharedString>> {
-            Ok(Vec::new())
-        }
     }
 
     fn rasterized_text_width(renderer: &SvgRenderer, text: &str) -> Result<f32> {

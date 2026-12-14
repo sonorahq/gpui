@@ -8,7 +8,8 @@ use anyhow::{Context as _, Result};
 use gpui::{
     FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, FontStyle,
     FontWeight, GlyphId, LineLayout, MissingGlyph, MissingGlyphSink, Pixels, PlatformTextSystem,
-    RenderGlyphParams, SharedString, TextRun, TextSystem, WindowTextSystem, font, px,
+    RenderGlyphParams, SharedString, SvgRenderer, SvgTextFont, TextRun, TextSystem,
+    WindowTextSystem, font, px,
 };
 use std::{
     borrow::Cow,
@@ -86,6 +87,35 @@ const OPENTYPE_FEATURES: &[(&str, char, FeatureDefault)] = &[
 const PARAGRAPH_SEPARATORS: &[char] = &[
     '\u{000a}', '\u{000d}', '\u{001c}', '\u{001d}', '\u{001e}', '\u{0085}', '\u{2029}',
 ];
+
+#[test]
+fn svg_uses_fonts_registered_on_the_shared_text_system() -> Result<()> {
+    let system = Arc::new(TextSystem::new(gpui_platform::current_text_system()));
+    let renderer = SvgRenderer::new(Arc::new(()), system.clone());
+    system.add_fonts(vec![
+        Cow::Borrowed(COLOR_FONT),
+        Cow::Borrowed(FORMAT_13_FONT),
+    ])?;
+    let font = SvgTextFont {
+        family: "Missing Family, GpuiTestFormat13",
+        weight: "normal",
+        style: "normal",
+        size: 20.,
+    };
+    let advance = renderer.measure_text_width("iW", &font)?;
+    // Both glyphs in GpuiTestFormat13 advance 600 units per 1000-unit em.
+    assert!((advance - 24.).abs() < 0.01, "measured {advance}px");
+    let stack = SvgTextFont {
+        family: "GpuiTestColor, GpuiTestFormat13",
+        ..font
+    };
+    let advance = renderer.measure_text_width("b", &stack)?;
+    assert!(
+        (advance - 12.).abs() < 0.01,
+        "fallback measured {advance}px"
+    );
+    Ok(())
+}
 
 #[test]
 fn variable_font_draws_bold_with_its_bold_instance() -> Result<()> {

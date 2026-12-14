@@ -136,6 +136,12 @@ impl AppContext for TestAppContext {
 }
 
 impl TestAppContext {
+    /// Sets the filesystem for subsequent asset loads. Does not evict cached assets.
+    #[cfg(test)]
+    pub(crate) fn set_file_system(&mut self, file_system: Arc<dyn crate::FileSystem>) {
+        self.app.borrow_mut().file_system = file_system;
+    }
+
     /// Sets the runtime identity used by this test's application.
     pub fn set_platform_info(&mut self, platform_info: crate::PlatformInfo) {
         self.test_platform.platform_info.set(platform_info);

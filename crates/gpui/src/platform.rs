@@ -1615,6 +1615,30 @@ pub trait PlatformDispatcher: Send + Sync {
     }
 }
 
+/// A generic family whose concrete font name is chosen by the text backend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GenericFontFamily {
+    /// A face with serifs.
+    Serif,
+    /// A face without serifs.
+    SansSerif,
+    /// A fixed-width face.
+    Monospace,
+    /// A handwriting or script face.
+    Cursive,
+    /// A decorative face.
+    Fantasy,
+}
+
+/// A font file and the index of the selected face within it.
+#[derive(Clone)]
+pub struct FontData {
+    /// Complete font bytes, shared across consumers and faces of a collection.
+    pub data: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    /// Zero for a standalone font.
+    pub index: u32,
+}
+
 #[expect(missing_docs)]
 pub trait PlatformTextSystem: Send + Sync {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()>;
@@ -1624,6 +1648,26 @@ pub trait PlatformTextSystem: Send + Sync {
     fn all_font_names(&self) -> Vec<String>;
     /// Get the font ID for a font descriptor.
     fn font_id(&self, descriptor: &Font) -> Result<FontId>;
+    /// Returns the platform's preferred name for a generic family, if available.
+    fn generic_font_family(&self, _family: GenericFontFamily) -> Option<SharedString> {
+        None
+    }
+    /// Returns the selected face for consumers that need outlines, such as SVG text.
+    /// Backends that copy or reconstruct font files should reuse the bytes across calls.
+    /// Returns `None` when the platform does not expose the font file.
+    fn font_data(&self, _font_id: FontId) -> Option<FontData> {
+        None
+    }
+    /// Selects a face covering `character` in the style of `font_id`, skipping
+    /// faces already tried. The result must be loadable through [`Self::font_data`].
+    fn fallback_font(
+        &self,
+        _font_id: FontId,
+        _character: char,
+        _excluded: &[FontId],
+    ) -> Option<FontId> {
+        None
+    }
     /// Prewarm any system font caches needed to shape text.
     fn prewarm_fonts(&self, _font_ids: &[FontId]) {}
     /// Get metrics for a font.
@@ -3854,6 +3898,13 @@ mod image_tests {
     use super::*;
     use std::sync::Arc;
 
+    fn svg_renderer() -> SvgRenderer {
+        SvgRenderer::new(
+            Arc::new(()),
+            Arc::new(crate::TextSystem::new(Arc::new(NoopTextSystem))),
+        )
+    }
+
     #[test]
     fn test_image_to_image_data_applies_exif_orientation() {
         let image = Image::from_bytes(
@@ -3861,7 +3912,7 @@ mod image_tests {
             include_bytes!("../examples/image/exif-orientation-rotate-180.jpg").to_vec(),
         );
 
-        let render_image = image.to_image_data(SvgRenderer::new(Arc::new(()))).unwrap();
+        let render_image = image.to_image_data(svg_renderer()).unwrap();
 
         assert_eq!(render_image.size(0), size(16.into(), 32.into()));
 
@@ -3880,7 +3931,7 @@ mod image_tests {
                 .to_vec(),
         );
 
-        let render_image = image.to_image_data(SvgRenderer::new(Arc::new(()))).unwrap();
+        let render_image = image.to_image_data(svg_renderer()).unwrap();
         let bytes = render_image.as_bytes(0).unwrap();
 
         for pixel in bytes.chunks_exact(4) {
@@ -4011,8 +4062,6 @@ mod image_tests {
 
     #[test]
     fn test_oversized_header_is_rejected_before_decoding() {
-        let svg_renderer = || SvgRenderer::new(Arc::new(()));
-
         // The PNM has no pixel data and the GIF has one 1x1 frame, so only the check of the
         // header against the real limits can produce this error.
 
@@ -4028,7 +4077,7 @@ mod image_tests {
     #[test]
     fn test_animated_webp_image_to_image_data_decodes_frames() {
         let image = Image::from_bytes(ImageFormat::Webp, ANIMATED_WEBP.to_vec());
-        let render_image = image.to_image_data(SvgRenderer::new(Arc::new(()))).unwrap();
+        let render_image = image.to_image_data(svg_renderer()).unwrap();
 
         assert_eq!(render_image.frame_count(), 2);
         assert_eq!(render_image.size(0), size(1.into(), 1.into()));

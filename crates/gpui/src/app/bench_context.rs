@@ -694,7 +694,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     pub fn set_asset_source(&mut self, asset_source: impl AssetSource) {
         let asset_source: Arc<dyn AssetSource> = Arc::new(asset_source);
         let mut app = self.app.borrow_mut();
-        app.svg_renderer = SvgRenderer::new(asset_source.clone());
+        app.svg_renderer = SvgRenderer::new(asset_source.clone(), app.text_system.clone());
         app.asset_source = asset_source;
     }
 

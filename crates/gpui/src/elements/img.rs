@@ -2,8 +2,8 @@ use crate::{
     AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
     Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId, InteractiveElement,
     Interactivity, LayoutId, Length, MAX_DECODED_ANIMATION_FRAME_BYTES, MAX_DECODED_IMAGE_BYTES,
-    ObjectFit, Pixels, RenderImage, Resource, SharedString, SharedUri, StyleRefinement, Styled,
-    Task, Window, decode_gif_image, decode_static_image, decode_webp_image, px,
+    ObjectFit, Pixels, ReadLimit, RenderImage, Resource, SharedString, SharedUri, StyleRefinement,
+    Styled, Task, Window, decode_gif_image, decode_static_image, decode_webp_image, px,
 };
 use anyhow::{Result, anyhow};
 
@@ -16,8 +16,7 @@ use http_client::{
 };
 use image::{ImageError, ImageFormat};
 use std::{
-    fs,
-    io::{self, Read as _},
+    io,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     str::FromStr,
@@ -639,14 +638,23 @@ impl Asset for ImageAssetLoader {
         // let scale_factor = cx.scale_factor();
         let svg_renderer = cx.svg_renderer();
         let asset_source = cx.asset_source().clone();
+        let file_system = cx.file_system().clone();
         async move {
-            let bytes = match source.clone() {
-                Resource::Path(path) => read_local_image(&path, MAX_LOCAL_IMAGE_BYTES)?,
+            let bytes = match &source {
+                Resource::Path(path) => {
+                    let bytes = file_system
+                        .read(path, ReadLimit::Bytes(MAX_LOCAL_IMAGE_BYTES))
+                        .await?;
+                    if bytes.len() as u64 > MAX_LOCAL_IMAGE_BYTES {
+                        return Err(io::Error::from(io::ErrorKind::FileTooLarge).into());
+                    }
+                    bytes
+                }
                 Resource::Uri(uri) => {
-                    fetch_remote_image(client, &uri, MAX_REMOTE_IMAGE_BYTES).await?
+                    fetch_remote_image(client, uri, MAX_REMOTE_IMAGE_BYTES).await?
                 }
                 Resource::Embedded(path) => {
-                    let data = asset_source.load(&path).ok().flatten();
+                    let data = asset_source.load(path).ok().flatten();
                     if let Some(data) = data {
                         data.to_vec()
                     } else {
@@ -671,6 +679,11 @@ impl Asset for ImageAssetLoader {
                 };
 
                 Ok(Arc::new(RenderImage::new(data)))
+            } else if let Resource::Path(path) = source {
+                let svg = svg_renderer
+                    .prepare_svg(&bytes, &path, &*file_system)
+                    .await?;
+                svg_renderer.render_parsed(&svg, 1.0).map_err(Into::into)
             } else {
                 svg_renderer
                     .render_single_frame(&bytes, 1.0)
@@ -678,47 +691,6 @@ impl Asset for ImageAssetLoader {
             }
         }
     }
-}
-
-fn read_local_image(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ImageCacheError> {
-    let too_large = || {
-        io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            format!(
-                "image file {} exceeds the limit of {max_bytes} bytes",
-                path.display()
-            ),
-        )
-    };
-
-    // Opening a named pipe can block forever, so check the file type first.
-    let metadata = fs::metadata(path)?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("image path {} is not a regular file", path.display()),
-        )
-        .into());
-    }
-    if metadata.len() > max_bytes {
-        return Err(too_large().into());
-    }
-
-    // The file can grow after the metadata check, so cap the read too.
-    let file = fs::File::open(path)?;
-    let bytes = read_at_most(file, max_bytes, metadata.len() as usize)?.ok_or_else(too_large)?;
-    Ok(bytes)
-}
-
-/// Returns `None` if `reader` holds more than `max_bytes`. Reads at most one byte past the limit.
-fn read_at_most(
-    reader: impl io::Read,
-    max_bytes: u64,
-    capacity: usize,
-) -> io::Result<Option<Vec<u8>>> {
-    let mut bytes = Vec::with_capacity(capacity);
-    reader.take(max_bytes + 1).read_to_end(&mut bytes)?;
-    Ok((bytes.len() as u64 <= max_bytes).then_some(bytes))
 }
 
 async fn fetch_remote_image(
@@ -1109,72 +1081,6 @@ mod tests {
         });
     }
 
-    const CRATE_MANIFEST_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
-
-    fn io_error_kind(result: Result<Vec<u8>, ImageCacheError>) -> io::ErrorKind {
-        match result {
-            Err(ImageCacheError::Io(error)) => error.kind(),
-            other => panic!("expected an IO error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn local_image_within_limit_is_read() {
-        let path = Path::new(CRATE_MANIFEST_PATH);
-        let length = fs::metadata(path).expect("manifest should exist").len();
-        let bytes = read_local_image(path, length).expect("file at the limit should be read");
-        assert_eq!(bytes.len() as u64, length);
-    }
-
-    #[test]
-    fn local_image_over_limit_is_rejected() {
-        let path = Path::new(CRATE_MANIFEST_PATH);
-        let length = fs::metadata(path).expect("manifest should exist").len();
-        assert_eq!(
-            io_error_kind(read_local_image(path, length - 1)),
-            io::ErrorKind::FileTooLarge
-        );
-    }
-
-    struct UnreadableReader;
-
-    impl io::Read for UnreadableReader {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            panic!("reader should not be read")
-        }
-    }
-
-    #[test]
-    fn local_read_stops_one_byte_past_the_limit() {
-        let at_limit = io::Cursor::new(vec![0; 16]);
-        let bytes = read_at_most(at_limit, 16, 0).expect("read should succeed");
-        assert_eq!(bytes.map(|bytes| bytes.len()), Some(16));
-
-        let over_limit = io::Cursor::new(vec![0; 17]).chain(UnreadableReader);
-        let bytes = read_at_most(over_limit, 16, 0).expect("read should succeed");
-        assert!(bytes.is_none());
-    }
-
-    #[test]
-    fn local_image_must_be_a_regular_file() {
-        assert_eq!(
-            io_error_kind(read_local_image(
-                Path::new(env!("CARGO_MANIFEST_DIR")),
-                MAX_LOCAL_IMAGE_BYTES
-            )),
-            io::ErrorKind::InvalidInput
-        );
-
-        #[cfg(unix)]
-        assert_eq!(
-            io_error_kind(read_local_image(
-                Path::new("/dev/zero"),
-                MAX_LOCAL_IMAGE_BYTES
-            )),
-            io::ErrorKind::InvalidInput
-        );
-    }
-
     #[cfg(not(target_family = "wasm"))]
     mod remote {
         use super::*;
@@ -1211,6 +1117,38 @@ mod tests {
                 }
                 other => panic!("expected a size limit error, got {other:?}"),
             }
+        }
+
+        #[crate::test]
+        fn downloaded_svg_cannot_request_local_files(cx: &mut TestAppContext) {
+            struct NoReads;
+
+            impl crate::FileSystem for NoReads {
+                fn read<'a>(
+                    &'a self,
+                    path: &'a Path,
+                    _: ReadLimit,
+                ) -> futures::future::BoxFuture<'a, io::Result<Vec<u8>>> {
+                    panic!("unexpected local read: {}", path.display())
+                }
+            }
+
+            cx.set_file_system(Arc::new(NoReads));
+            let source = Resource::Uri(test_uri());
+            cx.update(|cx| {
+                cx.set_http_client(client_with_response(200, None, || {
+                    AsyncBody::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="local.png" width="10" height="10"/></svg>"#)
+                }));
+                assert!(cx.fetch_asset::<ImageAssetLoader>(&source).is_none());
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let image = cx
+                    .fetch_asset::<ImageAssetLoader>(&source)
+                    .unwrap()
+                    .unwrap();
+                assert!(image.as_bytes(0).unwrap().iter().all(|byte| *byte == 0));
+            });
         }
 
         struct UnreadableBody;

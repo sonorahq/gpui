@@ -1,6 +1,5 @@
 use std::{
     f32::consts::TAU,
-    fs,
     hash::{Hash, Hasher},
     path::Path,
     sync::Arc,
@@ -9,9 +8,9 @@ use std::{
 
 use crate::{
     App, Asset, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement,
-    Interactivity, LayoutId, Pixels, Point, Radians, SharedString, Size, SpriteAnimation,
-    StyleRefinement, Styled, TransformationMatrix, Window, ease_in_out, ease_out_quint, heartbeat,
-    linear, point, px, quadratic, radians, size,
+    Interactivity, LayoutId, ParsedSvg, Pixels, Point, Radians, SharedString, Size,
+    SpriteAnimation, StyleRefinement, Styled, SvgContent, TransformationMatrix, Window,
+    ease_in_out, ease_out_quint, heartbeat, linear, point, px, quadratic, radians, size,
 };
 use gpui_util::ResultExt;
 
@@ -45,7 +44,8 @@ impl Svg {
         self
     }
 
-    /// Set the path to the SVG file for this element.
+    /// Set the filesystem path of the SVG. Relative image references are
+    /// resolved against the directory containing this file.
     pub fn external_path(mut self, path: impl Into<SharedString>) -> Self {
         self.external_path = Some(path.into());
         self
@@ -180,7 +180,7 @@ impl Element for Svg {
                             .paint_animated_svg(
                                 bounds,
                                 path.clone(),
-                                Some(&**data),
+                                SvgContent::Bytes(data),
                                 transformation,
                                 animation,
                                 color.opacity(alpha),
@@ -191,7 +191,7 @@ impl Element for Svg {
                 } else if let Some((path, color)) =
                     self.external_path.as_ref().zip(style.text.color)
                 {
-                    let Some(bytes) = window
+                    let Some(svg) = window
                         .use_asset::<SvgAsset>(path, cx)
                         .and_then(|asset| asset.log_err())
                     else {
@@ -201,8 +201,8 @@ impl Element for Svg {
                     window
                         .paint_animated_svg(
                             bounds,
-                            path.clone(),
-                            Some(&bytes),
+                            svg.atlas_path.clone(),
+                            SvgContent::Parsed(&svg.document),
                             transformation,
                             animation,
                             color.opacity(alpha),
@@ -214,7 +214,7 @@ impl Element for Svg {
                         .paint_animated_svg(
                             bounds,
                             path.clone(),
-                            None,
+                            SvgContent::Embedded,
                             transformation,
                             animation,
                             color.opacity(alpha),
@@ -531,33 +531,146 @@ impl From<Transformation> for TimedTransformation {
     }
 }
 
-enum SvgAsset {}
+struct SvgAsset {
+    atlas_path: SharedString,
+    document: ParsedSvg,
+}
 
 impl Asset for SvgAsset {
     type Source = SharedString;
-    type Output = Result<Arc<[u8]>, Arc<std::io::Error>>;
+    type Output = Result<Arc<Self>, Arc<anyhow::Error>>;
 
     fn load(
         source: Self::Source,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let file_system = cx.file_system().clone();
+        let renderer = cx.svg_renderer();
         async move {
-            let bytes = fs::read(Path::new(source.as_ref())).map_err(|e| Arc::new(e))?;
-            let bytes = Arc::from(bytes);
-            Ok(bytes)
+            let document = renderer
+                .load_svg(Path::new(source.as_ref()), &*file_system)
+                .await?;
+            Ok(Arc::new(Self {
+                atlas_path: format!("__external_svg__{source}").into(),
+                document,
+            }))
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, f32::consts::FRAC_PI_2, rc::Rc, time::Duration};
-
+    use super::{SvgAsset, SvgContent};
     use crate::{
-        Context, Easing, IntoElement, Render, SpriteAnimationId, Styled, TestAppContext,
+        Context, DevicePixels, Easing, FileSystem, ImageAssetLoader, ImageCacheError, IntoElement,
+        ReadLimit, Render, RenderSvgParams, Resource, SpriteAnimationId, Styled, TestAppContext,
         TimedTransformation, Transformation, VisualTestContext, Window, div, prelude::*, px, red,
         size, svg,
     };
+    use futures::future::BoxFuture;
+    use std::{
+        cell::Cell,
+        f32::consts::FRAC_PI_2,
+        io,
+        path::{Path, PathBuf},
+        rc::Rc,
+        sync::Arc,
+        time::Duration,
+    };
+
+    #[derive(Default)]
+    struct VirtualFiles {
+        reads: parking_lot::Mutex<Vec<PathBuf>>,
+    }
+
+    const LINKED_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16">
+        <image href="tile.svg" width="16" height="16"/>
+        <image href="./tile.svg" x="16" width="16" height="16"/>
+        <image href="missing.png" width="16" height="16"/>
+        <image href="https://example.com/image.png" width="16" height="16"/>
+    </svg>"#;
+
+    const TILE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <rect width="8" height="16"/>
+        <image href="nested.svg" width="16" height="16"/>
+    </svg>"#;
+
+    impl FileSystem for VirtualFiles {
+        fn read<'a>(
+            &'a self,
+            path: &'a Path,
+            limit: ReadLimit,
+        ) -> BoxFuture<'a, io::Result<Vec<u8>>> {
+            Box::pin(async move {
+                if path == Path::new("virtual/image.svg") {
+                    assert_eq!(limit, ReadLimit::Bytes(128 * 1024 * 1024));
+                } else if path == Path::new("virtual/icon.svg") {
+                    assert_eq!(limit, ReadLimit::Unlimited);
+                } else if path.starts_with("virtual") {
+                    self.reads.lock().push(path.to_owned());
+                    if path == Path::new("virtual/tile.svg") {
+                        return Ok(TILE.to_vec());
+                    }
+                    assert_eq!(
+                        limit,
+                        ReadLimit::Bytes(128 * 1024 * 1024 - TILE.len() as u64)
+                    );
+                    return Err(io::ErrorKind::NotFound.into());
+                } else {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(LINKED_SVG.to_vec())
+            })
+        }
+    }
+
+    #[crate::test]
+    fn path_assets_use_the_app_file_system(cx: &mut TestAppContext) {
+        let files = Arc::new(VirtualFiles::default());
+        cx.set_file_system(files.clone());
+        let image = Resource::from(PathBuf::from("virtual/image.svg"));
+        let icon = "virtual/icon.svg".into();
+        let denied = Resource::from(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/image/app-icon.png"),
+        );
+        cx.update(|cx| {
+            assert!(cx.fetch_asset::<ImageAssetLoader>(&image).is_none());
+            assert!(cx.fetch_asset::<SvgAsset>(&icon).is_none());
+            assert!(cx.fetch_asset::<ImageAssetLoader>(&denied).is_none());
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let image = cx.fetch_asset::<ImageAssetLoader>(&image).unwrap().unwrap();
+            let pixels = image.as_bytes(0).unwrap();
+            assert_eq!(pixels[3], 255);
+            assert_eq!(pixels[pixels.len() - 1], 0);
+            let svg = cx.fetch_asset::<SvgAsset>(&icon).unwrap().unwrap();
+            assert_ne!(svg.atlas_path, SvgContent::Embedded.atlas_path(&svg.atlas_path));
+            for width in [32, 64] {
+                let params = RenderSvgParams {
+                    path: svg.atlas_path.clone(),
+                    size: size(DevicePixels(width), DevicePixels(width / 2)),
+                };
+                let (_, alpha) = cx.svg_renderer().render_alpha_mask(&params, SvgContent::Parsed(&svg.document)).unwrap().unwrap();
+                assert_eq!(alpha[width as usize / 2], 255);
+                assert_eq!(alpha[width as usize - 1], 0);
+            }
+            let result = cx.fetch_asset::<ImageAssetLoader>(&denied);
+            assert!(matches!(
+                result,
+                Some(Err(ImageCacheError::Io(error))) if error.kind() == io::ErrorKind::PermissionDenied
+            ));
+        });
+        let reads = files.reads.lock();
+        assert_eq!(reads.len(), 4);
+        assert_eq!(
+            reads
+                .iter()
+                .filter(|path| *path == Path::new("virtual/tile.svg"))
+                .count(),
+            2
+        );
+    }
 
     const SQUARE_SVG: &[u8] =
         br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="8" height="16"/></svg>"#;

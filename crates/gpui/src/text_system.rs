@@ -362,6 +362,49 @@ impl TextSystem {
         names
     }
 
+    pub(crate) fn platform(&self) -> &dyn PlatformTextSystem {
+        self.platform_text_system.as_ref()
+    }
+
+    /// Try the requested families in order before using the system fallback stack.
+    pub(crate) fn resolve_font_stack(
+        &self,
+        mut font: Font,
+        mut families: impl Iterator<Item = SharedString>,
+    ) -> Option<FontId> {
+        let mut ids = self.font_ids_by_font.upgradable_read();
+        let default_family = font.family.clone();
+        while let Some(family) = families.next() {
+            font.family = family;
+            let CachedFont::Direct(id) = self.lookup_font(&mut ids, &font) else {
+                continue;
+            };
+            let fallbacks = families
+                .map(|family| family.to_string())
+                .collect::<Vec<_>>();
+            if !fallbacks.is_empty() {
+                font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
+                if let CachedFont::Direct(id) = self.lookup_font(&mut ids, &font) {
+                    return Some(id);
+                }
+            }
+            return Some(id);
+        }
+        std::iter::once(default_family)
+            .chain(
+                self.fallback_font_stack
+                    .iter()
+                    .map(|fallback| fallback.family.clone()),
+            )
+            .find_map(|family| {
+                font.family = family;
+                match self.lookup_font(&mut ids, &font) {
+                    CachedFont::Direct(id) => Some(id),
+                    CachedFont::Fallback(_) | CachedFont::Missing(_) => None,
+                }
+            })
+    }
+
     /// Add a font's data to the text system.
     ///
     /// Cached font resolution and line layouts are invalidated after installation.
@@ -640,6 +683,24 @@ impl TextSystem {
             .recommended_rendering_mode(font_id, font_size)
     }
 
+    fn lookup_font(
+        &self,
+        ids: &mut RwLockUpgradableReadGuard<'_, FxHashMap<Font, CachedFont>>,
+        font: &Font,
+    ) -> CachedFont {
+        if let Some(cached) = ids.get(font) {
+            return cached.clone();
+        }
+        let cached = match self.platform_text_system.font_id(font) {
+            Ok(id) => CachedFont::Direct(id),
+            Err(error) => CachedFont::Missing(Arc::new(error)),
+        };
+        ids.with_upgraded(|ids| {
+            ids.insert(font.clone(), cached.clone());
+        });
+        cached
+    }
+
     fn resolve_font_uncached(&self, font: &Font) -> FontId {
         let mut font_error = None;
         let font_id = {
@@ -650,20 +711,8 @@ impl TextSystem {
                 return *font_id;
             }
 
-            let mut lookup_font = |candidate: &Font| {
-                let cached = if let Some(cached) = font_ids.get(candidate) {
-                    cached.clone()
-                } else {
-                    let cached = match self.platform_text_system.font_id(candidate) {
-                        Ok(font_id) => CachedFont::Direct(font_id),
-                        Err(error) => CachedFont::Missing(Arc::new(error)),
-                    };
-                    font_ids.with_upgraded(|font_ids| {
-                        font_ids.insert(candidate.clone(), cached.clone());
-                    });
-                    cached
-                };
-                match cached {
+            let mut lookup_font =
+                |candidate: &Font| match self.lookup_font(&mut font_ids, candidate) {
                     CachedFont::Direct(font_id) => Some(font_id),
                     CachedFont::Fallback(_) => None,
                     CachedFont::Missing(error) => {
@@ -672,8 +721,7 @@ impl TextSystem {
                         }
                         None
                     }
-                }
-            };
+                };
 
             if let Some(font_id) = lookup_font(font) {
                 Some(font_id)

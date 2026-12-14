@@ -15,6 +15,8 @@ use std::{
 
 pub mod arc_cow;
 pub mod collections;
+#[doc(hidden)]
+pub mod font_data_cache;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000_u32;

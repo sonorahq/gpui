@@ -1,12 +1,14 @@
 use std::{
     borrow::Cow,
     ffi::{c_uint, c_void},
+    hash::{Hash, Hasher},
     mem::ManuallyDrop,
+    ptr, slice,
     sync::{Arc, OnceLock},
 };
 
 use anyhow::{Context, Result};
-use gpui_util::{ResultExt, collections::FxHashMap, maybe};
+use gpui_util::{ResultExt, collections::FxHashMap, defer, font_data_cache::FontDataCache, maybe};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use smallvec::SmallVec;
 use windows::{
@@ -68,7 +70,6 @@ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
     })
 }
 
-#[derive(Debug)]
 struct FontInfo {
     font_family_h: HSTRING,
     font_face: IDWriteFontFace3,
@@ -107,6 +108,7 @@ struct DirectWriteState {
     system_font_collection: IDWriteFontCollection1,
     custom_font_collection: IDWriteFontCollection1,
     fonts: Vec<FontInfo>,
+    font_files: FontDataCache<FontFileKey>,
     font_to_font_id: FxHashMap<Font, FontId>,
     font_info_cache: FxHashMap<usize, FontId>,
     tab_intervals: FxHashMap<(FontId, Pixels), Pixels>,
@@ -163,6 +165,7 @@ impl DirectWriteTextSystem {
                 system_font_collection,
                 custom_font_collection,
                 fonts: Vec::new(),
+                font_files: FontDataCache::default(),
                 font_to_font_id: FxHashMap::default(),
                 font_info_cache: FxHashMap::default(),
                 tab_intervals: FxHashMap::default(),
@@ -185,6 +188,19 @@ impl PlatformTextSystem for DirectWriteTextSystem {
         self.state.read().all_font_names(&self.components)
     }
 
+    fn generic_font_family(&self, family: GenericFontFamily) -> Option<SharedString> {
+        Some(
+            match family {
+                GenericFontFamily::Serif => "Times New Roman",
+                GenericFontFamily::SansSerif => "Arial",
+                GenericFontFamily::Monospace => "Consolas",
+                GenericFontFamily::Cursive => "Segoe Script",
+                GenericFontFamily::Fantasy => "Impact",
+            }
+            .into(),
+        )
+    }
+
     fn font_id(&self, font: &Font) -> Result<FontId> {
         let lock = self.state.upgradable_read();
         if let Some(font_id) = lock.font_to_font_id.get(font) {
@@ -194,6 +210,30 @@ impl PlatformTextSystem for DirectWriteTextSystem {
                 .select_and_cache_font(&self.components, font)
                 .with_context(|| format!("Failed to select font: {:?}", font))
         }
+    }
+
+    fn font_data(&self, font_id: FontId) -> Option<FontData> {
+        let face = self.state.read().fonts.get(font_id.0)?.font_face.clone();
+        let key = FontFileKey::for_face(&face)?;
+        // SAFETY: The face remains live throughout the call.
+        let index = unsafe { face.GetIndex() };
+        if let Some(data) = self.state.read().font_files.get(&key) {
+            return Some(FontData { data, index });
+        }
+        let bytes = key.read()?;
+        let data = self.state.write().font_files.insert(key, bytes);
+        Some(FontData { data, index })
+    }
+
+    fn fallback_font(
+        &self,
+        font_id: FontId,
+        character: char,
+        excluded: &[FontId],
+    ) -> Option<FontId> {
+        self.state
+            .write()
+            .fallback_font(&self.components, font_id, character, excluded)
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
@@ -285,6 +325,107 @@ impl DirectWriteState {
         self.fonts[font_id.0].face_info.fallback_class()
     }
 
+    fn fallback_font(
+        &mut self,
+        components: &DirectWriteComponents,
+        font_id: FontId,
+        character: char,
+        excluded: &[FontId],
+    ) -> Option<FontId> {
+        let base = self.fonts.get(font_id.0)?;
+        let mut text = [0; 2];
+        let len = character.encode_utf16(&mut text).len() as u32;
+        let source: IDWriteTextAnalysisSource = FallbackAnalysisSource {
+            text,
+            len,
+            locale: components.locale.clone(),
+        }
+        .into();
+        let map = |fallback: &IDWriteFontFallback| {
+            let mut mapped_length = 0;
+            let mut mapped_font = None;
+            let mut scale = 1.0;
+            // SAFETY: The source owns `len` UTF-16 units and the locale. All COM
+            // inputs are live, and the out pointers are valid for the call.
+            unsafe {
+                fallback.MapCharacters(
+                    &source,
+                    0,
+                    len,
+                    &base.font_collection,
+                    &base.font_family_h,
+                    base.font_face.GetWeight(),
+                    base.font_face.GetStyle(),
+                    base.font_face.GetStretch(),
+                    &mut mapped_length,
+                    &mut mapped_font,
+                    &mut scale,
+                )
+            }
+            .log_err()?;
+            if mapped_length != len {
+                return None;
+            }
+            let font = mapped_font?;
+            // SAFETY: `font` is a live mapped font and the face reference is
+            // compared only with references obtained from live cached faces.
+            unsafe {
+                let face: IDWriteFontFace3 = font.CreateFontFace().log_err()?.cast().log_err()?;
+                let reference = face.GetFontFaceReference().log_err()?;
+                for id in std::iter::once(&font_id).chain(excluded) {
+                    let Some(info) = self.fonts.get(id.0) else {
+                        continue;
+                    };
+                    let excluded = info.font_face.GetFontFaceReference().log_err()?;
+                    if reference.Equals(&excluded).as_bool() {
+                        return None;
+                    }
+                }
+                Some((font, face))
+            }
+        };
+        let (font, font_face) = base.fallbacks.as_ref().and_then(map).or_else(|| {
+            // SAFETY: The factory remains live while obtaining the system fallback.
+            let fallback = unsafe { components.factory.GetSystemFontFallback() }.log_err()?;
+            map(&fallback)
+        })?;
+
+        let key = font_face.cast::<IUnknown>().log_err()?.as_raw().addr();
+        if let Some(&id) = self.font_info_cache.get(&key)
+            && self.fonts[id.0].font_face == font_face
+        {
+            return Some(id);
+        }
+        // SAFETY: The mapped font's family and collection are live COM objects.
+        let (names, font_collection) = unsafe {
+            let family = font.GetFontFamily().log_err()?;
+            let names = family.GetFamilyNames().log_err()?;
+            let font_collection = family.GetFontCollection().log_err()?.cast().log_err()?;
+            (names, font_collection)
+        };
+        let font_family_h = HSTRING::from(get_name(names, &components.locale).log_err()?);
+        let features = Self::generate_font_features(&components.factory, &FontFeatures::default())
+            .log_err()?;
+        Some(self.cache_font_info(
+            FontInfo {
+                font_family_h,
+                face_info: font_face_info(&font_face),
+                font_face,
+                features,
+                fallbacks: None,
+                font_collection,
+            },
+            key,
+        ))
+    }
+
+    fn cache_font_info(&mut self, info: FontInfo, font_face_key: usize) -> FontId {
+        let font_id = FontId(self.fonts.len());
+        self.fonts.push(info);
+        self.font_info_cache.insert(font_face_key, font_id);
+        font_id
+    }
+
     fn select_and_cache_font(
         &mut self,
         components: &DirectWriteComponents,
@@ -304,11 +445,8 @@ impl DirectWriteState {
                     )
                 })?;
 
-            let font_id = FontId(this.fonts.len());
             let font_face_key = info.font_face.cast::<IUnknown>().unwrap().as_raw().addr();
-            this.fonts.push(info);
-            this.font_info_cache.insert(font_face_key, font_id);
-            Some(font_id)
+            Some(this.cache_font_info(info, font_face_key))
         };
 
         let mut font_id = select_font(self, font);
@@ -1938,6 +2076,166 @@ fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<F
     })
 }
 
+/// A DirectWrite file reference is unique only within its loader.
+#[derive(PartialEq, Eq)]
+struct FontFileKey {
+    loader: IDWriteFontFileLoader,
+    reference: Vec<u8>,
+}
+
+impl Hash for FontFileKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // COM identity is checked by equality, not by interface pointer address.
+        let Self {
+            loader: _,
+            reference,
+        } = self;
+        reference.hash(state);
+    }
+}
+
+impl FontFileKey {
+    fn for_face(face: &IDWriteFontFace3) -> Option<Self> {
+        let mut count = 0;
+        // SAFETY: The out pointers are writable and the reference key is
+        // copied while the file that owns the returned bytes is still live.
+        unsafe {
+            face.GetFiles(&mut count, None).ok()?;
+            if count != 1 {
+                return None;
+            }
+            let mut file = None;
+            face.GetFiles(&mut count, Some(&mut file)).ok()?;
+            let file = file?;
+            let mut key = ptr::null_mut();
+            let mut size = 0;
+            file.GetReferenceKey(&mut key, &mut size).ok()?;
+            if key.is_null() || size as usize > isize::MAX as usize {
+                return None;
+            }
+            Some(Self {
+                loader: file.GetLoader().ok()?,
+                reference: slice::from_raw_parts(key.cast::<u8>(), size as usize).to_vec(),
+            })
+        }
+    }
+
+    fn read(&self) -> Option<Vec<u8>> {
+        // SAFETY: The key was copied from this loader's file with a u32 length.
+        let stream = unsafe {
+            self.loader
+                .CreateStreamFromKey(self.reference.as_ptr().cast(), self.reference.len() as u32)
+        }
+        .ok()?;
+        // SAFETY: `stream` is a live font file stream.
+        let size = unsafe { stream.GetFileSize().ok()? };
+        if size == 0 || size > isize::MAX as u64 {
+            return None;
+        }
+        let mut data = ptr::null_mut();
+        let mut context = ptr::null_mut();
+        // SAFETY: The requested fragment is within the file size and both out
+        // pointers are writable.
+        unsafe { stream.ReadFileFragment(&mut data, 0, size, &mut context) }.ok()?;
+        // SAFETY: This context belongs to a successful read on this stream.
+        let _fragment = defer(|| unsafe { stream.ReleaseFileFragment(context) });
+        if data.is_null() {
+            return None;
+        }
+        // SAFETY: DirectWrite owns this `size`-byte fragment until `_fragment` is
+        // dropped. Copy it so returned data does not borrow DirectWrite memory.
+        Some(unsafe { slice::from_raw_parts(data.cast::<u8>(), size as usize) }.to_vec())
+    }
+}
+
+#[implement(IDWriteTextAnalysisSource)]
+struct FallbackAnalysisSource {
+    text: [u16; 2],
+    len: u32,
+    locale: HSTRING,
+}
+
+#[allow(non_snake_case)]
+impl IDWriteTextAnalysisSource_Impl for FallbackAnalysisSource_Impl {
+    fn GetTextAtPosition(
+        &self,
+        position: u32,
+        text: *mut *mut u16,
+        length: *mut u32,
+    ) -> windows::core::Result<()> {
+        let len = self.len.saturating_sub(position);
+        let start = if len == 0 {
+            ptr::null_mut()
+        } else {
+            self.text[position as usize..].as_ptr().cast_mut()
+        };
+        write_analysis_text(text, length, start, len)
+    }
+
+    fn GetTextBeforePosition(
+        &self,
+        position: u32,
+        text: *mut *mut u16,
+        length: *mut u32,
+    ) -> windows::core::Result<()> {
+        let (start, len) = if position == 0 || position > self.len {
+            (ptr::null_mut(), 0)
+        } else {
+            (self.text.as_ptr().cast_mut(), position)
+        };
+        write_analysis_text(text, length, start, len)
+    }
+
+    fn GetParagraphReadingDirection(&self) -> DWRITE_READING_DIRECTION {
+        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+    }
+
+    fn GetLocaleName(
+        &self,
+        position: u32,
+        length: *mut u32,
+        locale: *mut *mut u16,
+    ) -> windows::core::Result<()> {
+        write_analysis_text(
+            locale,
+            length,
+            self.locale.as_ptr().cast_mut(),
+            self.len.saturating_sub(position),
+        )
+    }
+
+    fn GetNumberSubstitution(
+        &self,
+        position: u32,
+        length: *mut u32,
+        substitution: OutRef<IDWriteNumberSubstitution>,
+    ) -> windows::core::Result<()> {
+        if length.is_null() {
+            return Err(Error::from_hresult(E_POINTER));
+        }
+        // SAFETY: DirectWrite supplies writable storage for this out parameter.
+        unsafe { length.write(self.len.saturating_sub(position)) };
+        substitution.write(None)
+    }
+}
+
+fn write_analysis_text(
+    text: *mut *mut u16,
+    length: *mut u32,
+    start: *mut u16,
+    len: u32,
+) -> windows::core::Result<()> {
+    if text.is_null() || length.is_null() {
+        return Err(Error::from_hresult(E_POINTER));
+    }
+    // SAFETY: DirectWrite supplies writable storage for these out parameters.
+    unsafe {
+        text.write(start);
+        length.write(len);
+    }
+    Ok(())
+}
+
 /// Features that apply unless a font's features turn them off.
 ///
 /// A layout given an `IDWriteTypography` applies only the features it lists, besides the ones
@@ -2106,12 +2404,124 @@ mod tests {
         DirectWriteTextSystem, get_font_names_from_collection,
         get_typographic_names_from_collection,
     };
+    use std::{borrow::Cow, sync::Arc};
+
     use crate::direct_write::{StringIndexConverter, glyph_utf16_start_indices};
-    use anyhow::Result;
-    use gpui::{Font, FontRun, FontWeight, GlyphId, PlatformTextSystem, RenderGlyphParams, px};
+    use anyhow::{Context, Result};
+    use gpui::{
+        Font, FontFallbacks, FontRun, FontWeight, GlyphId, PlatformTextSystem, RenderGlyphParams,
+        px,
+    };
     use windows::Win32::Graphics::DirectWrite::{
         DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE,
     };
+
+    #[test]
+    fn font_data_owns_custom_font_stream_bytes() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let font = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+        system.add_fonts(vec![Cow::Owned(font.to_vec())])?;
+        let id = system.font_id(&gpui::font("Lilex"))?;
+        let data = system.font_data(id).context("missing custom font data")?;
+        let cached = system.font_data(id).context("missing cached font data")?;
+        assert!(Arc::ptr_eq(&data.data, &cached.data));
+        drop(system);
+
+        assert_eq!(data.index, 0);
+        assert!(data.data.as_ref().as_ref() == font);
+        Ok(())
+    }
+
+    #[test]
+    fn font_data_preserves_collection_face_index() -> Result<()> {
+        let collection = test_font_collection([
+            include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf"),
+            include_bytes!("../../gpui/test_fonts/GpuiTestWithoutM.ttf"),
+        ]);
+        let system = DirectWriteTextSystem::new()?;
+        system.add_fonts(vec![Cow::Owned(collection.clone())])?;
+        let load = |family| {
+            let id = system.font_id(&gpui::font(family))?;
+            system
+                .font_data(id)
+                .with_context(|| format!("missing {family} data"))
+        };
+        let first = load("GpuiTestFeatures")?;
+        let second = load("GpuiTestWithoutM")?;
+        assert_eq!((first.index, second.index), (0, 1));
+        assert!(first.data.as_ref().as_ref() == collection);
+        assert!(Arc::ptr_eq(&first.data, &second.data));
+        Ok(())
+    }
+
+    fn test_font_collection(fonts: [&[u8]; 2]) -> Vec<u8> {
+        let mut collection = b"ttcf".to_vec();
+        collection.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        collection.extend_from_slice(&(fonts.len() as u32).to_be_bytes());
+        let directory_start = collection.len();
+        collection.resize(directory_start + 4 * fonts.len(), 0);
+        for (index, font) in fonts.into_iter().enumerate() {
+            collection.resize(collection.len().next_multiple_of(4), 0);
+            let start = collection.len();
+            let offset = u32::try_from(start).unwrap();
+            let entry = directory_start + 4 * index;
+            collection[entry..entry + 4].copy_from_slice(&offset.to_be_bytes());
+            collection.extend_from_slice(font);
+            // TTC table offsets are relative to the collection, not the face.
+            let table_count = usize::from(u16::from_be_bytes(font[4..6].try_into().unwrap()));
+            let tables = &mut collection[start + 12..start + 12 + table_count * 16];
+            for record in tables.chunks_exact_mut(16) {
+                let table_offset = u32::from_be_bytes(record[8..12].try_into().unwrap());
+                record[8..12].copy_from_slice(&(offset + table_offset).to_be_bytes());
+            }
+        }
+        collection
+    }
+
+    #[test]
+    fn fallback_font_uses_configured_font_and_respects_exclusions() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let font = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+        system.add_fonts(vec![Cow::Borrowed(font)])?;
+        let base = system.font_id(&Font {
+            family: "Consolas".into(),
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Lilex".into()])),
+            ..Default::default()
+        })?;
+        let character = '\u{e0b0}';
+        assert_eq!(system.glyph_for_char(base, character), Some(GlyphId(0)));
+        let fallback = system
+            .fallback_font(base, character, &[])
+            .context("missing configured fallback")?;
+        let data = system
+            .font_data(fallback)
+            .context("missing fallback data")?;
+        assert!(data.data.as_ref().as_ref() == font);
+        assert_eq!(system.fallback_font(base, character, &[]), Some(fallback));
+        assert_ne!(
+            system.fallback_font(base, character, &[fallback]),
+            Some(fallback)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_font_maps_supplementary_character() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let base = system.font_id(&gpui::font("Consolas"))?;
+        let character = '\u{1f600}';
+        let fallback = system
+            .fallback_font(base, character, &[])
+            .context("missing system emoji fallback")?;
+        assert_ne!(fallback, base);
+        assert!(
+            system
+                .glyph_for_char(fallback, character)
+                .is_some_and(|glyph| glyph != GlyphId(0))
+        );
+        assert_eq!(system.fallback_font(base, character, &[fallback]), None);
+        Ok(())
+    }
 
     #[test]
     fn tab_intervals_are_cached_by_font_and_size() -> Result<()> {
