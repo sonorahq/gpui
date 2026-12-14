@@ -7,13 +7,14 @@ use std::{
 
 /// Every shader module, and whether it has a vertex entry point of its own. One that does not is
 /// drawn with another module's vertex stage, so only its fragment half is compiled.
-const SHADER_MODULES: [(&str, bool); 15] = [
+const SHADER_MODULES: [(&str, bool); 16] = [
     ("backdrop", true),
     ("gaussian", true),
     ("pyramid_down", true),
     ("pyramid_up", false),
     ("blit", true),
     ("mask", true),
+    ("mask_gaussian", false),
     ("quad", true),
     ("opaque_quad", true),
     ("shadow", true),

@@ -26,6 +26,7 @@ image = { workspace = true, optional = true }
 itertools.workspace = true
 log.workspace = true
 parking_lot.workspace = true
+smallvec.workspace = true
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",

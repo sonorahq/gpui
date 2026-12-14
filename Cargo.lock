@@ -2427,6 +2427,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "parking_lot",
+ "smallvec",
  "windows 0.62.2",
 ]
 
