@@ -228,6 +228,46 @@ fn shape_text_with_mixed_direction_paragraphs() -> Result<()> {
 }
 
 #[test]
+fn proportional_wrapping_and_end_truncation_agree() -> Result<()> {
+    use gpui::{IndentAdjustment, LineFragment, TruncateFrom};
+
+    let text_system = Arc::new(TextSystem::new(text_system_with_ibm_plex()?));
+    let window_text_system = WindowTextSystem::new(text_system.clone());
+    let text: SharedString = "i iW".into();
+    let font = font("IBM Plex Sans");
+    let size = px(16.);
+    let width = px(16.256);
+    let runs = [TextRun {
+        len: text.len(),
+        font: font.clone(),
+        ..Default::default()
+    }];
+    let mut wrapper = text_system.line_wrapper(font, size);
+
+    let shaped = window_text_system.shape_text(text.clone(), size, &runs, Some(width), None)?;
+    assert_eq!(shaped[0].row_count(), 3);
+
+    let (truncated, truncated_runs) =
+        wrapper.truncate_wrapped_line(text.clone(), width, 2, "…", &runs, TruncateFrom::End);
+    assert_ne!(truncated, text);
+    assert!(truncated.ends_with('…'));
+    let shaped =
+        window_text_system.shape_text(truncated, size, &truncated_runs, Some(width), None)?;
+    assert_eq!(shaped[0].row_count(), 2);
+
+    let breaks = wrapper
+        .wrap_line(
+            &[LineFragment::text(&text)],
+            width,
+            IndentAdjustment::NoIndent,
+        )
+        .map(|boundary| boundary.ix)
+        .collect::<Vec<_>>();
+    assert_eq!(breaks, [2, 3]);
+    Ok(())
+}
+
+#[test]
 fn layout_line_with_mixed_direction_paragraphs() -> Result<()> {
     let text_system = text_system_with_ibm_plex()?;
 
@@ -688,6 +728,92 @@ fn byte_order_marks_shape_no_glyphs() -> Result<()> {
                         .all(|(&x, &ab_x)| close(x, ab_x)),
                 "{context}: glyphs at {positions:?}, \"ab\" at {ab_positions:?}"
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unicode_shaping_preserves_byte_offsets_and_graphemes() -> Result<()> {
+    let platform = text_system_with_ibm_plex()?;
+    platform.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+    let system = WindowTextSystem::new(Arc::new(TextSystem::new(platform)));
+    for cluster in [
+        "é",
+        "v\u{304}",
+        "e\u{301}\u{323}",
+        "か\u{3099}",
+        "א\u{5b0}",
+        "س\u{64e}",
+        "\u{200b}",
+        "\u{ad}",
+        "\u{a0}",
+        "𐐀",
+        "👍🏽",
+        "🇯🇵",
+        "👩\u{200d}💻",
+        "1\u{fe0f}\u{20e3}",
+    ] {
+        let text = format!("x{cluster}y");
+        let suffix = text.len() - 1;
+        for split in [false, true] {
+            let runs = if split {
+                text.chars()
+                    .enumerate()
+                    .map(|(i, ch)| TextRun {
+                        len: ch.len_utf8(),
+                        font: font(if i % 2 == 0 { "IBM Plex Sans" } else { "Lilex" }),
+                        ..Default::default()
+                    })
+                    .collect()
+            } else {
+                vec![TextRun {
+                    len: text.len(),
+                    font: font("IBM Plex Sans"),
+                    ..Default::default()
+                }]
+            };
+            let lines =
+                system.shape_text(text.clone().into(), px(16.), &runs, Some(px(1.)), None)?;
+            let [line] = lines.as_slice() else {
+                panic!("expected one hard line for {text:?}")
+            };
+            assert_eq!(line.len(), text.len());
+            assert!(line.row_count() >= 2, "{text:?}, split={split}");
+            let layout = &line.unwrapped_layout;
+            let mut offsets = Vec::new();
+            for (row_ix, row) in line.rows().enumerate() {
+                for (font_id, glyphs) in row.runs() {
+                    for glyph in glyphs {
+                        let index = glyph.index;
+                        assert!(
+                            index < text.len() && text.is_char_boundary(index),
+                            "{text:?}: {glyph:?}"
+                        );
+                        assert!(
+                            f32::from(glyph.position.x).is_finite()
+                                && f32::from(glyph.position.y).is_finite()
+                        );
+                        if !offsets.iter().any(|&(offset, _)| offset == index) {
+                            assert_eq!(layout.x_for_index(index), glyph.position.x, "{text:?}");
+                            assert_eq!(layout.font_id_for_index(index), Some(font_id), "{text:?}");
+                        }
+                        offsets.push((index, row_ix));
+                    }
+                }
+            }
+            offsets.sort_unstable();
+            assert_eq!(offsets.first().map(|pair| pair.0), Some(0), "{text:?}");
+            assert_eq!(offsets.last().map(|pair| pair.0), Some(suffix), "{text:?}");
+            for pair in offsets.windows(2) {
+                let (index, row) = pair[1];
+                if pair[0].1 != row {
+                    assert!(
+                        pair[0].0 != index && (index == 1 || index == suffix),
+                        "{text:?}, split={split}: break at byte {index}"
+                    );
+                }
+            }
         }
     }
     Ok(())

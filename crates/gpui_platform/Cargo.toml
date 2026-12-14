@@ -64,6 +64,11 @@ harness = false
 required-features = ["bench-support"]
 
 [[bench]]
+name = "line_layout"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
 name = "realistic_ui"
 harness = false
 required-features = ["bench-support"]

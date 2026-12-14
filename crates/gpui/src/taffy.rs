@@ -1139,10 +1139,11 @@ mod tests {
     use crate::{
         AnyElement, AnyWindowHandle, AppContext as _, Context, Element, ElementId, GlobalElementId,
         InspectorElementId, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-        Styled as _, TestAppContext, div, px,
+        Styled as _, StyledText, TestAppContext, TextAlign, TextLayout, div, px,
         randomized_element_tree::{RandomizedElementTree, RandomizedElementTreeConfig},
         rems,
     };
+    use proptest::prelude::*;
     use std::{cell::Cell, rc::Rc};
 
     type Frame = Box<dyn Fn(&mut Window) -> AnyElement>;
@@ -1165,14 +1166,13 @@ mod tests {
         assert_frames_match_uncached_with(cx, frames, |_| {}, |_| ());
     }
 
-    /// Like [`assert_frames_match_uncached`], running `before_cached` before and
-    /// `after_cached` after each cached frame draw and returning the observations.
+    /// Observes each frame after drawing it with retained and rebuilt layout nodes.
     fn assert_frames_match_uncached_with<T>(
         cx: &mut TestAppContext,
         frames: Vec<Frame>,
         mut before_cached: impl FnMut(&Window),
-        mut after_cached: impl FnMut(&Window) -> T,
-    ) -> Vec<T> {
+        mut after_draw: impl FnMut(&Window) -> T,
+    ) -> Vec<[T; 2]> {
         let frames = Rc::new(frames);
         let frame = Rc::new(Cell::new(0));
         let windows = [false, true].map(|rebuild| {
@@ -1196,7 +1196,7 @@ mod tests {
                     }
                     window.refresh();
                     window.draw(cx).clear(cx);
-                    let observation = (!rebuild).then(|| after_cached(window));
+                    let observation = after_draw(window);
                     let mut bounds = window
                         .rendered_frame
                         .debug_bounds
@@ -1213,7 +1213,7 @@ mod tests {
                 "frame {index} has no debug selectors"
             );
             assert_eq!(cached.0, uncached.0, "frame {index}");
-            observations.push(cached.1.expect("cached window observation"));
+            observations.push([cached.1, uncached.1]);
         }
         observations
     }
@@ -1403,7 +1403,7 @@ mod tests {
         // Opening the window draws the first frame, so drawing it again measures nothing.
         let measured = measurements
             .iter()
-            .map(|count| *count > 0)
+            .map(|[count, _]| *count > 0)
             .collect::<Vec<_>>();
         assert_eq!(
             measured,
@@ -1524,12 +1524,137 @@ mod tests {
         );
         let measured = measurements
             .iter()
-            .map(|count| *count > 0)
+            .map(|[count, _]| *count > 0)
             .collect::<Vec<_>>();
         assert_eq!(
             measured, expected,
             "text measurements per frame: {measurements:?}"
         );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum TextChange {
+        Repeat,
+        Move,
+        Resize,
+        Replace,
+        ResizeFont,
+        LineHeight,
+        Align,
+        Clamp,
+        Ellipsis,
+        Scale,
+        Reset,
+    }
+
+    #[gpui::property_test]
+    fn retained_text_matches_rebuilt_frames(
+        cx: &mut TestAppContext,
+        hold_layouts: bool,
+        #[strategy = prop::collection::vec(prop::sample::select(vec![
+            TextChange::Repeat, TextChange::Move, TextChange::Resize, TextChange::Replace,
+            TextChange::ResizeFont, TextChange::LineHeight, TextChange::Align,
+            TextChange::Clamp, TextChange::Ellipsis, TextChange::Scale, TextChange::Reset,
+        ]), 3..8)]
+        changes: Vec<TextChange>,
+    ) {
+        #[derive(Default, Clone, Copy)]
+        struct Inputs {
+            moved: bool,
+            narrow: bool,
+            replaced: bool,
+            large: bool,
+            tall: bool,
+            align: TextAlign,
+            clamp: bool,
+            ellipsis: bool,
+            scaled: bool,
+        }
+
+        let current = Rc::new(Cell::new(None));
+        let mut inputs = Inputs::default();
+        let mut frames = Vec::new();
+        for change in std::iter::once(TextChange::Repeat).chain(changes) {
+            match change {
+                TextChange::Repeat => {}
+                TextChange::Move => inputs.moved ^= true,
+                TextChange::Resize => inputs.narrow ^= true,
+                TextChange::Replace => inputs.replaced ^= true,
+                TextChange::ResizeFont => inputs.large ^= true,
+                TextChange::LineHeight => inputs.tall ^= true,
+                TextChange::Align => {
+                    inputs.align = match inputs.align {
+                        TextAlign::Left => TextAlign::Center,
+                        TextAlign::Center => TextAlign::Right,
+                        TextAlign::Right => TextAlign::Left,
+                    }
+                }
+                TextChange::Clamp => inputs.clamp ^= true,
+                TextChange::Ellipsis => inputs.ellipsis ^= true,
+                TextChange::Scale => inputs.scaled ^= true,
+                TextChange::Reset => inputs = Inputs::default(),
+            }
+            let current = current.clone();
+            frames.push(frame(move |window| {
+                window.set_scale_factor(if inputs.scaled { 1.25 } else { 1. });
+                let text = StyledText::new(if inputs.replaced {
+                    "🙂 alpha beta\nnext"
+                } else {
+                    "abcd alpha beta\nnext"
+                });
+                current.set(Some(text.layout().clone()));
+                let mut wrapper = div()
+                    .debug_selector(|| "text".into())
+                    .w(px(if inputs.narrow { 52. } else { 155. }))
+                    .text_size(px(if inputs.large { 20. } else { 14. }))
+                    .line_height(px(if inputs.tall { 28. } else { 19. }))
+                    .text_align(inputs.align);
+                if inputs.clamp {
+                    wrapper = wrapper.line_clamp(2);
+                }
+                if inputs.ellipsis {
+                    wrapper = wrapper.text_ellipsis();
+                }
+                div()
+                    .p(px(if inputs.moved { 17. } else { 0. }))
+                    .child(wrapper.child(text))
+                    .into_any_element()
+            }));
+        }
+        let snapshot = |layout: &TextLayout| {
+            let text = layout.text();
+            let positions = text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([text.len()])
+                .map(|index| {
+                    let position = layout.position_for_index(index).unwrap();
+                    (position, layout.index_for_position(position))
+                })
+                .collect::<Vec<_>>();
+            (
+                text,
+                layout.wrapped_text(),
+                layout.bounds(),
+                layout.line_height(),
+                positions,
+            )
+        };
+        let observations = assert_frames_match_uncached_with(
+            cx,
+            frames,
+            |_| {},
+            |_| {
+                let layout = current.take().unwrap();
+                (snapshot(&layout), hold_layouts.then_some(layout))
+            },
+        );
+        for (ix, [(cached, retained), (rebuilt, _)]) in observations.into_iter().enumerate() {
+            assert_eq!(cached, rebuilt, "frame {ix}");
+            if let Some(retained) = retained {
+                assert_eq!(snapshot(&retained), cached, "retained frame {ix}");
+            }
+        }
     }
 
     #[crate::test]
@@ -1582,7 +1707,7 @@ mod tests {
         );
         let measured = measurements
             .iter()
-            .map(|count| *count > 0)
+            .map(|[count, _]| *count > 0)
             .collect::<Vec<_>>();
         assert_eq!(
             measured,

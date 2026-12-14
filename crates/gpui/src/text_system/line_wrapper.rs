@@ -50,6 +50,47 @@ impl Default for CharWidthCache {
     }
 }
 
+/// Chooses row starts in display order. Callers supply grapheme or shaped
+/// cluster positions in their own coordinate space.
+pub(super) struct WrapState<B> {
+    start: (B, Pixels),
+    preferred: Option<(B, Pixels)>,
+}
+
+impl<B: Copy + Ord> WrapState<B> {
+    pub(super) fn new(start: B) -> Self {
+        Self {
+            start: (start, Pixels::ZERO),
+            preferred: None,
+        }
+    }
+
+    pub(super) fn prefer(&mut self, boundary: (B, Pixels)) {
+        self.preferred = Some(boundary);
+    }
+
+    /// Retry the same item after a break: a suffix moved to a preferred
+    /// boundary can still need an emergency break before the current item.
+    pub(super) fn next_break(
+        &mut self,
+        item: (B, Pixels),
+        end: Pixels,
+        wrap_width: Pixels,
+    ) -> Option<(B, Pixels)> {
+        let overflows = end - self.start.1 > wrap_width;
+        if item.0 <= self.start.0 || !overflows {
+            // An oversized first item stays intact on its own row.
+            return None;
+        }
+        self.start = self
+            .preferred
+            .take()
+            .filter(|&(boundary, _)| boundary > self.start.0)
+            .unwrap_or(item);
+        Some(self.start)
+    }
+}
+
 impl LineWrapper {
     /// The maximum indent that can be applied to a line.
     pub const MAX_INDENT: u32 = 256;
@@ -83,9 +124,7 @@ impl LineWrapper {
         let mut width = px(0.);
         let mut first_non_whitespace_ix = None;
         let mut base_indent = None;
-        let mut last_candidate_ix = 0;
-        let mut last_candidate_width = px(0.);
-        let mut last_wrap_ix = 0;
+        let mut wrapping = WrapState::new(0);
         let mut index = 0;
         let Self {
             text_buffer: text,
@@ -114,13 +153,54 @@ impl LineWrapper {
         let mut width_for_char = move |character| {
             width_for_char(char_widths, character, text_system, *font_id, *font_size)
         };
-        let mut grapheme_index = 0;
-        let mut width_before_grapheme = px(0.);
+        let mut grapheme_start = (0, Pixels::ZERO);
+        let mut measured_item = false;
         let mut candidates = fragments
             .iter()
             .flat_map(move |fragment| fragment.wrap_boundary_candidates());
         iter::from_fn(move || {
-            for candidate in candidates.by_ref() {
+            loop {
+                if measured_item {
+                    let previous_wrap_ix = wrapping.start.0;
+                    if let Some((ix, x)) = wrapping.next_break(grapheme_start, width, wrap_width) {
+                        // Keep base indentation from the first row with non-space content.
+                        // Earlier all-space rows must not pick up extra indentation.
+                        if base_indent.is_none() {
+                            base_indent = first_non_whitespace_ix.map(|first: usize| {
+                                Self::MAX_INDENT.min(first.saturating_sub(previous_wrap_ix) as u32)
+                            });
+                        }
+                        let next_indent = match indent_adjustment {
+                            IndentAdjustment::NoIndent => 0,
+                            IndentAdjustment::SameIndent => base_indent.unwrap_or(0),
+                            IndentAdjustment::ExtraColumns(extra) => {
+                                if let Some(base_indent) = base_indent {
+                                    let candidate = base_indent.saturating_add(extra);
+                                    let space_width = width_for_char(' ');
+                                    // Reserve room for the carried suffix, or at least
+                                    // two columns for a full-width character.
+                                    let headroom = (width - x).max(space_width * 2.0);
+                                    if space_width * candidate as f32 + headroom > wrap_width {
+                                        0
+                                    } else {
+                                        Self::MAX_INDENT.min(candidate)
+                                    }
+                                } else {
+                                    0
+                                }
+                            }
+                        };
+                        let indent_width = width_for_char(' ') * next_indent as f32;
+                        // Keep measured positions local to a row: a long
+                        // fractional-width line need not accumulate offsets.
+                        width = (width - x) + indent_width;
+                        grapheme_start.1 = (grapheme_start.1 - x) + indent_width;
+                        wrapping.start.1 = Pixels::ZERO;
+                        return Some(Boundary::new(ix, next_indent));
+                    }
+                }
+
+                let candidate = candidates.next()?;
                 let ix = index;
                 index += candidate.len_utf8();
                 while grapheme_indices
@@ -129,19 +209,19 @@ impl LineWrapper {
                 {}
                 let is_grapheme_boundary = grapheme_indices.next_if_eq(&ix).is_some();
                 if is_grapheme_boundary {
-                    grapheme_index = ix;
-                    width_before_grapheme = width;
+                    grapheme_start = (ix, width);
                 }
+                while break_indices.next_if(|position| *position < ix).is_some() {}
                 if break_indices.next_if_eq(&ix).is_some()
                     && is_grapheme_boundary
                     && first_non_whitespace_ix.is_some()
                 {
-                    last_candidate_ix = ix;
-                    last_candidate_width = width;
+                    wrapping.prefer((ix, width));
                 }
                 let item_width = match candidate {
                     WrapBoundaryCandidate::Char { character: c } => {
                         if c == '\n' {
+                            measured_item = false;
                             continue;
                         }
 
@@ -164,73 +244,8 @@ impl LineWrapper {
                 };
 
                 width += item_width;
-                if width > wrap_width && grapheme_index > last_wrap_ix {
-                    let wrap_at_candidate = last_candidate_ix > last_wrap_ix
-                        && width - last_candidate_width <= wrap_width;
-
-                    let carried_width = if wrap_at_candidate {
-                        width - last_candidate_width
-                    } else {
-                        width - width_before_grapheme
-                    };
-
-                    // Compute base indentation from the first non-whitespace character on the line
-                    // and retain it for all subsequent wrap rows. If the line begins with leading
-                    // whitespace that wraps before any non-whitespace character (or is all whitespace),
-                    // base_indent remains None so continuation rows within the leading whitespace
-                    // do not receive ExtraColumns indentation and degrade into cascading short rows.
-                    if base_indent.is_none() {
-                        if let Some(first_non_whitespace_ix) = first_non_whitespace_ix {
-                            base_indent =
-                                Some(Self::MAX_INDENT.min(
-                                    first_non_whitespace_ix.saturating_sub(last_wrap_ix) as u32,
-                                ));
-                        }
-                    }
-
-                    let next_indent = match indent_adjustment {
-                        IndentAdjustment::NoIndent => 0,
-                        IndentAdjustment::SameIndent => base_indent.unwrap_or(0),
-                        IndentAdjustment::ExtraColumns(extra) => {
-                            if let Some(base_indent) = base_indent {
-                                let candidate = base_indent.saturating_add(extra);
-                                let candidate_indent_width = width_for_char(' ') * candidate as f32;
-                                // Reserve headroom for any carried suffix from an earlier word boundary
-                                // (and at least 2 columns for a full-width character) so the continuation
-                                // line does not immediately exceed wrap width.
-                                let min_headroom = carried_width.max(width_for_char(' ') * 2.0);
-                                if candidate_indent_width + min_headroom > wrap_width {
-                                    0
-                                } else {
-                                    Self::MAX_INDENT.min(candidate)
-                                }
-                            } else {
-                                0
-                            }
-                        }
-                    };
-
-                    if wrap_at_candidate {
-                        last_wrap_ix = last_candidate_ix;
-                        width -= last_candidate_width;
-                        width_before_grapheme -= last_candidate_width;
-                    } else {
-                        // An oversized grapheme stays intact, even if it exceeds the line width.
-                        last_wrap_ix = grapheme_index;
-                        width -= width_before_grapheme;
-                        width_before_grapheme = px(0.);
-                    }
-                    last_candidate_ix = 0;
-
-                    let indent_width = width_for_char(' ') * next_indent as f32;
-                    width += indent_width;
-                    width_before_grapheme += indent_width;
-
-                    return Some(Boundary::new(last_wrap_ix, next_indent));
-                }
+                measured_item = true;
             }
-
-            None
         })
     }
 
@@ -360,7 +375,7 @@ impl LineWrapper {
     /// truncation point simultaneously. When text overflows on the last
     /// allowed line, it truncates there and appends the affix.
     ///
-    /// For `max_lines == 1`, this delegates to `truncate_line`.
+    /// End truncation counts hard breaks and wraps continuations without indentation.
     pub fn truncate_wrapped_line<'a>(
         &mut self,
         text: SharedString,
@@ -370,17 +385,23 @@ impl LineWrapper {
         runs: &'a [TextRun],
         truncate_from: TruncateFrom,
     ) -> (SharedString, Cow<'a, [TextRun]>) {
-        if max_lines <= 1 || truncate_from == TruncateFrom::Start {
-            return self.truncate_line(
-                text,
-                wrap_width * max_lines,
-                truncation_affix,
-                runs,
-                truncate_from,
-            );
+        if max_lines == 0 {
+            return (SharedString::default(), Cow::Borrowed(&[]));
         }
-        if truncate_from == TruncateFrom::Middle {
-            return self.truncate_line(text, wrap_width, truncation_affix, runs, truncate_from);
+        match truncate_from {
+            TruncateFrom::Start => {
+                return self.truncate_line(
+                    text,
+                    wrap_width * max_lines,
+                    truncation_affix,
+                    runs,
+                    truncate_from,
+                );
+            }
+            TruncateFrom::End => {}
+            TruncateFrom::Middle => {
+                return self.truncate_line(text, wrap_width, truncation_affix, runs, truncate_from);
+            }
         }
 
         let affix_width: Pixels = truncation_affix
@@ -390,125 +411,94 @@ impl LineWrapper {
 
         let mut width = px(0.);
         let mut line = 0usize;
-        let mut first_non_whitespace_ix = None;
-        let mut last_candidate_ix = 0usize;
-        let mut last_candidate_width = px(0.);
-        let mut last_wrap_ix = 0usize;
-        let mut indent: Option<u32> = None;
+        let mut saw_content = false;
+        let mut wrapping = WrapState::new(0);
         let mut truncate_ix = 0usize;
 
         let mut break_indices = Self::break_indices(&text).peekable();
-        for (ix, grapheme) in text.grapheme_indices(true) {
+        let mut needs_truncation = false;
+        'graphemes: for (ix, grapheme) in text.grapheme_indices(true) {
             // Consume boundaries on newlines too, so skipping an empty line does not
             // leave the iterator stuck before subsequent text.
             while break_indices.next_if(|index| *index < ix).is_some() {}
             let is_break = break_indices.next_if_eq(&ix).is_some();
             if grapheme == "\n" || grapheme == "\r\n" {
-                if line >= max_lines - 1 && !text[ix + grapheme.len()..].trim().is_empty() {
-                    // Newline on the last allowed line with real content
-                    // below. Truncate here.
-                    let truncated = trim_truncation_end(&text[..truncate_ix]);
-                    let result = SharedString::from(format!("{truncated}{truncation_affix}"));
-                    let runs = truncate_runs(
-                        runs,
-                        truncated.len()..text.len(),
-                        truncation_affix,
-                        TruncateFrom::End,
-                    );
-                    return (result, Cow::Owned(runs));
+                if line == max_lines - 1 {
+                    if text[ix + grapheme.len()..].trim().is_empty() {
+                        let runs = truncate_runs(runs, ix..text.len(), "", TruncateFrom::End);
+                        return (SharedString::new(&text[..ix]), Cow::Owned(runs));
+                    }
+                    needs_truncation = true;
+                    break;
                 }
 
                 // Newline before the last line: it consumes a line.
                 line += 1;
                 width = px(0.);
-                first_non_whitespace_ix = None;
-                last_candidate_ix = 0;
-                last_candidate_width = px(0.);
-                last_wrap_ix = ix + grapheme.len();
-                indent = None;
+                saw_content = false;
+                wrapping = WrapState::new(ix + grapheme.len());
                 truncate_ix = ix + grapheme.len();
                 continue;
             }
 
-            let grapheme_width = self.width_for_grapheme(grapheme);
-
-            if is_break && first_non_whitespace_ix.is_some() {
-                last_candidate_ix = ix;
-                last_candidate_width = width;
+            if is_break && saw_content {
+                wrapping.prefer((ix, width));
             }
 
-            if !grapheme.starts_with(' ') && first_non_whitespace_ix.is_none() {
-                first_non_whitespace_ix = Some(ix);
-            }
+            saw_content |= !grapheme.starts_with(' ');
 
-            width += grapheme_width;
-
-            if line < max_lines - 1 {
-                // Before the last line: replicate wrap_line's boundary logic.
-                if width > wrap_width && ix > last_wrap_ix {
-                    if let (None, Some(first_nw)) = (indent, first_non_whitespace_ix) {
-                        indent = Some(
-                            Self::MAX_INDENT.min(first_nw.saturating_sub(last_wrap_ix) as u32),
-                        );
-                    }
-
-                    if last_candidate_ix > last_wrap_ix
-                        && width - last_candidate_width <= wrap_width
-                    {
-                        last_wrap_ix = last_candidate_ix;
-                        width -= last_candidate_width;
-                    } else {
-                        last_wrap_ix = ix;
-                        width = grapheme_width;
-                    }
-                    last_candidate_ix = 0;
-
-                    if let Some(ind) = indent {
-                        width += self.width_for_char(' ') * ind as f32;
-                    }
-
-                    line += 1;
-                    truncate_ix = last_wrap_ix;
-                    if line == max_lines - 1 {
-                        // A preferred break can carry several already-measured graphemes
-                        // onto the last line. Recover its fitting prefix before truncating.
-                        let mut prefix_width =
-                            self.width_for_char(' ') * indent.unwrap_or(0) as f32;
-                        for (offset, carried_grapheme) in
-                            text[last_wrap_ix..ix + grapheme.len()].grapheme_indices(true)
-                        {
-                            prefix_width += self.width_for_grapheme(carried_grapheme);
-                            if prefix_width + affix_width > wrap_width {
-                                break;
-                            }
-                            truncate_ix = last_wrap_ix + offset + carried_grapheme.len();
+            let mut item_start = (ix, width);
+            width += self.width_for_grapheme(grapheme);
+            while let Some((start, x)) = wrapping.next_break(item_start, width, wrap_width) {
+                if line == max_lines - 1 {
+                    needs_truncation = true;
+                    break 'graphemes;
+                }
+                line += 1;
+                width -= x;
+                item_start.1 -= x;
+                wrapping.start.1 = Pixels::ZERO;
+                if line == max_lines - 1 {
+                    // A preferred break can carry already-measured graphemes onto
+                    // the last row. Recover its fitting prefix before retrying.
+                    truncate_ix = start;
+                    let mut prefix_width = Pixels::ZERO;
+                    for (offset, carried) in text[start..ix].grapheme_indices(true) {
+                        prefix_width += self.width_for_grapheme(carried);
+                        if prefix_width + affix_width > wrap_width {
+                            break;
                         }
+                        truncate_ix = start + offset + carried.len();
                     }
                 }
-            } else {
-                // On the last line: track the furthest point where the affix
-                // still fits, and stop as soon as the line overflows.
+            }
+            if line == max_lines - 1 {
+                // Wrapping leaves an oversized grapheme intact, but the
+                // final row still has to fit the truncation width.
+                if width > wrap_width {
+                    needs_truncation = true;
+                    break;
+                }
                 if width + affix_width <= wrap_width {
                     truncate_ix = ix + grapheme.len();
                 }
             }
-
-            if line >= max_lines - 1 && width > wrap_width {
-                let truncated = trim_truncation_end(&text[..truncate_ix]);
-                let result = SharedString::from(format!("{truncated}{truncation_affix}"));
-                let runs = truncate_runs(
-                    runs,
-                    truncated.len()..text.len(),
-                    truncation_affix,
-                    TruncateFrom::End,
-                );
-                return (result, Cow::Owned(runs));
-            }
         }
 
-        // Text fits within max_lines without truncation.
         drop(break_indices);
-        (text, Cow::Borrowed(runs))
+        if needs_truncation {
+            let truncated = trim_truncation_end(&text[..truncate_ix]);
+            let result = SharedString::from(format!("{truncated}{truncation_affix}"));
+            let runs = truncate_runs(
+                runs,
+                truncated.len()..text.len(),
+                truncation_affix,
+                TruncateFrom::End,
+            );
+            (result, Cow::Owned(runs))
+        } else {
+            (text, Cow::Borrowed(runs))
+        }
     }
 
     /// The byte offsets in `text` at which a line break is allowed.
@@ -533,6 +523,36 @@ impl LineWrapper {
             .chars()
             .map(|character| self.width_for_char(character))
             .sum()
+    }
+
+    /// Replace the hidden suffix at a hard break with an affix. Only the last
+    /// visible row may need to be shortened to make room for the affix.
+    pub(crate) fn truncate_at_hard_break(
+        &mut self,
+        text: &str,
+        hard_break: usize,
+        width: Option<Pixels>,
+        affix: &str,
+        runs: &[TextRun],
+    ) -> (SharedString, Vec<TextRun>) {
+        let visible = &text[..hard_break];
+        let visible = visible.strip_suffix('\r').unwrap_or(visible);
+        let mut cut = visible.len();
+        if let Some(width) = width {
+            let row_start = visible.rfind('\n').map_or(0, |ix| ix + 1);
+            let mut row_width: Pixels = affix.chars().map(|c| self.width_for_char(c)).sum();
+            for (ix, grapheme) in visible[row_start..].grapheme_indices(true) {
+                row_width += self.width_for_grapheme(grapheme);
+                if row_width > width {
+                    cut = row_start + ix;
+                    break;
+                }
+            }
+        }
+
+        let truncated = SharedString::from(format!("{}{affix}", &text[..cut]));
+        let runs = truncate_runs(runs, cut..text.len(), affix, TruncateFrom::End);
+        (truncated, runs)
     }
 }
 
@@ -687,9 +707,14 @@ impl Boundary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Font, FontFeatures, FontStyle, FontWeight, TestAppContext, TestDispatcher, font};
+    use crate::{
+        Font, FontFeatures, FontStyle, FontWeight, NoopTextSystem, TestAppContext, TestDispatcher,
+        WindowTextSystem, font,
+    };
     #[cfg(target_os = "macos")]
-    use crate::{TextRun, WindowTextSystem, WrapBoundary};
+    use crate::{TextRun, WrapBoundary};
+    use itertools::Itertools as _;
+    use proptest::prelude::*;
 
     fn build_wrapper() -> LineWrapper {
         let dispatcher = TestDispatcher::new(0);
@@ -701,6 +726,230 @@ mod tests {
             cx.text_system().clone(),
             CharWidthCache::default(),
         )
+    }
+
+    /// The no-op shaper advances six pixels per UTF-16 code unit at this size.
+    fn fixed_width_system() -> (LineWrapper, WindowTextSystem) {
+        let system = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
+        let wrapper = LineWrapper::new(
+            system.resolve_font(&font("Lilex")),
+            px(10.),
+            system.clone(),
+            CharWidthCache::default(),
+        );
+        (wrapper, WindowTextSystem::new(system))
+    }
+
+    fn styled_bytes(runs: &[TextRun]) -> Vec<crate::Hsla> {
+        runs.iter()
+            .flat_map(|run| iter::repeat_n(run.color, run.len))
+            .collect()
+    }
+
+    fn short_paragraphs(max_len: usize) -> impl Iterator<Item = String> {
+        (0..=max_len).flat_map(|len| {
+            iter::repeat_n(['a', ' ', '\n'], len)
+                .multi_cartesian_product()
+                .map(|chars| chars.into_iter().collect())
+        })
+    }
+
+    fn expected_removal(
+        text: &str,
+        boundaries: &[usize],
+        columns: usize,
+        affix: &str,
+        direction: TruncateFrom,
+    ) -> Option<Range<usize>> {
+        if text.encode_utf16().count() <= columns {
+            return None;
+        }
+        let budget = columns.saturating_sub(affix.encode_utf16().count());
+        let (front, back) = match direction {
+            TruncateFrom::Start => (0, budget.saturating_sub(1)),
+            TruncateFrom::End => (budget.saturating_sub(1), 0),
+            TruncateFrom::Middle => (2 * budget / 3, budget / 3),
+        };
+        let mut start = *boundaries
+            .iter()
+            .rev()
+            .find(|&&i| text[..i].encode_utf16().count() <= front)
+            .unwrap();
+        let end = *boundaries
+            .iter()
+            .find(|&&i| text[i..].encode_utf16().count() <= back)
+            .unwrap();
+        if direction == TruncateFrom::End {
+            start = text[..start].trim_end_matches([' ', '!']).len();
+        }
+        Some(start..end)
+    }
+
+    proptest! {
+        #[test]
+        fn truncation_matches_styled_graphemes(
+            parts in prop::collection::vec(
+                (prop::sample::select(vec!["a", "é", "e\u{301}", "🦀", "👩‍💻", " ", "!"]), any::<bool>()),
+                1..18,
+            ),
+            columns in 0usize..24,
+            affix in prop::sample::select(vec!["", "…", "..", "🦀"]),
+        ) {
+            let (mut wrapper, _) = fixed_width_system();
+            let mut text = String::new();
+            let mut runs: Vec<TextRun> = Vec::new();
+            let mut boundaries = vec![0];
+            for (part, new_run) in parts {
+                if runs.is_empty() || new_run {
+                    let color = if runs.len().is_multiple_of(2) { crate::Hsla::red() } else { crate::Hsla::blue() };
+                    runs.push(TextRun { color, ..Default::default() });
+                }
+                runs.last_mut().unwrap().len += part.len();
+                text.push_str(part);
+                boundaries.push(text.len());
+            }
+            let styles = styled_bytes(&runs);
+            let split_runs = text.char_indices().map(|(i, ch)| TextRun {
+                len: ch.len_utf8(),
+                color: styles[i],
+                ..Default::default()
+            }).collect_vec();
+            for direction in [TruncateFrom::Start, TruncateFrom::End, TruncateFrom::Middle] {
+                let mut expected = text.clone();
+                let mut expected_styles = styles.clone();
+                if let Some(Range { start, end }) = expected_removal(&text, &boundaries, columns, affix, direction) {
+                    let color = if direction == TruncateFrom::Start { styles[end - 1] } else { styles[start] };
+                    expected.replace_range(start..end, affix);
+                    expected_styles.splice(start..end, iter::repeat_n(color, affix.len()));
+                }
+                for input in [&runs, &split_runs] {
+                    let (actual, actual_runs) = wrapper.truncate_line(
+                        text.clone().into(), px(6.) * columns, affix, input, direction,
+                    );
+                    prop_assert_eq!(actual.as_ref(), &expected, "{:?} {:?}", text, direction);
+                    prop_assert_eq!(&styled_bytes(&actual_runs), &expected_styles);
+                    let mut offset = 0;
+                    for run in actual_runs.iter() {
+                        offset += run.len;
+                        prop_assert!(actual.is_char_boundary(offset));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn wrapping_agrees_with_shaping(
+            parts in prop::collection::vec(prop::sample::select(vec!["a", "é", " ", "中", "🦀", "-"]), 1..32),
+            columns in 1usize..12,
+        ) {
+            let (mut wrapper, system) = fixed_width_system();
+            let text = parts.concat();
+            let runs = generate_test_runs(&[text.len()]);
+            let width = px(6.) * columns;
+            let shaped = system.shape_text(text.clone().into(), px(10.), &runs, Some(width), None).unwrap();
+            let expected = shaped[0].source_breaks().collect::<Vec<_>>();
+            let fragments = parts.iter().map(|s| LineFragment::text(s)).collect::<Vec<_>>();
+            for fragments in [&fragments[..], &[LineFragment::text(&text)]] {
+                let actual = wrapper.wrap_line(fragments, width, IndentAdjustment::NoIndent)
+                    .map(|boundary| boundary.ix).collect::<Vec<_>>();
+                prop_assert_eq!(&actual, &expected, "{:?}", text);
+            }
+        }
+    }
+
+    #[test]
+    fn clamping_counts_hard_and_soft_rows() {
+        let (_, system) = fixed_width_system();
+        for text in short_paragraphs(4) {
+            let runs = generate_test_runs(&[text.len()]);
+            for width in [None, Some(px(6.)), Some(px(12.)), Some(px(18.))] {
+                let all = system
+                    .shape_text(text.clone().into(), px(10.), &runs, width, None)
+                    .unwrap();
+                for limit in 0..=3 {
+                    let lines = system
+                        .shape_text(text.clone().into(), px(10.), &runs, width, Some(limit))
+                        .unwrap();
+                    let expected = all
+                        .iter()
+                        .map(|line| line.row_count())
+                        .sum::<usize>()
+                        .min(limit);
+                    assert_eq!(
+                        lines.iter().map(|line| line.row_count()).sum::<usize>(),
+                        expected,
+                        "{text:?}, {width:?}, {limit} rows"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_truncation_fits_without_a_second_clamp() {
+        let (mut wrapper, system) = fixed_width_system();
+        for mut text in short_paragraphs(5) {
+            text.push('b');
+            let runs = generate_test_runs(&[text.len()]);
+            for columns in 1usize..=4 {
+                let width = px(6.) * columns;
+                let rows = |value, styles: &[TextRun]| {
+                    system
+                        .shape_text(value, px(10.), styles, Some(width), None)
+                        .unwrap()
+                        .iter()
+                        .map(|line| line.row_count())
+                        .sum::<usize>()
+                };
+                let original = rows(text.clone().into(), &runs);
+                for limit in 1..=3 {
+                    let (result, styles) = wrapper.truncate_wrapped_line(
+                        text.clone().into(),
+                        width,
+                        limit,
+                        "…",
+                        &runs,
+                        TruncateFrom::End,
+                    );
+                    let case = format!("{text:?}, {columns} columns, {limit} rows: {result:?}");
+                    if original <= limit {
+                        assert_eq!(result.as_ref(), text, "{case}");
+                    } else {
+                        assert!(result.ends_with('…'), "{case}");
+                        assert!(rows(result, &styles) <= limit, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn truncation_respects_hard_breaks() {
+        let (mut wrapper, _) = fixed_width_system();
+        for (text, limit, expected) in [
+            ("abc", 0, ""),
+            ("a\nb", 1, "a…"),
+            ("ab\r\nc", 1, "ab…"),
+            ("abc\ndef", 2, "abc\ndef"),
+            ("abc\ndef\n", 2, "abc\ndef"),
+            ("abc\n\ndef", 2, "abc…"),
+            ("a\nbcde", 2, "a\nbc…"),
+        ] {
+            let runs = generate_test_runs(&[text.len()]);
+            let (actual, styles) = wrapper.truncate_wrapped_line(
+                text.into(),
+                px(18.),
+                limit,
+                "…",
+                &runs,
+                TruncateFrom::End,
+            );
+            assert_eq!(actual, expected, "{text:?}");
+            assert_eq!(
+                styles.iter().map(|run| run.len).sum::<usize>(),
+                actual.len()
+            );
+        }
     }
 
     fn assert_emergency_wrap_preserves_graphemes(wrapper: &mut LineWrapper) {
@@ -2126,22 +2375,9 @@ mod tests {
             ]
         );
 
-        // When a word boundary precedes an oversized carried suffix that itself
-        // exceeds wrap_width (e.g. text followed by an inline element), wrapping
-        // at the earlier candidate would force the continuation row to immediately
-        // overflow even with 0 indent. The wrapper must reject the candidate and
-        // break before the overflowing item instead.
-        //
-        // "aaaaaaaaaaaaaaaaaaa a" (21 chars: 19 'a's, space, 'a') followed by 10-column element:
-        // Row 0: "aaaaaaaaaa" (10 chars, len 10) -> wraps at ix 10
-        // Row 1: "aaaaaaaa" (8 chars) with 2 indent (len 10) -> wraps at ix 18
-        // Row 2: "a a" (3 chars) with 2 indent (len 5)
-        //        candidate boundary at ix 20 (space)
-        //        Then element (10 cols): width becomes 5 + 10 = 15 > wrap_width (10).
-        //        Candidate would carry 'a' (1 col) + element (10 cols) = 11 cols > 10.
-        //        Because carried suffix (11) > wrap_width (10), candidate is rejected.
-        //        Wrapper breaks at ix 21 (before element) with indent 0.
-        // Row 3: element (10 cols, len 10)
+        // Keep the preferred break before the final "a" at byte 20, even
+        // though "a" plus the 10-column element overflows with zero indent.
+        // Retry the same element on that row and wrap before it at byte 21.
         let oversized_suffix_fragments = [
             LineFragment::text("aaaaaaaaaaaaaaaaaaa a"),
             LineFragment::element(space_width * 10.0, 1),
@@ -2157,6 +2393,7 @@ mod tests {
             &[
                 Boundary::new(10, 2),
                 Boundary::new(18, 2),
+                Boundary::new(20, 0),
                 Boundary::new(21, 0),
             ]
         );
