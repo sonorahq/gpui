@@ -95,11 +95,11 @@ refineable.workspace = true
 gpui_scheduler.workspace = true
 resvg.workspace = true
 usvg.workspace = true
-ttf-parser = "0.25"
 schemars = { workspace = true, features = ["derive"] }
 seahash = "4.1"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
 slotmap.workspace = true
 smallvec.workspace = true
 stacksafe = { workspace = true, optional = true }

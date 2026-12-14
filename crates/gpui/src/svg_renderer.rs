@@ -7,6 +7,7 @@ use icu_properties::{CodePointSetData, props::EmojiPresentation};
 use image::Frame;
 use parking_lot::Mutex;
 use resvg::tiny_skia::Pixmap;
+use skrifa::{FontRef, MetadataProvider};
 use smallvec::SmallVec;
 use std::{
     hash::Hash,
@@ -31,10 +32,13 @@ fn is_emoji_presentation(c: char) -> bool {
 }
 
 fn font_has_char(db: &usvg::fontdb::Database, id: usvg::fontdb::ID, ch: char) -> bool {
+    // TODO: Upgrade Skrifa with usvg to 0.50 or later for format 13 cmap support.
+    // Until then, match usvg's fallback lookup. See `Charmap` in gpui_renderer_wgpu's
+    // cosmic_text_system.rs for why the text backend handles format 13 separately.
     db.with_face_data(id, |font_data, face_index| {
-        ttf_parser::Face::parse(font_data, face_index)
+        FontRef::from_index(font_data, face_index)
             .ok()
-            .and_then(|face| face.glyph_index(ch))
+            .and_then(|face| face.charmap().map(ch))
             .is_some()
     })
     .unwrap_or(false)
@@ -787,6 +791,23 @@ mod tests {
                 "Expected generic family {family:?} to resolve after fix_generic_font_families"
             );
         }
+    }
+
+    #[test]
+    fn fallback_rejects_invalid_face_data() {
+        let mut db = db_with_bundled_fonts();
+        let mut face = db.faces().next().unwrap().clone();
+        assert!(font_has_char(&db, face.id, 'A'));
+
+        // Both bundled fonts are standalone, so only face zero exists.
+        face.index = 1;
+        let invalid_index = db.push_face_info(face.clone());
+        assert!(!font_has_char(&db, invalid_index, 'A'));
+
+        face.index = 0;
+        face.source = usvg::fontdb::Source::Binary(Arc::new(vec![0; 4]));
+        let truncated = db.push_face_info(face);
+        assert!(!font_has_char(&db, truncated, 'A'));
     }
 
     #[test]
