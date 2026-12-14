@@ -30,6 +30,7 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_GPUI_FORCE_UPDATE_WIN
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_GPUI_KEYBOARD_LAYOUT_CHANGED + 1;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
 pub(crate) const WM_GPUI_START_EXTERNAL_DRAG: u32 = WM_GPUI_PRESENTABILITY_CHANGED + 1;
+pub(crate) const WM_GPUI_SHOW_WINDOW_MENU: u32 = WM_GPUI_START_EXTERNAL_DRAG + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
@@ -164,6 +165,7 @@ impl WindowsWindowInner {
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
             WM_GPUI_CURSOR_STYLE_CHANGED
             | WM_GPUI_FORCE_UPDATE_WINDOW
+            | WM_GPUI_SHOW_WINDOW_MENU
             | WM_GPUI_START_EXTERNAL_DRAG => self.handle_gpui_events(handle, msg, wparam, lparam),
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
@@ -1227,6 +1229,8 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        let show_menu =
+            button == MouseButton::Right && self.hide_title_bar && wparam.0 == HTCAPTION as usize;
         if let Some(mut func) = self.state.callbacks.input.take() {
             let scale_factor = self.state.scale_factor.get();
 
@@ -1241,13 +1245,17 @@ impl WindowsWindowInner {
                 modifiers: current_modifiers(),
                 click_count: 1,
             });
-            let handled = !func(input).propagate;
+            let result = func(input);
             self.state.callbacks.input.set(Some(func));
 
-            if handled {
+            if !result.propagate || (show_menu && result.default_prevented) {
                 return Some(0);
             }
-        } else {
+        }
+
+        if show_menu {
+            self.request_window_menu(lparam);
+            return Some(0);
         }
 
         let last_pressed = self.state.nc_button_pressed.take();
@@ -1457,7 +1465,59 @@ impl WindowsWindowInner {
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             WM_GPUI_START_EXTERNAL_DRAG => self.handle_start_external_drag(handle),
+            WM_GPUI_SHOW_WINDOW_MENU => {
+                self.show_system_menu(handle, lparam);
+                Some(0)
+            }
             _ => unreachable!(),
+        }
+    }
+
+    fn show_system_menu(&self, handle: HWND, screen_position: LPARAM) {
+        if self.state.is_fullscreen() || !is_window_presentable(handle) {
+            return;
+        }
+        let maximized = self.state.is_maximized();
+        // SAFETY: The menu belongs to this window and no pointers cross the message loop.
+        unsafe {
+            let menu = GetSystemMenu(handle, false);
+            if menu.is_invalid() {
+                return;
+            }
+            // Unlike Alt+Space, TrackPopupMenu doesn't update the system commands.
+            for (command, enabled) in [
+                (SC_RESTORE, maximized),
+                (SC_MOVE, self.is_movable && !maximized),
+                (SC_SIZE, self.is_resizable && !maximized),
+                (SC_MINIMIZE, self.is_minimizable),
+                (SC_MAXIMIZE, self.is_resizable && !maximized),
+            ] {
+                let state = if enabled {
+                    MF_ENABLED
+                } else {
+                    MF_GRAYED | MF_DISABLED
+                };
+                let _ = EnableMenuItem(menu, command, MF_BYCOMMAND | state);
+            }
+            SetMenuDefaultItem(menu, SC_CLOSE, 0).log_err();
+            let command = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                screen_position.signed_loword().into(),
+                screen_position.signed_hiword().into(),
+                None,
+                handle,
+                None,
+            );
+            if command.0 != 0 && !self.destroyed.get() {
+                PostMessageW(
+                    Some(handle),
+                    WM_SYSCOMMAND,
+                    WPARAM(command.0 as usize),
+                    LPARAM(0),
+                )
+                .log_err();
+            }
         }
     }
 

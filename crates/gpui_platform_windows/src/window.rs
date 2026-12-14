@@ -353,6 +353,20 @@ impl WindowsWindowInner {
         Ok(())
     }
 
+    pub(crate) fn request_window_menu(&self, screen_position: LPARAM) {
+        // TrackPopupMenu pumps messages. Start it outside the GPUI update that requested it.
+        // SAFETY: The message carries only the window token and signed screen coordinates.
+        unsafe {
+            PostMessageW(
+                Some(self.hwnd),
+                WM_GPUI_SHOW_WINDOW_MENU,
+                WPARAM(self.validation_number),
+                screen_position,
+            )
+        }
+        .log_err();
+    }
+
     fn toggle_fullscreen(self: &Rc<Self>) {
         let this = self.clone();
         self.executor
@@ -1147,6 +1161,19 @@ impl PlatformWindow for WindowsWindow {
 
         self.inner
             .update_ime_position(self.inner.hwnd, caret_position);
+    }
+
+    fn show_window_menu(&self, position: Point<Pixels>) {
+        let position = position.scale(self.scale_factor());
+        let mut screen = POINT {
+            x: position.x.as_f32().round() as i32,
+            y: position.y.as_f32().round() as i32,
+        };
+        // SAFETY: The window is alive and screen is a writable client point.
+        if unsafe { ClientToScreen(self.hwnd, &mut screen) }.as_bool() {
+            let packed = (screen.y as u32) << 16 | screen.x as u16 as u32;
+            self.request_window_menu(LPARAM(packed as isize));
+        }
     }
 
     fn can_start_external_drag(&self) -> bool {
@@ -1945,23 +1972,18 @@ mod tests {
     use windows::Win32::UI::Shell::HDROP;
 
     #[cfg(feature = "d3d11")]
-    #[test]
-    fn custom_title_bar_keeps_the_client_below_the_visible_frame() -> anyhow::Result<()> {
+    fn with_custom_title_bar<T: 'static>(
+        inspect: impl FnOnce(&gpui::Window, super::HWND, Bounds<DevicePixels>) -> T + 'static,
+    ) -> anyhow::Result<Option<T>> {
         use gpui::{AppContext, Application, Empty, WindowBounds, WindowOptions};
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use std::rc::Rc;
-        use windows::Win32::{
-            Foundation::HWND,
-            UI::WindowsAndMessaging::{GetWindowInfo, PostQuitMessage, WINDOWINFO},
-        };
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::PostQuitMessage};
 
-        if crate::util::windows_build_number() < 22000 {
-            return Ok(());
-        }
-        let geometry = Rc::new(Cell::new(None));
+        let result = Rc::new(Cell::new(None));
         let headless = Rc::new(Cell::new(false));
         Application::with_platform(Rc::new(crate::WindowsPlatform::new(false)?)).run({
-            let geometry = geometry.clone();
+            let result = result.clone();
             let headless = headless.clone();
             move |cx| {
                 if cx.graphical_environment().is_none() {
@@ -1983,18 +2005,8 @@ mod tests {
                         unreachable!()
                     };
                     let hwnd = HWND(handle.hwnd.get() as _);
-                    let mut info = WINDOWINFO {
-                        cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
-                        ..Default::default()
-                    };
-                    // SAFETY: The window is alive and info has the required size.
-                    unsafe { GetWindowInfo(hwnd, &mut info) }.unwrap();
                     let requested = bounds.to_device_pixels(window.scale_factor());
-                    geometry.set(Some((
-                        info,
-                        super::visible_frame_thickness(hwnd).unwrap(),
-                        requested,
-                    )));
+                    result.set(Some(inspect(window, hwnd, requested)));
                     cx.new(|_| Empty)
                 });
                 cx.foreground_executor()
@@ -2007,12 +2019,112 @@ mod tests {
             }
         });
         if headless.get() {
+            return Ok(None);
+        }
+        Ok(Some(result.take().expect("window did not open")))
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn custom_title_bar_keeps_the_client_below_the_visible_frame() -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowInfo, WINDOWINFO};
+        if crate::util::windows_build_number() < 22000 {
             return Ok(());
         }
-        let (info, thickness, requested) = geometry.take().expect("window did not open");
+        let Some((info, thickness, requested)) = with_custom_title_bar(|_, hwnd, requested| {
+            let mut info = WINDOWINFO {
+                cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: The window is alive and info has the required size.
+            unsafe { GetWindowInfo(hwnd, &mut info) }.unwrap();
+            (
+                info,
+                super::visible_frame_thickness(hwnd).unwrap(),
+                requested,
+            )
+        })?
+        else {
+            return Ok(());
+        };
         assert_eq!(info.rcClient.top - info.rcWindow.top, thickness);
         assert_eq!(info.rcClient.top, requested.top().0);
         assert_eq!(info.rcClient.bottom, requested.bottom().0);
+        Ok(())
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn custom_caption_requests_the_window_menu_at_the_release_point() -> anyhow::Result<()> {
+        use crate::{HiLoWord, WM_GPUI_SHOW_WINDOW_MENU};
+        use gpui::DispatchEventResult;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                HTCAPTION, MSG, PM_REMOVE, PeekMessageW, SendMessageW, WM_NCRBUTTONDOWN,
+                WM_NCRBUTTONUP,
+            },
+        };
+
+        let Some((consumed, prevented, unhandled, explicit, expected)) =
+            with_custom_title_bar(|window, hwnd, bounds| {
+                let inner = super::window_from_hwnd(hwnd).unwrap();
+                let request = || {
+                    let mut msg = MSG::default();
+                    // SAFETY: Inspect only this window's posted request, without entering a modal loop.
+                    unsafe {
+                        PeekMessageW(
+                            &mut msg,
+                            Some(hwnd),
+                            WM_GPUI_SHOW_WINDOW_MENU,
+                            WM_GPUI_SHOW_WINDOW_MENU,
+                            PM_REMOVE,
+                        )
+                    }
+                    .as_bool()
+                    .then_some((
+                        i32::from(msg.lParam.signed_loword()),
+                        i32::from(msg.lParam.signed_hiword()),
+                    ))
+                };
+                let click = |result: DispatchEventResult| {
+                    inner
+                        .state
+                        .callbacks
+                        .input
+                        .set(Some(Box::new(move |_| result.clone())));
+                    let caption = Some(WPARAM(HTCAPTION as usize));
+                    // SAFETY: Both mouse messages carry coordinates, not pointers.
+                    unsafe {
+                        SendMessageW(hwnd, WM_NCRBUTTONDOWN, caption, Some(LPARAM(0x0010_fffc)));
+                        SendMessageW(hwnd, WM_NCRBUTTONUP, caption, Some(LPARAM(0x0011_fffd)));
+                    }
+                    request()
+                };
+                let consumed = click(DispatchEventResult::default());
+                let prevented = click(DispatchEventResult {
+                    propagate: true,
+                    default_prevented: true,
+                });
+                let unhandled = click(DispatchEventResult {
+                    propagate: true,
+                    default_prevented: false,
+                });
+                window.show_window_menu(point(px(32.), px(16.)));
+                let offset = size(px(32.), px(16.)).to_device_pixels(window.scale_factor());
+                let expected = (
+                    bounds.origin.x.0 + offset.width.0,
+                    bounds.origin.y.0 + offset.height.0,
+                );
+                (consumed, prevented, unhandled, request(), expected)
+            })?
+        else {
+            return Ok(());
+        };
+        assert_eq!(consumed, None);
+        assert_eq!(prevented, None);
+        assert_eq!(unhandled, Some((-3, 17)));
+        assert_eq!(explicit, Some(expected));
         Ok(())
     }
 
