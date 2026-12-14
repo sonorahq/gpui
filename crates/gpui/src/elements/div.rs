@@ -2718,10 +2718,8 @@ impl Interactivity {
                                             }
 
                                             if let Some(area) = self.window_control {
-                                                window.insert_window_control_hitbox(
-                                                    area,
-                                                    hitbox.clone(),
-                                                );
+                                                window
+                                                    .insert_window_control_hitbox(area, hitbox.id);
                                             }
 
                                             self.paint_mouse_listeners(
