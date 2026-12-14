@@ -814,10 +814,7 @@ impl WgpuContext {
         if adapter.get_info().backend != wgpu::Backend::Gl {
             return false;
         }
-        !adapter
-            .get_downlevel_capabilities()
-            .flags
-            .contains(wgpu::DownlevelFlags::VERTEX_STORAGE | wgpu::DownlevelFlags::FRAGMENT_STORAGE)
+        !gl_supports_instance_buffers(adapter.get_downlevel_capabilities().flags)
     }
 
     pub fn supports_dual_source_blending(&self) -> bool {
@@ -838,6 +835,16 @@ impl WgpuContext {
     pub fn errors(&self) -> &Arc<DeviceErrorState> {
         &self.errors
     }
+}
+
+fn gl_supports_instance_buffers(flags: wgpu::DownlevelFlags) -> bool {
+    // The path shaders bind arrays of 56-byte tiles and 40-byte curves. Even
+    // with storage in both stages, some GL adapters reject those binding sizes.
+    flags.contains(
+        wgpu::DownlevelFlags::VERTEX_STORAGE
+            | wgpu::DownlevelFlags::FRAGMENT_STORAGE
+            | wgpu::DownlevelFlags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED,
+    )
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -876,7 +883,21 @@ fn vulkan_choice_is_final(
 
 #[cfg(test)]
 mod tests {
-    use super::{CompositorGpuHint, DeviceErrorState, parse_pci_id, vulkan_choice_is_final};
+    use super::{
+        CompositorGpuHint, DeviceErrorState, gl_supports_instance_buffers, parse_pci_id,
+        vulkan_choice_is_final,
+    };
+
+    #[test]
+    fn gl_requires_texture_instances_for_16_byte_only_bindings() {
+        use wgpu::DownlevelFlags as Flags;
+
+        let storage = Flags::VERTEX_STORAGE | Flags::FRAGMENT_STORAGE;
+        assert!(!gl_supports_instance_buffers(storage));
+        assert!(gl_supports_instance_buffers(
+            storage | Flags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED
+        ));
+    }
 
     #[test]
     fn device_errors_are_observed_independently() {
