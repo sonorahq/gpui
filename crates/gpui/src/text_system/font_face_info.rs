@@ -118,7 +118,7 @@ impl FontFaceInfo {
         let cbdt = read::<Cbdt>(cbdt.as_deref()).zip(read::<Cblc>(cblc.as_deref()));
         let strike = sbix
             .as_deref()
-            .and_then(|data| Sbix::read(data.into(), count).ok())
+            .and_then(|data| Sbix::read(data.into(), count.into()).ok())
             .and_then(|sbix| sbix.strikes().iter().flatten().max_by_key(Strike::ppem));
         if layers.is_none() && strike.is_none() && cbdt.is_none() {
             return Self {
@@ -131,9 +131,9 @@ impl FontFaceInfo {
             .filter(|&id| {
                 let glyph = skrifa::GlyphId::from(id);
                 let in_colr = layers.as_ref().is_some_and(|layers| {
-                    matches!(layers.v0_base_glyph(glyph), Ok(Some(_)))
+                    layers.v0_base_glyph(glyph).is_some()
                         || (colr == ColrSupport::LayersAndPaintGraphs
-                            && matches!(layers.v1_base_glyph(glyph), Ok(Some(_))))
+                            && layers.v1_base_glyph(glyph).is_some())
                 });
                 in_colr
                     || if let Some(strike) = &strike {
@@ -163,7 +163,7 @@ impl FontFaceInfo {
     }
 }
 
-fn read<'a, T: FontRead<'a>>(bytes: Option<&'a [u8]>) -> Option<T> {
+fn read<'a, T: FontRead<'a, Args = ()>>(bytes: Option<&'a [u8]>) -> Option<T> {
     T::read(bytes?.into()).ok()
 }
 
