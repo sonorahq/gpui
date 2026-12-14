@@ -314,6 +314,13 @@ impl LineLayout {
         true
     }
 
+    /// The distance from the top of a line of the given height to the baseline its glyphs
+    /// are painted on.
+    pub(crate) fn baseline_offset(&self, line_height: Pixels) -> Pixels {
+        let padding_top = (line_height - self.ascent - self.descent) / 2.;
+        padding_top + self.ascent
+    }
+
     /// The index for the character at the given x coordinate
     pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
         (x < self.width).then(|| PlacedRow::unwrapped(self, Point::default()).index_for_x(x))

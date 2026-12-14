@@ -4,6 +4,7 @@ use crate::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
     TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrapAffinity,
     WrappedLine, WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
+    taffy::LeafMeasurement,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -665,7 +666,7 @@ impl TextMeasure {
         final_layout: bool,
         window: &mut Window,
         cx: &mut App,
-    ) -> Size<Pixels> {
+    ) -> LeafMeasurement {
         let Self {
             text,
             runs,
@@ -722,7 +723,10 @@ impl TextMeasure {
             && wrap_width == text_layout.wrap_width
             && truncate_width == text_layout.truncate_width
         {
-            return size;
+            return LeafMeasurement {
+                size,
+                first_baseline: first_baseline(&text_layout.lines, line_height),
+            };
         }
 
         let (text, runs) = if text_style.line_clamp == Some(0) {
@@ -800,6 +804,7 @@ impl TextMeasure {
             size.height += line_size.height;
             size.width = size.width.max(line_size.width);
         }
+        let first_baseline = first_baseline(&lines, line_height);
         if final_layout || element_state.0.borrow().is_none() {
             element_state.0.borrow_mut().replace(TextLayoutInner {
                 lines,
@@ -811,8 +816,17 @@ impl TextMeasure {
                 placement: None,
             });
         }
-        size
+        LeafMeasurement {
+            size,
+            first_baseline,
+        }
     }
+}
+
+/// The baseline the first of `lines` is painted on, measured from the top of the text.
+fn first_baseline(lines: &[WrappedLine], line_height: Pixels) -> Option<Pixels> {
+    let line = lines.first()?;
+    Some(line.unwrapped_layout.baseline_offset(line_height))
 }
 
 impl TextLayoutInner {
@@ -1656,23 +1670,23 @@ mod tests {
             let unconstrained_size =
                 measure.measure(Size::default(), unconstrained, false, window, cx);
             assert_eq!(unconstrained_size, fresh_size(unconstrained, window, cx));
-            assert!(unconstrained_size.width > narrow_size.width);
-            assert!(unconstrained_size.height < narrow_size.height);
+            assert!(unconstrained_size.size.width > narrow_size.size.width);
+            assert!(unconstrained_size.size.height < narrow_size.size.height);
 
             // Probes don't replace the lines kept for painting; the final measurement does.
-            assert_eq!(painted_height(&layout), Some(narrow_size.height));
+            assert_eq!(painted_height(&layout), Some(narrow_size.size.height));
             let wide_size = measure.measure(Size::default(), wide, false, window, cx);
-            assert!(wide_size.height < narrow_size.height);
-            assert_eq!(painted_height(&layout), Some(narrow_size.height));
+            assert!(wide_size.size.height < narrow_size.size.height);
+            assert_eq!(painted_height(&layout), Some(narrow_size.size.height));
             measure.measure(Size::default(), wide, true, window, cx);
-            assert_eq!(painted_height(&layout), Some(wide_size.height));
+            assert_eq!(painted_height(&layout), Some(wide_size.size.height));
 
             // A measure with the same inputs takes over the lines, and measures the same
             // as one measuring from scratch.
             let next_layout = TextLayout::default();
             let mut next = next_layout.measurement(text.clone(), None, window);
             assert!(next.reuse_measurement(&mut measure));
-            assert_eq!(painted_height(&next_layout), Some(wide_size.height));
+            assert_eq!(painted_height(&next_layout), Some(wide_size.size.height));
             for space in [narrow, wide, unconstrained] {
                 assert_eq!(
                     next.measure(Size::default(), space, false, window, cx),
