@@ -1772,6 +1772,7 @@ impl MetalRenderer {
             source_bounds: bounds,
             fade_bounds: bounds,
             scale: 1.,
+            opacity: 1.,
             ..Default::default()
         };
         // Each open layer is read only where it was wiped when it opened, since the rest of its
@@ -2766,7 +2767,7 @@ pub struct MaskParams {
     pub fade_bottom: f32,
     pub fade_left: f32,
     pub fade_right: f32,
-    pub pad: f32,
+    pub opacity: f32,
     /// The bounds the layer is clipped to in source coordinates, rounded by `corners`.
     pub clip: Bounds<ScaledPixels>,
     /// The corner radii of `clip`. All zero leaves the layer unclipped.
@@ -2786,7 +2787,7 @@ const _: () = {
     assert!(mem::offset_of!(MaskParams, fade_bottom) == 56);
     assert!(mem::offset_of!(MaskParams, fade_left) == 60);
     assert!(mem::offset_of!(MaskParams, fade_right) == 64);
-    assert!(mem::offset_of!(MaskParams, pad) == 68);
+    assert!(mem::offset_of!(MaskParams, opacity) == 68);
     assert!(mem::offset_of!(MaskParams, clip) == 72);
     assert!(mem::offset_of!(MaskParams, corners) == 88);
     assert!(mem::offset_of!(MaskParams, corner_smoothing) == 104);
@@ -2822,7 +2823,7 @@ fn mask_params(layer: LayerEffect, destination_clip: Bounds<ScaledPixels>) -> Ma
         fade_bottom: layer.filter.fade_bottom,
         fade_left: layer.filter.fade_left,
         fade_right: layer.filter.fade_right,
-        pad: 0.0,
+        opacity: layer.filter.opacity,
         clip: layer.filter.clip,
         corners: layer.filter.corners,
         corner_smoothing: layer.filter.corner_smoothing,

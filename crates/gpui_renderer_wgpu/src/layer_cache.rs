@@ -520,6 +520,7 @@ pub(crate) fn push_layer_look(key: &mut Vec<u8>, layer: &LayerEffect, rise: f32)
         filter.corners.bottom_right.0,
         filter.corners.bottom_left.0,
         filter.corner_smoothing,
+        filter.opacity,
     ] {
         push(key, &value.to_bits());
     }

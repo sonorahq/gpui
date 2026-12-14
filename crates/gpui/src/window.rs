@@ -6989,6 +6989,9 @@ impl Window {
             fade_left: filter.fade_left.map_or(0., |fade| fade.0 * scale_factor),
             fade_right: filter.fade_right.map_or(0., |fade| fade.0 * scale_factor),
             scale: filter.scale.unwrap_or(1.0),
+            opacity: filter
+                .opacity
+                .map_or(1.0, |opacity| opacity.clamp(0.0, 1.0)),
             translate: filter.translate.map_or_else(Point::default, |translation| {
                 translation.scale(scale_factor)
             }),
