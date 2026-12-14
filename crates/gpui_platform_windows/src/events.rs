@@ -835,12 +835,13 @@ impl WindowsWindowInner {
             };
             let saved = *rect;
             let result = DefWindowProcW(handle, WM_NCCALCSIZE, wparam, lparam);
-            // No frame at the top. A maximized window extends past the monitor
-            // by its frame on every side, so keep that much at the top.
-            (*rect).top = saved.top;
-            if self.state.is_maximized() {
-                (*rect).top += (*rect).left - saved.left;
-            }
+            // Maximized windows overhang the monitor by the full frame on every side.
+            let top = if self.state.is_maximized() {
+                (*rect).left - saved.left
+            } else {
+                self.state.border_offset.top_offset.get()
+            };
+            (*rect).top = saved.top + top;
             Some(result.0 as isize)
         }
     }
