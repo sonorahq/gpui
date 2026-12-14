@@ -1518,13 +1518,16 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
-    /// Set the position in set of this element.
+    /// Set the 1-based position in set of this element (WAI-ARIA `aria-posinset`:
+    /// `1` is the first item; `0` is ignored), converted to AccessKit's 0-based
+    /// `position_in_set`.
     fn aria_position_in_set(mut self, position: usize) -> Self {
         self.interactivity().aria.position_in_set = Some(position);
         self
     }
 
-    /// Set the size of set for this element.
+    /// Set the total number of items in the set held by this container element
+    /// (maps to AccessKit's container-scoped `size_of_set`).
     fn aria_size_of_set(mut self, size: usize) -> Self {
         self.interactivity().aria.size_of_set = Some(size);
         self
@@ -3735,7 +3738,7 @@ impl Interactivity {
         if let Some(level) = self.aria.level {
             node.set_level(level);
         }
-        if let Some(position) = self.aria.position_in_set {
+        if let Some(position) = self.aria.position_in_set.and_then(|p| p.checked_sub(1)) {
             node.set_position_in_set(position);
         }
         if let Some(size) = self.aria.size_of_set {
@@ -5759,6 +5762,41 @@ mod tests {
         assert_eq!(node.min_numeric_value(), Some(6.0));
         assert_eq!(node.max_numeric_value(), Some(72.0));
         assert_eq!(node.numeric_value_step(), Some(1.0));
+    }
+
+    #[test]
+    fn test_write_a11y_info_position_and_size_of_set() {
+        let first_item = div()
+            .id("item-1")
+            .role(accesskit::Role::ListItem)
+            .aria_position_in_set(1);
+        let mut first_node = accesskit::Node::new(accesskit::Role::ListItem);
+        first_item.write_a11y_info(&mut first_node);
+        assert_eq!(first_node.position_in_set(), Some(0));
+
+        let third_item = div()
+            .id("item-3")
+            .role(accesskit::Role::ListItem)
+            .aria_position_in_set(3);
+        let mut third_node = accesskit::Node::new(accesskit::Role::ListItem);
+        third_item.write_a11y_info(&mut third_node);
+        assert_eq!(third_node.position_in_set(), Some(2));
+
+        let zero_item = div()
+            .id("item-0")
+            .role(accesskit::Role::ListItem)
+            .aria_position_in_set(0);
+        let mut zero_node = accesskit::Node::new(accesskit::Role::ListItem);
+        zero_item.write_a11y_info(&mut zero_node);
+        assert_eq!(zero_node.position_in_set(), None);
+
+        let list = div()
+            .id("task-list")
+            .role(accesskit::Role::List)
+            .aria_size_of_set(3);
+        let mut list_node = accesskit::Node::new(accesskit::Role::List);
+        list.write_a11y_info(&mut list_node);
+        assert_eq!(list_node.size_of_set(), Some(3));
     }
 
     /// Two focusable, clickable elements ("a" and "b") used to exercise the
