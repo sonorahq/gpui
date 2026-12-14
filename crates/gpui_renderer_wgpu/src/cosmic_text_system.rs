@@ -1084,6 +1084,7 @@ impl CosmicTextSystemState {
             cosmic_text::Shaping::Advanced,
             4,
         );
+        let line_is_rtl = line.rtl;
         let mut layout_lines = Vec::with_capacity(1);
         line.layout_to_buffer(
             &mut self.scratch,
@@ -1097,7 +1098,7 @@ impl CosmicTextSystemState {
             cosmic_text::Hinting::Disabled,
         );
 
-        let Some(layout) = layout_lines.first() else {
+        let Some(mut layout) = layout_lines.pop() else {
             return LineLayout {
                 font_size,
                 width: Pixels::ZERO,
@@ -1107,6 +1108,18 @@ impl CosmicTextSystemState {
                 len: text.len(),
             };
         };
+
+        if line_is_rtl {
+            // cosmic-text lays a right-to-left line out from its right edge, so
+            // its glyphs come back in right-to-left order. GPUI's wrapping and
+            // painting expect visual order, left to right, as DirectWrite and
+            // Core Text return. Reverse the clusters, keeping each cluster's
+            // glyphs in order.
+            layout.glyphs.reverse();
+            for cluster in layout.glyphs.chunk_by_mut(|a, b| a.start == b.start) {
+                cluster.reverse();
+            }
+        }
 
         let missing_glyphs = self.missing_glyph_sink.as_ref().map(|_| {
             self.missing_glyphs(
@@ -1722,6 +1735,35 @@ mod tests {
             font_id,
         }];
         Ok(text_system.layout_line(text, gpui::px(14.0), &runs))
+    }
+
+    #[test]
+    fn rtl_layout_preserves_glyph_order_within_a_cluster() -> Result<()> {
+        let text_system = text_system()?;
+        text_system.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf"
+        ))])?;
+        let text = "الأسطر";
+        let runs = [FontRun {
+            len: text.len(),
+            font_id: text_system.font_id(&Font {
+                fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Arabic".into()])),
+                ..gpui::font("IBM Plex Sans")
+            })?,
+        }];
+        let layout = text_system.layout_line(text, gpui::px(16.), &runs);
+        // Noto Sans Arabic shapes أ as a base followed by a raised hamza.
+        // Sorting by x or reversing all glyphs would put the mark first.
+        let alef = text.find('أ').unwrap();
+        let cluster = layout
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .filter(|glyph| glyph.index == alef)
+            .collect::<Vec<_>>();
+        assert_eq!(cluster.len(), 2);
+        assert!(cluster[0].position.y > cluster[1].position.y, "{cluster:?}");
+        Ok(())
     }
 
     #[test]
