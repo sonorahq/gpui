@@ -134,6 +134,21 @@ impl SvgRenderer {
         }
     }
 
+    /// Initializes this renderer and its clones with only the supplied fonts, in fallback
+    /// order, instead of system fonts. Call before parsing any SVG containing text.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn init_test_fonts(&self, fonts: &[&'static [u8]]) {
+        let mut db = fontdb::Database::new();
+        for &font in fonts {
+            db.load_font_source(fontdb::Source::Binary(Arc::new(font)));
+        }
+        fix_generic_font_families(&mut db);
+        assert!(
+            self.fonts.set(FontDatabase::new(db)).is_ok(),
+            "SVG fonts already initialized"
+        );
+    }
+
     fn fonts(&self) -> &FontDatabase {
         static SYSTEM_FONT_DB: LazyLock<fontdb::Database> = LazyLock::new(|| {
             let mut db = fontdb::Database::new();
@@ -698,12 +713,7 @@ mod tests {
     fn svg_text_falls_back_to_format_13_glyphs() -> Result<()> {
         let renderer = SvgRenderer::new(Arc::new(()));
         let fallback = include_bytes!("../test_fonts/GpuiTestFormat13.ttf");
-        renderer.fonts.get_or_init(|| {
-            let mut db = Database::new();
-            db.load_font_data(IBM_PLEX_REGULAR.to_vec());
-            db.load_font_data(fallback.to_vec());
-            FontDatabase::new(db)
-        });
+        renderer.init_test_fonts(&[IBM_PLEX_REGULAR, fallback]);
         // Only Plex covers Å and only the format 13 font covers U+E000.
         let ParsedSvg(tree) = renderer.parse_svg(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
