@@ -357,7 +357,10 @@ pub trait Platform: 'static {
     fn platform_info(&self) -> PlatformInfo;
 
     /// GPUI derives background work from [`Self::foreground_executor`] even if this is overridden.
-    #[deprecated(note = "use foreground_executor().background_executor() instead")]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use foreground_executor().background_executor() instead"
+    )]
     fn background_executor(&self) -> BackgroundExecutor {
         self.foreground_executor().background_executor()
     }
@@ -383,8 +386,10 @@ pub trait Platform: 'static {
     /// Sets the initial or current activation policy. Has no effect outside macOS.
     fn set_activation_policy(&self, _policy: ActivationPolicy) {}
     fn hide(&self);
-    fn hide_other_apps(&self);
-    fn unhide_other_apps(&self);
+    /// Hides other applications on platforms that support it.
+    fn hide_other_apps(&self) {}
+    /// Shows hidden applications on platforms that support it.
+    fn unhide_other_apps(&self) {}
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>>;
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>>;
@@ -442,16 +447,19 @@ pub trait Platform: 'static {
         directory: &Path,
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>>;
-    fn can_select_mixed_files_and_dirs(&self) -> bool;
+    /// Whether a single path prompt can select both files and directories.
+    fn can_select_mixed_files_and_dirs(&self) -> bool {
+        false
+    }
     fn reveal_path(&self, path: &Path);
     fn open_with_system(&self, path: &Path);
 
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>);
     fn on_reopen(&self, callback: Box<dyn FnMut()>);
     /// Registers the callback invoked when the system is about to sleep.
-    fn on_system_sleep(&self, callback: Box<dyn FnMut()>);
+    fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
     /// Registers the callback invoked when the system resumes from sleep.
-    fn on_system_wake(&self, callback: Box<dyn FnMut()>);
+    fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
 
     // Mobile platform methods. On mobile the OS owns the application
     // lifecycle: apps are backgrounded, foregrounded, and killed at the
@@ -477,12 +485,27 @@ pub trait Platform: 'static {
         None
     }
 
-    fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap);
-    fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
+    /// Installs the application's menu bar on platforms with native menus.
+    fn install_menus(&self, _menus: &[Menu], _keymap: &Keymap) {}
+
+    #[deprecated(
+        since = "0.4.0",
+        note = "use App::set_menus or implement Platform::install_menus"
+    )]
+    fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap) {
+        self.install_menus(&menus, keymap);
+    }
+
+    #[deprecated(
+        since = "0.4.0",
+        note = "menus are now stored by App; use App::get_menus"
+    )]
+    fn get_menus(&self) -> Option<Vec<Menu>> {
         None
     }
 
-    fn set_dock_menu(&self, menu: Vec<MenuItem>, keymap: &Keymap);
+    /// Sets the application icon's menu on platforms that support it.
+    fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {}
     fn perform_dock_menu_action(&self, _action: usize) {}
     fn add_recent_document(&self, _path: &Path) {}
     fn update_jump_list(
@@ -492,17 +515,21 @@ pub trait Platform: 'static {
     ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
         Task::ready(Vec::new())
     }
-    fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>);
-    fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>);
-    fn on_validate_app_menu_command(&self, callback: Box<dyn FnMut(&dyn Action) -> bool>);
+    fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn Action)>) {}
+    fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn Action) -> bool>) {}
 
     /// Platform-specific diagnostic state, for [`App::debug_state`].
     fn debug_state(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
 
-    fn thermal_state(&self) -> ThermalState;
-    fn on_thermal_state_change(&self, callback: Box<dyn FnMut()>);
+    /// Returns the system's thermal state, or [`ThermalState::Nominal`] if unavailable.
+    fn thermal_state(&self) -> ThermalState {
+        ThermalState::Nominal
+    }
+    /// Registers the callback invoked when the system's thermal state changes.
+    fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>>;
 
     /// Returns the operating system's power mode, or [`PowerMode::Unknown`]
@@ -624,7 +651,10 @@ pub trait Platform: 'static {
     fn delete_credentials(&self, url: &str) -> Task<Result<()>>;
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout>;
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper>;
+    #[deprecated(since = "0.4.0", note = "use keyboard_layout().mapper() instead")]
+    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
+        self.keyboard_layout().mapper()
+    }
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>);
 }
 

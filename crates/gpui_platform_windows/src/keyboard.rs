@@ -1,5 +1,6 @@
 use anyhow::Result;
 use gpui_util::collections::FxHashMap;
+use std::rc::Rc;
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{
         GetKeyboardLayoutNameW, MAPVK_VK_TO_CHAR, MAPVK_VK_TO_VSC, MapVirtualKeyW, ToUnicode,
@@ -32,6 +33,10 @@ impl PlatformKeyboardLayout for WindowsKeyboardLayout {
 
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
+        Rc::new(WindowsKeyboardMapper::new())
     }
 }
 

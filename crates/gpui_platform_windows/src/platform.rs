@@ -91,7 +91,6 @@ pub(crate) struct WindowsPlatformInner {
 
 pub(crate) struct WindowsPlatformState {
     callbacks: PlatformCallbacks,
-    menus: RefCell<Vec<OwnedMenu>>,
     jump_list: RefCell<JumpList>,
     // NOTE: standard cursor handles don't need to close.
     pub(crate) current_cursor: Cell<Option<HCURSOR>>,
@@ -110,8 +109,6 @@ struct PlatformCallbacks {
     quit: Cell<Option<Box<dyn FnMut() -> bool>>>,
     reopen: Cell<Option<Box<dyn FnMut()>>>,
     app_menu_action: Cell<Option<Box<dyn FnMut(&dyn Action)>>>,
-    will_open_app_menu: Cell<Option<Box<dyn FnMut()>>>,
-    validate_app_menu_command: Cell<Option<Box<dyn FnMut(&dyn Action) -> bool>>>,
     keyboard_layout_change: Cell<Option<Box<dyn FnMut()>>>,
     system_sleep: Cell<Option<Box<dyn FnMut()>>>,
     system_wake: Cell<Option<Box<dyn FnMut()>>>,
@@ -133,7 +130,6 @@ impl WindowsPlatformState {
             draw_coordinator: Rc::new(DrawCoordinator::new()),
             graphics: RefCell::new(None),
             low_power_mode_enabled: Cell::new(false),
-            menus: RefCell::new(Vec::new()),
         }
     }
 }
@@ -580,22 +576,12 @@ impl Platform for WindowsPlatform {
         )
     }
 
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        Rc::new(WindowsKeyboardMapper::new())
-    }
-
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
         self.inner
             .state
             .callbacks
             .keyboard_layout_change
             .set(Some(callback));
-    }
-
-    fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn thermal_state(&self) -> ThermalState {
-        ThermalState::Nominal
     }
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
@@ -718,16 +704,6 @@ impl Platform for WindowsPlatform {
 
     fn hide(&self) {}
 
-    // todo(windows)
-    fn hide_other_apps(&self) {
-        unimplemented!()
-    }
-
-    // todo(windows)
-    fn unhide_other_apps(&self) {
-        unimplemented!()
-    }
-
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         WindowsDisplay::displays()
     }
@@ -817,11 +793,6 @@ impl Platform for WindowsPlatform {
         crate::dialog::show_dialog(owner, &self.foreground_executor, move |window| {
             file_save_dialog(directory, suggested_name, Some(window))
         })
-    }
-
-    fn can_select_mixed_files_and_dirs(&self) -> bool {
-        // The FOS_PICKFOLDERS flag toggles between "only files" and "only folders".
-        false
     }
 
     fn reveal_path(&self, path: &Path) {
@@ -950,14 +921,6 @@ impl Platform for WindowsPlatform {
             .on_response(&self.foreground_executor, callback);
     }
 
-    fn set_menus(&self, menus: Vec<Menu>, _keymap: &Keymap) {
-        *self.inner.state.menus.borrow_mut() = menus.into_iter().map(|menu| menu.owned()).collect();
-    }
-
-    fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
-        Some(self.inner.state.menus.borrow().clone())
-    }
-
     fn set_dock_menu(&self, menus: Vec<MenuItem>, _keymap: &Keymap) {
         self.set_dock_menus(menus);
     }
@@ -967,22 +930,6 @@ impl Platform for WindowsPlatform {
             .state
             .callbacks
             .app_menu_action
-            .set(Some(callback));
-    }
-
-    fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>) {
-        self.inner
-            .state
-            .callbacks
-            .will_open_app_menu
-            .set(Some(callback));
-    }
-
-    fn on_validate_app_menu_command(&self, callback: Box<dyn FnMut(&dyn Action) -> bool>) {
-        self.inner
-            .state
-            .callbacks
-            .validate_app_menu_command
             .set(Some(callback));
     }
 

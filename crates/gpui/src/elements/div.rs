@@ -396,7 +396,7 @@ impl Interactivity {
     }
 
     /// The former name of [`Interactivity::on_scroll`].
-    #[deprecated(note = "renamed to `on_scroll`")]
+    #[deprecated(since = "0.3.0", note = "renamed to `on_scroll`")]
     pub fn on_scroll_wheel(
         &mut self,
         listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
@@ -1093,7 +1093,7 @@ pub trait InteractiveElement: Sized {
     }
 
     /// The former name of [`InteractiveElement::on_scroll`].
-    #[deprecated(note = "renamed to `on_scroll`")]
+    #[deprecated(since = "0.3.0", note = "renamed to `on_scroll`")]
     fn on_scroll_wheel(
         self,
         listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,

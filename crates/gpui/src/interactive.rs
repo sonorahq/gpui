@@ -554,7 +554,7 @@ pub struct ScrollEvent {
 }
 
 /// The former name of [`ScrollEvent`].
-#[deprecated(note = "renamed to `ScrollEvent`")]
+#[deprecated(since = "0.3.0", note = "renamed to `ScrollEvent`")]
 pub type ScrollWheelEvent = ScrollEvent;
 
 /// The kind of input that produced a [`ScrollEvent`].

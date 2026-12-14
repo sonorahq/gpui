@@ -6,10 +6,9 @@
 //! - Controllable time via `advance_clock`
 
 use crate::{
-    ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle, ForegroundExecutor, Keymap, Menu,
-    MenuItem, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, Task, TestDispatcher,
-    WindowAppearance, WindowParams,
+    ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle, ForegroundExecutor,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
+    PlatformWindow, Task, TestDispatcher, WindowAppearance, WindowParams,
 };
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -82,10 +81,6 @@ impl Platform for VisualTestPlatform {
     fn activate(&self, _ignoring_other_apps: bool) {}
 
     fn hide(&self) {}
-
-    fn hide_other_apps(&self) {}
-
-    fn unhide_other_apps(&self) {}
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         self.platform.displays()
@@ -164,24 +159,6 @@ impl Platform for VisualTestPlatform {
 
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {}
 
-    fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn set_menus(&self, _menus: Vec<Menu>, _keymap: &Keymap) {}
-
-    fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
-        None
-    }
-
-    fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {}
-
-    fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn crate::Action)>) {}
-
-    fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn crate::Action) -> bool>) {}
-
     fn app_path(&self) -> Result<PathBuf> {
         self.platform.app_path()
     }
@@ -240,17 +217,7 @@ impl Platform for VisualTestPlatform {
         self.platform.keyboard_layout()
     }
 
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        self.platform.keyboard_mapper()
-    }
-
     fn on_keyboard_layout_change(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn thermal_state(&self) -> super::ThermalState {
-        super::ThermalState::Nominal
-    }
-
-    fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         Task::ready(Err(anyhow::anyhow!(

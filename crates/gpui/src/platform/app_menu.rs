@@ -1,6 +1,7 @@
 use crate::{Action, App, Platform, SharedString};
 
 /// A menu of the application, either a main menu or a submenu
+#[derive(Clone)]
 pub struct Menu {
     /// The name of the menu
     pub name: SharedString,
@@ -34,19 +35,17 @@ impl Menu {
         self
     }
 
-    /// Create an OwnedMenu from this Menu
-    pub fn owned(self) -> OwnedMenu {
-        OwnedMenu {
-            name: self.name.to_string().into(),
-            items: self.items.into_iter().map(|item| item.owned()).collect(),
-            disabled: self.disabled,
-        }
+    /// Returns this menu unchanged.
+    #[deprecated(since = "0.4.0", note = "Menu already owns its contents")]
+    pub fn owned(self) -> Self {
+        self
     }
 }
 
 /// OS menus are menus that are recognized by the operating system
 /// This allows the operating system to provide specialized items for
 /// these menus
+#[derive(Clone)]
 pub struct OsMenu {
     /// The name of the menu
     pub name: SharedString,
@@ -56,12 +55,10 @@ pub struct OsMenu {
 }
 
 impl OsMenu {
-    /// Create an OwnedOsMenu from this OsMenu
-    pub fn owned(self) -> OwnedOsMenu {
-        OwnedOsMenu {
-            name: self.name.to_string().into(),
-            menu_type: self.menu_type,
-        }
+    /// Returns this menu unchanged.
+    #[deprecated(since = "0.4.0", note = "OsMenu already owns its contents")]
+    pub fn owned(self) -> Self {
+        self
     }
 }
 
@@ -148,26 +145,10 @@ impl MenuItem {
         }
     }
 
-    /// Create an OwnedMenuItem from this MenuItem
-    pub fn owned(self) -> OwnedMenuItem {
-        match self {
-            MenuItem::Separator => OwnedMenuItem::Separator,
-            MenuItem::Submenu(submenu) => OwnedMenuItem::Submenu(submenu.owned()),
-            MenuItem::Action {
-                name,
-                action,
-                os_action,
-                checked,
-                disabled,
-            } => OwnedMenuItem::Action {
-                name: name.into(),
-                action,
-                os_action,
-                checked,
-                disabled,
-            },
-            MenuItem::SystemMenu(os_menu) => OwnedMenuItem::SystemMenu(os_menu.owned()),
-        }
+    /// Returns this item unchanged.
+    #[deprecated(since = "0.4.0", note = "MenuItem already owns its contents")]
+    pub fn owned(self) -> Self {
+        self
     }
 
     /// Set whether this menu item is checked
@@ -221,81 +202,35 @@ impl MenuItem {
     }
 }
 
-/// OS menus are menus that are recognized by the operating system
-/// This allows the operating system to provide specialized items for
-/// these menus
-#[derive(Clone)]
-pub struct OwnedOsMenu {
-    /// The name of the menu
-    pub name: SharedString,
+/// Compatibility alias for [`Menu`].
+#[deprecated(since = "0.4.0", note = "use Menu instead")]
+pub type OwnedMenu = Menu;
+/// Compatibility alias for [`MenuItem`].
+#[deprecated(since = "0.4.0", note = "use MenuItem instead")]
+pub type OwnedMenuItem = MenuItem;
+/// Compatibility alias for [`OsMenu`].
+#[deprecated(since = "0.4.0", note = "use OsMenu instead")]
+pub type OwnedOsMenu = OsMenu;
 
-    /// The type of menu
-    pub menu_type: SystemMenuType,
-}
-
-/// A menu of the application, either a main menu or a submenu
-#[derive(Clone)]
-pub struct OwnedMenu {
-    /// The name of the menu
-    pub name: SharedString,
-
-    /// The items in the menu
-    pub items: Vec<OwnedMenuItem>,
-
-    /// Whether this menu is disabled
-    pub disabled: bool,
-}
-
-/// The different kinds of items that can be in a menu
-pub enum OwnedMenuItem {
-    /// A separator between items
-    Separator,
-
-    /// A submenu
-    Submenu(OwnedMenu),
-
-    /// A menu, managed by the system (for example, the Services menu on macOS)
-    SystemMenu(OwnedOsMenu),
-
-    /// An action that can be performed
-    Action {
-        /// The name of this menu item
-        name: String,
-
-        /// The action to perform when this menu item is selected
-        action: Box<dyn Action>,
-
-        /// The OS Action that corresponds to this action, if any
-        /// See [`OsAction`] for more information
-        os_action: Option<OsAction>,
-
-        /// Whether this action is checked
-        checked: bool,
-
-        /// Whether this action is disabled
-        disabled: bool,
-    },
-}
-
-impl Clone for OwnedMenuItem {
+impl Clone for MenuItem {
     fn clone(&self) -> Self {
         match self {
-            OwnedMenuItem::Separator => OwnedMenuItem::Separator,
-            OwnedMenuItem::Submenu(submenu) => OwnedMenuItem::Submenu(submenu.clone()),
-            OwnedMenuItem::Action {
+            Self::Separator => Self::Separator,
+            Self::Submenu(submenu) => Self::Submenu(submenu.clone()),
+            Self::Action {
                 name,
                 action,
                 os_action,
                 checked,
                 disabled,
-            } => OwnedMenuItem::Action {
+            } => Self::Action {
                 name: name.clone(),
                 action: action.boxed_clone(),
                 os_action: *os_action,
                 checked: *checked,
                 disabled: *disabled,
             },
-            OwnedMenuItem::SystemMenu(os_menu) => OwnedMenuItem::SystemMenu(os_menu.clone()),
+            Self::SystemMenu(os_menu) => Self::SystemMenu(os_menu.clone()),
         }
     }
 }
@@ -360,7 +295,20 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
 
 #[cfg(test)]
 mod tests {
-    use crate::Menu;
+    use crate::{App, Menu, MenuItem, NoAction};
+
+    #[gpui::test]
+    fn app_menu_snapshot(cx: &App) {
+        assert!(cx.get_menus().is_none());
+        cx.set_menus(
+            [Menu::new("App").items([MenuItem::action("Toggle", NoAction).checked(true)])],
+        );
+        let snapshot = cx.get_menus().unwrap();
+        cx.set_menus([]);
+        assert!(cx.get_menus().unwrap().is_empty());
+        assert_eq!(snapshot[0].name.as_ref(), "App");
+        assert!(snapshot[0].items[0].is_checked());
+    }
 
     #[test]
     fn test_menu() {
@@ -378,8 +326,6 @@ mod tests {
 
     #[test]
     fn test_menu_item_builder() {
-        use super::MenuItem;
-
         let item = MenuItem::action("Test Action", gpui::NoAction);
         assert_eq!(
             match &item {

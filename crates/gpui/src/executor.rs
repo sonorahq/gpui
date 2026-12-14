@@ -97,7 +97,10 @@ impl From<&BackgroundExecutor> for gpui_scheduler::BackgroundExecutor {
 
 impl BackgroundExecutor {
     #[doc(hidden)]
-    #[deprecated(note = "use ForegroundExecutor::background_executor() instead")]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use ForegroundExecutor::background_executor() instead"
+    )]
     pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
         ForegroundExecutor::new(dispatcher).background_executor()
     }

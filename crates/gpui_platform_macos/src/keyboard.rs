@@ -1,5 +1,6 @@
 use gpui_util::collections::FxHashMap;
 use std::ffi::c_void;
+use std::rc::Rc;
 
 use objc2::msg_send;
 
@@ -26,6 +27,10 @@ impl PlatformKeyboardLayout for MacKeyboardLayout {
 
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
+        Rc::new(MacKeyboardMapper::new(self.id()))
     }
 }
 
