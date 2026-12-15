@@ -37,6 +37,7 @@ mod app;
 mod arena;
 mod asset_cache;
 mod assets;
+mod atlas;
 mod color;
 mod easing;
 mod element;
@@ -144,6 +145,7 @@ pub use assets::{
     ImageDecoder, ImageFrame, ImageId, ImageSource, ImgResourceLoader, RenderImage,
     RenderImageParams, RetainAllImageCache, RetainAllImageCacheProvider, retain_all,
 };
+pub use atlas::{AtlasTextureId, AtlasTextureKind, AtlasTile, TileId};
 pub use color::{
     Background, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard, green, hsla,
     linear_color_stop, linear_gradient, opaque_grey, pattern_slash, red, rgb, rgba,
@@ -231,22 +233,21 @@ pub use platform::WindowingModes;
 pub use platform::layer_shell;
 pub use platform::{
     A11yCallbacks, ActivationPolicy, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasKey,
-    AtlasTextureId, AtlasTextureKind, AtlasTile, Autocapitalize, Capslock, ClipboardEntry,
-    ClipboardItem, ClipboardReadError, ClipboardString, CursorStyle, CursorStyleIter, Decorations,
-    DisplayChanges, DisplayEvent, DisplayId, DummyKeyboardMapper, FontData, FrameRequestSource,
-    GenericFontFamily, GraphicalEnvironment, HeadlessAtlas, InputHandler, InvalidKeystrokeError,
-    KEYSTROKE_PARSE_EXPECTED_MESSAGE, KeybindingKeystroke, Keystroke, KeystrokeDisplay,
-    MAX_BUTTONS_PER_SIDE, Menu, MenuItem, Modifiers, NoopTextSystem, OperatingSystem, OsAction,
-    OsMenu, PathPromptOptions, Platform, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
-    PlatformInfo, PlatformInputHandler, PlatformKeyboardLayout, PlatformKeyboardMapper,
-    PlatformTarget, PlatformTextSystem, PlatformWindow, PowerMode, PromptButton, PromptLevel,
-    RequestFrameOptions, ResizeEdge, RunnableMeta, SystemMenuType, SystemNotification,
-    SystemNotificationAction, SystemNotificationResponse, TextInputAction, TextInputConfiguration,
-    TextInputStateChange, TextRenderingMode, ThermalState, TileId, Tiling, TitlebarOptions,
-    UTF16Selection, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowButton,
-    WindowButtonLayout, WindowControls, WindowDecorations, WindowInsets, WindowKind, WindowOptions,
-    WindowParams, WindowVisibility, WindowingRequest, get_gamma_correction_ratios, popup,
-    refresh_interval_from_hz,
+    Autocapitalize, Capslock, ClipboardEntry, ClipboardItem, ClipboardReadError, ClipboardString,
+    CursorStyle, CursorStyleIter, Decorations, DisplayChanges, DisplayEvent, DisplayId,
+    DummyKeyboardMapper, FontData, FrameRequestSource, GenericFontFamily, GraphicalEnvironment,
+    HeadlessAtlas, InputHandler, InvalidKeystrokeError, KEYSTROKE_PARSE_EXPECTED_MESSAGE,
+    KeybindingKeystroke, Keystroke, KeystrokeDisplay, MAX_BUTTONS_PER_SIDE, Menu, MenuItem,
+    Modifiers, NoopTextSystem, OperatingSystem, OsAction, OsMenu, PathPromptOptions, Platform,
+    PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInfo, PlatformInputHandler,
+    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem,
+    PlatformWindow, PowerMode, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
+    RunnableMeta, SystemMenuType, SystemNotification, SystemNotificationAction,
+    SystemNotificationResponse, TextInputAction, TextInputConfiguration, TextInputStateChange,
+    TextRenderingMode, ThermalState, Tiling, TitlebarOptions, UTF16Selection, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowButton, WindowButtonLayout, WindowControls,
+    WindowDecorations, WindowInsets, WindowKind, WindowOptions, WindowParams, WindowVisibility,
+    WindowingRequest, get_gamma_correction_ratios, popup, refresh_interval_from_hz,
 };
 #[doc(hidden)]
 pub use platform::{
@@ -277,9 +278,10 @@ pub use profiler::{
 };
 pub use refineable::{Cascade, CascadeSlot, IsEmpty, Refineable};
 pub use scene::{
-    BorderStyle, DrawOrder, MonochromeSprite, PaddedBool32, PaintNativeView, PaintSurface,
-    PaintedPath, PathPaint, PolychromeSprite, Primitive, PrimitiveBatch, Quad, Scene, Shadow,
-    SpriteAnimationId, SubpixelSprite, Underline, quad_depth, quad_depth_scale,
+    BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32,
+    PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite, Primitive,
+    PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,
+    quad_depth_scale,
 };
 pub use shared_uri::SharedUri;
 pub use spring::{
@@ -324,13 +326,12 @@ pub use view::{AnyView, AnyWeakView, EmptyView, View};
 #[cfg(debug_assertions)]
 pub use window::DebugBelow;
 pub use window::{
-    A11ySubtreeBuilder, AnyWindowHandle, ArenaClearNeeded, ContentMask,
-    DEFAULT_ADDITIONAL_WINDOW_SIZE, DEFAULT_WINDOW_SIZE, DismissEvent, DispatchEventResult,
-    DispatchPhase, ElementId, FallbackPromptRenderer, FocusHandle, FocusId, FocusOutEvent,
-    Focusable, Hitbox, HitboxBehavior, HitboxId, ManagedView, NativeView, NativeViewId, PaintQuad,
-    PendingInputStatus, PendingInputTimeoutStatus, Prompt, PromptHandle, PromptResponse,
-    RenderablePromptHandle, TooltipId, WeakFocusHandle, Window, WindowControlArea, WindowHandle,
-    WindowId, fallback_prompt_renderer, fill, outline, quad,
+    A11ySubtreeBuilder, AnyWindowHandle, ArenaClearNeeded, DEFAULT_ADDITIONAL_WINDOW_SIZE,
+    DEFAULT_WINDOW_SIZE, DismissEvent, DispatchEventResult, DispatchPhase, ElementId,
+    FallbackPromptRenderer, FocusHandle, FocusId, FocusOutEvent, Focusable, Hitbox, HitboxBehavior,
+    ManagedView, NativeView, PaintQuad, PendingInputStatus, PendingInputTimeoutStatus, Prompt,
+    PromptHandle, PromptResponse, RenderablePromptHandle, TooltipId, WeakFocusHandle, Window,
+    WindowControlArea, WindowHandle, WindowId, fallback_prompt_renderer, fill, outline, quad,
 };
 
 #[cfg(not(target_family = "wasm"))]

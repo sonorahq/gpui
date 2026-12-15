@@ -278,8 +278,7 @@ fn generate_shader_bindings(crate_dir: &Path, out_dir: &Path) -> PathBuf {
         gpui_dir.join("src/transformation.rs"),
         gpui_dir.join("src/geometry.rs"),
         gpui_dir.join("src/color.rs"),
-        gpui_dir.join("src/window.rs"),
-        gpui_dir.join("src/platform.rs"),
+        gpui_dir.join("src/atlas.rs"),
     ];
 
     // Source files from this crate
