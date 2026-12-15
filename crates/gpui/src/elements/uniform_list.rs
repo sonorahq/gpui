@@ -4,6 +4,7 @@
 //! measurement. This is much faster than the full layout system, but only works for
 //! elements with uniform height.
 
+use crate::elements::interactivity::UniformChildBounds;
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Element, ElementId, Entity,
     GlobalElementId, Hitbox, InspectorElementId, InteractiveElement, Interactivity, IntoElement,
@@ -80,36 +81,6 @@ pub struct UniformListFrameState {
 pub struct UniformListScrollHandle(pub Rc<RefCell<UniformListScrollState>>);
 
 const SCROLL_TO_BOTTOM: usize = usize::MAX;
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct UniformChildBounds {
-    pub(super) first: Bounds<Pixels>,
-    pub(super) count: usize,
-    padding_top: Pixels,
-    viewport_height: Pixels,
-    flipped: bool,
-}
-
-impl UniformChildBounds {
-    pub(super) fn visible_rows(self, offset: PrecisePixels) -> Range<usize> {
-        let height = PrecisePixels::from(self.first.size.height);
-        if height <= PrecisePixels::ZERO {
-            return 0..0;
-        }
-        let top = -offset;
-        let start = ((top - PrecisePixels::from(self.padding_top)) / height).floor() as usize;
-        let end = ((top + PrecisePixels::from(self.viewport_height)) / height).ceil() as usize;
-        start..end.min(self.count)
-    }
-
-    pub(super) fn flip_index(self, index: usize) -> usize {
-        if self.flipped {
-            self.count - 1 - index
-        } else {
-            index
-        }
-    }
-}
 
 /// Where to place the element scrolled to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -401,16 +372,16 @@ impl Element for UniformList {
             .scroll_handle
             .as_ref()
             .is_some_and(UniformListScrollHandle::y_flipped);
-        let children = UniformChildBounds {
-            first: Bounds::new(
+        let children = UniformChildBounds::new(
+            Bounds::new(
                 padded_bounds.origin,
                 size(content_width, longest_item_size.height),
             ),
-            count: self.item_count,
-            padding_top: padding.top,
-            viewport_height: padded_bounds.size.height,
-            flipped: y_flipped,
-        };
+            self.item_count,
+            padding.top,
+            padded_bounds.size.height,
+            y_flipped,
+        );
         let shared_scroll_to_item = self.scroll_handle.as_mut().and_then(|handle| {
             let mut handle = handle.0.borrow_mut();
             handle.base_handle.set_uniform_children(children);
