@@ -24,7 +24,7 @@ use windows::{
             Controls::{
                 TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TASKDIALOGCONFIG, TD_ERROR_ICON,
                 TD_INFORMATION_ICON, TD_WARNING_ICON, TDF_ALLOW_DIALOG_CANCELLATION,
-                TDN_BUTTON_CLICKED, TaskDialogIndirect,
+                TDF_SIZE_TO_CONTENT, TDN_BUTTON_CLICKED, TaskDialogIndirect,
             },
             Shell::{
                 Common::COMDLG_FILTERSPEC, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
@@ -411,7 +411,7 @@ fn task_dialog(
     let mut config = TASKDIALOGCONFIG {
         cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as _,
         hwndParent: owner,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT,
         pszWindowTitle: title,
         pszMainInstruction: PCWSTR::from_raw(message.as_ptr()),
         cButtons: buttons.len() as _,
