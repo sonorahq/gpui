@@ -3368,8 +3368,12 @@ impl Window {
         self.platform_window.set_input_region(region);
     }
 
-    /// Return the `WindowBounds` to indicate that how a window should be opened
-    /// after it has been closed
+    /// Returns the [`WindowBounds`] to use when reopening this window.
+    ///
+    /// The bounds use the same terms as [`Self::bounds`]. On Windows, maximized
+    /// and fullscreen windows report their restore frame in the logical pixels
+    /// of the display they restore to. On macOS, a zoomed window reports its
+    /// current frame as [`WindowBounds::Windowed`].
     pub fn window_bounds(&self) -> WindowBounds {
         self.platform_window.window_bounds()
     }
@@ -3734,8 +3738,9 @@ impl Window {
     /// platform:
     /// - macOS: the outer frame, including a native titlebar, relative to the
     ///   window's display.
-    /// - Windows: the client area, in the scaled virtual-desktop coordinates
-    ///   that [`PlatformDisplay::bounds`] also uses.
+    /// - Windows: the visible frame, including a native titlebar and the thin
+    ///   visible border but not the invisible resize borders, in the scaled
+    ///   virtual-desktop coordinates that [`PlatformDisplay::bounds`] also uses.
     /// - X11: the window including client-side decoration insets, in X screen
     ///   coordinates.
     /// - Wayland: the surface. Compositors don't report where they place a
@@ -3743,8 +3748,8 @@ impl Window {
     ///   the actual position.
     /// - Web: the canvas, with a zero origin.
     ///
-    /// The size equals [`Self::viewport_size`] except on macOS when the
-    /// window has an opaque native titlebar.
+    /// The size can exceed [`Self::viewport_size`] by the window's frame: a
+    /// native titlebar on macOS and Windows, and the visible border on Windows.
     pub fn bounds(&self) -> Bounds<Pixels> {
         self.platform_window.bounds()
     }

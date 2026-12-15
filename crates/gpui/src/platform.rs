@@ -1275,7 +1275,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Returns the size of the area GPUI lays out and draws into.
     ///
     /// This differs from the size of [`Self::bounds`] when the bounds include a
-    /// frame, such as an opaque native titlebar on macOS.
+    /// frame, such as a native titlebar on macOS or Windows.
     fn content_size(&self) -> Size<Pixels>;
     /// Returns the visible viewport in logical pixels relative to the content origin.
     ///
@@ -3070,6 +3070,9 @@ pub struct WindowParams {
 }
 
 /// Represents the status of how a window should be opened.
+///
+/// The bounds use the same terms as [`crate::Window::bounds`], so bounds saved
+/// from [`crate::Window::window_bounds`] reopen the window where it was.
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum WindowBounds {
     /// Indicates that the window should open in a windowed state with the given bounds.

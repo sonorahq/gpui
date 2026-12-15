@@ -96,8 +96,8 @@ impl WindowsWindowInner {
             WM_MOUSEACTIVATE => Some(MA_ACTIVATE as isize),
             WM_ACTIVATE => self.handle_activate_msg(wparam),
             WM_CREATE => self.handle_create_msg(handle),
-            WM_MOVE => self.handle_move_msg(handle, lparam),
-            WM_SIZE => self.handle_size_msg(wparam, lparam),
+            WM_MOVE => self.handle_move_msg(handle),
+            WM_SIZE => self.handle_size_msg(wparam),
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
@@ -182,27 +182,17 @@ impl WindowsWindowInner {
         }
     }
 
-    fn handle_move_msg(self: &Rc<Self>, handle: HWND, lparam: LPARAM) -> Option<isize> {
-        let origin = logical_point(
-            lparam.signed_loword() as f32,
-            lparam.signed_hiword() as f32,
-            self.state.scale_factor.get(),
-        );
-        self.state.origin.set(origin);
-        // WM_MOVE can precede WM_SIZE, as when restoring a maximized window, so
-        // the previous client size can't tell whether the window changed monitor.
-        // SAFETY: `handle` is the live HWND receiving WM_MOVE on its UI thread.
+    fn handle_move_msg(self: &Rc<Self>, handle: HWND) -> Option<isize> {
+        self.state.sync_geometry();
+        // WM_MOVE can precede WM_SIZE, so the previous client size can't locate the new window.
+        // SAFETY: This is the live HWND receiving WM_MOVE.
         let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
-        // Minimizing also sends WM_MOVE, with no monitor.
         if !monitor.is_invalid() && self.state.display.get().handle != monitor {
             self.set_display(WindowsDisplay::new(
                 WindowsDisplay::display_id_for_monitor(monitor),
             )?);
         }
-        if let Some(mut callback) = self.state.callbacks.moved.take() {
-            callback();
-            self.state.callbacks.moved.set(Some(callback));
-        }
+        self.state.notify_moved();
         Some(0)
     }
 
@@ -221,7 +211,7 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_size_msg(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+    fn handle_size_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
         // reads `IsIconic` at delivery, so one call covers both directions.
         self.report_visibility();
@@ -235,39 +225,28 @@ impl WindowsWindowInner {
             return Some(0);
         }
 
-        let width = lparam.loword().max(1) as i32;
-        let height = lparam.hiword().max(1) as i32;
-        let new_size = size(DevicePixels(width), DevicePixels(height));
-
-        let scale_factor = self.state.scale_factor.get();
-        let mut should_resize_renderer = false;
-        if let Some(restore_from_minimized) = self.state.restore_from_minimized.take() {
+        let restore = self.state.restore_from_minimized.take();
+        let should_resize_renderer = restore.is_none();
+        if let Some(restore_from_minimized) = restore {
             self.state
                 .callbacks
                 .request_frame
                 .set(Some(restore_from_minimized));
-        } else {
-            should_resize_renderer = true;
         }
 
-        self.handle_size_change(new_size, scale_factor, should_resize_renderer);
+        self.handle_size_change(should_resize_renderer);
         Some(0)
     }
 
-    fn handle_size_change(
-        &self,
-        device_size: Size<DevicePixels>,
-        scale_factor: f32,
-        should_resize_renderer: bool,
-    ) {
-        let new_logical_size = device_size.to_pixels(scale_factor);
-
-        self.state.logical_size.set(new_logical_size);
+    fn handle_size_change(&self, should_resize_renderer: bool) {
+        let Some(device_size) = self.state.sync_geometry() else {
+            return;
+        };
         if should_resize_renderer {
             self.state.renderer.borrow_mut().resize(device_size);
         }
         if let Some(mut callback) = self.state.callbacks.resize.take() {
-            callback(new_logical_size, scale_factor);
+            callback(self.state.content_size(), self.state.scale_factor.get());
             self.state.callbacks.resize.set(Some(callback));
         }
     }
@@ -1017,85 +996,26 @@ impl WindowsWindowInner {
             .direct_manipulation
             .set_scale_factor(new_scale_factor);
 
-        if let Some(requested_client_bounds) = self.state.pending_dpi_change_bounds.take() {
-            let rect = calculate_window_rect(requested_client_bounds, &self.state.border_offset);
-            // SAFETY: `handle` is this window's live HWND and `WM_DPICHANGED` runs on the UI thread.
-            unsafe {
-                SetWindowPos(
-                    handle,
-                    None,
-                    rect.left,
-                    rect.top,
-                    rect.right - rect.left,
-                    rect.bottom - rect.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                )
-                .context("unable to apply requested window bounds after dpi has changed")
-                .log_err();
-            }
-        } else if is_maximized {
-            // For a maximized window, Windows suggests its current rect, which has the old
-            // DPI's frame. Windows doesn't reliably fix that up: it skips the move when the
-            // requested rect equals the current one and the client rect doesn't change, as
-            // with a hidden title bar, and it only substitutes the maximized rect for
-            // windows with a maximize box. So ask for the maximized rect at the new DPI:
-            // the work area, overhung on every side by the frame.
+        if is_maximized {
+            // SAFETY: This is the live HWND receiving WM_DPICHANGED.
             let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) };
-            let mut monitor_info: MONITORINFO = unsafe { std::mem::zeroed() };
-            monitor_info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            if unsafe { GetMonitorInfoW(monitor, &mut monitor_info) }.as_bool() {
-                let work_area = monitor_info.rcWork;
-                let (frame, _, _, _) = self.state.border_offset.sides();
-
-                unsafe {
-                    SetWindowPos(
-                        handle,
-                        None,
-                        work_area.left - frame,
-                        work_area.top - frame,
-                        work_area.right - work_area.left + 2 * frame,
-                        work_area.bottom - work_area.top + 2 * frame,
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    )
-                    .context("unable to set maximized window position after dpi has changed")
-                    .log_err();
-                }
-            }
-        } else {
-            let rect = unsafe { &*(lparam.0 as *const RECT) };
-            let width = rect.right - rect.left;
-            let height = rect.bottom - rect.top;
-            unsafe {
-                SetWindowPos(
-                    handle,
-                    None,
-                    rect.left,
-                    rect.top,
-                    width,
-                    height,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-                .context("unable to set window position after dpi has changed")
+            self.state.place_maximized(monitor).log_err();
+        } else if let Some(frame) = self.state.pending_dpi_change_frame.take() {
+            self.state
+                .place_rect(self.state.window_rect_for_frame(frame), SWP_FRAMECHANGED)
                 .log_err();
-            }
+        } else {
+            // SAFETY: WM_DPICHANGED supplies a RECT valid for the duration of this message.
+            let rect = unsafe { *(lparam.0 as *const RECT) };
+            self.state
+                .place_rect(rect, SET_WINDOW_POS_FLAGS::default())
+                .log_err();
         }
 
         // `WM_SIZE` and `WM_MOVE` only arrive if the client area's device-pixel
         // size or origin changed, but both logical values change with the scale
         // either way.
-        let mut client_origin = POINT::default();
-        // SAFETY: `handle` is this window's live HWND on the UI thread.
-        if unsafe { ClientToScreen(handle, &mut client_origin) }.as_bool() {
-            self.state.origin.set(logical_point(
-                client_origin.x as f32,
-                client_origin.y as f32,
-                new_scale_factor,
-            ));
-        }
-        let mut client = RECT::default();
-        unsafe { GetClientRect(handle, &mut client) }.log_err();
-        let device_size = size(DevicePixels(client.right), DevicePixels(client.bottom));
-        self.handle_size_change(device_size, new_scale_factor, true);
+        self.handle_size_change(true);
         self.reconcile_display(handle);
 
         Some(0)
@@ -2156,7 +2076,7 @@ fn hidden_titlebar_getobject_result(hide_title_bar: bool, lparam: LPARAM) -> Opt
     }
 }
 
-fn notify_frame_changed(handle: HWND) {
+pub(crate) fn notify_frame_changed(handle: HWND) {
     unsafe {
         SetWindowPos(
             handle,

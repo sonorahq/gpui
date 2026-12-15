@@ -267,7 +267,7 @@ impl Render for WindowDemo {
                     .detach();
             }))
             .child(button("Resize", |window, _| {
-                let content_size = window.bounds().size;
+                let content_size = window.viewport_size();
                 window.resize(size(content_size.height, content_size.width));
             }))
             .child(button("Prompt", |window, cx| {

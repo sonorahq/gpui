@@ -198,6 +198,20 @@ impl WindowsPlatform {
         Ok(platform)
     }
 
+    /// Serializes tests that open windows on threads of the same process.
+    ///
+    /// Showing and activating a window races with other test windows for the
+    /// foreground. When Windows loses that race it can maximize a window without
+    /// sending `WM_MOVE` or `WM_SIZE`. `.config/nextest.toml` does the same across
+    /// processes.
+    #[cfg(test)]
+    pub(crate) fn lock_desktop_for_test() -> std::sync::MutexGuard<'static, ()> {
+        static DESKTOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        DESKTOP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn create(headless: bool) -> Result<Self> {
         keep_winrt_factories_loaded()?;
         unsafe {
@@ -1982,6 +1996,7 @@ mod tests {
             ClosingWindowWithDialog,
         }
 
+        let _desktop = WindowsPlatform::lock_desktop_for_test();
         for scenario in [
             QuitScenario::OpenWindow,
             QuitScenario::ClosingWindowWithDialog,
@@ -2118,6 +2133,7 @@ mod tests {
             }
         }
 
+        let _desktop = WindowsPlatform::lock_desktop_for_test();
         let platform = Rc::new(WindowsPlatform::for_window_tests()?);
         let outcome = Rc::new(RefCell::new(None));
         Application::with_platform(platform).run({
