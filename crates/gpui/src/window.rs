@@ -11,16 +11,16 @@ use crate::{
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
     BorderStyle, Bounds, BoxShadow, Capslock, ContentMask, Context, Corners, CursorHideMode,
     CursorStyle, Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter,
-    FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, ImageId,
-    InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
-    Keystroke, KeystrokeEvent, LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite,
-    MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams,
-    RenderImage, RenderImageParams, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
-    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, Task, TextInputConfiguration, TextInputStateChange,
+    FileDropEvent, FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
+    HitboxId, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext,
+    KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, Modifiers, ModifiersChangedEvent,
+    MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId,
+    PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems,
+    Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, ResizeEdge,
+    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
+    SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    SystemWindowTab, SystemWindowTabController, Task, TextInputConfiguration, TextInputStateChange,
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
@@ -56,10 +56,8 @@ use itertools::Itertools;
 use objc2_core_foundation::CFRetained;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2_core_video::CVPixelBuffer;
-use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use raw_window_handle::{HandleError, HasDisplayHandle, HasWindowHandle};
 use refineable::Refineable;
-use slotmap::SlotMap;
 use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
@@ -72,16 +70,14 @@ use std::{
     mem,
     ops::Range,
     rc::Rc,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-    },
+    sync::{Arc, atomic::AtomicBool},
     thread::AccessError,
     time::Duration,
 };
 use uuid::Uuid;
 
 pub(crate) mod a11y;
+mod focus;
 mod native_view;
 mod prompts;
 mod replay;
@@ -89,6 +85,9 @@ mod style;
 mod tab_stop;
 
 pub use a11y::A11ySubtreeBuilder;
+use focus::AnyWindowFocusListener;
+pub(crate) use focus::FocusGeneration;
+pub use focus::{FocusOutEvent, Focusable};
 pub use native_view::NativeView;
 use native_view::NativeViewState;
 #[cfg(debug_assertions)]
@@ -99,7 +98,7 @@ use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
 use self::a11y::ROOT_NODE_ID;
 use crate::util::{
-    atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
+    ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
     round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
 };
 pub use prompts::*;
@@ -342,35 +341,6 @@ impl WindowInvalidator {
 
 type AnyObserver = Box<dyn FnMut(&mut Window, &mut App) -> bool + 'static>;
 
-pub(crate) type AnyWindowFocusListener =
-    Box<dyn FnMut(&WindowFocusEvent, &mut Window, &mut App) -> bool + 'static>;
-
-pub(crate) struct WindowFocusEvent {
-    pub(crate) previous_focus_path: SmallVec<[FocusId; 8]>,
-    pub(crate) current_focus_path: SmallVec<[FocusId; 8]>,
-}
-
-impl WindowFocusEvent {
-    pub(crate) fn is_focus_in(&self, focus_id: FocusId) -> bool {
-        !self.previous_focus_path.contains(&focus_id) && self.current_focus_path.contains(&focus_id)
-    }
-
-    pub(crate) fn is_focus_out(&self, focus_id: FocusId) -> bool {
-        self.previous_focus_path.contains(&focus_id) && !self.current_focus_path.contains(&focus_id)
-    }
-}
-
-/// This is provided when subscribing for `Context::on_focus_out` events.
-pub struct FocusOutEvent {
-    /// A weak focus handle representing what was blurred.
-    pub blurred: WeakFocusHandle,
-}
-
-slotmap::new_key_type! {
-    /// A globally unique identifier for a focusable element.
-    pub struct FocusId;
-}
-
 thread_local! {
     /// Fallback arena used when no app-specific arena is active.
     /// In production, each window draw sets CURRENT_ELEMENT_ARENA to the app's arena.
@@ -526,246 +496,6 @@ impl ArenaClearNeeded {
             "ArenaClearNeeded::clear called with a different App than the draw ran against"
         );
         RefCell::borrow_mut(&cx.element_arena).clear();
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct FocusMap {
-    pub(crate) handles: SlotMap<FocusId, FocusRef>,
-    pub(crate) dropped_handles: Vec<FocusId>,
-}
-
-pub(crate) struct FocusRef {
-    pub(crate) ref_count: AtomicUsize,
-    pub(crate) tab_index: isize,
-    pub(crate) tab_stop: bool,
-}
-
-impl FocusId {
-    /// Obtains whether the element associated with this handle is currently focused.
-    pub fn is_focused(&self, window: &Window) -> bool {
-        window.focus == Some(*self)
-    }
-
-    /// Obtains whether the element associated with this handle contains the focused
-    /// element or is itself focused.
-    pub fn contains_focused(&self, window: &Window, cx: &App) -> bool {
-        window
-            .focused(cx)
-            .is_some_and(|focused| self.contains(focused.id, window))
-    }
-
-    /// Obtains whether the element associated with this handle is contained within the
-    /// focused element or is itself focused.
-    pub fn within_focused(&self, window: &Window, cx: &App) -> bool {
-        let focused = window.focused(cx);
-        focused.is_some_and(|focused| focused.id.contains(*self, window))
-    }
-
-    /// Obtains whether this handle contains the given handle in the most recently rendered frame.
-    pub(crate) fn contains(&self, other: Self, window: &Window) -> bool {
-        window
-            .rendered_frame
-            .dispatch_tree
-            .focus_contains(*self, other)
-    }
-}
-
-/// A handle which can be used to track and manipulate the focused element in a window.
-pub struct FocusHandle {
-    pub(crate) id: FocusId,
-    handles: Arc<RwLock<FocusMap>>,
-    /// The index of this element in the tab order.
-    pub tab_index: isize,
-    /// Whether this element can be focused by tab navigation.
-    pub tab_stop: bool,
-}
-
-impl std::fmt::Debug for FocusHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_fmt(format_args!("FocusHandle({:?})", self.id))
-    }
-}
-
-impl FocusHandle {
-    pub(crate) fn new(handles: &Arc<RwLock<FocusMap>>) -> Self {
-        let id = handles.write().handles.insert(FocusRef {
-            ref_count: AtomicUsize::new(1),
-            tab_index: 0,
-            tab_stop: false,
-        });
-
-        Self {
-            id,
-            tab_index: 0,
-            tab_stop: false,
-            handles: handles.clone(),
-        }
-    }
-
-    pub(crate) fn for_id(id: FocusId, handles: &Arc<RwLock<FocusMap>>) -> Option<Self> {
-        let lock = handles.read();
-        let focus = lock.handles.get(id)?;
-        if atomic_incr_if_not_zero(&focus.ref_count) == 0 {
-            return None;
-        }
-        Some(Self {
-            id,
-            tab_index: focus.tab_index,
-            tab_stop: focus.tab_stop,
-            handles: handles.clone(),
-        })
-    }
-
-    /// Sets the tab index of the element associated with this handle.
-    pub fn tab_index(mut self, index: isize) -> Self {
-        self.tab_index = index;
-        if let Some(focus) = self.handles.write().handles.get_mut(self.id) {
-            focus.tab_index = index;
-        }
-        self
-    }
-
-    /// Sets whether the element associated with this handle is a tab stop.
-    ///
-    /// When `false`, the element will not be included in the tab order.
-    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
-        self.tab_stop = tab_stop;
-        if let Some(focus) = self.handles.write().handles.get_mut(self.id) {
-            focus.tab_stop = tab_stop;
-        }
-        self
-    }
-
-    /// Converts this focus handle into a weak variant, which does not prevent it from being released.
-    pub fn downgrade(&self) -> WeakFocusHandle {
-        WeakFocusHandle {
-            id: self.id,
-            handles: Arc::downgrade(&self.handles),
-        }
-    }
-
-    /// Moves the focus to the element associated with this handle.
-    pub fn focus(&self, window: &mut Window, cx: &mut App) {
-        window.focus(self, cx)
-    }
-
-    /// Obtains whether the element associated with this handle is currently focused.
-    pub fn is_focused(&self, window: &Window) -> bool {
-        self.id.is_focused(window)
-    }
-
-    /// Obtains whether the element associated with this handle contains the focused
-    /// element or is itself focused.
-    pub fn contains_focused(&self, window: &Window, cx: &App) -> bool {
-        self.id.contains_focused(window, cx)
-    }
-
-    /// Obtains whether the element associated with this handle is contained within the
-    /// focused element or is itself focused.
-    pub fn within_focused(&self, window: &Window, cx: &mut App) -> bool {
-        self.id.within_focused(window, cx)
-    }
-
-    /// Obtains whether this handle contains the given handle in the most recently rendered frame.
-    pub fn contains(&self, other: &Self, window: &Window) -> bool {
-        self.id.contains(other.id, window)
-    }
-
-    /// Obtains whether the element associated with this handle is part of the most recently rendered frame.
-    pub fn is_rendered(&self, window: &Window) -> bool {
-        window
-            .rendered_frame
-            .dispatch_tree
-            .focusable_node_id(self.id)
-            .is_some()
-    }
-
-    /// Dispatch an action on the element that rendered this focus handle
-    pub fn dispatch_action(&self, action: &dyn Action, window: &mut Window, cx: &mut App) {
-        if let Some(node_id) = window
-            .rendered_frame
-            .dispatch_tree
-            .focusable_node_id(self.id)
-        {
-            window.dispatch_action_on_node(node_id, action, cx)
-        }
-    }
-}
-
-impl Clone for FocusHandle {
-    fn clone(&self) -> Self {
-        Self::for_id(self.id, &self.handles).unwrap()
-    }
-}
-
-impl PartialEq for FocusHandle {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-    }
-}
-
-impl Eq for FocusHandle {}
-
-impl Drop for FocusHandle {
-    fn drop(&mut self) {
-        let handles = self.handles.upgradable_read();
-        let focus = handles.handles.get(self.id).expect("focus handle missing");
-        let previous_count = focus.ref_count.fetch_sub(1, SeqCst);
-        assert_ne!(previous_count, 0, "over-released focus handle");
-        if previous_count == 1 {
-            RwLockUpgradableReadGuard::upgrade(handles)
-                .dropped_handles
-                .push(self.id);
-        }
-    }
-}
-
-/// A weak reference to a focus handle.
-#[derive(Clone, Debug)]
-pub struct WeakFocusHandle {
-    pub(crate) id: FocusId,
-    pub(crate) handles: Weak<RwLock<FocusMap>>,
-}
-
-impl WeakFocusHandle {
-    /// Attempts to upgrade the [WeakFocusHandle] to a [FocusHandle].
-    pub fn upgrade(&self) -> Option<FocusHandle> {
-        let handles = self.handles.upgrade()?;
-        FocusHandle::for_id(self.id, &handles)
-    }
-}
-
-impl PartialEq for WeakFocusHandle {
-    fn eq(&self, other: &WeakFocusHandle) -> bool {
-        self.id == other.id
-    }
-}
-
-impl Eq for WeakFocusHandle {}
-
-impl PartialEq<FocusHandle> for WeakFocusHandle {
-    fn eq(&self, other: &FocusHandle) -> bool {
-        self.id == other.id
-    }
-}
-
-impl PartialEq<WeakFocusHandle> for FocusHandle {
-    fn eq(&self, other: &WeakFocusHandle) -> bool {
-        self.id == other.id
-    }
-}
-
-/// Focusable allows users of your view to easily
-/// focus it (using window.focus_view(cx, view))
-pub trait Focusable: 'static {
-    /// Returns the focus handle associated with this view.
-    fn focus_handle(&self, cx: &App) -> FocusHandle;
-}
-
-impl<V: Focusable> Focusable for Entity<V> {
-    fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.read(cx).focus_handle(cx)
     }
 }
 
@@ -1724,7 +1454,7 @@ pub struct Window {
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     dirty_views: FxHashSet<EntityId>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
-    pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
+    focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
     default_prevented: bool,
     mouse_position: Point<Pixels>,
@@ -1757,11 +1487,11 @@ pub struct Window {
     long_press_capture: Option<EntityId>,
     refreshing: bool,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
-    pub(crate) focus: Option<FocusId>,
+    focus: Option<FocusId>,
     focus_enabled: bool,
     /// Incremented every time focus moves. Used to invalidate a
     /// pending keyboard activation state when focus changes.
-    pub(crate) focus_generation: u64,
+    focus_generation: FocusGeneration,
     pending_input: Option<PendingInput>,
     pending_modifier: ModifierState,
     pub(crate) pending_input_observers: SingleSubscriberSet<AnyObserver>,
@@ -2211,6 +1941,8 @@ impl Window {
 
         #[cfg(not(target_family = "wasm"))]
         if !accessibility_force_disabled {
+            use std::sync::atomic::Ordering::SeqCst;
+
             let mut initial_root_node = accesskit::Node::new(accesskit::Role::Window);
             if let Some(title) = &initial_window_title {
                 initial_root_node.set_label(title.to_string());
@@ -2963,7 +2695,7 @@ impl Window {
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
             focus_enabled: true,
-            focus_generation: 0,
+            focus_generation: FocusGeneration::INITIAL,
             pending_input: None,
             pending_modifier: ModifierState::default(),
             pending_input_observers: SingleSubscriberSet::new(),
@@ -2981,13 +2713,6 @@ impl Window {
                 initial_window_title,
             ),
         })
-    }
-
-    pub(crate) fn new_focus_listener(
-        &self,
-        value: AnyWindowFocusListener,
-    ) -> (Subscription, impl FnOnce() + use<>) {
-        self.focus_listeners.insert_pending(value)
     }
 }
 
@@ -3199,82 +2924,6 @@ impl Window {
     /// Close this window.
     pub fn remove_window(&mut self) {
         self.removed = true;
-    }
-
-    /// Obtain the currently focused [`FocusHandle`]. If no elements are focused, returns `None`.
-    pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
-        self.focus
-            .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
-    }
-
-    /// While focus-lost listeners are being dispatched, returns the closest ancestor of the
-    /// previously focused element that can still receive focus, making it a suitable target
-    /// for focus restoration. Returns `None` at all other times, or when no such ancestor exists.
-    pub fn focus_lost_restore_target(&self, cx: &App) -> Option<FocusHandle> {
-        let (_leaf, ancestors) = self.focus_lost_path.split_last()?;
-        ancestors.iter().rev().find_map(|id| {
-            self.rendered_frame.dispatch_tree.focusable_node_id(*id)?;
-            FocusHandle::for_id(*id, &cx.focus_handles)
-        })
-    }
-
-    /// Move focus to the element associated with the given [`FocusHandle`].
-    pub fn focus(&mut self, handle: &FocusHandle, cx: &mut App) {
-        if !self.focus_enabled || self.focus == Some(handle.id) {
-            return;
-        }
-
-        self.end_composition_before_focusing_native_view(handle.id, cx);
-        self.focus = Some(handle.id);
-        self.sync_native_view_focus();
-        self.focus_generation = self.focus_generation.wrapping_add(1);
-        self.clear_pending_keystrokes(cx);
-
-        self.refresh();
-    }
-
-    /// Remove focus from all elements within this context's window.
-    pub fn blur(&mut self, cx: &mut App) {
-        self.clear_pending_keystrokes(cx);
-
-        if !self.focus_enabled {
-            return;
-        }
-
-        if self.focus.is_some() {
-            self.focus_generation = self.focus_generation.wrapping_add(1);
-        }
-        self.focus = None;
-        self.sync_native_view_focus();
-        self.refresh();
-    }
-
-    /// Blur the window and don't allow anything in it to be focused again.
-    pub fn disable_focus(&mut self, cx: &mut App) {
-        self.blur(cx);
-        self.focus_enabled = false;
-    }
-
-    /// Move focus to next tab stop.
-    pub fn focus_next(&mut self, cx: &mut App) {
-        if !self.focus_enabled {
-            return;
-        }
-
-        if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
-            self.focus(&handle, cx)
-        }
-    }
-
-    /// Move focus to previous tab stop.
-    pub fn focus_prev(&mut self, cx: &mut App) {
-        if !self.focus_enabled {
-            return;
-        }
-
-        if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
-            self.focus(&handle, cx)
-        }
     }
 
     /// Accessor for the text system.
@@ -4575,42 +4224,8 @@ impl Window {
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
         );
-        let current_focus_path = self.rendered_frame.focus_path();
-        let current_window_active = self.rendered_frame.window_active;
-        let mut focus_before_listeners = self.focus;
-
-        if previous_focus_path != current_focus_path
-            || previous_window_active != current_window_active
-        {
-            if !previous_focus_path.is_empty() && current_focus_path.is_empty() {
-                self.focus_lost_path = previous_focus_path.clone();
-                self.focus_lost_listeners
-                    .clone()
-                    .retain(|listener| listener(self, cx));
-                self.focus_lost_path = SmallVec::new();
-                // The focus-lost fallback (e.g. a workspace refocusing itself) may target
-                // an element that isn't part of the element tree, in which case scheduling
-                // a redraw below would dispatch focus-lost again, looping forever. Only
-                // track focus movement caused by the focus listeners.
-                focus_before_listeners = self.focus;
-            }
-
-            let event = WindowFocusEvent {
-                previous_focus_path: if previous_window_active {
-                    previous_focus_path
-                } else {
-                    Default::default()
-                },
-                current_focus_path: if current_window_active {
-                    current_focus_path
-                } else {
-                    Default::default()
-                },
-            };
-            self.focus_listeners
-                .clone()
-                .retain(|listener| listener(&event, self, cx));
-        }
+        let focus_before_listeners =
+            self.dispatch_focus_events(previous_focus_path, previous_window_active, cx);
 
         debug_assert!(self.rendered_entity_stack.is_empty());
         cx.record_frame_entity_accesses(self.handle, self.invalidator.clone());
@@ -6676,7 +6291,7 @@ impl Window {
         if focus_assigned {
             return None;
         }
-        FocusHandle::for_id(self.next_frame.focus?, &cx.focus_handles)
+        cx.focus_handle_for_id(self.next_frame.focus?)
     }
 
     /// Sets the key context for the current element. This context will be used to translate
@@ -6898,55 +6513,6 @@ impl Window {
                 listener(event, window, cx)
             },
         ));
-    }
-
-    /// Register a listener to be called when the given focus handle or one of its descendants receives focus.
-    /// This does not fire if the given focus handle - or one of its descendants - was previously focused.
-    /// Returns a subscription and persists until the subscription is dropped.
-    pub fn on_focus_in(
-        &mut self,
-        handle: &FocusHandle,
-        cx: &mut App,
-        mut listener: impl FnMut(&mut Window, &mut App) + 'static,
-    ) -> Subscription {
-        let focus_id = handle.id;
-        let (subscription, activate) =
-            self.new_focus_listener(Box::new(move |event, window, cx| {
-                if event.is_focus_in(focus_id) {
-                    listener(window, cx);
-                }
-                true
-            }));
-        cx.defer(move |_| activate());
-        subscription
-    }
-
-    /// Register a listener to be called when the given focus handle or one of its descendants loses focus.
-    /// Returns a subscription and persists until the subscription is dropped.
-    pub fn on_focus_out(
-        &mut self,
-        handle: &FocusHandle,
-        cx: &mut App,
-        mut listener: impl FnMut(FocusOutEvent, &mut Window, &mut App) + 'static,
-    ) -> Subscription {
-        let focus_id = handle.id;
-        let (subscription, activate) =
-            self.new_focus_listener(Box::new(move |event, window, cx| {
-                if let Some(blurred_id) = event.previous_focus_path.last().copied()
-                    && event.is_focus_out(focus_id)
-                {
-                    let event = FocusOutEvent {
-                        blurred: WeakFocusHandle {
-                            id: blurred_id,
-                            handles: Arc::downgrade(&cx.focus_handles),
-                        },
-                    };
-                    listener(event, window, cx)
-                }
-                true
-            }));
-        cx.defer(move |_| activate());
-        subscription
     }
 
     fn reset_cursor_style(&self, cx: &mut App) {
@@ -8503,7 +8069,7 @@ impl Window {
             }
             accesskit::Action::Focus => {
                 if let Some(focus_id) = self.a11y.focus_ids.get(&request.target_node).copied()
-                    && let Some(handle) = FocusHandle::for_id(focus_id, &cx.focus_handles)
+                    && let Some(handle) = cx.focus_handle_for_id(focus_id)
                 {
                     self.focus(&handle, cx);
                 }
@@ -9324,47 +8890,6 @@ mod tests {
     };
 
     #[gpui::test]
-    async fn test_focus_handle_release(cx: &mut TestAppContext) {
-        let (handle, survivor) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
-        let handle_id = handle.id;
-        let weak_handle = handle.downgrade();
-        let retained = handle.clone();
-        drop(handle);
-
-        cx.update(|_| {});
-        cx.read(|cx| {
-            let handles = cx.focus_handles.read();
-            assert_eq!(handles.handles.len(), 2);
-            assert!(handles.dropped_handles.is_empty());
-        });
-        assert_eq!(weak_handle.upgrade().as_ref(), Some(&retained));
-
-        cx.background_spawn(async move { drop(retained) }).await;
-        assert_eq!(weak_handle.upgrade(), None);
-        cx.read(|cx| {
-            assert_eq!(cx.focus_handles.read().dropped_handles, [handle_id]);
-        });
-        cx.update(|_| {});
-        cx.read(|cx| {
-            let handles = cx.focus_handles.read();
-            assert_eq!(handles.handles.keys().collect::<Vec<_>>(), [survivor.id]);
-            assert!(handles.dropped_handles.is_empty());
-        });
-
-        let replacements = cx.update(|cx| [cx.focus_handle(), cx.focus_handle()]);
-        assert_eq!(weak_handle.upgrade(), None);
-        cx.update(|cx| {
-            drop(replacements);
-            cx.defer(move |_| drop(survivor));
-        });
-        cx.read(|cx| {
-            let handles = cx.focus_handles.read();
-            assert_eq!(handles.handles.len(), 0);
-            assert!(handles.dropped_handles.is_empty());
-        });
-    }
-
-    #[gpui::test]
     fn test_dropped_focus_handle_blurs_only_its_windows(cx: &mut TestAppContext) {
         let windows = [
             cx.add_window(|_, _| EmptyView),
@@ -9383,8 +8908,14 @@ mod tests {
         windows[2]
             .update(cx, |_, window, cx| window.focus(&other_handle, cx))
             .expect("window exists");
-        windows[3]
-            .update(cx, |_, window, cx| window.focus(&survivor, cx))
+        let survivor_generation = windows[3]
+            .update(cx, |_, window, cx| {
+                window.focus(&survivor, cx);
+                window.focus_generation()
+            })
+            .expect("window exists");
+        let unfocused_generation = windows[4]
+            .update(cx, |_, window, _| window.focus_generation())
             .expect("window exists");
 
         cx.update(|cx| {
@@ -9401,13 +8932,13 @@ mod tests {
         windows[3]
             .update(cx, |_, window, cx| {
                 assert_eq!(window.focused(cx).as_ref(), Some(&survivor));
-                assert_eq!(window.focus_generation, 1);
+                assert_eq!(window.focus_generation(), survivor_generation);
             })
             .expect("window exists");
         windows[4]
             .update(cx, |_, window, _| {
                 assert_eq!(window.focus, None);
-                assert_eq!(window.focus_generation, 0);
+                assert_eq!(window.focus_generation(), unfocused_generation);
             })
             .expect("window exists");
     }

@@ -2507,8 +2507,7 @@ impl PlatformInputHandler {
         let focus_id = self.focus_id;
         self.cx
             .update(|window, cx| {
-                focus_id.is_some()
-                    && window.focus == focus_id
+                focus_id.is_some_and(|id| id.is_focused(window))
                     && self.handler.accepts_text_input(window, cx)
             })
             .unwrap_or(false)

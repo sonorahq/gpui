@@ -18,6 +18,7 @@ use anyhow::{Context as _, Result, anyhow};
 use derive_more::{Deref, DerefMut};
 use futures::{Future, FutureExt, channel::oneshot, future::LocalBoxFuture};
 use itertools::Itertools;
+#[cfg(any(test, gpui_leak_detection))]
 use parking_lot::RwLock;
 use slotmap::SlotMap;
 
@@ -55,20 +56,21 @@ use crate::{
     Action, ActionBuildError, ActivationPolicy, ActivityGuard, AnyView, AnyWindowHandle,
     AppContext, AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
     ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId, EventEmitter,
-    FocusHandle, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId,
-    Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform, PlatformDisplay,
+    FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke,
+    LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform, PlatformDisplay,
     PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority, PromptButton,
     PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle, Reservation,
     SharedString, Subscription, SvgRenderer, SystemNotification, SystemNotificationResponse, Task,
-    TextRenderingMode, TextSystem, ThermalState, Window, WindowAppearance, WindowButtonLayout,
-    WindowHandle, WindowId, WindowingRequest,
+    TextRenderingMode, TextSystem, ThermalState, WeakFocusHandle, Window, WindowAppearance,
+    WindowButtonLayout, WindowHandle, WindowId, WindowingRequest,
     action::ActionRegistry,
     arena::{Arena, ArenaBox},
     colors::{Colors, GlobalColors},
     file_system::{FileSystem, LocalFileSystem},
+    focus::FocusRegistry,
     hash,
     platform::init_app_menus,
-    window::{FocusMap, PromptBuilder, WindowInvalidator},
+    window::{PromptBuilder, WindowInvalidator},
 };
 
 mod async_context;
@@ -991,7 +993,7 @@ pub struct App {
     new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
     window_handles: FxHashMap<WindowId, AnyWindowHandle>,
-    pub(crate) focus_handles: Arc<RwLock<FocusMap>>,
+    focus_handles: FocusRegistry,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
     menus: RefCell<Option<Vec<Menu>>>,
     keyboard_layout: Box<dyn PlatformKeyboardLayout>,
@@ -1148,7 +1150,7 @@ impl App {
                 windows: SlotMap::with_key(),
                 window_update_stack: Vec::new(),
                 window_handles: FxHashMap::default(),
-                focus_handles: Arc::new(RwLock::new(FocusMap::default())),
+                focus_handles: FocusRegistry::default(),
                 keymap: Rc::new(RefCell::new(Keymap::default())),
                 menus: RefCell::new(None),
                 keyboard_layout,
@@ -2529,12 +2531,7 @@ impl App {
 
     /// Repeatedly called during `flush_effects` to handle a focused handle being dropped.
     fn release_dropped_focus_handles(&mut self) {
-        let focus_handles = self.focus_handles.clone();
-        let mut focus_handles = focus_handles.write();
-        let FocusMap {
-            handles,
-            dropped_handles,
-        } = &mut *focus_handles;
+        let dropped_handles = self.focus_handles.reclaim_dropped();
         if dropped_handles.is_empty() {
             return;
         }
@@ -2544,15 +2541,11 @@ impl App {
             .values()
             .filter_map(|window| {
                 let window = window.as_ref()?;
-                dropped_handles
-                    .contains(&window.focus?)
+                window
+                    .has_focus_in(&dropped_handles)
                     .then_some(window.handle)
             })
             .collect::<SmallVec<[_; 1]>>();
-        for handle_id in dropped_handles.drain(..) {
-            handles.remove(handle_id);
-        }
-        drop(focus_handles);
 
         for window_handle in windows {
             window_handle
@@ -3376,7 +3369,15 @@ impl App {
     /// for elements rendered within this window.
     #[track_caller]
     pub fn focus_handle(&self) -> FocusHandle {
-        FocusHandle::new(&self.focus_handles)
+        self.focus_handles.allocate()
+    }
+
+    pub(crate) fn focus_handle_for_id(&self, id: FocusId) -> Option<FocusHandle> {
+        self.focus_handles.get(id)
+    }
+
+    pub(crate) fn weak_focus_handle(&self, id: FocusId) -> WeakFocusHandle {
+        self.focus_handles.weak(id)
     }
 
     /// Tell GPUI that an entity has changed and observers of it should be notified.

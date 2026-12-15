@@ -44,6 +44,7 @@ mod element;
 mod elements;
 mod executor;
 mod file_system;
+mod focus;
 mod geometry;
 mod gestures;
 mod global;
@@ -179,6 +180,7 @@ pub use executor::{
     BackgroundExecutor, DedicatedBuilder, DedicatedExecutor, FallibleTask, ForegroundExecutor,
     Instant, Priority, SchedulerLocalExecutor, SendForegroundExecutor, Task, TaskExt, Timer,
 };
+pub use focus::{FocusHandle, FocusId, WeakFocusHandle};
 pub use geometry::{
     AbsoluteLength, Along, Anchor, Axis, Bounds, BoundsRefinement, Corners, CornersRefinement,
     DefiniteLength, DevicePixels, Edges, EdgesRefinement, GridLocation, GridPlacement, Half,
@@ -328,10 +330,10 @@ pub use window::DebugBelow;
 pub use window::{
     A11ySubtreeBuilder, AnyWindowHandle, ArenaClearNeeded, DEFAULT_ADDITIONAL_WINDOW_SIZE,
     DEFAULT_WINDOW_SIZE, DismissEvent, DispatchEventResult, DispatchPhase, ElementId,
-    FallbackPromptRenderer, FocusHandle, FocusId, FocusOutEvent, Focusable, Hitbox, HitboxBehavior,
-    ManagedView, NativeView, PaintQuad, PendingInputStatus, PendingInputTimeoutStatus, Prompt,
-    PromptHandle, PromptResponse, RenderablePromptHandle, TooltipId, WeakFocusHandle, Window,
-    WindowControlArea, WindowHandle, WindowId, fallback_prompt_renderer, fill, outline, quad,
+    FallbackPromptRenderer, FocusOutEvent, Focusable, Hitbox, HitboxBehavior, ManagedView,
+    NativeView, PaintQuad, PendingInputStatus, PendingInputTimeoutStatus, Prompt, PromptHandle,
+    PromptResponse, RenderablePromptHandle, TooltipId, Window, WindowControlArea, WindowHandle,
+    WindowId, fallback_prompt_renderer, fill, outline, quad,
 };
 
 #[cfg(not(target_family = "wasm"))]

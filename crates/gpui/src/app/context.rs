@@ -1,7 +1,7 @@
 use crate::{
     AnyView, AnyWindowHandle, AppContext, AsyncApp, DispatchPhase, EntityId, EventEmitter,
     FocusHandle, FocusOutEvent, Focusable, Global, Priority, Reservation, Subscription, Task,
-    WeakEntity, WeakFocusHandle, Window, WindowHandle, WindowVisibility, app::Effect,
+    WeakEntity, Window, WindowHandle, WindowVisibility, app::Effect,
 };
 use anyhow::Result;
 use futures::FutureExt;
@@ -11,7 +11,6 @@ use std::{
     borrow::{Borrow, BorrowMut},
     future::Future,
     ops,
-    sync::Arc,
 };
 
 use super::{App, AsyncWindowContext, Entity, KeystrokeEvent};
@@ -527,9 +526,7 @@ impl<'a, T: 'static> Context<'a, T> {
         let (subscription, activate) =
             window.new_focus_listener(Box::new(move |event, window, cx| {
                 view.update(cx, |view, cx| {
-                    if event.previous_focus_path.last() != Some(&focus_id)
-                        && event.current_focus_path.last() == Some(&focus_id)
-                    {
+                    if event.gained_focus(focus_id) {
                         listener(view, window, cx)
                     }
                 })
@@ -576,9 +573,7 @@ impl<'a, T: 'static> Context<'a, T> {
         let (subscription, activate) =
             window.new_focus_listener(Box::new(move |event, window, cx| {
                 view.update(cx, |view, cx| {
-                    if event.previous_focus_path.last() == Some(&focus_id)
-                        && event.current_focus_path.last() != Some(&focus_id)
-                    {
+                    if event.lost_focus(focus_id) {
                         listener(view, window, cx)
                     }
                 })
@@ -599,12 +594,10 @@ impl<'a, T: 'static> Context<'a, T> {
     ) -> Subscription {
         let view = self.weak_entity();
         let (subscription, activate) =
-            window
-                .focus_lost_listeners
-                .insert_pending(Box::new(move |window, cx| {
-                    view.update(cx, |view, cx| listener(view, window, cx))
-                        .is_ok()
-                }));
+            window.new_focus_lost_listener(Box::new(move |window, cx| {
+                view.update(cx, |view, cx| listener(view, window, cx))
+                    .is_ok()
+            }));
         self.defer(|_| activate());
         subscription
     }
@@ -622,15 +615,7 @@ impl<'a, T: 'static> Context<'a, T> {
         let (subscription, activate) =
             window.new_focus_listener(Box::new(move |event, window, cx| {
                 view.update(cx, |view, cx| {
-                    if let Some(blurred_id) = event.previous_focus_path.last().copied()
-                        && event.is_focus_out(focus_id)
-                    {
-                        let event = FocusOutEvent {
-                            blurred: WeakFocusHandle {
-                                id: blurred_id,
-                                handles: Arc::downgrade(&cx.focus_handles),
-                            },
-                        };
+                    if let Some(event) = event.focus_out(focus_id, cx) {
                         listener(view, event, window, cx)
                     }
                 })

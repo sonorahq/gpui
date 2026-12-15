@@ -2811,7 +2811,7 @@ impl Interactivity {
                                     || stroke.key.eq("space"))
                                     && !stroke.modifiers.modified();
                                 *pending_keyboard_down.borrow_mut() =
-                                    is_activation_key.then_some(window.focus_generation);
+                                    is_activation_key.then_some(window.focus_generation());
                             }
                         }
                     });
@@ -2836,7 +2836,7 @@ impl Interactivity {
                                 {
                                     let pending =
                                         std::mem::take(&mut *pending_keyboard_down.borrow_mut());
-                                    if pending != Some(window.focus_generation) {
+                                    if pending != Some(window.focus_generation()) {
                                         return;
                                     }
 
@@ -3414,7 +3414,7 @@ pub struct InteractiveElementState {
     /// matches the window's current one, i.e. focus never moved during the
     /// press (mirroring the browser clearing a control's pressed state on
     /// blur). `None` means no activation key is pending.
-    pub(crate) pending_keyboard_down: Option<Rc<RefCell<Option<u64>>>>,
+    pub(crate) pending_keyboard_down: Option<Rc<RefCell<Option<crate::window::FocusGeneration>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<PrecisePixels>>>>,
     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,

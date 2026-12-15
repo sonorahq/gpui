@@ -196,25 +196,23 @@ impl TabStopMap {
 #[cfg(test)]
 mod tests {
     use itertools::Itertools as _;
-    use parking_lot::RwLock;
 
     use super::TabStopMap;
-    use crate::{FocusHandle, FocusId, window::FocusMap};
-    use std::sync::Arc;
+    use crate::{FocusHandle, FocusId, focus::FocusRegistry};
 
     #[test]
     fn test_tab_handles() {
-        let focus_map = Arc::new(RwLock::new(FocusMap::default()));
+        let focus_map = FocusRegistry::default();
         let mut tab_index_map = TabStopMap::default();
 
         let focus_handles = [
-            FocusHandle::new(&focus_map).tab_stop(true).tab_index(0),
-            FocusHandle::new(&focus_map).tab_stop(true).tab_index(1),
-            FocusHandle::new(&focus_map).tab_stop(true).tab_index(1),
-            FocusHandle::new(&focus_map),
-            FocusHandle::new(&focus_map).tab_index(2),
-            FocusHandle::new(&focus_map).tab_stop(true).tab_index(0),
-            FocusHandle::new(&focus_map).tab_stop(true).tab_index(2),
+            focus_map.allocate().tab_stop(true).tab_index(0),
+            focus_map.allocate().tab_stop(true).tab_index(1),
+            focus_map.allocate().tab_stop(true).tab_index(1),
+            focus_map.allocate(),
+            focus_map.allocate().tab_index(2),
+            focus_map.allocate().tab_stop(true).tab_index(0),
+            focus_map.allocate().tab_stop(true).tab_index(2),
         ];
 
         for handle in focus_handles.iter() {
@@ -293,20 +291,20 @@ mod tests {
 
     #[test]
     fn test_tab_non_stop_filtering() {
-        let focus_map = Arc::new(RwLock::new(FocusMap::default()));
+        let focus_map = FocusRegistry::default();
         let mut tab_index_map = TabStopMap::default();
 
         // Check that we can query next from a non-stop tab
-        let tab_non_stop_1 = FocusHandle::new(&focus_map).tab_stop(false).tab_index(1);
-        let tab_stop_2 = FocusHandle::new(&focus_map).tab_stop(true).tab_index(2);
+        let tab_non_stop_1 = focus_map.allocate().tab_stop(false).tab_index(1);
+        let tab_stop_2 = focus_map.allocate().tab_stop(true).tab_index(2);
         tab_index_map.insert(tab_non_stop_1.clone());
         tab_index_map.insert(tab_stop_2.clone());
         let result = tab_index_map.next(Some(&tab_non_stop_1.id)).unwrap();
         assert_eq!(result.id, tab_stop_2.id);
 
         // Check that we skip over non-stop tabs
-        let tab_stop_0 = FocusHandle::new(&focus_map).tab_stop(true).tab_index(0);
-        let tab_non_stop_0 = FocusHandle::new(&focus_map).tab_stop(false).tab_index(0);
+        let tab_stop_0 = focus_map.allocate().tab_stop(true).tab_index(0);
+        let tab_non_stop_0 = focus_map.allocate().tab_stop(false).tab_index(0);
         tab_index_map.insert(tab_stop_0.clone());
         tab_index_map.insert(tab_non_stop_0);
         let result = tab_index_map.next(Some(&tab_stop_0.id)).unwrap();
@@ -316,7 +314,7 @@ mod tests {
     #[must_use]
     struct TabStopMapTest {
         tab_map: TabStopMap,
-        focus_map: Arc<RwLock<FocusMap>>,
+        focus_map: FocusRegistry,
         expected: Vec<(usize, FocusId)>,
     }
 
@@ -325,25 +323,21 @@ mod tests {
         fn new() -> Self {
             Self {
                 tab_map: TabStopMap::default(),
-                focus_map: Arc::new(RwLock::new(FocusMap::default())),
+                focus_map: FocusRegistry::default(),
                 expected: Vec::default(),
             }
         }
 
         #[must_use]
         fn tab_non_stop(mut self, index: isize) -> Self {
-            let handle = FocusHandle::new(&self.focus_map)
-                .tab_stop(false)
-                .tab_index(index);
+            let handle = self.focus_map.allocate().tab_stop(false).tab_index(index);
             self.tab_map.insert(handle);
             self
         }
 
         #[must_use]
         fn tab_stop(mut self, index: isize, expected: usize) -> Self {
-            let handle = FocusHandle::new(&self.focus_map)
-                .tab_stop(true)
-                .tab_index(index);
+            let handle = self.focus_map.allocate().tab_stop(true).tab_index(index);
             self.expected.push((expected, handle.id));
             self.tab_map.insert(handle);
             self.expected.sort_by_key(|(expected, _)| *expected);
@@ -420,10 +414,10 @@ mod tests {
 
     #[test]
     fn test_insert_after_sorting() {
-        let focus_map = Arc::new(RwLock::new(FocusMap::default()));
+        let focus_map = FocusRegistry::default();
         let mut tab_index_map = TabStopMap::default();
-        let second = FocusHandle::new(&focus_map).tab_stop(true).tab_index(1);
-        let first = FocusHandle::new(&focus_map).tab_stop(true).tab_index(0);
+        let second = focus_map.allocate().tab_stop(true).tab_index(1);
+        let first = focus_map.allocate().tab_stop(true).tab_index(0);
 
         tab_index_map.insert(second.clone());
         assert_eq!(tab_index_map.next(None), Some(second.clone()));
