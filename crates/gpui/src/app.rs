@@ -28,6 +28,8 @@ pub use bench_context::{
     MetricReport, bench_platform,
 };
 pub use context::*;
+use drag::DragState;
+pub use drag::{AnyDrag, ExternalDragPayloadSource};
 pub use entity_map::*;
 use gpui_util::{
     ResultExt,
@@ -52,16 +54,15 @@ use crate::subscription::SingleSubscriberSet;
 use crate::{
     Action, ActionBuildError, ActionRegistry, ActivationPolicy, ActivityGuard, Any, AnyView,
     AnyWindowHandle, AppContext, AppLifecyclePhase, Arena, ArenaBox, Asset, AssetSource,
-    BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError, CursorStyle, DispatchPhase,
-    DisplayChanges, DisplayEvent, DisplayId, EventEmitter, ExternalDragPayload, FileSystem,
-    FocusHandle, FocusMap, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke,
-    LayoutId, LocalFileSystem, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
-    PromptBuilder, PromptButton, PromptHandle, PromptLevel, Render, RenderImage,
-    RenderablePromptHandle, Reservation, SharedString, SubscriberSet, Subscription, SvgRenderer,
-    SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
-    ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
-    WindowInvalidator, WindowingRequest,
+    BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError, DispatchPhase, DisplayChanges,
+    DisplayEvent, DisplayId, EventEmitter, FileSystem, FocusHandle, FocusMap, ForegroundExecutor,
+    Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId, LocalFileSystem, Menu, MenuItem,
+    MissingGlyph, PathPromptOptions, Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, Point, PowerMode, Priority, PromptBuilder, PromptButton, PromptHandle,
+    PromptLevel, Render, RenderImage, RenderablePromptHandle, Reservation, SharedString,
+    SubscriberSet, Subscription, SvgRenderer, SystemNotification, SystemNotificationResponse, Task,
+    TextRenderingMode, TextSystem, ThermalState, Window, WindowAppearance, WindowButtonLayout,
+    WindowHandle, WindowId, WindowInvalidator, WindowingRequest,
     colors::{Colors, GlobalColors},
     hash, init_app_menus,
 };
@@ -70,6 +71,7 @@ mod async_context;
 #[cfg(feature = "bench-support")]
 mod bench_context;
 mod context;
+mod drag;
 mod entity_map;
 #[cfg(any(test, feature = "test-support"))]
 mod headless_app_context;
@@ -965,18 +967,6 @@ impl GpuiMode {
     }
 }
 
-struct PlatformOwnedDrag {
-    source_window: WindowId,
-    state: PlatformOwnedDragState,
-}
-
-enum PlatformOwnedDragState {
-    Suspended(AnyDrag),
-    // A source-window drop consumes `active_drag` before AppKit ends the dragging session, so this
-    // marker can outlive the active drag and is cleaned up by `FileDropEvent::Ended`.
-    RestoredInSourceWindow,
-}
-
 /// Contains the state of the full application, and passed as a reference to a variety of callbacks.
 /// Other [Context] derefs to this type.
 /// You need a reference to an `App` to access the state of a [Entity].
@@ -986,8 +976,7 @@ pub struct App {
     text_system: Arc<TextSystem>,
 
     pub(crate) actions: Rc<ActionRegistry>,
-    pub(crate) active_drag: Option<AnyDrag>,
-    platform_owned_drag: Option<PlatformOwnedDrag>,
+    drag: DragState,
     pub(crate) background_executor: BackgroundExecutor,
     pub(crate) foreground_executor: ForegroundExecutor,
     #[cfg(feature = "profiler")]
@@ -1136,8 +1125,7 @@ impl App {
                 mode: GpuiMode::Production,
                 actions: Rc::new(ActionRegistry::default()),
                 pending_updates: 0,
-                active_drag: None,
-                platform_owned_drag: None,
+                drag: DragState::default(),
                 file_system: Arc::new(LocalFileSystem::new(background_executor.clone())),
                 image_decoder: Arc::new(crate::DefaultImageDecoder),
                 background_executor,
@@ -3306,105 +3294,6 @@ impl App {
         }
     }
 
-    /// Is there currently something being dragged?
-    pub fn has_active_drag(&self) -> bool {
-        self.active_drag.is_some()
-    }
-
-    /// Gets the cursor style of the currently active drag operation.
-    pub fn active_drag_cursor_style(&self) -> Option<CursorStyle> {
-        self.active_drag.as_ref().and_then(|drag| drag.cursor_style)
-    }
-
-    /// Stops active drag and clears any related effects.
-    pub fn stop_active_drag(&mut self, window: &mut Window) -> bool {
-        if self.active_drag.is_some() {
-            self.active_drag = None;
-            if self.platform_owned_drag.as_ref().is_some_and(|drag| {
-                drag.source_window == window.window_handle().window_id()
-                    && matches!(&drag.state, PlatformOwnedDragState::RestoredInSourceWindow)
-            }) {
-                self.platform_owned_drag = None;
-            }
-            window.refresh();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn hand_active_drag_to_platform(&mut self, source_window: WindowId) -> bool {
-        let Some(drag) = self.active_drag.take() else {
-            return false;
-        };
-        self.platform_owned_drag = Some(PlatformOwnedDrag {
-            source_window,
-            state: PlatformOwnedDragState::Suspended(drag),
-        });
-        true
-    }
-
-    pub(crate) fn restore_platform_drag(&mut self, source_window: WindowId) -> bool {
-        let Some(platform_drag) = self
-            .platform_owned_drag
-            .as_mut()
-            .filter(|drag| drag.source_window == source_window)
-        else {
-            return false;
-        };
-        let state = std::mem::replace(
-            &mut platform_drag.state,
-            PlatformOwnedDragState::RestoredInSourceWindow,
-        );
-        let PlatformOwnedDragState::Suspended(drag) = state else {
-            return false;
-        };
-        self.active_drag = Some(drag);
-        true
-    }
-
-    pub(crate) fn hand_restored_drag_to_platform(&mut self, source_window: WindowId) -> bool {
-        let Some(platform_drag) = self.platform_owned_drag.as_mut().filter(|drag| {
-            drag.source_window == source_window
-                && matches!(&drag.state, PlatformOwnedDragState::RestoredInSourceWindow)
-        }) else {
-            return false;
-        };
-        let Some(drag) = self.active_drag.take() else {
-            return false;
-        };
-        platform_drag.state = PlatformOwnedDragState::Suspended(drag);
-        true
-    }
-
-    pub(crate) fn end_platform_drag(&mut self, source_window: WindowId) -> bool {
-        if !self
-            .platform_owned_drag
-            .as_ref()
-            .is_some_and(|drag| drag.source_window == source_window)
-        {
-            return false;
-        }
-        self.platform_owned_drag = None;
-        self.active_drag = None;
-        true
-    }
-
-    /// Sets the cursor style for the currently active drag operation.
-    pub fn set_active_drag_cursor_style(
-        &mut self,
-        cursor_style: CursorStyle,
-        window: &mut Window,
-    ) -> bool {
-        if let Some(ref mut drag) = self.active_drag {
-            drag.cursor_style = Some(cursor_style);
-            window.refresh();
-            true
-        } else {
-            false
-        }
-    }
-
     /// Set the prompt renderer for GPUI. This will replace the default or platform specific
     /// prompts with this custom implementation.
     pub fn set_prompt_builder(
@@ -3865,32 +3754,6 @@ impl<G: Global> DerefMut for GlobalLease<G> {
         self.global.downcast_mut().unwrap()
     }
 }
-
-/// Contains state associated with an active drag operation, started by dragging an element
-/// within the window or by dragging into the app from the underlying platform.
-pub struct AnyDrag {
-    /// The view used to render this drag
-    pub view: AnyView,
-
-    /// The value of the dragged item, to be dropped
-    pub value: Arc<dyn Any>,
-
-    /// This is used to render the dragged item in the same place
-    /// on the original element that the drag was initiated
-    pub cursor_offset: Point<Pixels>,
-
-    /// The cursor style to use while dragging
-    pub cursor_style: Option<CursorStyle>,
-
-    /// Resolves the payload to offer the platform if the drag leaves the window.
-    /// Invoked at most once per drag gesture, at promotion time.
-    pub external_payload_source: Option<ExternalDragPayloadSource>,
-}
-
-/// Lazily resolves the payload handed to the platform when an internal drag is
-/// promoted to a native drag session.
-pub type ExternalDragPayloadSource =
-    Box<dyn FnOnce(&mut Window, &mut App) -> Option<ExternalDragPayload> + 'static>;
 
 /// Contains state associated with a tooltip. You'll only need this struct if you're implementing
 /// tooltip behavior on a custom element. Otherwise, use [Div::tooltip](crate::Interactivity::tooltip).

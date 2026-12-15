@@ -7,17 +7,17 @@ use crate::profiler;
 use crate::subscription::SingleSubscriberSet;
 use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
-    Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
+    Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
     BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
     Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
-    Edges, Effect, Empty, Entity, EntityId, EventEmitter, ExternalPaths, FileDropEvent, FontId,
-    Global, GlobalElementId, GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference,
-    IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
-    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
-    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
-    Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage,
+    Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
+    GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
+    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
+    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
+    MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
+    PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage,
     RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
     SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
     SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
@@ -102,13 +102,6 @@ impl Rems {
     /// Convert from pixels to Rem
     pub fn from_pixels(length: Pixels, window: &Window) -> Self {
         Self(length / window.rem_size())
-    }
-}
-
-impl Render for ExternalPaths {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        // the platform will render icons for the dragged files
-        Empty
     }
 }
 
@@ -4811,12 +4804,8 @@ impl Window {
             element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
             prompt_element = Some(element);
             self.prompt = Some(prompt);
-        } else if let Some(active_drag) = cx.active_drag.take() {
-            let mut element = active_drag.view.clone().into_any_element();
-            let offset = self.mouse_position() - active_drag.cursor_offset;
-            element.prepaint_as_root(offset, AvailableSpace::min_size(), self, cx);
+        } else if let Some(element) = cx.prepaint_drag_preview(self) {
             active_drag_element = Some(element);
-            cx.active_drag = Some(active_drag);
         } else {
             tooltip_element = self.prepaint_tooltip(cx);
         }
@@ -7114,16 +7103,7 @@ impl Window {
             PlatformInput::FileDrop(file_drop) => match file_drop {
                 FileDropEvent::Entered { position, paths } => {
                     self.mouse_position = position;
-                    let source_window = self.handle.window_id();
-                    if !cx.restore_platform_drag(source_window) && cx.active_drag.is_none() {
-                        cx.active_drag = Some(AnyDrag {
-                            value: Arc::new(paths.clone()),
-                            view: cx.new(|_| paths).into(),
-                            cursor_offset: position,
-                            cursor_style: None,
-                            external_payload_source: None,
-                        });
-                    }
+                    cx.enter_platform_file_drag(self.handle.window_id(), position, paths);
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position,
                         pressed_button: Some(MouseButton::Left),
@@ -7149,9 +7129,7 @@ impl Window {
                     })
                 }
                 FileDropEvent::Exited => {
-                    if !cx.hand_restored_drag_to_platform(self.handle.window_id()) {
-                        cx.active_drag.take();
-                    }
+                    cx.exit_platform_file_drag(self.handle.window_id());
                     self.refresh();
                     PlatformInput::FileDrop(FileDropEvent::Exited)
                 }
@@ -7233,21 +7211,9 @@ impl Window {
         if !self.platform_window.can_start_external_drag() {
             return;
         }
-        let Some(payload_source) = cx
-            .active_drag
-            .as_mut()
-            .and_then(|drag| drag.external_payload_source.take())
-        else {
-            return;
-        };
-        let Some(payload) = payload_source(self, cx) else {
-            return;
-        };
-        if self.platform_window.start_external_drag(&payload)
-            && cx.hand_active_drag_to_platform(self.handle.window_id())
-        {
-            self.refresh();
-        }
+        cx.promote_active_drag(self, |window, payload| {
+            window.platform_window.start_external_drag(payload)
+        });
     }
 
     /// Whether recognized touch pans may use the platform's predicted touch
@@ -7429,17 +7395,10 @@ impl Window {
 
         self.rendered_frame.mouse_listeners = mouse_listeners;
 
-        if cx.has_active_drag() {
-            if event.is::<MouseMoveEvent>() {
-                // If this was a mouse move event, redraw the window so that the
-                // active drag can follow the mouse cursor.
-                self.refresh();
-            } else if event.is::<MouseUpEvent>() {
-                // If this was a mouse up event, cancel the active drag and redraw
-                // the window.
-                cx.active_drag = None;
-                self.refresh();
-            }
+        if event.is::<MouseUpEvent>() {
+            cx.finish_mouse_drag(self);
+        } else if event.is::<MouseMoveEvent>() && cx.has_active_drag() {
+            self.refresh();
         }
 
         // Auto-release pointer capture on mouse up
@@ -10949,8 +10908,12 @@ mod tests {
             div()
                 .id("file-drag")
                 .size_full()
-                .on_drag(self.path.clone(), |_, _, _, cx| cx.new(|_| Empty))
-                .external_drag_payload(|path: &PathBuf, _, _| {
+                .on_drag(self.path.clone(), |_, _, _, cx| {
+                    assert!(!cx.has_active_drag());
+                    cx.new(|_| Empty)
+                })
+                .external_drag_payload(|path: &PathBuf, _, cx| {
+                    assert!(cx.has_active_drag());
                     Some(ExternalDragPayload::Files(FileDragPaths::new([(
                         path.clone(),
                         true,
@@ -10958,13 +10921,21 @@ mod tests {
                 })
                 .on_drag_move({
                     let observed_drag_moves = self.observed_drag_moves.clone();
-                    move |event: &DragMoveEvent<PathBuf>, _, _| {
+                    move |event: &DragMoveEvent<PathBuf>, _, cx| {
+                        assert_eq!(event.dragged_item().downcast_ref(), Some(event.drag(cx)));
                         observed_drag_moves.borrow_mut().push(event.event.position);
                     }
                 })
+                .can_drop(|_, _, cx| {
+                    assert!(!cx.has_active_drag());
+                    true
+                })
                 .on_drop({
                     let observed_drops = self.observed_drops.clone();
-                    move |path: &PathBuf, _, _| observed_drops.borrow_mut().push(path.clone())
+                    move |path: &PathBuf, _, cx| {
+                        assert!(!cx.has_active_drag());
+                        observed_drops.borrow_mut().push(path.clone());
+                    }
                 })
         }
     }
@@ -11014,7 +10985,7 @@ mod tests {
                 .to_platform_input(),
                 cx,
             );
-            assert!(cx.active_drag.is_some());
+            assert!(cx.has_active_drag());
         });
         assert!(
             update_result.is_ok(),
@@ -11074,7 +11045,7 @@ mod tests {
                 .to_platform_input(),
                 cx,
             );
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
         });
         assert!(
             update_result.is_ok(),
@@ -11118,12 +11089,11 @@ mod tests {
                 cx,
             );
             assert!(
-                cx.active_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.value.downcast_ref::<ExternalPaths>().is_some())
+                cx.active_drag_value()
+                    .is_some_and(|value| value.is::<ExternalPaths>())
             );
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
             assert_eq!(first_destination_exit_count.get(), 1);
             assert_eq!(second_destination_exit_count.get(), 0);
         });
@@ -11151,15 +11121,14 @@ mod tests {
                 cx,
             );
             assert!(
-                cx.active_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.value.downcast_ref::<ExternalPaths>().is_some())
+                cx.active_drag_value()
+                    .is_some_and(|value| value.is::<ExternalPaths>())
             );
             assert_eq!(first_destination_exit_count.get(), 1);
             assert_eq!(second_destination_exit_count.get(), 0);
 
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
             assert_eq!(first_destination_exit_count.get(), 1);
             assert_eq!(second_destination_exit_count.get(), 1);
         });
@@ -11178,9 +11147,8 @@ mod tests {
                 cx,
             );
             assert!(
-                cx.active_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.value.downcast_ref::<PathBuf>().is_some())
+                cx.active_drag_value()
+                    .is_some_and(|value| value.is::<PathBuf>())
             );
             assert_eq!(
                 successful.observed_drag_moves.borrow().last(),
@@ -11188,7 +11156,7 @@ mod tests {
             );
 
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
 
             window.dispatch_event(
                 FileDropEvent::Entered {
@@ -11199,9 +11167,8 @@ mod tests {
                 cx,
             );
             assert!(
-                cx.active_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.value.downcast_ref::<PathBuf>().is_some())
+                cx.active_drag_value()
+                    .is_some_and(|value| value.is::<PathBuf>())
             );
 
             window.dispatch_event(
@@ -11215,12 +11182,12 @@ mod tests {
                 successful.observed_drops.borrow().as_slice(),
                 std::slice::from_ref(&successful_path)
             );
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
 
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
             window.dispatch_event(FileDropEvent::Ended.to_platform_input(), cx);
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
 
             window.dispatch_event(
                 FileDropEvent::Entered {
@@ -11231,9 +11198,8 @@ mod tests {
                 cx,
             );
             assert!(
-                cx.active_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.value.downcast_ref::<ExternalPaths>().is_some())
+                cx.active_drag_value()
+                    .is_some_and(|value| value.is::<ExternalPaths>())
             );
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
         });
@@ -11254,7 +11220,7 @@ mod tests {
                 .to_platform_input(),
                 cx,
             );
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
 
             window.dispatch_event(
                 FileDropEvent::Entered {
@@ -11265,12 +11231,11 @@ mod tests {
                 cx,
             );
             assert!(
-                cx.active_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.value.downcast_ref::<PathBuf>().is_some())
+                cx.active_drag_value()
+                    .is_some_and(|value| value.is::<PathBuf>())
             );
             assert!(cx.stop_active_drag(window));
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
         });
         assert!(
             update_result.is_ok(),
@@ -11291,7 +11256,7 @@ mod tests {
                 .to_platform_input(),
                 cx,
             );
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
             window.remove_window();
         });
         assert!(
@@ -11314,7 +11279,7 @@ mod tests {
                     cx,
                 );
             }
-            assert!(cx.active_drag.is_some());
+            assert!(cx.has_active_drag());
         });
         assert!(
             update_result.is_ok(),

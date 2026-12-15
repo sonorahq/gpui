@@ -75,9 +75,8 @@ pub struct DragMoveEvent<T> {
 impl<T: 'static> DragMoveEvent<T> {
     /// Returns the drag state for this event.
     pub fn drag<'b>(&self, cx: &'b App) -> &'b T {
-        cx.active_drag
-            .as_ref()
-            .and_then(|drag| drag.value.downcast_ref::<T>())
+        cx.active_drag_value()
+            .and_then(|value| value.downcast_ref::<T>())
             .expect("DragMoveEvent is only valid when the stored active drag is of the same type.")
     }
 
@@ -364,15 +363,15 @@ impl Interactivity {
         self.mouse_move_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Capture
-                    && let Some(drag) = &cx.active_drag
-                    && drag.value.as_ref().type_id() == TypeId::of::<T>()
+                    && let Some(value) = cx.active_drag_value()
+                    && value.is::<T>()
                 {
                     (listener)(
                         &DragMoveEvent {
                             event: event.clone(),
                             bounds: hitbox.bounds,
                             drag: PhantomData,
-                            dragged_item: Arc::clone(&drag.value),
+                            dragged_item: Arc::clone(value),
                         },
                         window,
                         cx,
@@ -2707,8 +2706,10 @@ impl Interactivity {
                                                 global_id, hitbox, &style, window, cx,
                                             );
 
-                                            if let Some(drag) = cx.active_drag.as_ref() {
-                                                if let Some(mouse_cursor) = drag.cursor_style {
+                                            if cx.has_active_drag() {
+                                                if let Some(mouse_cursor) =
+                                                    cx.active_drag_cursor_style()
+                                                {
                                                     window.set_window_cursor_style(mouse_cursor);
                                                 }
                                             } else {
@@ -2991,7 +2992,7 @@ impl Interactivity {
 
         if self.hover_style.is_some()
             || self.base_style.mouse_cursor.is_some()
-            || cx.active_drag.is_some() && !self.drag_over_styles.is_empty()
+            || cx.has_active_drag() && !self.drag_over_styles.is_empty()
         {
             let hitbox = hitbox.clone();
             let hover_state = self.hover_style.as_ref().and_then(|_| {
@@ -3051,30 +3052,28 @@ impl Interactivity {
             let hitbox = hitbox.clone();
             window.on_mouse_event({
                 move |_: &MouseUpEvent, phase, window, cx| {
-                    if let Some(drag) = &cx.active_drag
-                        && phase == DispatchPhase::Bubble
-                        && hitbox.is_hovered(window)
-                    {
-                        let drag_state_type = drag.value.as_ref().type_id();
-                        for (drop_state_type, listener) in &drop_listeners {
-                            if *drop_state_type == drag_state_type {
-                                let drag = cx
-                                    .active_drag
-                                    .take()
-                                    .expect("checked for type drag state type above");
-
-                                let mut can_drop = true;
-                                if let Some(predicate) = &can_drop_predicate {
-                                    can_drop = predicate(drag.value.as_ref(), window, cx);
-                                }
-
-                                if can_drop {
-                                    listener(drag.value.as_ref(), window, cx);
-                                    window.refresh();
-                                    cx.stop_propagation();
-                                }
-                            }
+                    if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                        return;
+                    }
+                    let Some(value) = cx.active_drag_value() else {
+                        return;
+                    };
+                    let drag_state_type = value.as_ref().type_id();
+                    for (drop_state_type, listener) in &drop_listeners {
+                        if *drop_state_type != drag_state_type {
+                            continue;
                         }
+                        cx.dispatch_drag_drop(|value, cx| {
+                            if let Some(predicate) = &can_drop_predicate
+                                && !predicate(value, window, cx)
+                            {
+                                return;
+                            }
+                            listener(value, window, cx);
+                            window.refresh();
+                            cx.stop_propagation();
+                        })
+                        .expect("checked for an active drag of this type above");
                     }
                 }
             });
@@ -3146,7 +3145,7 @@ impl Interactivity {
                                     })
                                         as ExternalDragPayloadSource
                                 });
-                            cx.active_drag = Some(AnyDrag {
+                            cx.start_local_drag(AnyDrag {
                                 view: drag,
                                 value: listener.value,
                                 cursor_offset,
@@ -3641,35 +3640,29 @@ impl Interactivity {
             }
         }
 
-        if let Some(hitbox) = hitbox {
-            if let Some(drag) = cx.active_drag.take() {
-                let mut can_drop = true;
-                if let Some(can_drop_predicate) = &self.can_drop_predicate {
-                    can_drop = can_drop_predicate(drag.value.as_ref(), window, cx);
+        if let Some(hitbox) = hitbox
+            && let Some(cursor_style) = cx.style_drag_over(|value, cx| {
+                if let Some(predicate) = &self.can_drop_predicate
+                    && !predicate(value, window, cx)
+                {
+                    return;
                 }
-
-                if can_drop {
-                    for (state_type, group_drag_style) in &self.group_drag_over_styles {
-                        if let Some(group_hitbox_id) =
-                            GroupHitboxes::get(&group_drag_style.group, cx)
-                            && *state_type == drag.value.as_ref().type_id()
-                            && group_hitbox_id.is_hovered(window)
-                        {
-                            style.refine(&group_drag_style.style);
-                        }
-                    }
-
-                    for (state_type, build_drag_over_style) in &self.drag_over_styles {
-                        if *state_type == drag.value.as_ref().type_id() && hitbox.is_hovered(window)
-                        {
-                            style.refine(&build_drag_over_style(drag.value.as_ref(), window, cx));
-                        }
+                for (state_type, group_drag_style) in &self.group_drag_over_styles {
+                    if let Some(group_hitbox_id) = GroupHitboxes::get(&group_drag_style.group, cx)
+                        && *state_type == value.type_id()
+                        && group_hitbox_id.is_hovered(window)
+                    {
+                        style.refine(&group_drag_style.style);
                     }
                 }
-
-                style.mouse_cursor = drag.cursor_style;
-                cx.active_drag = Some(drag);
-            }
+                for (state_type, build_drag_over_style) in &self.drag_over_styles {
+                    if *state_type == value.type_id() && hitbox.is_hovered(window) {
+                        style.refine(&build_drag_over_style(value, window, cx));
+                    }
+                }
+            })
+        {
+            style.mouse_cursor = cursor_style;
         }
 
         if let Some(element_state) = element_state {
