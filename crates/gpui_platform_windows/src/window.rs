@@ -2129,6 +2129,43 @@ mod tests {
 
     #[cfg(feature = "d3d11")]
     #[test]
+    fn stale_hover_only_updates_the_cached_cursor() -> anyhow::Result<()> {
+        use crate::{WM_GPUI_CURSOR_STYLE_CHANGED, util::load_cursor};
+        use gpui::CursorStyle;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{SendMessageW, SetCursor},
+        };
+
+        let Some((cached, displayed, hand, arrow)) = with_custom_title_bar(|_, hwnd, _| {
+            let inner = super::window_from_hwnd(hwnd).unwrap();
+            let arrow = load_cursor(CursorStyle::Arrow).unwrap();
+            let hand = load_cursor(CursorStyle::PointingHand).unwrap();
+            // The hidden window cannot own the pointer, even with a pending mouse leave.
+            inner.state.hovered.set(true);
+            // SAFETY: Both shared cursors and the test HWND remain valid through dispatch.
+            let displayed = unsafe {
+                let previous = SetCursor(Some(arrow));
+                SendMessageW(
+                    hwnd,
+                    WM_GPUI_CURSOR_STYLE_CHANGED,
+                    Some(WPARAM(inner.validation_number)),
+                    Some(LPARAM(hand.0 as isize)),
+                );
+                SetCursor((!previous.is_invalid()).then_some(previous))
+            };
+            (inner.state.current_cursor.get(), displayed, hand, arrow)
+        })?
+        else {
+            return Ok(());
+        };
+        assert_eq!(cached, Some(hand));
+        assert_eq!(displayed, arrow);
+        Ok(())
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
     fn custom_title_bar_keeps_the_client_below_the_visible_frame() -> anyhow::Result<()> {
         use windows::Win32::UI::WindowsAndMessaging::{GetWindowInfo, WINDOWINFO};
         if crate::util::windows_build_number() < 22000 {
