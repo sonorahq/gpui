@@ -77,9 +77,14 @@ pub(crate) enum SystemPowerEvent {
     ModeChanged(PowerMode),
 }
 
+pub(crate) type LinuxTextSystem = cfg_select! {
+    any(feature = "wayland", feature = "x11") => crate::linux::CosmicTextSystem,
+    _ => gpui::NoopTextSystem,
+};
+
 pub(crate) struct LinuxCommon {
     pub(crate) foreground_executor: ForegroundExecutor,
-    pub(crate) text_system: Arc<dyn PlatformTextSystem>,
+    pub(crate) text_system: Arc<LinuxTextSystem>,
     pub(crate) appearance: WindowAppearance,
     pub(crate) auto_hide_scrollbars: bool,
     pub(crate) button_layout: WindowButtonLayout,
@@ -117,10 +122,10 @@ impl LinuxCommon {
         let (main_sender, main_receiver) = PriorityQueueCalloopReceiver::new();
         let (power_sender, power_receiver) = calloop::channel::channel();
 
-        #[cfg(any(feature = "wayland", feature = "x11"))]
-        let text_system = Arc::new(crate::linux::CosmicTextSystem::new("IBM Plex Sans"));
-        #[cfg(not(any(feature = "wayland", feature = "x11")))]
-        let text_system = Arc::new(gpui::NoopTextSystem::new());
+        let text_system = Arc::new(cfg_select! {
+            any(feature = "wayland", feature = "x11") => LinuxTextSystem::new("IBM Plex Sans"),
+            _ => LinuxTextSystem::new(),
+        });
 
         let callbacks = PlatformHandlers::default();
 

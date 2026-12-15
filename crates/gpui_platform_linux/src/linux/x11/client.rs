@@ -646,6 +646,15 @@ impl X11Client {
                         XDPEvent::CursorTheme(_) | XDPEvent::CursorSize(_) => {
                             // noop, X11 manages this for us.
                         }
+                        XDPEvent::TextRenderingMode(mode) => {
+                            if client.with_common(|common| {
+                                common.text_system.set_system_rendering_mode(mode)
+                            }) {
+                                for window in client.0.borrow().windows.values() {
+                                    window.window.request_redraw();
+                                }
+                            }
+                        }
                         XDPEvent::TextScaleFactor(_) => {
                             // noop, the desktop already folds this into `Xft.dpi`, which
                             // the scale factor comes from.

@@ -1198,6 +1198,21 @@ impl WaylandConnection {
                             client.cursor.set_size(size);
                         }
                     }
+                    XDPEvent::TextRenderingMode(mode) => {
+                        if let Some(client) = client.0.upgrade() {
+                            let client = client.borrow();
+                            if client
+                                .common
+                                .borrow()
+                                .text_system
+                                .set_system_rendering_mode(mode)
+                            {
+                                for window in client.windows.values() {
+                                    window.request_redraw();
+                                }
+                            }
+                        }
+                    }
                     XDPEvent::TextScaleFactor(scale) => {
                         if let Some(client) = client.0.upgrade() {
                             let common = client.borrow().common.clone();
