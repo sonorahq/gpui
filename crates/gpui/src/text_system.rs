@@ -1500,8 +1500,8 @@ pub struct FontMetrics {
     /// The height of a lowercase x.
     pub x_height: f32,
 
-    /// The outer limits of the area that the font covers.
-    /// Corresponds to the xMin / xMax / yMin / yMax values in the OpenType `head` table
+    /// The font-wide bounds in unscaled, y-up font units, corresponding to the
+    /// OpenType `head` table. Variable instances can extend beyond these bounds.
     pub bounding_box: Bounds<f32>,
 }
 

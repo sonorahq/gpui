@@ -93,7 +93,12 @@ fn reflow(case: &&str, cx: &mut BenchAppContext) {
     cx.bench_iter(|_| batch());
 }
 
-fn shape(window: &Window, len: usize, decorated: bool) -> WrappedLine {
+fn shape(
+    window: &Window,
+    len: usize,
+    decorated: bool,
+    wrap_width: Option<gpui::Pixels>,
+) -> WrappedLine {
     let text = "abcdefgh".repeat(len / 8);
     let run = TextRun {
         len: if decorated { 8 } else { len },
@@ -124,20 +129,14 @@ fn shape(window: &Window, len: usize, decorated: bool) -> WrappedLine {
     };
     let line = window
         .text_system()
-        .shape_text(
-            text.into(),
-            px(12.),
-            &runs,
-            (len > 16).then_some(px(600.)),
-            None,
-        )
+        .shape_text(text.into(), px(12.), &runs, wrap_width, None)
         .unwrap()
         .remove(0);
     assert_eq!(
         line.runs().iter().map(|r| r.glyphs.len()).sum::<usize>(),
         len
     );
-    assert_eq!(line.wrap_boundaries().is_empty(), len == 16);
+    assert_eq!(line.wrap_boundaries().is_empty(), wrap_width.is_none());
     line
 }
 
@@ -167,16 +166,21 @@ impl Render for TextFrame {
 }
 
 fn frames() -> Vec<&'static str> {
-    vec!["labels", "wrapped", "decorated"]
+    vec!["labels", "wrapped", "decorated", "clipped"]
 }
 
 #[gpui::bench(inputs = frames(), input_name = "frame", group = "LineLayout", fps = 120)]
 fn paint(case: &&str, cx: &mut BenchAppContext) {
     let mut window = cx.add_empty_window();
     window.simulate_resize(size(px(1280.), px(800.)));
-    let len = if *case == "labels" { 16 } else { 3200 };
+    let (len, wrap_width) = match *case {
+        "labels" => (16, None),
+        "clipped" => (32_000, None),
+        "wrapped" | "decorated" => (3200, Some(px(600.))),
+        case => unreachable!("{case}"),
+    };
     let view = window.update(|window, cx| {
-        let line = Rc::new(shape(window, len, *case == "decorated"));
+        let line = Rc::new(shape(window, len, *case == "decorated", wrap_width));
         window.replace_root(cx, |_, _| TextFrame { line, renders: 0 })
     });
     cx.run_until_idle();
@@ -191,7 +195,11 @@ fn paint(case: &&str, cx: &mut BenchAppContext) {
         assert!(view.read(cx).renders > before);
         let scene = window.rendered_scene();
         let glyphs = scene.monochrome_sprites.len() + scene.subpixel_sprites.len();
-        assert_eq!(glyphs, if len == 16 { 6400 } else { len });
+        if *case == "clipped" {
+            assert!((100..300).contains(&glyphs), "{glyphs}");
+        } else {
+            assert_eq!(glyphs, if len == 16 { 6400 } else { len });
+        }
         if *case == "decorated" {
             assert!(scene.quads.len() >= 200 && scene.underlines.len() >= 200);
             let blue = gpui::Hsla::from(rgb(0x2244aa));
@@ -244,7 +252,7 @@ fn cases() -> Vec<Case> {
 fn query(case: &Case, cx: &mut BenchAppContext) {
     let Case(kind, len) = *case;
     let mut window = cx.add_empty_window();
-    let line = window.update(|window, _| shape(window, len, false));
+    let line = window.update(|window, _| shape(window, len, false, (len > 16).then_some(px(600.))));
     let height = px(18.);
     let queries = (0..256)
         .map(|i| {

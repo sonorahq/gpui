@@ -118,6 +118,29 @@ fn svg_uses_fonts_registered_on_the_shared_text_system() -> Result<()> {
 }
 
 #[test]
+fn typographic_bounds_follow_the_outline_not_the_advance() -> Result<()> {
+    let system = gpui_platform::current_text_system();
+    system.add_fonts(vec![Cow::Borrowed(VARIABLE_FONT)])?;
+    for (weight, width) in [(FontWeight::NORMAL, 100.), (FontWeight::BOLD, 250.)] {
+        let id = system.font_id(&Font {
+            weight,
+            ..font("GpuiTestVariable")
+        })?;
+        let stem = system.glyph_for_char(id, 'l').context("missing stem")?;
+        let space = system.glyph_for_char(id, ' ').context("missing space")?;
+        assert_eq!(system.advance(id, stem)?.width.round(), 600.);
+        assert_eq!(system.advance(id, space)?.width.round(), 600.);
+        let bounds = system.typographic_bounds(id, stem)?;
+        assert_eq!(bounds.size.map(f32::round), gpui::size(width, 700.));
+        assert_eq!(
+            system.typographic_bounds(id, space)?.size,
+            gpui::size(0., 0.)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn variable_font_draws_bold_with_its_bold_instance() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
     text_system.add_fonts(vec![Cow::Borrowed(VARIABLE_FONT)])?;

@@ -898,10 +898,6 @@ impl<'a> PlacedLine<'a> {
         self.origin.y + self.line_height * ix
     }
 
-    pub(super) fn last_row_y(self) -> Pixels {
-        self.row_y(self.boundaries.len())
-    }
-
     pub(super) fn rows(self) -> impl ExactSizeIterator<Item = PlacedRow<'a>> {
         VisualRow::rows(self.layout, self.boundaries)
             .enumerate()
