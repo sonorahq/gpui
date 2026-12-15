@@ -83,7 +83,8 @@ pub(crate) struct WindowsWindowState {
     pub(crate) click_state: ClickState,
     /// Windows owns the cursor on resize borders until the next WM_SETCURSOR.
     pub(crate) resizing_cursor: Cell<bool>,
-    pub(crate) nc_button_pressed: Cell<Option<u32>>,
+    pub(crate) caption_button_press: Cell<CaptionButtonPress>,
+    pub(crate) pending_caption_cancel: Cell<Option<Task<()>>>,
 
     pub(crate) display: Cell<WindowsDisplay>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
@@ -165,7 +166,7 @@ impl WindowsWindowState {
         let last_reported_capslock = None;
         let hovered = false;
         let click_state = ClickState::new();
-        let nc_button_pressed = None;
+        let caption_button_press = CaptionButtonPress::default();
 
         let direct_manipulation = DirectManipulationHandler::new(hwnd, scale_factor)
             .context("initializing Direct Manipulation")?;
@@ -195,7 +196,8 @@ impl WindowsWindowState {
             force_render_pending: Cell::new(false),
             click_state,
             resizing_cursor: Cell::new(false),
-            nc_button_pressed: Cell::new(nc_button_pressed),
+            caption_button_press: Cell::new(caption_button_press),
+            pending_caption_cancel: Cell::new(None),
             display: Cell::new(display),
             fullscreen: Cell::new(fullscreen),
             pending_dpi_change_bounds: Cell::new(None),
@@ -1584,6 +1586,40 @@ fn drop_files_global(paths: &FileDragPaths) -> Result<Owned<HGLOBAL>> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CaptionButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+impl CaptionButton {
+    pub(crate) fn from_hit(hit: u32) -> Option<Self> {
+        match hit {
+            HTMINBUTTON => Some(Self::Minimize),
+            HTMAXBUTTON => Some(Self::Maximize),
+            HTCLOSE => Some(Self::Close),
+            _ => None,
+        }
+    }
+}
+
+/// Tracks capture separately from permission to perform the caption action.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum CaptionButtonPress {
+    #[default]
+    Idle,
+    /// The app consumed the down but still needs a matching release.
+    AppHandled,
+    Held(CaptionButton),
+}
+
+impl CaptionButtonPress {
+    pub(crate) fn is_held(self) -> bool {
+        self != Self::Idle
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ClickState {
     button: Cell<MouseButton>,
@@ -2079,13 +2115,189 @@ fn is_cloaked(hwnd: HWND) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClickState, WindowBorderOffset, calculate_client_rect, calculate_window_rect,
-        drop_files_global, system_backdrop,
+        CaptionButton, ClickState, WindowBorderOffset, calculate_client_rect,
+        calculate_window_rect, drop_files_global, system_backdrop,
     };
     use anyhow::Context as _;
     use gpui::{Bounds, DevicePixels, FileDragPaths, MouseButton, point, px, size};
     use std::{cell::Cell, path::PathBuf, time::Duration};
     use windows::Win32::UI::Shell::HDROP;
+    use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON};
+
+    #[test]
+    fn caption_capture_loss_balances_mouse_down() -> anyhow::Result<()> {
+        use gpui::{DispatchEventResult, PlatformInput};
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::WPARAM,
+            UI::{
+                Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
+                WindowsAndMessaging::{
+                    SendMessageW, WM_CANCELMODE, WM_LBUTTONDOWN, WM_NCLBUTTONDOWN,
+                },
+            },
+        };
+
+        let mut counts = Vec::new();
+        for (propagate, next_press) in [(true, false), (false, false), (true, true)] {
+            let (captured, released, releases) = with_custom_title_bar(move |_, hwnd, _, _| {
+                let inner = super::window_from_hwnd(hwnd).unwrap();
+                let releases = Rc::new(Cell::new(0));
+                inner.state.callbacks.input.set(Some(Box::new({
+                    let releases = releases.clone();
+                    move |event| {
+                        if let PlatformInput::MouseUp(event) = event
+                            && event.button == MouseButton::Left
+                        {
+                            releases.set(releases.get() + 1);
+                        }
+                        DispatchEventResult {
+                            propagate,
+                            default_prevented: false,
+                        }
+                    }
+                })));
+                // SAFETY: Both HWNDs are live on this UI thread. The messages carry no pointers.
+                unsafe {
+                    SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCLOSE as usize)), None);
+                    let captured = GetCapture() == hwnd;
+                    if propagate {
+                        SendMessageW(hwnd, WM_CANCELMODE, None, None);
+                    } else {
+                        SetCapture(inner.platform_window_handle);
+                        ReleaseCapture().unwrap();
+                    }
+                    let released = GetCapture().is_invalid();
+                    if next_press {
+                        SendMessageW(hwnd, WM_LBUTTONDOWN, None, None);
+                        ReleaseCapture().unwrap();
+                    }
+                    (captured, released, releases)
+                }
+            })?;
+            assert!(captured && released);
+            counts.push(releases.get());
+        }
+        assert_eq!(counts, [1, 1, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn captured_caption_release_respects_resize_border() -> anyhow::Result<()> {
+        use gpui::{DispatchEventResult, PlatformInput, WindowControlArea};
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::{LPARAM, POINT, RECT, WPARAM},
+            Graphics::Gdi::ScreenToClient,
+            UI::{
+                Input::KeyboardAndMouse::GetCapture,
+                WindowsAndMessaging::{
+                    GetWindowRect, HTTOP, MSG, PM_REMOVE, PeekMessageW, SendMessageW, WM_CLOSE,
+                    WM_LBUTTONUP, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+                },
+            },
+        };
+
+        let (border, results) = with_custom_title_bar(|_, hwnd, _, _| {
+            let inner = super::window_from_hwnd(hwnd).unwrap();
+            let pack = |p: POINT| LPARAM((p.x as u16 as u32 | (p.y as u32) << 16) as isize);
+            // SAFETY: The HWND belongs to this thread, and rect and edge are writable.
+            let (down, edge, border) = unsafe {
+                let mut rect = RECT::default();
+                GetWindowRect(hwnd, &mut rect).unwrap();
+                let mut edge = POINT {
+                    x: (rect.left + rect.right) / 2,
+                    y: rect.top + 2,
+                };
+                let down = pack(POINT {
+                    x: edge.x,
+                    y: edge.y + 32,
+                });
+                inner
+                    .state
+                    .callbacks
+                    .hit_test_window_control
+                    .set(Some(Box::new(|| Some(WindowControlArea::Close))));
+                let border = SendMessageW(hwnd, WM_NCHITTEST, None, Some(pack(edge))).0;
+                ScreenToClient(hwnd, &mut edge).ok().unwrap();
+                (down, edge, border)
+            };
+            let inside = POINT { x: 32, y: 32 };
+            let results = [
+                (POINT { x: -20, y: -20 }, None, true),
+                (edge, Some(WindowControlArea::Close), true),
+                (inside, Some(WindowControlArea::Max), true),
+                (inside, Some(WindowControlArea::Close), false),
+                (inside, Some(WindowControlArea::Close), true),
+            ]
+            .map(|(position, area, propagate)| {
+                let hit = Rc::new(Cell::new(Some(WindowControlArea::Close)));
+                inner
+                    .state
+                    .callbacks
+                    .hit_test_window_control
+                    .set(Some(Box::new({
+                        let hit = hit.clone();
+                        move || hit.get()
+                    })));
+                inner.state.callbacks.input.set(Some(Box::new(move |event| {
+                    if matches!(event, PlatformInput::MouseUp(_)) {
+                        hit.set(area);
+                    }
+                    DispatchEventResult {
+                        propagate: propagate || !matches!(event, PlatformInput::MouseDown(_)),
+                        default_prevented: false,
+                    }
+                })));
+                // SAFETY: Send coordinates to this live HWND and remove only its close requests.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_NCLBUTTONDOWN,
+                        Some(WPARAM(HTCLOSE as usize)),
+                        Some(down),
+                    );
+                    let captured = GetCapture() == hwnd;
+                    SendMessageW(hwnd, WM_LBUTTONUP, None, Some(pack(position)));
+                    let close = || {
+                        PeekMessageW(
+                            &mut MSG::default(),
+                            Some(hwnd),
+                            WM_CLOSE,
+                            WM_CLOSE,
+                            PM_REMOVE,
+                        )
+                        .as_bool()
+                    };
+                    (captured, GetCapture().is_invalid(), close(), close())
+                }
+            });
+            (border, results)
+        })?;
+        assert_eq!(border, HTTOP as isize);
+        for (captured, released, _, duplicate) in results {
+            assert!(captured && released && !duplicate);
+        }
+        assert_eq!(
+            results.map(|(_, _, close, _)| close),
+            [false, false, false, false, true]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn caption_buttons_from_native_hit_tests() {
+        assert_eq!(CaptionButton::from_hit(HTCAPTION), None);
+        assert_eq!(CaptionButton::from_hit(HTCLOSE), Some(CaptionButton::Close));
+        assert_eq!(
+            CaptionButton::from_hit(HTMINBUTTON),
+            Some(CaptionButton::Minimize)
+        );
+        assert_eq!(
+            CaptionButton::from_hit(HTMAXBUTTON),
+            Some(CaptionButton::Maximize)
+        );
+    }
 
     fn with_custom_title_bar<T: 'static>(
         inspect: impl FnOnce(
