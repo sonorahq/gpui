@@ -1,7 +1,9 @@
 use crate::ImageFrame;
 use crate::{
-    AssetSource, DevicePixels, FileSystem, Font, FontId, FontStyle, FontWeight, GenericFontFamily,
-    IsZero, ReadLimit, RenderImage, Result, SharedString, Size, TextSystem, swap_rgba_pa_to_bgra,
+    AssetSource, DevicePixels, Font, FontId, FontStyle, FontWeight, GenericFontFamily, IsZero,
+    RenderImage, Result, SharedString, Size, TextSystem,
+    file_system::{FileSystem, ReadLimit},
+    swap_rgba_pa_to_bgra,
 };
 use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;

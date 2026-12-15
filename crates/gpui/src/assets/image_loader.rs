@@ -1,6 +1,6 @@
 use crate::{
-    App, Asset, AssetLogger, Image, ImageDecodeLimits, ReadLimit, RenderImage, Resource,
-    SharedString, SharedUri,
+    App, Asset, AssetLogger, Image, ImageDecodeLimits, RenderImage, Resource, SharedString,
+    SharedUri, file_system::ReadLimit,
 };
 use anyhow::{Result, anyhow};
 use futures::{AsyncReadExt as _, Future};
@@ -363,7 +363,7 @@ mod remote {
     fn downloaded_svg_cannot_request_local_files(cx: &mut TestAppContext) {
         struct NoReads;
 
-        impl crate::FileSystem for NoReads {
+        impl crate::file_system::FileSystem for NoReads {
             fn read<'a>(
                 &'a self,
                 path: &'a Path,

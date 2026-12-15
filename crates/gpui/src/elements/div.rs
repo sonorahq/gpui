@@ -49,7 +49,7 @@ pub fn div() -> Div {
 /// nearly all of them, use the element arena so they don't each cost a heap allocation;
 /// the arena outlives every element built during the frame.
 enum InteractivityBox {
-    Arena(crate::ArenaBox<Interactivity>),
+    Arena(crate::arena::ArenaBox<Interactivity>),
     Heap(Box<Interactivity>),
 }
 

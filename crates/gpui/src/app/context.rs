@@ -1,7 +1,7 @@
 use crate::{
-    AnyView, AnyWindowHandle, AppContext, AsyncApp, DispatchPhase, Effect, EntityId, EventEmitter,
+    AnyView, AnyWindowHandle, AppContext, AsyncApp, DispatchPhase, EntityId, EventEmitter,
     FocusHandle, FocusOutEvent, Focusable, Global, Priority, Reservation, Subscription, Task,
-    WeakEntity, WeakFocusHandle, Window, WindowHandle, WindowVisibility,
+    WeakEntity, WeakFocusHandle, Window, WindowHandle, WindowVisibility, app::Effect,
 };
 use anyhow::Result;
 use futures::FutureExt;

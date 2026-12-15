@@ -1,12 +1,14 @@
 use crate::{
     Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AsyncApp, AvailableSpace,
     BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, Decorations, DisplayId,
-    DrawPhase, Drawable, Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global,
-    InputEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result,
-    SharedString, Size, SystemNotification, SystemNotificationResponse, Task, TestDispatcher,
-    TestPlatform, TestWindow, TextSystem, VisualContext, Window, WindowBounds, WindowHandle,
-    WindowOptions, WindowVisibility, app::GpuiMode, window::ElementArenaScope,
+    Drawable, Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global, InputEvent,
+    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size,
+    SystemNotification, SystemNotificationResponse, Task, TestDispatcher, TextSystem,
+    VisualContext, Window, WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
+    app::GpuiMode,
+    platform::{TestPlatform, TestWindow},
+    window::{DrawPhase, ElementArenaScope},
 };
 use anyhow::{anyhow, bail};
 use futures::{Stream, StreamExt, channel::oneshot};
@@ -143,7 +145,7 @@ impl TestAppContext {
 
     /// Sets the filesystem for subsequent asset loads. Does not evict cached assets.
     #[cfg(test)]
-    pub(crate) fn set_file_system(&mut self, file_system: Arc<dyn crate::FileSystem>) {
+    pub(crate) fn set_file_system(&mut self, file_system: Arc<dyn crate::file_system::FileSystem>) {
         self.app.borrow_mut().file_system = file_system;
     }
 

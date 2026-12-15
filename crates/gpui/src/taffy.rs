@@ -1,6 +1,8 @@
 use crate::{
-    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
-    Point, Size, Style, Window, size,
+    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, Pixels, Point, Size,
+    Style, Window,
+    element::PathHash,
+    size,
     util::{round_half_toward_zero, round_stroke_to_device_pixel, round_to_device_pixel},
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};

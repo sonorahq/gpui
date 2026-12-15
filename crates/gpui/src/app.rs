@@ -1,6 +1,6 @@
 use gpui_scheduler::Instant;
 use std::{
-    any::{TypeId, type_name},
+    any::{Any, TypeId, type_name},
     cell::{Cell, Ref, RefCell, RefMut},
     cmp::Reverse,
     collections::VecDeque,
@@ -47,24 +47,28 @@ pub use test_context::*;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
 pub use visual_test_context::*;
 
-#[cfg(any(feature = "inspector", debug_assertions))]
-use crate::InspectorElementRegistry;
 use crate::asset_cache::CachedLoad;
-use crate::subscription::SingleSubscriberSet;
+#[cfg(any(feature = "inspector", debug_assertions))]
+use crate::inspector::InspectorElementRegistry;
+use crate::subscription::{SingleSubscriberSet, SubscriberSet};
 use crate::{
-    Action, ActionBuildError, ActionRegistry, ActivationPolicy, ActivityGuard, Any, AnyView,
-    AnyWindowHandle, AppContext, AppLifecyclePhase, Arena, ArenaBox, Asset, AssetSource,
-    BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError, DispatchPhase, DisplayChanges,
-    DisplayEvent, DisplayId, EventEmitter, FileSystem, FocusHandle, FocusMap, ForegroundExecutor,
-    Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId, LocalFileSystem, Menu, MenuItem,
-    MissingGlyph, PathPromptOptions, Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, Point, PowerMode, Priority, PromptBuilder, PromptButton, PromptHandle,
-    PromptLevel, Render, RenderImage, RenderablePromptHandle, Reservation, SharedString,
-    SubscriberSet, Subscription, SvgRenderer, SystemNotification, SystemNotificationResponse, Task,
+    Action, ActionBuildError, ActivationPolicy, ActivityGuard, AnyView, AnyWindowHandle,
+    AppContext, AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
+    ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId, EventEmitter,
+    FocusHandle, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId,
+    Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority, PromptButton,
+    PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle, Reservation,
+    SharedString, Subscription, SvgRenderer, SystemNotification, SystemNotificationResponse, Task,
     TextRenderingMode, TextSystem, ThermalState, Window, WindowAppearance, WindowButtonLayout,
-    WindowHandle, WindowId, WindowInvalidator, WindowingRequest,
+    WindowHandle, WindowId, WindowingRequest,
+    action::ActionRegistry,
+    arena::{Arena, ArenaBox},
     colors::{Colors, GlobalColors},
-    hash, init_app_menus,
+    file_system::{FileSystem, LocalFileSystem},
+    hash,
+    platform::init_app_menus,
+    window::{FocusMap, PromptBuilder, WindowInvalidator},
 };
 
 mod async_context;

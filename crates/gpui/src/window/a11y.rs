@@ -100,11 +100,13 @@
 //!
 //! [`NodeId`]: accesskit::NodeId
 
-use crate::*;
-
 pub(crate) mod debug;
 
+#[cfg(debug_assertions)]
+use crate::EntityId;
 use crate::{App, Bounds, FocusId, Pixels, SharedString, Window};
+#[cfg(doc)]
+use crate::{Drawable, Element, GlobalElementId, Interactivity, StatefulInteractiveElement, div};
 use accesskit::{Action, NodeId, TreeUpdate};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;

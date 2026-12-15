@@ -50,8 +50,8 @@
 //!  KeyBinding::new("cmd-k left", pane::SplitLeft, Some("Pane"))
 
 use crate::{
-    Action, ActionRegistry, App, DispatchPhase, EntityId, FocusId, KeyBinding, KeyContext, Keymap,
-    Keystroke, ModifiersChangedEvent, Window,
+    Action, App, DispatchPhase, EntityId, FocusId, KeyBinding, KeyContext, Keymap, Keystroke,
+    ModifiersChangedEvent, Window, action::ActionRegistry,
 };
 use gpui_util::collections::FxHashMap;
 use smallvec::SmallVec;
@@ -620,9 +620,11 @@ impl DispatchTree {
 
 #[cfg(test)]
 mod tests {
+    use crate::window::PENDING_INPUT_TIMEOUT;
     use crate::{
-        AppContext, DispatchResult, Element, ElementId, GlobalElementId, InspectorElementId,
-        Keystroke, LayoutId, Style,
+        AppContext, Element, ElementId, GlobalElementId, InspectorElementId, Keystroke, LayoutId,
+        Style,
+        key_dispatch::{DispatchResult, DispatchTree},
     };
     use core::panic;
     use smallvec::SmallVec;
@@ -633,11 +635,11 @@ mod tests {
     };
 
     use crate::{
-        Action, ActionRegistry, App, Bounds, Context, DispatchEventResult, DispatchPhase,
-        DispatchTree, Entity, FocusHandle, InputHandler, InputPreference, IntoElement, KeyBinding,
-        KeyContext, KeyDownEvent, Keymap, Modifiers, Pixels, PlatformInput, PlatformWindow, Point,
-        Render, Subscription, TestAppContext, UTF16Selection, Unbind, VisualContext,
-        VisualTestContext, Window,
+        Action, App, Bounds, Context, DispatchEventResult, DispatchPhase, Entity, FocusHandle,
+        InputHandler, InputPreference, IntoElement, KeyBinding, KeyContext, KeyDownEvent, Keymap,
+        Modifiers, Pixels, PlatformInput, PlatformWindow, Point, Render, Subscription,
+        TestAppContext, UTF16Selection, Unbind, VisualContext, VisualTestContext, Window,
+        action::ActionRegistry,
     };
 
     actions!(dispatch_test, [TestAction, SecondaryTestAction]);
@@ -1550,7 +1552,7 @@ mod tests {
         assert!(observed_keystrokes.borrow().is_empty());
         assert_eq!(action_count.get(), 0);
 
-        cx.executor().advance_clock(crate::PENDING_INPUT_TIMEOUT);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
         cx.run_until_parked();
         assert_eq!(action_count.get(), 1);
         assert_eq!(
@@ -1777,8 +1779,7 @@ mod tests {
             });
             test.update(cx, |test, _| test.text.borrow_mut().clear());
             cx.simulate_keystrokes("j");
-            cx.executor()
-                .advance_clock(crate::PENDING_INPUT_TIMEOUT / 2);
+            cx.executor().advance_clock(PENDING_INPUT_TIMEOUT / 2);
             cx.run_until_parked();
             let pending_keystrokes = cx.update(|window, _| {
                 window
@@ -1802,8 +1803,7 @@ mod tests {
             });
 
             // The unchanged timeout should replay `j` after its remaining half.
-            cx.executor()
-                .advance_clock(crate::PENDING_INPUT_TIMEOUT / 2);
+            cx.executor().advance_clock(PENDING_INPUT_TIMEOUT / 2);
             cx.run_until_parked();
             cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
             test.update(cx, |test, _| {
@@ -1837,7 +1837,7 @@ mod tests {
             assert_eq!(test.text.borrow().as_str(), "");
         });
 
-        cx.executor().advance_clock(crate::PENDING_INPUT_TIMEOUT);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
         cx.run_until_parked();
 
         cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
@@ -1863,15 +1863,14 @@ mod tests {
                     .pending_input()
                     .and_then(|pending_input| pending_input.timeout())
                     .map(|timeout| timeout.duration()),
-                Some(crate::PENDING_INPUT_TIMEOUT)
+                Some(PENDING_INPUT_TIMEOUT)
             );
         });
         assert_eq!(action_count.get(), 0);
 
         // Emulate a countdown indicator re-rendering the window while waiting for the timeout.
         for _ in 0..10 {
-            cx.executor()
-                .advance_clock(crate::PENDING_INPUT_TIMEOUT / 10);
+            cx.executor().advance_clock(PENDING_INPUT_TIMEOUT / 10);
             cx.update(|window, _| window.refresh());
             cx.run_until_parked();
         }
@@ -1886,8 +1885,7 @@ mod tests {
         let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT * 4 / 5);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 4 / 5);
         cx.run_until_parked();
         cx.simulate_keystrokes("h");
         cx.run_until_parked();
@@ -1897,18 +1895,16 @@ mod tests {
             let timeout = pending_input.timeout().expect("pending input timeout");
             assert_eq!(pending_input.keystrokes().len(), 2);
             assert!(!timeout.is_paused());
-            assert_eq!(timeout.remaining(cx), crate::PENDING_INPUT_TIMEOUT);
+            assert_eq!(timeout.remaining(cx), PENDING_INPUT_TIMEOUT);
         });
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT / 5);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT / 5);
         cx.run_until_parked();
         cx.update(|window, _| assert!(window.has_pending_keystrokes()));
         assert_eq!(action_count.get(), 0);
         assert_eq!(secondary_action_count.get(), 0);
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT * 4 / 5);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 4 / 5);
         cx.run_until_parked();
         cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
         assert_eq!(action_count.get(), 0);
@@ -1938,10 +1934,10 @@ mod tests {
             let pending_input = window.pending_input().expect("pending input");
             let timeout = pending_input.timeout().expect("pending input timeout");
             assert_eq!(pending_input.keystrokes().len(), 2);
-            assert_eq!(timeout.remaining(cx), crate::PENDING_INPUT_TIMEOUT);
+            assert_eq!(timeout.remaining(cx), PENDING_INPUT_TIMEOUT);
         });
 
-        cx.executor().advance_clock(crate::PENDING_INPUT_TIMEOUT);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
         cx.run_until_parked();
         cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
         assert_eq!(action_count.get(), 0);
@@ -1977,7 +1973,7 @@ mod tests {
         drop(pause_owner);
         cx.update(|_, _| {});
         cx.run_until_parked();
-        cx.executor().advance_clock(crate::PENDING_INPUT_TIMEOUT);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
         cx.run_until_parked();
 
         cx.update(|window, _| assert!(window.pending_input_is_none()));
@@ -1990,8 +1986,7 @@ mod tests {
         let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT * 7 / 10);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 7 / 10);
         cx.run_until_parked();
 
         let pause_owner = cx.update(|_, cx| cx.new(|_| PendingInputTimeoutPauseOwner));
@@ -2008,11 +2003,10 @@ mod tests {
                 .and_then(|pending_input| pending_input.timeout())
                 .expect("pending input timeout");
             assert!(timeout.is_paused());
-            assert_eq!(timeout.remaining(cx), crate::PENDING_INPUT_TIMEOUT * 3 / 10);
+            assert_eq!(timeout.remaining(cx), PENDING_INPUT_TIMEOUT * 3 / 10);
         });
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT * 2);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 2);
         cx.run_until_parked();
         cx.update(|window, _| assert!(window.has_pending_keystrokes()));
         assert_eq!(action_count.get(), 0);
@@ -2027,11 +2021,10 @@ mod tests {
                 .and_then(|pending_input| pending_input.timeout())
                 .expect("pending input timeout");
             assert!(!timeout.is_paused());
-            assert_eq!(timeout.remaining(cx), crate::PENDING_INPUT_TIMEOUT * 3 / 10);
+            assert_eq!(timeout.remaining(cx), PENDING_INPUT_TIMEOUT * 3 / 10);
         });
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT * 3 / 10);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 3 / 10);
         cx.run_until_parked();
 
         cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
@@ -2044,8 +2037,7 @@ mod tests {
         let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT * 7 / 10);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 7 / 10);
         cx.run_until_parked();
 
         let pause_owner = cx.update(|_, cx| cx.new(|_| PendingInputTimeoutPauseOwner));
@@ -2063,11 +2055,10 @@ mod tests {
                 .and_then(|pending_input| pending_input.timeout())
                 .expect("pending input timeout");
             assert!(!timeout.is_paused());
-            assert_eq!(timeout.remaining(cx), crate::PENDING_INPUT_TIMEOUT * 3 / 10);
+            assert_eq!(timeout.remaining(cx), PENDING_INPUT_TIMEOUT * 3 / 10);
         });
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT * 3 / 10);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 3 / 10);
         cx.run_until_parked();
 
         cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
@@ -2079,8 +2070,7 @@ mod tests {
     fn test_pending_input_timeout_resets_when_binding_advances(cx: &mut TestAppContext) {
         let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT / 2);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT / 2);
         cx.run_until_parked();
         let pause_owner = cx.update(|_, cx| cx.new(|_| PendingInputTimeoutPauseOwner));
         cx.update(|window, cx| {
@@ -2092,7 +2082,7 @@ mod tests {
                 .pending_input()
                 .and_then(|pending_input| pending_input.timeout())
                 .expect("pending input timeout");
-            assert_eq!(timeout.remaining(cx), crate::PENDING_INPUT_TIMEOUT / 2);
+            assert_eq!(timeout.remaining(cx), PENDING_INPUT_TIMEOUT / 2);
         });
 
         cx.simulate_keystrokes("h");
@@ -2102,11 +2092,10 @@ mod tests {
             let timeout = pending_input.timeout().expect("pending input timeout");
             assert_eq!(pending_input.keystrokes().len(), 2);
             assert!(timeout.is_paused());
-            assert_eq!(timeout.remaining(cx), crate::PENDING_INPUT_TIMEOUT);
+            assert_eq!(timeout.remaining(cx), PENDING_INPUT_TIMEOUT);
         });
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT * 2);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 2);
         cx.run_until_parked();
         cx.update(|window, _| assert!(window.has_pending_keystrokes()));
         assert_eq!(action_count.get(), 0);
@@ -2116,7 +2105,7 @@ mod tests {
             assert!(window.set_pending_input_timeout_paused(&pause_owner, false, cx));
         });
         cx.run_until_parked();
-        cx.executor().advance_clock(crate::PENDING_INPUT_TIMEOUT);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
         cx.run_until_parked();
 
         cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
@@ -2138,7 +2127,7 @@ mod tests {
         drop(pause_owner);
         cx.update(|_, _| {});
         cx.run_until_parked();
-        cx.executor().advance_clock(crate::PENDING_INPUT_TIMEOUT);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
         cx.run_until_parked();
 
         cx.update(|window, _| assert!(window.pending_input_is_none()));

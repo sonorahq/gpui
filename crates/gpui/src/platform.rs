@@ -154,10 +154,10 @@ pub enum ActivationPolicy {
 }
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-pub(crate) use test::*;
+pub(crate) use test::{TestPlatform, TestWindow};
 
 #[cfg(any(test, feature = "test-support"))]
-pub use test::TestDispatcher;
+pub use test::dispatcher::TestDispatcher;
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;
@@ -1671,7 +1671,7 @@ pub trait PlatformDispatcher: Send + Sync {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-    fn as_test(&self) -> Option<&TestDispatcher> {
+    fn as_test(&self) -> Option<&test::dispatcher::TestDispatcher> {
         None
     }
 

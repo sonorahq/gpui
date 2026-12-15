@@ -199,7 +199,7 @@ mod tests {
     use parking_lot::RwLock;
 
     use super::TabStopMap;
-    use crate::{FocusHandle, FocusId, FocusMap};
+    use crate::{FocusHandle, FocusId, window::FocusMap};
     use std::sync::Arc;
 
     #[test]

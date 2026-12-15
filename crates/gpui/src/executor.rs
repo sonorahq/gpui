@@ -1,4 +1,4 @@
-use crate::{ActivityGuard, App, PlatformDispatcher, PlatformScheduler};
+use crate::{ActivityGuard, App, PlatformDispatcher, platform_scheduler::PlatformScheduler};
 use futures::FutureExt as _;
 use gpui_scheduler::{Scheduler, SystemTime};
 use gpui_util::{TryFutureExt, TryFutureExtBacktrace};
@@ -459,7 +459,7 @@ mod test {
     use super::*;
     #[cfg(not(target_family = "wasm"))]
     use crate::TestAppContext;
-    use crate::{App, TestDispatcher, TestPlatform};
+    use crate::{App, TestDispatcher, platform::TestPlatform};
     use std::{cell::RefCell, rc::Rc};
 
     static_assertions::assert_not_impl_any!(ForegroundExecutor: Send, Sync);

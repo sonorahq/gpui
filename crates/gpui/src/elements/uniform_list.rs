@@ -8,8 +8,8 @@ use crate::elements::interactivity::UniformChildBounds;
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Element, ElementId, Entity,
     GlobalElementId, Hitbox, InspectorElementId, InteractiveElement, Interactivity, IntoElement,
-    LayoutId, ListSizingBehavior, Overflow, Pixels, Point, PrecisePixels, ScrollHandle, Size,
-    StyleRefinement, Styled, Window, point, size,
+    LayoutId, ListSizingBehavior, Overflow, Pixels, Point, ScrollHandle, Size, StyleRefinement,
+    Styled, Window, geometry::PrecisePixels, point, size,
 };
 use smallvec::SmallVec;
 use std::{cell::RefCell, cmp, ops::Range, rc::Rc};

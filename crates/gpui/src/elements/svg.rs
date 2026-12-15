@@ -6,8 +6,8 @@ use std::{
 
 use crate::{
     App, Asset, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement,
-    Interactivity, LayoutId, ParsedSvg, Pixels, SharedString, SpriteAnimation, StyleRefinement,
-    Styled, SvgContent, TimedTransformation, Transformation, Window,
+    Interactivity, LayoutId, ParsedSvg, Pixels, SharedString, StyleRefinement, Styled,
+    TimedTransformation, Transformation, Window, scene::SpriteAnimation, svg_renderer::SvgContent,
 };
 use gpui_util::ResultExt;
 
@@ -267,10 +267,12 @@ impl Asset for SvgAsset {
 mod tests {
     use super::{SvgAsset, SvgContent};
     use crate::{
-        Context, DevicePixels, Easing, FileSystem, ImageAssetLoader, ImageCacheError, IntoElement,
-        ReadLimit, Render, RenderSvgParams, Resource, SpriteAnimationId, Styled, TestAppContext,
-        TimedTransformation, Transformation, VisualTestContext, Window, div, prelude::*, px, red,
-        size, svg,
+        Context, DevicePixels, Easing, ImageAssetLoader, ImageCacheError, IntoElement, Render,
+        RenderSvgParams, Resource, SpriteAnimationId, Styled, TestAppContext, TimedTransformation,
+        Transformation, VisualTestContext, Window, div,
+        file_system::{FileSystem, ReadLimit},
+        prelude::*,
+        px, red, size, svg,
     };
     use futures::future::BoxFuture;
     use std::{

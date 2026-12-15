@@ -1293,7 +1293,7 @@ impl fmt::Debug for BacktraceFormatter {
 
 #[cfg(test)]
 mod test {
-    use crate::EntityMap;
+    use super::EntityMap;
     use gpui_util::collections::FxHashSet;
 
     struct TestEntity {
