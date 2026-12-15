@@ -23,8 +23,8 @@ use crate::{
     KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent,
     MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
-    Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
-    TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
+    Point, PrecisePixels, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled,
+    Task, TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, size,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -2248,15 +2248,15 @@ pub struct Interactivity {
     /// was created for the interactive element.
     pub hovered: Option<bool>,
     pub(crate) tooltip_id: Option<TooltipId>,
-    pub(crate) content_size: Size<Pixels>,
+    pub(super) uniform_scroll_max_y: Option<PrecisePixels>,
     pub(crate) key_context: Option<KeyContext>,
     pub(crate) focusable: bool,
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
     pub(crate) scroll_anchor: Option<ScrollAnchor>,
-    pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
+    pub(crate) scroll_offset: Option<Rc<RefCell<Point<PrecisePixels>>>>,
     /// How far the content can scroll, as of this frame's prepaint.
-    pub(crate) scroll_max: Point<Pixels>,
+    pub(crate) scroll_max: Point<PrecisePixels>,
     pub(crate) ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     pub(crate) group: Option<SharedString>,
     /// The base style of the element, before any modifications are applied
@@ -2421,8 +2421,6 @@ impl Interactivity {
         cx: &mut App,
         f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
     ) -> R {
-        self.content_size = content_size;
-
         #[cfg(any(feature = "inspector", debug_assertions))]
         window.with_inspector_state(
             _inspector_id,
@@ -2519,7 +2517,7 @@ impl Interactivity {
                             }
 
                             let scroll_offset =
-                                self.clamp_scroll_position(bounds, &style, window, cx);
+                                self.clamp_scroll_position(bounds, content_size, &style, window);
                             let result = window.with_element_opacity(style.opacity, |window| {
                                 f(&style, scroll_offset, hitbox, window, cx)
                             });
@@ -2564,13 +2562,14 @@ impl Interactivity {
     fn clamp_scroll_position(
         &mut self,
         bounds: Bounds<Pixels>,
+        content_size: Size<Pixels>,
         style: &Style,
         window: &mut Window,
-        _cx: &mut App,
     ) -> Point<Pixels> {
-        fn round_to_two_decimals(pixels: Pixels) -> Pixels {
-            const ROUNDING_FACTOR: f32 = 100.0;
-            (pixels * ROUNDING_FACTOR).round() / ROUNDING_FACTOR
+        fn scroll_extent(content: Pixels, padding: Pixels, viewport: Pixels) -> PrecisePixels {
+            let extent = PrecisePixels::from(content) + PrecisePixels::from(padding)
+                - PrecisePixels::from(viewport);
+            extent.round_to_hundredth().max(PrecisePixels::ZERO)
         }
 
         if let Some(scroll_offset) = self.scroll_offset.as_ref() {
@@ -2608,29 +2607,30 @@ impl Interactivity {
             // 0.00000x pixels. As we generally don't benefit from a precision that
             // high for the maximum scroll, we round the scroll max to 2 decimal
             // places here.
-            let padded_content_size = self.content_size + padding_size;
-            let scroll_max = Point::from(padded_content_size - bounds.size)
-                .map(round_to_two_decimals)
-                .max(&Default::default());
+            let scroll_max = point(
+                scroll_extent(content_size.width, padding_size.width, bounds.size.width),
+                self.uniform_scroll_max_y.unwrap_or_else(|| {
+                    scroll_extent(content_size.height, padding_size.height, bounds.size.height)
+                }),
+            );
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
 
-            scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, px(0.));
+            scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, PrecisePixels::ZERO);
             if scroll_to_bottom {
                 scroll_offset.y = -scroll_max.y;
             } else {
-                scroll_offset.y = scroll_offset.y.clamp(-scroll_max.y, px(0.));
+                scroll_offset.y = scroll_offset.y.clamp(-scroll_max.y, PrecisePixels::ZERO);
             }
 
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
                 scroll_handle_state.max_offset = scroll_max;
                 scroll_handle_state.bounds = bounds;
             }
-            let scroll_offset = *scroll_offset;
             self.scroll_max = scroll_max;
 
-            scroll_offset
+            scroll_offset.map(Pixels::from)
         } else {
             Point::default()
         }
@@ -2868,7 +2868,7 @@ impl Interactivity {
                         window.paint_quad(crate::outline(
                             crate::Bounds {
                                 origin: hitbox.origin
-                                    + crate::point(crate::px(0.), FONT_SIZE - px(2.)),
+                                    + crate::point(crate::px(0.), FONT_SIZE - crate::px(2.)),
                                 size: crate::Size {
                                     width: text_bounds.size.width,
                                     height: crate::px(1.),
@@ -3535,10 +3535,12 @@ impl Interactivity {
                     }
                     // A stationary axis may have a programmatic offset for the next layout.
                     if !delta_y.is_zero() {
-                        scroll_offset.y = (scroll_offset.y + delta_y).clamp(-scroll_max.y, px(0.));
+                        scroll_offset.y = (scroll_offset.y + PrecisePixels::from(delta_y))
+                            .clamp(-scroll_max.y, PrecisePixels::ZERO);
                     }
                     if !delta_x.is_zero() {
-                        scroll_offset.x = (scroll_offset.x + delta_x).clamp(-scroll_max.x, px(0.));
+                        scroll_offset.x = (scroll_offset.x + PrecisePixels::from(delta_x))
+                            .clamp(-scroll_max.x, PrecisePixels::ZERO);
                     }
                     if *scroll_offset != old_scroll_offset {
                         cx.notify(current_view);
@@ -3785,7 +3787,7 @@ pub struct InteractiveElementState {
     /// press (mirroring the browser clearing a control's pressed state on
     /// blur). `None` means no activation key is pending.
     pub(crate) pending_keyboard_down: Option<Rc<RefCell<Option<u64>>>>,
-    pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
+    pub(crate) scroll_offset: Option<Rc<RefCell<Point<PrecisePixels>>>>,
     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
     /// The bounds of the element's hitbox in the latest prepaint, used to check whether a pending
@@ -4388,10 +4390,10 @@ impl ScrollAnchor {
 
 #[derive(Default, Debug)]
 struct ScrollHandleState {
-    offset: Rc<RefCell<Point<Pixels>>>,
+    offset: Rc<RefCell<Point<PrecisePixels>>>,
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
     bounds: Bounds<Pixels>,
-    max_offset: Point<Pixels>,
+    max_offset: Point<PrecisePixels>,
     child_bounds: ChildBounds,
     scroll_to_bottom: bool,
     overflow: Point<Overflow>,
@@ -4417,7 +4419,8 @@ enum ViewportEdge {
 }
 
 impl ViewportEdge {
-    fn position(self, bounds: &Bounds<Pixels>) -> Pixels {
+    fn position(self, bounds: &Bounds<Pixels>) -> PrecisePixels {
+        let bounds = bounds.map(PrecisePixels::from);
         match self {
             Self::Top => bounds.top(),
             Self::Bottom => bounds.bottom(),
@@ -4433,14 +4436,16 @@ impl ChildBounds {
         }
     }
 
-    fn get(&self, index: usize) -> Option<Bounds<Pixels>> {
+    fn get(&self, index: usize) -> Option<Bounds<PrecisePixels>> {
         match self {
-            Self::Explicit(children) => children.get(index).copied(),
+            Self::Explicit(children) => children
+                .get(index)
+                .map(|bounds| bounds.map(PrecisePixels::from)),
             Self::Uniform(children) => {
                 if index >= children.count {
                     return None;
                 }
-                let mut bounds = children.first;
+                let mut bounds = children.first.map(PrecisePixels::from);
                 bounds.origin.y += bounds.size.height * children.flip_index(index);
                 Some(bounds)
             }
@@ -4456,6 +4461,7 @@ impl ScrollHandleState {
             ChildBounds::Explicit(children) => {
                 let position = viewport - offset;
                 let index = match children.binary_search_by(|bounds| {
+                    let bounds = bounds.map(PrecisePixels::from);
                     if position < bounds.top() {
                         Ordering::Greater
                     } else if position > bounds.bottom() {
@@ -4468,7 +4474,7 @@ impl ScrollHandleState {
                     Err(ix) => ix.min(children.len().saturating_sub(1)),
                 };
                 let distance = children.get(index).map_or(Pixels::ZERO, |child| {
-                    edge.position(child) + offset - viewport
+                    Pixels::from(edge.position(child) + offset - viewport)
                 });
                 (index, distance)
             }
@@ -4481,8 +4487,9 @@ impl ScrollHandleState {
                     ViewportEdge::Top => (rows.start, rows.start),
                     ViewportEdge::Bottom => (rows.end - 1, rows.end),
                 };
-                let y = boundary as f64 * children.first.size.height.to_f64() + offset.to_f64();
-                let distance = children.first.top() - viewport + Pixels::from(y);
+                let y = PrecisePixels::from(children.first.size.height) * boundary + offset;
+                let distance =
+                    Pixels::from(PrecisePixels::from(children.first.top()) - viewport + y);
                 (children.flip_index(row), distance)
             }
         }
@@ -4524,14 +4531,26 @@ impl ScrollHandle {
         Self(Rc::default())
     }
 
-    /// Get the current scroll offset.
+    /// Get the current scroll offset, rounded to the precision of `Pixels`.
     pub fn offset(&self) -> Point<Pixels> {
-        *self.0.borrow().offset.borrow()
+        self.0.borrow().offset.borrow().map(Pixels::from)
     }
 
     /// Get the maximum scroll offset.
     pub fn max_offset(&self) -> Point<Pixels> {
-        self.0.borrow().max_offset
+        self.0.borrow().max_offset.map(Pixels::from)
+    }
+
+    pub(super) fn is_scrolled_to_end(&self) -> Option<bool> {
+        let state = self.0.borrow();
+        let max = state.max_offset.y;
+        (max > PrecisePixels::ZERO).then(|| -state.offset.borrow().y >= max)
+    }
+
+    pub(super) fn flip_vertical_offset(&self) {
+        let state = self.0.borrow();
+        let mut offset = state.offset.borrow_mut();
+        offset.y = -state.max_offset.y - offset.y;
     }
 
     /// Get the top child that's scrolled into view.
@@ -4551,7 +4570,11 @@ impl ScrollHandle {
 
     /// Get the bounds for a specific child.
     pub fn bounds_for_item(&self, ix: usize) -> Option<Bounds<Pixels>> {
-        self.0.borrow().child_bounds.get(ix)
+        self.0
+            .borrow()
+            .child_bounds
+            .get(ix)
+            .map(|bounds| bounds.map(Pixels::from))
     }
 
     /// Update [ScrollHandleState]'s active item for scrolling to in prepaint
@@ -4586,35 +4609,34 @@ impl ScrollHandle {
         let active_item = match state.child_bounds.get(active_item.index) {
             Some(bounds) => {
                 let mut scroll_offset = state.offset.borrow_mut();
+                let viewport = state.bounds.map(PrecisePixels::from);
 
                 match active_item.strategy {
                     ScrollStrategy::FirstVisible => {
                         if state.overflow.y == Overflow::Scroll {
                             let child_height = bounds.size.height;
-                            let viewport_height = state.bounds.size.height;
-                            if child_height > viewport_height {
-                                scroll_offset.y = state.bounds.top() - bounds.top();
-                            } else if bounds.top() + scroll_offset.y < state.bounds.top() {
-                                scroll_offset.y = state.bounds.top() - bounds.top();
-                            } else if bounds.bottom() + scroll_offset.y > state.bounds.bottom() {
-                                scroll_offset.y = state.bounds.bottom() - bounds.bottom();
+                            if child_height > viewport.size.height
+                                || bounds.top() + scroll_offset.y < viewport.top()
+                            {
+                                scroll_offset.y = viewport.top() - bounds.top();
+                            } else if bounds.bottom() + scroll_offset.y > viewport.bottom() {
+                                scroll_offset.y = viewport.bottom() - bounds.bottom();
                             }
                         }
                     }
                     ScrollStrategy::Top => {
-                        scroll_offset.y = state.bounds.top() - bounds.top();
+                        scroll_offset.y = viewport.top() - bounds.top();
                     }
                 }
 
                 if state.overflow.x == Overflow::Scroll {
                     let child_width = bounds.size.width;
-                    let viewport_width = state.bounds.size.width;
-                    if child_width > viewport_width {
-                        scroll_offset.x = state.bounds.left() - bounds.left();
-                    } else if bounds.left() + scroll_offset.x < state.bounds.left() {
-                        scroll_offset.x = state.bounds.left() - bounds.left();
-                    } else if bounds.right() + scroll_offset.x > state.bounds.right() {
-                        scroll_offset.x = state.bounds.right() - bounds.right();
+                    if child_width > viewport.size.width
+                        || bounds.left() + scroll_offset.x < viewport.left()
+                    {
+                        scroll_offset.x = viewport.left() - bounds.left();
+                    } else if bounds.right() + scroll_offset.x > viewport.right() {
+                        scroll_offset.x = viewport.right() - bounds.right();
                     }
                 }
                 None
@@ -4635,7 +4657,7 @@ impl ScrollHandle {
     /// As you scroll further down the offset becomes more negative.
     pub fn set_offset(&self, position: Point<Pixels>) {
         let state = self.0.borrow();
-        *state.offset.borrow_mut() = position;
+        *state.offset.borrow_mut() = position.map(PrecisePixels::from);
     }
 
     /// Get the logical scroll top, based on a child index and a pixel offset.
@@ -4660,7 +4682,7 @@ mod tests {
     use crate::{
         AnyWindowHandle, AppContext as _, Context, GestureTuning, InputEvent, IntoElement,
         Keystroke, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent, TouchId,
-        WindowHandle, canvas, util::FluentBuilder as _,
+        WindowHandle, canvas, px, util::FluentBuilder as _,
     };
     use std::{cell::Cell, rc::Weak};
 
