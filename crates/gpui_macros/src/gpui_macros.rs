@@ -13,7 +13,30 @@ mod test;
 mod derive_inspector_reflection;
 
 use proc_macro::TokenStream;
+use quote::quote;
 use syn::{DeriveInput, Ident};
+
+/// Registers a synchronous or async test with gpui_platform_macos's native runner.
+/// The test may take a single `&mut AsyncApp` argument.
+#[doc(hidden)]
+#[proc_macro_attribute]
+pub fn macos_test(args: TokenStream, input: TokenStream) -> TokenStream {
+    syn::parse_macro_input!(args as syn::parse::Nothing);
+    let function = syn::parse_macro_input!(input as syn::ItemFn);
+    let name = &function.sig.ident;
+    let context = (!function.sig.inputs.is_empty()).then(|| quote!(cx));
+    let wait = function.sig.asyncness.map(|_| quote!(.await));
+    quote! {
+        #function
+        inventory::submit! {
+            crate::NativeTest {
+                name: concat!(module_path!(), "::", stringify!(#name)),
+                run: |cx| Box::pin(async move { #name(#context)#wait }),
+            }
+        }
+    }
+    .into()
+}
 
 /// `Action` derive macro - see the trait documentation for details.
 #[proc_macro_derive(Action, attributes(action))]
