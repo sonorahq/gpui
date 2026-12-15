@@ -1,9 +1,9 @@
+use crate::ImageFrame;
 use crate::{
     AssetSource, DevicePixels, FileSystem, Font, FontId, FontStyle, FontWeight, GenericFontFamily,
     IsZero, ReadLimit, RenderImage, Result, SharedString, Size, TextSystem, swap_rgba_pa_to_bgra,
 };
 use gpui_util::collections::FxHashMap;
-use image::Frame;
 use parking_lot::Mutex;
 use resvg::tiny_skia::Pixmap;
 use smallvec::SmallVec;
@@ -233,14 +233,16 @@ impl SvgRenderer {
             ),
         };
         let pixmap = rasterize_tree(&svg.0, size)?;
-        let mut buffer =
-            image::ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take()).unwrap();
+        let (width, height) = (pixmap.width(), pixmap.height());
+        let mut buffer = pixmap.take();
 
         for pixel in buffer.chunks_exact_mut(4) {
             swap_rgba_pa_to_bgra(pixel);
         }
 
-        let mut image = RenderImage::new(SmallVec::from_const([Frame::new(buffer)]));
+        let frame = ImageFrame::from_bgra(width, height, buffer, std::time::Duration::ZERO)
+            .expect("pixmap has exactly four bytes per pixel");
+        let mut image = RenderImage::from_frames([frame]);
         image.scale_factor = image_scale_factor;
         Ok(Arc::new(image))
     }

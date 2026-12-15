@@ -284,6 +284,12 @@ impl Application {
         self
     }
 
+    /// Replaces the raster decoder for resources and in-memory images.
+    pub fn with_image_decoder(self, decoder: Arc<dyn crate::ImageDecoder>) -> Self {
+        self.0.borrow_mut().image_decoder = decoder;
+        self
+    }
+
     /// Sets the HTTP client for the application.
     pub fn with_http_client(self, http_client: Arc<dyn HttpClient>) -> Self {
         let mut context_lock = self.0.borrow_mut();
@@ -1034,6 +1040,7 @@ pub struct App {
     pub(crate) loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
     asset_source: Arc<dyn AssetSource>,
     file_system: Arc<dyn FileSystem>,
+    image_decoder: Arc<dyn crate::ImageDecoder>,
     pub(crate) svg_renderer: SvgRenderer,
     http_client: Arc<dyn HttpClient>,
 
@@ -1123,6 +1130,7 @@ impl App {
                 active_drag: None,
                 platform_owned_drag: None,
                 file_system: Arc::new(LocalFileSystem::new(background_executor.clone())),
+                image_decoder: Arc::new(crate::DefaultImageDecoder),
                 background_executor,
                 foreground_executor,
                 #[cfg(feature = "profiler")]
@@ -2346,6 +2354,19 @@ impl App {
     /// Returns the filesystem used to load images and external SVGs from paths.
     pub(crate) fn file_system(&self) -> &Arc<dyn FileSystem> {
         &self.file_system
+    }
+
+    /// The raster decoder used for this application's image assets.
+    pub fn image_decoder(&self) -> &Arc<dyn crate::ImageDecoder> {
+        &self.image_decoder
+    }
+
+    /// Installs a raster decoder during test or benchmark setup.
+    /// Call through the context's `update` before loading images. Existing cache
+    /// entries and in-flight loads are not affected.
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+    pub fn set_image_decoder(&mut self, decoder: Arc<dyn crate::ImageDecoder>) {
+        self.image_decoder = decoder;
     }
 
     /// Returns the HTTP client for the application.

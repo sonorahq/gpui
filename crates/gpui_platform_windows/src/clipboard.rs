@@ -3,6 +3,7 @@ use std::sync::LazyLock;
 use anyhow::Result;
 use gpui_util::collections::FxHashMap;
 use itertools::Itertools;
+use strum::IntoEnumIterator as _;
 use windows::Win32::{
     Foundation::{HANDLE, HGLOBAL},
     System::{
@@ -28,21 +29,28 @@ static CLIPBOARD_HASH_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("GPUI internal text hash")));
 static CLIPBOARD_METADATA_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("GPUI internal metadata")));
-static CLIPBOARD_SVG_FORMAT: LazyLock<u32> =
-    LazyLock::new(|| register_clipboard_format(windows::core::w!("image/svg+xml")));
-static CLIPBOARD_GIF_FORMAT: LazyLock<u32> =
-    LazyLock::new(|| register_clipboard_format(windows::core::w!("GIF")));
 static CLIPBOARD_PNG_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("PNG")));
-static CLIPBOARD_JPG_FORMAT: LazyLock<u32> =
-    LazyLock::new(|| register_clipboard_format(windows::core::w!("JFIF")));
 
 static IMAGE_FORMATS_MAP: LazyLock<FxHashMap<u32, ImageFormat>> = LazyLock::new(|| {
     let mut map = FxHashMap::default();
-    map.insert(*CLIPBOARD_PNG_FORMAT, ImageFormat::Png);
-    map.insert(*CLIPBOARD_GIF_FORMAT, ImageFormat::Gif);
-    map.insert(*CLIPBOARD_JPG_FORMAT, ImageFormat::Jpeg);
-    map.insert(*CLIPBOARD_SVG_FORMAT, ImageFormat::Svg);
+    for format in ImageFormat::iter() {
+        let id = match format {
+            ImageFormat::Png => *CLIPBOARD_PNG_FORMAT,
+            ImageFormat::Gif => register_clipboard_format(windows::core::w!("GIF")),
+            ImageFormat::Jpeg => register_clipboard_format(windows::core::w!("JFIF")),
+            ImageFormat::Svg
+            | ImageFormat::Bmp
+            | ImageFormat::Tiff
+            | ImageFormat::Webp
+            | ImageFormat::Ico
+            | ImageFormat::Pnm => {
+                let name = windows::core::HSTRING::from(format.mime_type());
+                register_clipboard_format(PCWSTR(name.as_ptr()))
+            }
+        };
+        map.insert(id, format);
+    }
     map
 });
 
@@ -199,38 +207,34 @@ fn write_string(item: &ClipboardString) -> Result<()> {
 }
 
 fn write_image(item: &Image) -> Result<()> {
-    let native_format = match item.format {
-        ImageFormat::Svg => Some(*CLIPBOARD_SVG_FORMAT),
-        ImageFormat::Gif => Some(*CLIPBOARD_GIF_FORMAT),
-        ImageFormat::Png => Some(*CLIPBOARD_PNG_FORMAT),
-        ImageFormat::Jpeg => Some(*CLIPBOARD_JPG_FORMAT),
-        _ => None,
-    };
-    if let Some(format) = native_format {
-        set_clipboard_bytes(item.bytes(), format)?;
-    }
+    let (&format, _) = IMAGE_FORMATS_MAP
+        .iter()
+        .find(|(_, format)| **format == item.format)
+        .ok_or_else(|| anyhow::anyhow!("no clipboard format for {:?}", item.format))?;
+    set_clipboard_bytes(item.bytes(), format)?;
 
     // Also provide a PNG copy for broad compatibility.
-    // SVG can't be rasterized by the image crate, so skip it.
-    if item.format != ImageFormat::Svg && native_format != Some(*CLIPBOARD_PNG_FORMAT) {
-        if let Some(png_bytes) = convert_to_png(item.bytes(), item.format) {
-            set_clipboard_bytes(&png_bytes, *CLIPBOARD_PNG_FORMAT)?;
+    #[cfg(feature = "image")]
+    {
+        let format = match item.format {
+            ImageFormat::Jpeg => image::ImageFormat::Jpeg,
+            ImageFormat::Webp => image::ImageFormat::WebP,
+            ImageFormat::Gif => image::ImageFormat::Gif,
+            ImageFormat::Bmp => image::ImageFormat::Bmp,
+            ImageFormat::Tiff => image::ImageFormat::Tiff,
+            ImageFormat::Svg | ImageFormat::Png | ImageFormat::Ico | ImageFormat::Pnm => {
+                return Ok(());
+            }
+        };
+        let mut png = std::io::Cursor::new(Vec::new());
+        match image::load_from_memory_with_format(item.bytes(), format)
+            .and_then(|image| image.write_to(&mut png, image::ImageFormat::Png))
+        {
+            Ok(()) => set_clipboard_bytes(png.get_ref(), *CLIPBOARD_PNG_FORMAT)?,
+            Err(error) => log::warn!("Failed to convert clipboard image to PNG: {error}"),
         }
     }
     Ok(())
-}
-
-fn convert_to_png(bytes: &[u8], format: ImageFormat) -> Option<Vec<u8>> {
-    let img_format = gpui_to_image_format(format)?;
-    let image = image::load_from_memory_with_format(bytes, img_format)
-        .map_err(|e| log::warn!("Failed to decode image for PNG conversion: {e}"))
-        .ok()?;
-    let mut buf = Vec::new();
-    image
-        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
-        .map_err(|e| log::warn!("Failed to encode PNG: {e}"))
-        .ok()?;
-    Some(buf)
 }
 
 fn read_string() -> Option<ClipboardEntry> {
@@ -324,21 +328,6 @@ fn log_unsupported_clipboard_formats() {
             format,
             format_name
         );
-    }
-}
-
-fn gpui_to_image_format(value: ImageFormat) -> Option<image::ImageFormat> {
-    match value {
-        ImageFormat::Png => Some(image::ImageFormat::Png),
-        ImageFormat::Jpeg => Some(image::ImageFormat::Jpeg),
-        ImageFormat::Webp => Some(image::ImageFormat::WebP),
-        ImageFormat::Gif => Some(image::ImageFormat::Gif),
-        ImageFormat::Bmp => Some(image::ImageFormat::Bmp),
-        ImageFormat::Tiff => Some(image::ImageFormat::Tiff),
-        other => {
-            log::warn!("No image crate equivalent for format: {other:?}");
-            None
-        }
     }
 }
 

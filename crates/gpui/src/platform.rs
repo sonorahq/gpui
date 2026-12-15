@@ -28,9 +28,11 @@ use crate::{
     ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, Window, WindowControlArea,
     hash, point, px, size,
 };
+#[cfg(test)]
+use anyhow::Context as _;
+use anyhow::Result;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use anyhow::bail;
-use anyhow::{Context as _, Result};
 use async_task::Runnable;
 use futures::channel::oneshot;
 use gpui_scheduler::Instant;
@@ -38,8 +40,6 @@ pub use gpui_scheduler::RunnableMeta;
 use gpui_util::collections::FxHashMap;
 #[cfg(any(test, feature = "headless-renderer"))]
 use image::RgbaImage;
-use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
-use image::{DynamicImage, Frame, Rgba};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use schemars::JsonSchema;
 use seahash::SeaHasher;
@@ -48,7 +48,6 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
-use std::io::Cursor;
 use std::ops;
 use std::time::Duration;
 use std::{
@@ -2931,8 +2930,8 @@ pub struct WindowOptions {
     /// The platform may ignore requests it cannot satisfy.
     pub window_decorations: Option<WindowDecorations>,
 
-    /// Icon image (X11 only)
-    pub icon: Option<Arc<image::RgbaImage>>,
+    /// Window icon in BGRA order (X11 only).
+    pub icon: Option<Arc<crate::ImageFrame>>,
 
     /// Tab group name, allows opening the window as a native tab on macOS 10.12+. Windows with the same tabbing identifier will be grouped together.
     pub tabbing_identifier: Option<String>,
@@ -2994,7 +2993,7 @@ pub struct WindowParams {
 
     /// An image to set as the window icon (x11 only)
     #[cfg_attr(feature = "wayland", allow(dead_code))]
-    pub icon: Option<Arc<image::RgbaImage>>,
+    pub icon: Option<Arc<crate::ImageFrame>>,
 
     #[cfg_attr(feature = "wayland", allow(dead_code))]
     pub display_id: Option<DisplayId>,
@@ -3620,125 +3619,6 @@ pub struct Image {
     pub id: u64,
 }
 
-/// Limit for a still image's decoder output and for its RGBA copy.
-pub(crate) const MAX_DECODED_IMAGE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
-
-/// Limit for one frame of a GIF or animated WebP. Lower because every frame is kept in memory.
-pub(crate) const MAX_DECODED_ANIMATION_FRAME_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
-
-fn rgba_bytes(width: u32, height: u32) -> u64 {
-    (u64::from(width) * u64::from(height)).saturating_mul(4)
-}
-
-fn check_decoded_size(decoder: &impl image::ImageDecoder, max_decoded_bytes: u64) -> Result<()> {
-    // `image` only enforces its own limit in `ImageReader::decode`, which we don't use.
-    let (width, height) = decoder.dimensions();
-    let required_bytes = decoder.total_bytes().max(rgba_bytes(width, height));
-    if required_bytes > max_decoded_bytes {
-        anyhow::bail!(
-            "image of {width}x{height} pixels needs {required_bytes} bytes to decode, \
-             which exceeds the limit of {max_decoded_bytes} bytes"
-        );
-    }
-    Ok(())
-}
-
-pub(crate) fn decode_static_image(
-    bytes: &[u8],
-    format: image::ImageFormat,
-    max_decoded_bytes: u64,
-) -> Result<SmallVec<[Frame; 1]>> {
-    let decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
-        .into_decoder()
-        .context("creating image decoder")?;
-    decode_static_image_from_decoder(decoder, max_decoded_bytes)
-}
-
-pub(crate) fn decode_static_image_from_decoder(
-    mut decoder: impl image::ImageDecoder,
-    max_decoded_bytes: u64,
-) -> Result<SmallVec<[Frame; 1]>> {
-    check_decoded_size(&decoder, max_decoded_bytes)?;
-    let orientation = decoder
-        .orientation()
-        .context("reading decoder's orientation")?;
-    let mut image = DynamicImage::from_decoder(decoder).context("decoding image")?;
-    image.apply_orientation(orientation);
-
-    let mut data = image.into_rgba8();
-    for pixel in data.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-
-    Ok(SmallVec::from_elem(Frame::new(data), 1))
-}
-
-fn decode_animated_frames<'a>(
-    decoder: impl image::AnimationDecoder<'a> + image::ImageDecoder,
-    format_name: &str,
-    max_frame_bytes: u64,
-) -> Result<SmallVec<[Frame; 1]>> {
-    check_decoded_size(&decoder, max_frame_bytes)?;
-    let mut frames = SmallVec::new();
-
-    for frame in decoder.into_frames() {
-        match frame {
-            Ok(mut frame) => {
-                // Convert from RGBA to BGRA.
-                for pixel in frame.buffer_mut().chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
-                }
-                frames.push(frame);
-            }
-            // Fail the whole image instead of showing an animation with frames missing.
-            Err(image::ImageError::Limits(error)) => {
-                anyhow::bail!("{format_name} frame exceeds the limit: {error}");
-            }
-            Err(err) => {
-                log::debug!("Skipping {format_name} frame due to decode error: {err}");
-            }
-        }
-    }
-
-    if frames.is_empty() {
-        anyhow::bail!("{format_name} could not be decoded: all frames failed");
-    }
-
-    Ok(frames)
-}
-
-pub(crate) fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<SmallVec<[Frame; 1]>> {
-    use image::ImageDecoder as _;
-
-    let mut decoder = GifDecoder::new(Cursor::new(bytes))?;
-    // A GIF frame can be larger than the canvas, and the decoder has no limits by default.
-    // It holds the frame and up to two canvases at once.
-    let (width, height) = decoder.dimensions();
-    let canvas_bytes = rgba_bytes(width, height);
-    let decoder_budget = canvas_bytes
-        .saturating_mul(2)
-        .saturating_add(max_frame_bytes);
-    let mut limits = image::Limits::no_limits();
-    limits.max_alloc = Some(decoder_budget);
-    decoder.set_limits(limits)?;
-    decode_animated_frames(decoder, "GIF", max_frame_bytes)
-}
-
-pub(crate) fn decode_webp_image(
-    bytes: &[u8],
-    max_decoded_bytes: u64,
-    max_frame_bytes: u64,
-) -> Result<SmallVec<[Frame; 1]>> {
-    let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
-
-    if decoder.has_animation() {
-        let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
-        decode_animated_frames(decoder, "WebP", max_frame_bytes)
-    } else {
-        decode_static_image_from_decoder(decoder, max_decoded_bytes)
-    }
-}
-
 #[derive(Default)]
 struct ImageAssetClaims(FxHashMap<u64, usize>);
 
@@ -3831,28 +3711,28 @@ impl Image {
         ImageSource::Image(self.clone()).is_asset_cached(cx)
     }
 
-    /// Convert the clipboard image to an `ImageData` object.
+    /// Decode with the default decoder. Use [`Self::to_image_data_with`] for a custom decoder.
     pub fn to_image_data(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
-        let max_bytes = MAX_DECODED_IMAGE_BYTES;
-        let max_frame_bytes = MAX_DECODED_ANIMATION_FRAME_BYTES;
-        let decode_static = |format| decode_static_image(&self.bytes, format, max_bytes);
-        let frames = match self.format {
-            ImageFormat::Gif => decode_gif_image(&self.bytes, max_frame_bytes)?,
-            ImageFormat::Png => decode_static(image::ImageFormat::Png)?,
-            ImageFormat::Jpeg => decode_static(image::ImageFormat::Jpeg)?,
-            ImageFormat::Webp => decode_webp_image(&self.bytes, max_bytes, max_frame_bytes)?,
-            ImageFormat::Bmp => decode_static(image::ImageFormat::Bmp)?,
-            ImageFormat::Tiff => decode_static(image::ImageFormat::Tiff)?,
-            ImageFormat::Ico => decode_static(image::ImageFormat::Ico)?,
-            ImageFormat::Svg => {
-                return svg_renderer
-                    .render_single_frame(&self.bytes, 1.0)
-                    .map_err(Into::into);
-            }
-            ImageFormat::Pnm => decode_static(image::ImageFormat::Pnm)?,
-        };
+        self.to_image_data_with(svg_renderer, &crate::DefaultImageDecoder)
+    }
 
-        Ok(Arc::new(RenderImage::new(frames)))
+    /// Decode an image with its declared format, bypassing raster decoding for SVG.
+    pub fn to_image_data_with(
+        &self,
+        svg_renderer: SvgRenderer,
+        decoder: &dyn crate::ImageDecoder,
+    ) -> Result<Arc<RenderImage>> {
+        if self.format == ImageFormat::Svg {
+            return Ok(svg_renderer.render_single_frame(&self.bytes, 1.0)?);
+        }
+        decoder
+            .decode(
+                &self.bytes,
+                Some(self.format),
+                crate::ImageDecodeLimits::default(),
+            )?
+            .map(Arc::new)
+            .ok_or_else(|| anyhow::anyhow!("unsupported image format: {:?}", self.format))
     }
 
     /// Get the format of the clipboard image
@@ -3929,9 +3809,12 @@ impl From<String> for ClipboardString {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "image"))]
 mod image_tests {
     use super::*;
+    use crate::{DefaultImageDecoder, ImageDecodeLimits, ImageDecoder};
+    use image::DynamicImage;
+    use std::io::Cursor;
     use std::sync::Arc;
 
     fn svg_renderer() -> SvgRenderer {
@@ -4019,15 +3902,24 @@ mod image_tests {
         }
     }
 
+    fn decode(bytes: &[u8], max_image_bytes: u64, max_frame_bytes: u64) -> Result<RenderImage> {
+        let limits = ImageDecodeLimits {
+            max_image_bytes,
+            max_frame_bytes,
+        };
+        DefaultImageDecoder
+            .decode(bytes, None, limits)?
+            .context("unrecognized test image")
+    }
+
     #[test]
     fn test_static_image_over_limit_is_rejected() {
         // 16x32 grayscale, so the RGBA copy needs 2048 bytes.
         let bytes = include_bytes!("../examples/image/exif-orientation-rotate-180.jpg");
 
-        let frames = decode_static_image(bytes, image::ImageFormat::Jpeg, 2048)
-            .expect("image at the limit should decode");
-        assert_eq!(frames.len(), 1);
-        assert_too_large(decode_static_image(bytes, image::ImageFormat::Jpeg, 2047));
+        let image = decode(bytes, 2048, 0).expect("image at the limit should decode");
+        assert_eq!(image.frame_count(), 1);
+        assert_too_large(decode(bytes, 2047, 0));
     }
 
     #[test]
@@ -4038,9 +3930,8 @@ mod image_tests {
             image::ImageFormat::Png,
         );
 
-        decode_static_image(&bytes, image::ImageFormat::Png, 32)
-            .expect("image at the limit should decode");
-        assert_too_large(decode_static_image(&bytes, image::ImageFormat::Png, 31));
+        decode(&bytes, 32, 0).expect("image at the limit should decode");
+        assert_too_large(decode(&bytes, 31, 0));
     }
 
     #[test]
@@ -4051,34 +3942,32 @@ mod image_tests {
         );
 
         // A still image ignores the frame limit, whatever its value.
-        let frames = decode_webp_image(&bytes, 16, 0).expect("image at the limit should decode");
-        assert_eq!(frames.len(), 1);
-        assert_too_large(decode_webp_image(&bytes, 15, u64::MAX));
+        let image = decode(&bytes, 16, 0).expect("image at the limit should decode");
+        assert_eq!(image.frame_count(), 1);
+        assert_too_large(decode(&bytes, 15, u64::MAX));
     }
 
     #[test]
     fn test_animated_webp_over_limit_is_rejected() {
         // The limit applies to one 1x1 frame, not to the two frames together. An animation
         // ignores the limit for still images, whatever its value.
-        let frames =
-            decode_webp_image(ANIMATED_WEBP, 0, 4).expect("frames at the limit should decode");
-        assert_eq!(frames.len(), 2);
-        assert_too_large(decode_webp_image(ANIMATED_WEBP, u64::MAX, 3));
+        let image = decode(ANIMATED_WEBP, 0, 4).expect("frames at the limit should decode");
+        assert_eq!(image.frame_count(), 2);
+        assert_too_large(decode(ANIMATED_WEBP, u64::MAX, 3));
     }
 
     #[test]
     fn test_gif_over_limit_is_rejected() {
         let full_frame = gif_with_canvas(1, 1);
-        let frames = decode_gif_image(&full_frame, 4).expect("frame at the limit should decode");
-        assert_eq!(frames.len(), 1);
-        assert_too_large(decode_gif_image(&full_frame, 3));
+        let image = decode(&full_frame, 0, 4).expect("frame at the limit should decode");
+        assert_eq!(image.frame_count(), 1);
+        assert_too_large(decode(&full_frame, 0, 3));
 
         // The decoder composites a frame that is smaller than the canvas into a third buffer.
         let partial_frame = gif_with_canvas(2, 2);
-        let frames =
-            decode_gif_image(&partial_frame, 16).expect("canvas at the limit should decode");
-        assert_eq!(frames.len(), 1);
-        assert_too_large(decode_gif_image(&partial_frame, 15));
+        let image = decode(&partial_frame, 0, 16).expect("canvas at the limit should decode");
+        assert_eq!(image.frame_count(), 1);
+        assert_too_large(decode(&partial_frame, 0, 15));
     }
 
     #[test]
@@ -4091,9 +3980,9 @@ mod image_tests {
         bytes[6..10].copy_from_slice(&[1, 0, 1, 0]);
 
         // The 1x1 canvas always fits, so the limit applies to the 36-byte frame.
-        let frames = decode_gif_image(&bytes, 36).expect("frame at the limit should decode");
-        assert_eq!(frames.len(), 1);
-        assert_too_large(decode_gif_image(&bytes, 35));
+        let image = decode(&bytes, 0, 36).expect("frame at the limit should decode");
+        assert_eq!(image.frame_count(), 1);
+        assert_too_large(decode(&bytes, 0, 35));
     }
 
     #[test]
@@ -4117,14 +4006,16 @@ mod image_tests {
 
         assert_eq!(render_image.frame_count(), 2);
         assert_eq!(render_image.size(0), size(1.into(), 1.into()));
-        assert_eq!(
-            Duration::from(render_image.delay(0)),
-            Duration::from_millis(100)
-        );
-        assert_eq!(
-            Duration::from(render_image.delay(1)),
-            Duration::from_millis(100)
-        );
+        let [blue, _, red, _] = render_image.as_bytes(0).unwrap() else {
+            panic!("expected one pixel")
+        };
+        assert!(red > blue);
+        let [blue, _, red, _] = render_image.as_bytes(1).unwrap() else {
+            panic!("expected one pixel")
+        };
+        assert!(blue > red);
+        assert_eq!(render_image.frame_duration(0), Duration::from_millis(100));
+        assert_eq!(render_image.frame_duration(1), Duration::from_millis(100));
     }
 }
 

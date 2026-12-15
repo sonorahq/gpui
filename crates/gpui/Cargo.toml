@@ -21,7 +21,13 @@ links = "gpui"
 workspace = true
 
 [features]
-default = ["font-kit", "wayland", "x11"]
+default = ["font-kit", "wayland", "x11", "image"]
+image = [
+    "dep:image", "image/bmp", "image/dds", "image/exr", "image/ff",
+    "image/gif", "image/hdr", "image/ico", "image/jpeg", "image/png",
+    "image/pnm", "image/qoi", "image/rayon", "image/tga", "image/tiff",
+    "image/webp", "resvg/raster-images",
+]
 test-support = [
     "headless-renderer",
     "bench_metrics?/test-support",
@@ -42,7 +48,7 @@ inspector = ["gpui_macros/inspector"]
 # by setting `GPUI_LEAK_DETECTION` when building; see `build.rs`.
 leak-detection = []
 # `PlatformHeadlessRenderer`, which renderer tests and benchmarks draw scenes with.
-headless-renderer = []
+headless-renderer = ["dep:image"]
 font-kit = []
 wayland = []
 x11 = []
@@ -77,7 +83,7 @@ gpui_macros.workspace = true
 gpui_shared_string.workspace = true
 http_client.workspace = true
 icu_segmenter.workspace = true
-image.workspace = true
+image = { workspace = true, optional = true }
 inventory.workspace = true
 itertools.workspace = true
 jiff.workspace = true
@@ -169,6 +175,7 @@ windows = { workspace = true, features = [
 
 
 [dev-dependencies]
+image.workspace = true
 backtrace.workspace = true
 env_logger.workspace = true
 futures-concurrency.workspace = true

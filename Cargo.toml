@@ -40,7 +40,7 @@ gpui_platform_ios = { path = "crates/gpui_platform_ios", version = "=0.3.0" }
 gpui_platform_linux = { path = "crates/gpui_platform_linux", version = "=0.3.0", default-features = false }
 gpui_platform_macos = { path = "crates/gpui_platform_macos", version = "=0.3.0", default-features = false }
 gpui_platform_web = { path = "crates/gpui_platform_web", version = "=0.3.0", default-features = false }
-gpui_platform_windows = { path = "crates/gpui_platform_windows", version = "=0.3.0" }
+gpui_platform_windows = { path = "crates/gpui_platform_windows", version = "=0.3.0", default-features = false }
 gpui_renderer_d3d11 = { path = "crates/gpui_renderer_d3d11", version = "=0.3.0" }
 gpui_renderer_wgpu = { path = "crates/gpui_renderer_wgpu", version = "=0.3.0" }
 gpui_scheduler = { path = "crates/gpui_scheduler", version = "=0.3.0" }
@@ -93,7 +93,7 @@ heck = "0.5"
 http = "1.1"
 http-body = "1.0"
 icu_segmenter = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
-image = { version = "0.25.1", default-features = false, features = ["bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "rayon", "tga", "tiff", "webp"] }
+image = { version = "0.25.10", default-features = false }
 inventory = "0.3.19"
 itertools = "0.14.0"
 jiff = "1"
@@ -127,7 +127,7 @@ quote = "1.0.9"
 rand = { version = "0.9", default-features = false, features = ["std", "std_rng", "os_rng"] }
 raw-window-handle = "0.6"
 rayon = "1.8"
-resvg = { version = "0.51", default-features = false, features = ["text", "raster-images"] }
+resvg = { version = "0.51", default-features = false, features = ["text"] }
 rustc-hash = "2.1.0"
 schemars = { version = "1.0", default-features = false, features = ["std", "indexmap2"] }
 semver = { version = "1.0", features = ["serde"] }

@@ -136,6 +136,11 @@ impl AppContext for TestAppContext {
 }
 
 impl TestAppContext {
+    /// Sets the raster decoder for subsequent loads without evicting cached images.
+    pub fn set_image_decoder(&mut self, decoder: Arc<dyn crate::ImageDecoder>) {
+        self.app.borrow_mut().set_image_decoder(decoder);
+    }
+
     /// Sets the filesystem for subsequent asset loads. Does not evict cached assets.
     #[cfg(test)]
     pub(crate) fn set_file_system(&mut self, file_system: Arc<dyn crate::FileSystem>) {

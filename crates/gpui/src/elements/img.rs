@@ -1,9 +1,8 @@
 use crate::{
     AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
-    Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId, InteractiveElement,
-    Interactivity, LayoutId, Length, MAX_DECODED_ANIMATION_FRAME_BYTES, MAX_DECODED_IMAGE_BYTES,
-    ObjectFit, Pixels, ReadLimit, RenderImage, Resource, SharedString, SharedUri, StyleRefinement,
-    Styled, Task, Window, decode_gif_image, decode_static_image, decode_webp_image, px,
+    Entity, GlobalElementId, Hitbox, Image, ImageCache, ImageDecodeLimits, InspectorElementId,
+    InteractiveElement, Interactivity, LayoutId, Length, ObjectFit, Pixels, ReadLimit, RenderImage,
+    Resource, SharedString, SharedUri, StyleRefinement, Styled, Task, Window, px,
 };
 use anyhow::{Result, anyhow};
 
@@ -14,7 +13,6 @@ use http_client::{
     AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request,
     http::header::CONTENT_LENGTH,
 };
-use image::{ImageError, ImageFormat};
 use std::{
     io,
     ops::{Deref, DerefMut},
@@ -218,13 +216,25 @@ pub fn img(source: impl Into<ImageSource>) -> Img {
 }
 
 impl Img {
-    /// A list of all format extensions currently supported by this img element
+    /// Extensions supported by this application's decoder and SVG renderer.
+    pub fn extensions_for(cx: &App) -> impl Iterator<Item = &'static str> {
+        cx.image_decoder()
+            .extensions()
+            .iter()
+            .copied()
+            .chain(std::iter::once("svg"))
+    }
+
+    /// Legacy extension list for the built-in decoder.
+    #[deprecated(since = "0.4.0", note = "use Img::extensions_for instead")]
     pub fn extensions() -> &'static [&'static str] {
-        // This is the list in [image::ImageFormat::from_extension] + `svg`
-        &[
-            "avif", "jpg", "jpeg", "png", "gif", "webp", "tif", "tiff", "tga", "dds", "bmp", "ico",
-            "hdr", "exr", "pbm", "pam", "ppm", "pgm", "ff", "farbfeld", "qoi", "svg",
-        ]
+        use crate::ImageDecoder as _;
+        static EXTENSIONS: std::sync::LazyLock<Vec<&str>> = std::sync::LazyLock::new(|| {
+            let mut extensions = crate::DefaultImageDecoder.extensions().to_vec();
+            extensions.push("svg");
+            extensions
+        });
+        &EXTENSIONS
     }
 
     /// Sets the image cache for the current node.
@@ -334,7 +344,7 @@ impl Element for Img {
                                         if let Some(last_frame_time) = state.last_frame_time {
                                             let elapsed = current_time - last_frame_time;
                                             let frame_duration =
-                                                Duration::from(data.delay(state.frame_index));
+                                                data.frame_duration(state.frame_index);
 
                                             if elapsed >= frame_duration {
                                                 state.frame_index =
@@ -558,7 +568,9 @@ impl ImageSource {
             }
             ImageSource::Custom(loading_fn) => loading_fn(window, cx),
             ImageSource::Render(data) => Some(Ok(data.to_owned())),
-            ImageSource::Image(data) => window.use_asset::<AssetLogger<ImageDecoder>>(data, cx),
+            ImageSource::Image(data) => {
+                window.use_asset::<AssetLogger<MemoryImageLoader>>(data, cx)
+            }
         }
     }
 
@@ -578,7 +590,9 @@ impl ImageSource {
             }
             ImageSource::Custom(loading_fn) => loading_fn(window, cx),
             ImageSource::Render(data) => Some(Ok(data.to_owned())),
-            ImageSource::Image(data) => window.get_asset::<AssetLogger<ImageDecoder>>(data, cx),
+            ImageSource::Image(data) => {
+                window.get_asset::<AssetLogger<MemoryImageLoader>>(data, cx)
+            }
         }
     }
 
@@ -589,7 +603,7 @@ impl ImageSource {
                 cx.remove_asset::<ImgResourceLoader>(resource);
             }
             ImageSource::Custom(_) | ImageSource::Render(_) => {}
-            ImageSource::Image(data) => cx.remove_asset::<AssetLogger<ImageDecoder>>(data),
+            ImageSource::Image(data) => cx.remove_asset::<AssetLogger<MemoryImageLoader>>(data),
         }
     }
 
@@ -600,15 +614,15 @@ impl ImageSource {
         match self {
             ImageSource::Resource(resource) => cx.has_asset::<ImgResourceLoader>(resource),
             ImageSource::Custom(_) | ImageSource::Render(_) => false,
-            ImageSource::Image(data) => cx.has_asset::<AssetLogger<ImageDecoder>>(data),
+            ImageSource::Image(data) => cx.has_asset::<AssetLogger<MemoryImageLoader>>(data),
         }
     }
 }
 
 #[derive(Clone)]
-enum ImageDecoder {}
+enum MemoryImageLoader {}
 
-impl Asset for ImageDecoder {
+impl Asset for MemoryImageLoader {
     type Source = Arc<Image>;
     type Output = Result<Arc<RenderImage>, ImageCacheError>;
 
@@ -617,7 +631,12 @@ impl Asset for ImageDecoder {
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let renderer = cx.svg_renderer();
-        async move { source.to_image_data(renderer).map_err(Into::into) }
+        let decoder = cx.image_decoder().clone();
+        async move {
+            source
+                .to_image_data_with(renderer, &*decoder)
+                .map_err(Into::into)
+        }
     }
 }
 
@@ -639,6 +658,7 @@ impl Asset for ImageAssetLoader {
         let svg_renderer = cx.svg_renderer();
         let asset_source = cx.asset_source().clone();
         let file_system = cx.file_system().clone();
+        let decoder = cx.image_decoder().clone();
         async move {
             let bytes = match &source {
                 Resource::Path(path) => {
@@ -665,20 +685,8 @@ impl Asset for ImageAssetLoader {
                 }
             };
 
-            if let Ok(format) = image::guess_format(&bytes) {
-                let data = match format {
-                    ImageFormat::Gif => {
-                        decode_gif_image(&bytes, MAX_DECODED_ANIMATION_FRAME_BYTES)?
-                    }
-                    ImageFormat::WebP => decode_webp_image(
-                        &bytes,
-                        MAX_DECODED_IMAGE_BYTES,
-                        MAX_DECODED_ANIMATION_FRAME_BYTES,
-                    )?,
-                    _ => decode_static_image(&bytes, format, MAX_DECODED_IMAGE_BYTES)?,
-                };
-
-                Ok(Arc::new(RenderImage::new(data)))
+            if let Some(image) = decoder.decode(&bytes, None, ImageDecodeLimits::default())? {
+                Ok(Arc::new(image))
             } else if let Resource::Path(path) = source {
                 let svg = svg_renderer
                     .prepare_svg(&bytes, &path, &*file_system)
@@ -758,7 +766,7 @@ async fn fetch_remote_image(
 /// An error that can occur when interacting with the image cache.
 #[derive(Debug, Error, Clone)]
 pub enum ImageCacheError {
-    /// Some other kind of error occurred
+    /// A raster decoder error or another error without a dedicated variant.
     #[error("error: {0}")]
     Other(#[from] Arc<anyhow::Error>),
     /// An error that occurred while reading the image from disk.
@@ -777,9 +785,11 @@ pub enum ImageCacheError {
     /// An error that occurred while processing an asset.
     #[error("asset error: {0}")]
     Asset(SharedString),
-    /// An error that occurred while processing an image.
+    /// Legacy error variant. Raster decoder errors are returned as [`Self::Other`].
+    #[cfg(feature = "image")]
+    #[deprecated(since = "0.4.0", note = "use ImageCacheError::Other instead")]
     #[error("image error: {0}")]
-    Image(Arc<ImageError>),
+    Image(Arc<image::ImageError>),
     /// An error that occurred while processing an SVG.
     #[error("svg error: {0}")]
     Usvg(Arc<usvg::Error>),
@@ -803,12 +813,6 @@ impl From<usvg::Error> for ImageCacheError {
     }
 }
 
-impl From<image::ImageError> for ImageCacheError {
-    fn from(value: image::ImageError) -> Self {
-        Self::Image(Arc::new(value))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,21 +820,15 @@ mod tests {
         AppContext as _, Context, IntoElement, ParentElement as _, Render, TestAppContext, canvas,
         div, point, px, relative, size,
     };
-    use image::{Frame, ImageBuffer, Rgba};
-    use smallvec::SmallVec;
 
     const TEST_IMG_ID: &str = "test-img";
 
     fn test_image(frame_count: usize) -> Arc<RenderImage> {
-        let frame = Frame::new(ImageBuffer::from_pixel(1, 1, Rgba([0, 0, 0, 0])));
-        Arc::new(RenderImage::new(SmallVec::from_iter(
-            (0..frame_count).map(|_| frame.clone()),
-        )))
+        Arc::new(RenderImage::for_test(frame_count, 1, 1))
     }
 
     fn test_image_with_size(width: u32, height: u32) -> Arc<RenderImage> {
-        let frame = Frame::new(ImageBuffer::from_pixel(width, height, Rgba([0, 0, 0, 0])));
-        Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)))
+        Arc::new(RenderImage::for_test(1, width, height))
     }
 
     /// Overwrites the cached `frame_index` of the sibling `img` during paint.
@@ -1117,6 +1115,98 @@ mod tests {
                 }
                 other => panic!("expected a size limit error, got {other:?}"),
             }
+        }
+
+        #[test]
+        fn headless_decoder_handles_resources_and_declared_formats() {
+            use crate::{ImageDecoder, ImageFormat, ImageFrame};
+
+            struct Decoder;
+
+            impl ImageDecoder for Decoder {
+                fn extensions(&self) -> &'static [&'static str] {
+                    &["custom"]
+                }
+
+                fn decode(
+                    &self,
+                    bytes: &[u8],
+                    format: Option<ImageFormat>,
+                    limits: ImageDecodeLimits,
+                ) -> Result<Option<RenderImage>> {
+                    assert_eq!(limits.max_image_bytes, 512 * 1024 * 1024);
+                    assert_eq!(limits.max_frame_bytes, 128 * 1024 * 1024);
+                    assert_eq!(bytes, b"custom");
+                    let pixel = match format {
+                        None => vec![1, 2, 3, 255],
+                        Some(ImageFormat::Tiff) => vec![4, 5, 6, 255],
+                        Some(other) => panic!("unexpected format: {other:?}"),
+                    };
+                    Ok(Some(RenderImage::from_frames([ImageFrame::from_bgra(
+                        1,
+                        1,
+                        pixel,
+                        Duration::ZERO,
+                    )?])))
+                }
+            }
+
+            let mut cx = crate::HeadlessAppContext::new(Arc::new(crate::NoopTextSystem::new()));
+            let resource = Resource::Uri(test_uri());
+            let image = Arc::new(Image::from_bytes(ImageFormat::Tiff, b"custom".to_vec()));
+            cx.update(|cx| {
+                cx.set_image_decoder(Arc::new(Decoder));
+                assert!(Img::extensions_for(cx).eq(["custom", "svg"]));
+                cx.set_http_client(client_with_response(200, None, || {
+                    AsyncBody::from("custom")
+                }));
+                assert!(cx.fetch_asset::<ImageAssetLoader>(&resource).is_none());
+                assert!(cx.fetch_asset::<MemoryImageLoader>(&image).is_none());
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let resource = cx
+                    .fetch_asset::<ImageAssetLoader>(&resource)
+                    .unwrap()
+                    .unwrap();
+                let image = cx
+                    .fetch_asset::<MemoryImageLoader>(&image)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(resource.as_bytes(0).unwrap(), [1, 2, 3, 255]);
+                assert_eq!(image.as_bytes(0).unwrap(), [4, 5, 6, 255]);
+            });
+        }
+
+        #[crate::test]
+        fn decoder_error_does_not_fall_back_to_svg(cx: &mut TestAppContext) {
+            struct Reject;
+            impl crate::ImageDecoder for Reject {
+                fn decode(
+                    &self,
+                    _: &[u8],
+                    _: Option<crate::ImageFormat>,
+                    _: ImageDecodeLimits,
+                ) -> Result<Option<RenderImage>> {
+                    anyhow::bail!("rejected")
+                }
+            }
+
+            cx.set_image_decoder(Arc::new(Reject));
+            let source = Resource::Uri(test_uri());
+            cx.update(|cx| {
+                cx.set_http_client(client_with_response(200, None, || {
+                    AsyncBody::from(
+                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
+                    )
+                }));
+                assert!(cx.fetch_asset::<ImageAssetLoader>(&source).is_none());
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let result = cx.fetch_asset::<ImageAssetLoader>(&source).unwrap();
+                assert!(matches!(result, Err(ImageCacheError::Other(err)) if err.to_string() == "rejected"));
+            });
         }
 
         #[crate::test]

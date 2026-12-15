@@ -843,14 +843,19 @@ impl X11WindowState {
 
             if let Some(image) = params.icon {
                 // https://specifications.freedesktop.org/wm-spec/1.4/ar01s05.html#id-1.6.13
-                let property_size = 2 + (image.width() * image.height()) as usize;
+                let property_size = 2 + image.as_bytes().len() / 4;
                 let mut property_data: Vec<u32> = Vec::with_capacity(property_size);
-                property_data.push(image.width());
-                property_data.push(image.height());
-                property_data.extend(image.pixels().map(|px| {
-                    let [r, g, b, a]: [u8; 4] = px.0;
-                    u32::from_le_bytes([b, g, r, a])
-                }));
+                property_data.push(image.size().width.0 as u32);
+                property_data.push(image.size().height.0 as u32);
+                property_data.extend(
+                    image
+                        .as_bytes()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u32::from_le_bytes),
+                );
 
                 check_reply(
                     || "X11 ChangeProperty32 for _NET_ICON_NAME failed.",
