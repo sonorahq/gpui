@@ -36,6 +36,22 @@ use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
+fn should_suppress_syschar(wparam: WPARAM, is_iconic: bool) -> bool {
+    let ch = wparam.0;
+    if ch == VK_SPACE.0 as usize {
+        return false;
+    }
+    if ch == VK_RETURN.0 as usize && is_iconic {
+        return false;
+    }
+    true
+}
+
+fn should_suppress_syscommand(wparam: WPARAM, lparam: LPARAM) -> bool {
+    let cmd = (wparam.0 & 0xFFF0) as u32;
+    cmd == SC_KEYMENU && lparam.0 != VK_SPACE.0 as isize
+}
+
 impl WindowsWindowInner {
     pub(super) fn handle_msg(
         self: &Rc<Self>,
@@ -43,8 +59,8 @@ impl WindowsWindowInner {
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
-    ) -> LRESULT {
-        let handled = match msg {
+    ) -> Option<isize> {
+        match msg {
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
             // The GPUI event is dispatched in between, so a click handler runs while `active_window` is still
@@ -116,6 +132,8 @@ impl WindowsWindowInner {
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
+            WM_SYSCHAR => self.handle_syschar_msg(handle, wparam),
+            WM_SYSCOMMAND => should_suppress_syscommand(wparam, lparam).then_some(0),
             WM_PASTE => self.handle_paste_msg(),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
@@ -132,11 +150,6 @@ impl WindowsWindowInner {
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
-        };
-        if let Some(n) = handled {
-            LRESULT(n)
-        } else {
-            unsafe { DefWindowProcW(handle, msg, wparam, lparam) }
         }
     }
 
@@ -366,10 +379,17 @@ impl WindowsWindowInner {
     }
 
     fn handle_syskeyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        let input = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
+        let virtual_key = VIRTUAL_KEY(wparam.loword());
+        let suppress_system_menu = matches!(virtual_key, VK_MENU | VK_LMENU | VK_RMENU | VK_F10);
+
+        let Some(input) = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
             PlatformInput::KeyUp(KeyUpEvent { keystroke })
-        })?;
-        let mut func = self.state.callbacks.input.take()?;
+        }) else {
+            return suppress_system_menu.then_some(0);
+        };
+        let Some(mut func) = self.state.callbacks.input.take() else {
+            return suppress_system_menu.then_some(0);
+        };
 
         func(input);
         self.state.callbacks.input.set(Some(func));
@@ -431,6 +451,13 @@ impl WindowsWindowInner {
         });
 
         Some(0)
+    }
+
+    fn handle_syschar_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+        // SAFETY: `handle` is this window, live while its own message is dispatched; `IsIconic`
+        // only reads its state.
+        let is_iconic = unsafe { IsIconic(handle).as_bool() };
+        should_suppress_syschar(wparam, is_iconic).then_some(0)
     }
 
     fn handle_paste_msg(self: &Rc<Self>) -> Option<isize> {

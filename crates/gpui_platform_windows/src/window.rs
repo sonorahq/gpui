@@ -2048,7 +2048,11 @@ unsafe extern "system" fn window_procedure(
         if msg == WM_NCDESTROY {
             inner.dialog_owner.close();
         }
-        inner.handle_msg(hwnd, msg, wparam, lparam)
+        match inner.handle_msg(hwnd, msg, wparam, lparam) {
+            Some(result) => LRESULT(result),
+            // SAFETY: Forward the original, unhandled message while the window is live.
+            None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     };
@@ -3064,6 +3068,47 @@ mod tests {
         assert_eq!(frame, requested.to_device_pixels(scale));
         assert_eq!(saved, WindowBounds::Fullscreen(frame.to_pixels(scale)));
         assert_eq!(restored.to_device_pixels(scale), frame);
+        Ok(())
+    }
+
+    #[test]
+    fn system_keys_only_forward_native_window_commands() -> anyhow::Result<()> {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::{
+                Input::KeyboardAndMouse::{VK_F10, VK_MENU, VK_SPACE},
+                WindowsAndMessaging::{
+                    SC_CLOSE, SC_KEYMENU, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYUP,
+                },
+            },
+        };
+
+        let results = with_custom_title_bar(|_, hwnd, _, platform| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let input = inner.state.callbacks.input.take();
+            let alt_char = 0x2000_0001;
+            let key_up = 0xc000_0001u32 as isize;
+            let space = VK_SPACE.0 as usize;
+            let menu = SC_KEYMENU as usize;
+            let results = [
+                (WM_SYSCHAR, 'v' as usize, alt_char, Some(0)),
+                (WM_SYSKEYUP, VK_MENU.0 as usize, key_up, Some(0)),
+                (WM_SYSKEYUP, VK_F10.0 as usize, key_up, Some(0)),
+                (WM_SYSCOMMAND, menu, 0, Some(0)),
+                (WM_SYSCHAR, space, alt_char, None),
+                (WM_SYSCOMMAND, menu, space as isize, None),
+                (WM_SYSCOMMAND, SC_CLOSE as usize, 0, None),
+            ]
+            .map(|(msg, key, flags, expected)| {
+                let result = inner.handle_msg(hwnd, msg, WPARAM(key), LPARAM(flags));
+                (msg, key, result, expected)
+            });
+            inner.state.callbacks.input.set(input);
+            results
+        })?;
+        for (msg, key, result, expected) in results {
+            assert_eq!(result, expected, "message {msg:#x}, wParam {key:#x}");
+        }
         Ok(())
     }
 
