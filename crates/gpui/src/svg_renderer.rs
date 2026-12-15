@@ -313,8 +313,10 @@ fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Erro
         log::warn!("Attempted to render pixmap where height ({height}) > MAX_SIZE ({MAX_SIZE})");
     }
     let scale = (MAX_SIZE / width).min(MAX_SIZE / height).min(1.0);
-    width *= scale;
-    height *= scale;
+    if scale < 1.0 && width > 0.0 && height > 0.0 {
+        width = (width * scale).max(1.0);
+        height = (height * scale).max(1.0);
+    }
 
     // Render the SVG to a pixmap with the specified width and height.
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width as u32, height as u32)
@@ -547,6 +549,29 @@ mod tests {
         let image = renderer.render_parsed(&svg, SvgSize::ExactSize(requested_size))?;
 
         assert_eq!(image.size(0), requested_size);
+        Ok(())
+    }
+
+    #[test]
+    fn capping_large_svg_rasters_preserves_the_thin_side() -> Result<()> {
+        let renderer = test_renderer();
+        let svg = renderer
+            .parse_svg(br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#)?;
+        let invalid = Size::new(DevicePixels(0), DevicePixels(10_000));
+        assert!(matches!(
+            renderer.render_parsed(&svg, SvgSize::ExactSize(invalid)),
+            Err(usvg::Error::InvalidSize)
+        ));
+        for ((width, height), (expected_width, expected_height)) in
+            [((1, 10_000), (1, 8192)), ((10_000, 1), (8192, 1))]
+        {
+            let size = Size::new(DevicePixels(width), DevicePixels(height));
+            let image = renderer.render_parsed(&svg, SvgSize::ExactSize(size))?;
+            assert_eq!(
+                image.size(0),
+                Size::new(DevicePixels(expected_width), DevicePixels(expected_height))
+            );
+        }
         Ok(())
     }
 
