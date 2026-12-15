@@ -17,7 +17,6 @@ use windows::{
     core::{Owned, PCWSTR, w},
 };
 
-use crate::dispatcher::WindowsDispatcher;
 use crate::display::WindowsDisplay;
 #[cfg(feature = "d3d11")]
 use crate::graphics::GraphicsSession;
@@ -237,9 +236,8 @@ impl WindowsWindowInner {
 
     fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
         if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
-            let mut runnables = self.main_receiver.clone().try_iter();
-            while let Some(Ok(runnable)) = runnables.next() {
-                WindowsDispatcher::execute_runnable(runnable);
+            if let Some(platform) = self.platform.upgrade() {
+                platform.drain_during_resize();
             }
             self.handle_paint_msg(handle)
         } else {

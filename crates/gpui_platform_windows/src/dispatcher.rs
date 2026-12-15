@@ -1,9 +1,12 @@
 use std::{
     ffi::c_void,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{ThreadId, current},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context;
@@ -23,32 +26,106 @@ use windows::Win32::{
 use crate::messages::WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD;
 use crate::wrapper::SafeHwnd;
 use gpui::{
-    PlatformDispatcher, Priority, PriorityQueueSender, RunnableVariant, TimerResolutionGuard,
+    ForegroundExecutor, PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSender,
+    RunnableVariant, TimerResolutionGuard,
 };
 
-pub(crate) struct WindowsDispatcher {
-    pub(crate) wake_posted: AtomicBool,
+/// UI-thread consumer of the dispatcher's foreground tasks.
+pub(crate) struct ForegroundQueue {
+    receiver: PriorityQueueReceiver<RunnableVariant>,
+    dispatcher: Arc<WindowsDispatcher>,
+    executor: ForegroundExecutor,
+    #[cfg(test)]
+    pub(crate) after_empty_pop: std::cell::Cell<Option<Box<dyn FnOnce()>>>,
+}
+
+impl ForegroundQueue {
+    pub(crate) fn new(hwnd: HWND, validation_number: usize) -> Self {
+        let (main_sender, receiver) = PriorityQueueReceiver::new();
+        let dispatcher = Arc::new(WindowsDispatcher {
+            main_sender,
+            main_thread_id: current().id(),
+            platform_window_handle: hwnd.into(),
+            validation_number,
+            wake_posted: AtomicBool::new(false),
+        });
+        Self {
+            executor: ForegroundExecutor::new(dispatcher.clone()),
+            dispatcher,
+            receiver,
+            #[cfg(test)]
+            after_empty_pop: std::cell::Cell::default(),
+        }
+    }
+
+    pub(crate) fn executor(&self) -> &ForegroundExecutor {
+        &self.executor
+    }
+
+    /// Handle one posted wake. Pump native events before reposting so another
+    /// wake cannot take priority over the paint and input messages we yielded to.
+    pub(crate) fn handle_wake(&self, budget: Duration, pump_events: impl FnOnce()) {
+        let start = Instant::now();
+        while start.elapsed() < budget {
+            let Some(runnable) = self.next_runnable() else {
+                return;
+            };
+            WindowsDispatcher::execute_runnable(runnable);
+        }
+
+        log::debug!("foreground task timeout reached");
+        pump_events();
+        if self.dispatcher.post_wake().is_err() {
+            self.dispatcher.wake_posted.store(false, Ordering::Release);
+        }
+    }
+
+    fn next_runnable(&self) -> Option<RunnableVariant> {
+        if let Ok(Some(runnable)) = self.receiver.clone().try_pop() {
+            return Some(runnable);
+        }
+
+        #[cfg(test)]
+        if let Some(enqueue) = self.after_empty_pop.take() {
+            enqueue();
+        }
+
+        // A sender may have queued work after the empty pop but seen the old
+        // wake flag. Recheck after clearing it before going idle.
+        self.dispatcher.wake_posted.store(false, Ordering::Release);
+        let Ok(Some(runnable)) = self.receiver.clone().try_pop() else {
+            return None;
+        };
+        self.dispatcher.wake_posted.store(true, Ordering::Release);
+        Some(runnable)
+    }
+
+    /// The size/move timer does not consume the posted wake or own its flag.
+    pub(crate) fn drain_during_resize(&self) {
+        for runnable in self.receiver.clone().try_iter().map_while(Result::ok) {
+            WindowsDispatcher::execute_runnable(runnable);
+        }
+    }
+}
+
+struct WindowsDispatcher {
+    wake_posted: AtomicBool,
     main_sender: PriorityQueueSender<RunnableVariant>,
     main_thread_id: ThreadId,
-    pub(crate) platform_window_handle: SafeHwnd,
+    platform_window_handle: SafeHwnd,
     validation_number: usize,
 }
 
 impl WindowsDispatcher {
-    pub(crate) fn new(
-        main_sender: PriorityQueueSender<RunnableVariant>,
-        platform_window_handle: HWND,
-        validation_number: usize,
-    ) -> Self {
-        let main_thread_id = current().id();
-        let platform_window_handle = platform_window_handle.into();
-
-        WindowsDispatcher {
-            main_sender,
-            main_thread_id,
-            platform_window_handle,
-            validation_number,
-            wake_posted: AtomicBool::new(false),
+    fn post_wake(&self) -> windows::core::Result<()> {
+        // SAFETY: The wake carries only scalar values, with no borrowed payload.
+        unsafe {
+            PostMessageW(
+                Some(self.platform_window_handle.as_raw()),
+                WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
+                WPARAM(self.validation_number),
+                LPARAM(0),
+            )
         }
     }
 
@@ -90,7 +167,7 @@ impl WindowsDispatcher {
     }
 
     #[inline(always)]
-    pub(crate) fn execute_runnable(runnable: RunnableVariant) {
+    fn execute_runnable(runnable: RunnableVariant) {
         let location = runnable.metadata().location;
         let spawned = runnable.metadata().spawned;
         gpui::profiler::update_running_task(spawned, location);
@@ -120,15 +197,7 @@ impl PlatformDispatcher for WindowsDispatcher {
         match self.main_sender.send(priority, runnable) {
             Ok(_) => {
                 if !self.wake_posted.swap(true, Ordering::AcqRel) {
-                    unsafe {
-                        PostMessageW(
-                            Some(self.platform_window_handle.as_raw()),
-                            WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
-                            WPARAM(self.validation_number),
-                            LPARAM(0),
-                        )
-                        .log_err();
-                    }
+                    self.post_wake().log_err();
                 }
             }
             Err(runnable) => {
@@ -136,7 +205,7 @@ impl PlatformDispatcher for WindowsDispatcher {
                 //
                 // This is usually safe because we only poll it on the main thread.
                 // However if the send fails, we know that:
-                // 1. main_receiver has been dropped (which implies the app is shutting down)
+                // 1. the foreground queue has been dropped (the app is shutting down)
                 // 2. we are on a background thread.
                 // It is not safe to drop something !Send on the wrong thread, and
                 // the app will exit soon anyway, so we must forget the runnable.

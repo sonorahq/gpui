@@ -8,6 +8,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result, anyhow};
@@ -38,7 +39,7 @@ use crate::clipboard::{read_from_clipboard, write_to_clipboard};
 use crate::destination_list::JumpList;
 use crate::dialog::{self, DialogOwner};
 use crate::direct_write::DirectWriteTextSystem;
-use crate::dispatcher::WindowsDispatcher;
+use crate::dispatcher::ForegroundQueue;
 use crate::display::WindowsDisplay;
 use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11, WindowGraphics};
 use crate::keyboard::WindowsKeyboardLayout;
@@ -106,9 +107,7 @@ pub(crate) struct WindowsPlatformInner {
     closing_windows: RefCell<Vec<Task<()>>>,
     // The below members will never change throughout the entire lifecycle of the app.
     validation_number: usize,
-    main_receiver: PriorityQueueReceiver<RunnableVariant>,
-    dispatcher: Arc<WindowsDispatcher>,
-    foreground_executor: ForegroundExecutor,
+    foreground: ForegroundQueue,
 }
 
 struct WindowsPlatformState {
@@ -244,7 +243,6 @@ impl WindowsPlatform {
             Arc::new(gpui::NoopTextSystem::new())
         };
 
-        let (main_sender, main_receiver) = PriorityQueueReceiver::new();
         let validation_number = if usize::BITS == 64 {
             rand::random::<u64>() as usize
         } else {
@@ -257,8 +255,6 @@ impl WindowsPlatform {
             inner: None,
             raw_window_handles: Arc::downgrade(&raw_window_handles),
             validation_number,
-            main_sender: Some(main_sender),
-            main_receiver: Some(main_receiver),
         };
         // A hidden top-level window rather than a message-only one, since only
         // top-level windows receive system broadcasts such as `WM_DISPLAYCHANGE`
@@ -295,7 +291,7 @@ impl WindowsPlatform {
 
         let disable_direct_composition = std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
             .is_ok_and(|value| value == "true" || value == "1");
-        let foreground_executor = inner.foreground_executor.clone();
+        let foreground_executor = inner.foreground.executor().clone();
         let system_notifications =
             SystemNotificationState::new(foreground_executor.background_executor());
 
@@ -350,7 +346,6 @@ impl WindowsPlatform {
                 .clone()
                 .context("Windows drag-and-drop helper is unavailable")?,
             validation_number: self.inner.validation_number,
-            main_receiver: self.inner.main_receiver.clone(),
             platform_window_handle: self.handle,
             platform: Rc::downgrade(&self.inner),
             windows_build_number: self.windows_build_number,
@@ -1104,23 +1099,15 @@ impl WindowsPlatformInner {
         read_from_clipboard(preferences.as_ref())
     }
 
-    fn new(
-        context: &mut PlatformWindowCreateContext,
-        dispatcher: Arc<WindowsDispatcher>,
-    ) -> Result<Rc<Self>> {
+    fn new(context: &PlatformWindowCreateContext, hwnd: HWND) -> Result<Rc<Self>> {
         Ok(Rc::new(Self {
             state: WindowsPlatformState::new()?,
             clipboard_image_preferences: RefCell::default(),
             raw_window_handles: context.raw_window_handles.clone(),
             shutting_down: Cell::new(false),
             closing_windows: RefCell::default(),
-            foreground_executor: ForegroundExecutor::new(dispatcher.clone()),
-            dispatcher,
+            foreground: ForegroundQueue::new(hwnd, context.validation_number),
             validation_number: context.validation_number,
-            main_receiver: context
-                .main_receiver
-                .take()
-                .context("missing main receiver")?,
         }))
     }
 
@@ -1233,7 +1220,11 @@ impl WindowsPlatformInner {
                 self.refresh_cursor();
                 Some(0)
             }
-            WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => self.run_foreground_task(),
+            WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => {
+                self.foreground
+                    .handle_wake(Duration::from_millis(10), || self.pump_paint_and_input());
+                Some(0)
+            }
             WM_GPUI_DOCK_MENU_ACTION => self.handle_dock_action_event(lparam.0 as _),
             WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_keyboard_layout_change(),
             #[cfg(feature = "d3d11")]
@@ -1246,7 +1237,8 @@ impl WindowsPlatformInner {
         // Broadcasts can be delivered while the app is mid-update, e.g. inside a
         // COM call, so run the callback from a foreground task instead.
         let this = self.clone();
-        self.foreground_executor
+        self.foreground
+            .executor()
             .spawn(async move {
                 this.with_callback(
                     |callbacks| &callbacks.displays_changed,
@@ -1277,17 +1269,23 @@ impl WindowsPlatformInner {
 
     fn dispatch_next_message(&self) -> bool {
         let mut msg = MSG::default();
-        // SAFETY: msg is writable and messages are dispatched on the receiving thread.
-        unsafe {
-            if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                return false;
-            }
-            if !self.translate_accelerator(&msg) {
-                _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+        // SAFETY: msg is writable and belongs to the calling thread.
+        if !unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+            return false;
         }
+        self.dispatch_message(&msg);
         true
+    }
+
+    fn dispatch_message(&self, msg: &MSG) {
+        if self.translate_accelerator(msg) {
+            return;
+        }
+        // SAFETY: The message was retrieved on this thread and is still live.
+        unsafe {
+            _ = TranslateMessage(msg);
+            DispatchMessageW(msg);
+        }
     }
 
     fn shutdown(&self) {
@@ -1325,71 +1323,24 @@ impl WindowsPlatformInner {
         }
     }
 
-    #[inline]
-    fn run_foreground_task(&self) -> Option<isize> {
-        const MAIN_TASK_TIMEOUT: u128 = 10;
-
-        let start = std::time::Instant::now();
-        'tasks: loop {
-            'timeout_loop: loop {
-                if start.elapsed().as_millis() >= MAIN_TASK_TIMEOUT {
-                    log::debug!("foreground task timeout reached");
-                    // we spent our budget on gpui tasks, we likely have a lot of work queued so drain system events first to stay responsive
-                    // then quit out of foreground work to allow us to process other gpui events first before returning back to foreground task work
-                    // if we don't we might not for example process window quit events
-                    let mut msg = MSG::default();
-                    let process_message = |msg: &_| {
-                        if !self.translate_accelerator(msg) {
-                            _ = unsafe { TranslateMessage(msg) };
-                            unsafe { DispatchMessageW(msg) };
-                        }
-                    };
-                    let peek_msg = |msg: &mut _, msg_kind| unsafe {
-                        PeekMessageW(msg, None, 0, 0, PM_REMOVE | msg_kind).as_bool()
-                    };
-                    // We need to process a paint message here as otherwise we will re-enter `run_foreground_task` before painting if we have work remaining.
-                    // The reason for this is that windows prefers custom application message processing over system messages.
-                    if peek_msg(&mut msg, PM_QS_PAINT) {
-                        process_message(&msg);
-                    }
-                    while peek_msg(&mut msg, PM_QS_INPUT) {
-                        process_message(&msg);
-                    }
-                    // Allow the main loop to process other gpui events before going back into `run_foreground_task`
-                    unsafe {
-                        if let Err(_) = PostMessageW(
-                            Some(self.dispatcher.platform_window_handle.as_raw()),
-                            WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
-                            WPARAM(self.validation_number),
-                            LPARAM(0),
-                        ) {
-                            self.dispatcher.wake_posted.store(false, Ordering::Release);
-                        };
-                    }
-                    break 'tasks;
-                }
-                let mut main_receiver = self.main_receiver.clone();
-                match main_receiver.try_pop() {
-                    Ok(Some(runnable)) => WindowsDispatcher::execute_runnable(runnable),
-                    _ => break 'timeout_loop,
-                }
-            }
-
-            // Someone could enqueue a Runnable here. The flag is still true, so they will not PostMessage.
-            // We need to check for those Runnables after we clear the flag.
-            self.dispatcher.wake_posted.store(false, Ordering::Release);
-            let mut main_receiver = self.main_receiver.clone();
-            match main_receiver.try_pop() {
-                Ok(Some(runnable)) => {
-                    self.dispatcher.wake_posted.store(true, Ordering::Release);
-
-                    WindowsDispatcher::execute_runnable(runnable);
-                }
-                _ => break 'tasks,
-            }
+    fn pump_paint_and_input(&self) {
+        let mut msg = MSG::default();
+        // SAFETY: PeekMessageW writes a message from this UI thread's queue.
+        let peek = |msg: &mut MSG, kind| unsafe {
+            PeekMessageW(msg, None, 0, 0, PM_REMOVE | kind).as_bool()
+        };
+        // Posted wakes take priority over paint messages. Give one paint a turn
+        // before draining input and returning to the main loop.
+        if peek(&mut msg, PM_QS_PAINT) {
+            self.dispatch_message(&msg);
         }
+        while peek(&mut msg, PM_QS_INPUT) {
+            self.dispatch_message(&msg);
+        }
+    }
 
-        Some(0)
+    pub(crate) fn drain_during_resize(&self) {
+        self.foreground.drain_during_resize();
     }
 
     fn handle_dock_action_event(&self, action_idx: usize) -> Option<isize> {
@@ -1431,7 +1382,8 @@ impl WindowsPlatformInner {
         // COM call, so run the callback from a foreground task instead. As on
         // macOS, this means the system no longer waits for the sleep callback.
         let this = self.clone();
-        self.foreground_executor
+        self.foreground
+            .executor()
             .spawn(async move { this.with_callback(project, |callback| callback()) })
             .detach();
         Some(1)
@@ -1527,7 +1479,6 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) executor: ForegroundExecutor,
     pub(crate) drop_target_helper: IDropTargetHelper,
     pub(crate) validation_number: usize,
-    pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
     pub(crate) platform: Weak<WindowsPlatformInner>,
     pub(crate) windows_build_number: u32,
@@ -1540,8 +1491,6 @@ struct PlatformWindowCreateContext {
     inner: Option<Result<Rc<WindowsPlatformInner>>>,
     raw_window_handles: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
     validation_number: usize,
-    main_sender: Option<PriorityQueueSender<RunnableVariant>>,
-    main_receiver: Option<PriorityQueueReceiver<RunnableVariant>>,
 }
 
 fn has_package_identity() -> bool {
@@ -1733,17 +1682,7 @@ unsafe extern "system" fn window_procedure(
         let creation_context = params.lpCreateParams as *mut PlatformWindowCreateContext;
         let creation_context = unsafe { &mut *creation_context };
 
-        let Some(main_sender) = creation_context.main_sender.take() else {
-            creation_context.inner = Some(Err(anyhow!("missing main sender")));
-            return LRESULT(0);
-        };
-        let dispatcher = Arc::new(WindowsDispatcher::new(
-            main_sender,
-            hwnd,
-            creation_context.validation_number,
-        ));
-
-        return match WindowsPlatformInner::new(creation_context, dispatcher) {
+        return match WindowsPlatformInner::new(creation_context, hwnd) {
             Ok(inner) => {
                 let weak = Box::new(Rc::downgrade(&inner));
                 unsafe { set_window_long(hwnd, GWLP_USERDATA, Box::into_raw(weak) as isize) };
@@ -1829,6 +1768,80 @@ mod tests {
     use windows::core::{PCWSTR, PWSTR};
 
     use super::{encode_restart_arguments, username_and_password};
+
+    #[test]
+    fn foreground_wakes_coalesce_across_resize_and_repost_after_yield() -> anyhow::Result<()> {
+        use crate::messages::WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD as WAKE;
+        use std::{cell::Cell, rc::Rc, time::Duration};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+        };
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let queue = &platform.inner.foreground;
+        let completed = Rc::new(Cell::new(0));
+        let enqueue = {
+            let executor = platform.foreground_executor.clone();
+            let completed = completed.clone();
+            move || {
+                let completed = completed.clone();
+                executor
+                    .spawn(async move {
+                        completed.set(completed.get() + 1);
+                    })
+                    .detach();
+            }
+        };
+        let take_wake = || {
+            let mut msg = MSG::default();
+            // SAFETY: Only remove wake messages for this thread's live platform window.
+            unsafe { PeekMessageW(&mut msg, Some(platform.handle), WAKE, WAKE, PM_REMOVE) }
+                .as_bool()
+                .then_some(msg)
+        };
+
+        enqueue();
+        enqueue();
+        platform.inner.drain_during_resize();
+        assert_eq!(completed.get(), 2);
+        enqueue();
+        assert!(take_wake().is_some());
+        assert!(take_wake().is_none());
+
+        let mut yielded = false;
+        queue.handle_wake(Duration::ZERO, || {
+            yielded = true;
+            enqueue();
+            assert!(take_wake().is_none());
+        });
+        assert!(yielded);
+        assert_eq!(completed.get(), 2);
+        assert!(take_wake().is_some());
+        assert!(take_wake().is_none());
+
+        queue.after_empty_pop.set(Some(Box::new(enqueue.clone())));
+        queue.handle_wake(Duration::MAX, || unreachable!());
+        assert_eq!(completed.get(), 5);
+        assert!(take_wake().is_none());
+
+        enqueue();
+        let wake = take_wake().expect("idle queue did not post a wake");
+        let mut invalid = wake;
+        invalid.wParam.0 ^= 1;
+        // SAFETY: Both messages target the live platform HWND on its owner thread.
+        // Only the scalar validation token differs.
+        unsafe { DispatchMessageW(&invalid) };
+        assert_eq!(completed.get(), 5);
+        // SAFETY: Dispatch the original wake and any budget-driven reposts on this UI thread.
+        unsafe {
+            DispatchMessageW(&wake);
+            while let Some(reposted) = take_wake() {
+                DispatchMessageW(&reposted);
+            }
+        }
+        assert_eq!(completed.get(), 6);
+        Ok(())
+    }
 
     #[test]
     fn quitting_with_an_open_window_releases_it() -> anyhow::Result<()> {
