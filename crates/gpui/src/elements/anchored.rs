@@ -373,12 +373,20 @@ impl AnchoredPositionMode {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Anchor, Bounds, Context, Pixels, PlatformInput, Point, TestAppContext, Window, deferred,
-        div, point, prelude::*, px, size,
+        Anchor, AnchoredPositionMode, Bounds, Context, Edges, Pixels, PlatformInput, Point,
+        TestAppContext, Window, WindowHandle, deferred, div, point, prelude::*, px, size,
     };
+
+    fn menu() -> impl IntoElement {
+        div()
+            .debug_selector(|| "MENU".into())
+            .w(px(200.))
+            .h(px(300.))
+    }
 
     struct AnchoredTestView {
         position: Point<Pixels>,
+        mode: AnchoredPositionMode,
     }
 
     impl Render for AnchoredTestView {
@@ -388,92 +396,62 @@ mod tests {
                     .id("scroll-container")
                     .overflow_y_scroll()
                     .size_full()
-                    .child(div().h(px(2000.)).w_full())
                     .child(
-                        deferred(
-                            super::anchored()
-                                .snap_to_window()
-                                .position(self.position)
-                                .child(
-                                    div()
-                                        .id("menu")
-                                        .debug_selector(|| "MENU".into())
-                                        .w(px(200.))
-                                        .h(px(300.)),
-                                ),
-                        )
-                        .with_priority(1),
+                        div().relative().h(px(2000.)).w_full().child(
+                            deferred(
+                                super::anchored()
+                                    .position_mode(self.mode)
+                                    .snap_to_window()
+                                    .position(self.position)
+                                    .child(menu()),
+                            )
+                            .with_priority(1),
+                        ),
                     ),
             )
         }
     }
 
     #[gpui::test]
-    fn test_anchored_position_without_scroll(cx: &mut TestAppContext) {
+    fn scrolling_moves_local_but_not_window_positions(cx: &mut TestAppContext) {
         let window = cx.open_window(size(px(800.), px(600.)), |_, _| AnchoredTestView {
             position: point(px(100.), px(100.)),
+            mode: AnchoredPositionMode::Window,
         });
 
-        cx.run_until_parked();
-
-        let menu_bounds = window
-            .update(cx, |_, window, _| {
-                window.rendered_frame.debug_bounds.get("MENU").copied()
-            })
-            .unwrap()
-            .expect("MENU debug bounds not found");
-
-        assert_eq!(menu_bounds.origin, point(px(100.), px(100.)));
-        assert_eq!(menu_bounds.size, size(px(200.), px(300.)));
-    }
-
-    #[gpui::test]
-    fn test_anchored_position_when_scrolled(cx: &mut TestAppContext) {
-        let window = cx.open_window(size(px(800.), px(600.)), |_, _| AnchoredTestView {
-            position: point(px(100.), px(100.)),
-        });
-
-        cx.run_until_parked();
+        let initial = menu_bounds(window, cx);
+        assert_eq!(initial.origin, point(px(100.), px(100.)));
+        assert_eq!(initial.size, size(px(200.), px(300.)));
 
         window
             .update(cx, |_, window, cx| {
                 let event = gpui::ScrollEvent {
                     position: point(px(400.), px(300.)),
-                    delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-1000.))),
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-60.))),
                     ..Default::default()
                 };
                 window.dispatch_event(PlatformInput::Scroll(event), cx);
             })
             .unwrap();
 
-        cx.run_until_parked();
-
-        let menu_bounds = window
-            .update(cx, |_, window, _| {
-                window.rendered_frame.debug_bounds.get("MENU").copied()
+        assert_eq!(menu_bounds(window, cx), initial);
+        window
+            .update(cx, |view, _, cx| {
+                view.mode = AnchoredPositionMode::Local;
+                cx.notify();
             })
-            .unwrap()
-            .expect("MENU debug bounds not found");
-
-        assert_eq!(menu_bounds.origin, point(px(100.), px(100.)));
-        assert_eq!(menu_bounds.size, size(px(200.), px(300.)));
+            .unwrap();
+        assert_eq!(menu_bounds(window, cx).origin, point(px(100.), px(40.)));
     }
 
     #[gpui::test]
     fn test_anchored_snaps_to_window(cx: &mut TestAppContext) {
         let window = cx.open_window(size(px(800.), px(600.)), |_, _| AnchoredTestView {
             position: point(px(100.), px(500.)),
+            mode: AnchoredPositionMode::Window,
         });
 
-        cx.run_until_parked();
-
-        let menu_bounds = window
-            .update(cx, |_, window, _| {
-                window.rendered_frame.debug_bounds.get("MENU").copied()
-            })
-            .unwrap()
-            .expect("MENU debug bounds not found");
-
+        let menu_bounds = menu_bounds(window, cx);
         assert_eq!(menu_bounds.origin, point(px(100.), px(300.)));
         assert_eq!(menu_bounds.size, size(px(200.), px(300.)));
     }
@@ -491,15 +469,10 @@ mod tests {
                     .top(self.parent_origin.y)
                     .child(deferred(
                         super::anchored()
-                            .position_mode(super::AnchoredPositionMode::Local)
+                            .position_mode(AnchoredPositionMode::Local)
                             .position(point(px(20.), px(20.)))
                             .anchor(Anchor::TopRight)
-                            .child(
-                                div()
-                                    .debug_selector(|| "MENU".into())
-                                    .w(px(200.))
-                                    .h(px(100.)),
-                            ),
+                            .child(menu()),
                     )),
             )
         }
@@ -517,26 +490,32 @@ mod tests {
                 parent_origin,
             });
 
-            cx.run_until_parked();
-
-            let menu_bounds = window
-                .update(cx, |_, window, _| {
-                    window.rendered_frame.debug_bounds.get("MENU").copied()
-                })
-                .unwrap()
-                .expect("MENU debug bounds not found");
-
             assert_eq!(
-                menu_bounds.origin, expected_origin,
+                menu_bounds(window, cx).origin,
+                expected_origin,
                 "parent_origin: {parent_origin:?}"
             );
         }
+    }
+
+    fn menu_bounds<V: Render + 'static>(
+        window: WindowHandle<V>,
+        cx: &mut TestAppContext,
+    ) -> Bounds<Pixels> {
+        cx.run_until_parked();
+        window
+            .update(
+                cx,
+                |_, window, _| window.rendered_frame.debug_bounds["MENU"],
+            )
+            .unwrap()
     }
 
     struct AttachedTestView {
         target: Bounds<Pixels>,
         corner: Anchor,
         anchor: Anchor,
+        margin: Edges<Pixels>,
     }
 
     impl Render for AttachedTestView {
@@ -547,13 +526,8 @@ mod tests {
                         .attach(self.target, self.corner)
                         .anchor(self.anchor)
                         .offset(point(px(-2.), px(4.)))
-                        .snap_to_window_with_margin(px(8.))
-                        .child(
-                            div()
-                                .debug_selector(|| "MENU".into())
-                                .w(px(200.))
-                                .h(px(300.)),
-                        ),
+                        .snap_to_window_with_margin(self.margin)
+                        .child(menu()),
                 )
                 .with_priority(1),
             )
@@ -568,12 +542,17 @@ mod tests {
         // A dropdown sits below its button, with their left edges lined up.
         let dropdown = (Anchor::BottomLeft, Anchor::TopLeft);
         for (target, (corner, anchor), expected_origin) in [
-            (trigger(100., 100.), submenu, point(px(198.), px(104.))),
             (trigger(550., 100.), submenu, point(px(352.), px(104.))),
             (trigger(100., 400.), dropdown, point(px(98.), px(96.))),
             // Ends 4px from the window edge. That's inside the snap margin but still fits,
             // so it stays.
             (trigger(498., 100.), submenu, point(px(596.), px(104.))),
+            // Equal overflow keeps the requested side.
+            (
+                Bounds::new(point(px(150.), px(100.)), size(px(500.), px(20.))),
+                submenu,
+                point(px(592.), px(104.)),
+            ),
             // Doesn't fit on either side. The left sticks out less, so it goes left and
             // slides back into the window.
             (
@@ -602,20 +581,163 @@ mod tests {
                 target,
                 corner,
                 anchor,
+                margin: px(8.).into(),
             });
 
-            cx.run_until_parked();
-
-            let menu_bounds = window
-                .update(cx, |_, window, _| {
-                    window.rendered_frame.debug_bounds.get("MENU").copied()
-                })
-                .unwrap()
-                .expect("MENU debug bounds not found");
-
             assert_eq!(
-                menu_bounds.origin, expected_origin,
+                menu_bounds(window, cx).origin,
+                expected_origin,
                 "target: {target:?}, corner: {corner:?}, anchor: {anchor:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn attachment_preserves_fitting_corners_and_keeps_menus_on_screen(cx: &mut TestAppContext) {
+        let anchors = [
+            Anchor::TopLeft,
+            Anchor::TopCenter,
+            Anchor::TopRight,
+            Anchor::RightCenter,
+            Anchor::BottomRight,
+            Anchor::BottomCenter,
+            Anchor::BottomLeft,
+            Anchor::LeftCenter,
+        ];
+        let viewport = Bounds::new(Point::default(), size(px(1000.), px(800.)));
+        let window = cx.open_window(viewport.size, |_, _| AttachedTestView {
+            target: Bounds::default(),
+            corner: Anchor::TopLeft,
+            anchor: Anchor::TopLeft,
+            margin: px(8.).into(),
+        });
+        for origin in [
+            point(px(450.), px(390.)),
+            point(px(0.), px(0.)),
+            point(px(900.), px(0.)),
+            point(px(0.), px(780.)),
+            point(px(900.), px(780.)),
+        ] {
+            let target = Bounds::new(origin, size(px(100.), px(20.)));
+            for corner in anchors {
+                for anchor in anchors {
+                    window
+                        .update(cx, |view, _, cx| {
+                            view.target = target;
+                            view.corner = corner;
+                            view.anchor = anchor;
+                            cx.notify();
+                        })
+                        .unwrap();
+                    let menu = menu_bounds(window, cx);
+                    let case = format_args!("{target:?} {corner:?} -> {anchor:?}");
+                    assert_eq!(menu.size, size(px(200.), px(300.)), "{case}");
+                    assert!(menu.is_contained_within(&viewport), "{case}: {menu:?}");
+                    let desired = target.corner(corner) + point(px(-2.), px(4.));
+                    let requested = Bounds::from_anchor_and_size(anchor, desired, menu.size);
+                    if requested.left() >= viewport.left() && requested.right() <= viewport.right()
+                    {
+                        assert_eq!(menu.corner(anchor).x, desired.x, "{case}");
+                    }
+                    if requested.top() >= viewport.top() && requested.bottom() <= viewport.bottom()
+                    {
+                        assert_eq!(menu.corner(anchor).y, desired.y, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn attachment_reflects_only_the_offsets_on_flipped_axes(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(800.), px(600.)), |window, _| {
+            window.set_client_inset(px(10.));
+            AttachedTestView {
+                target: Bounds::new(point(px(498.), px(100.)), size(px(100.), px(20.))),
+                corner: Anchor::BottomRight,
+                anchor: Anchor::TopLeft,
+                margin: px(8.).into(),
+            }
+        });
+        assert_eq!(
+            menu_bounds(window, cx).top_right(),
+            point(px(500.), px(124.))
+        );
+        for (x, y, width, corner, expected) in [
+            (
+                498.,
+                500.,
+                100.,
+                Anchor::BottomRight,
+                point(px(500.), px(496.)),
+            ),
+            (
+                498.,
+                500.,
+                50.,
+                Anchor::BottomLeft,
+                point(px(546.), px(496.)),
+            ),
+            (
+                100.25,
+                100.75,
+                50.,
+                Anchor::TopLeft,
+                point(px(148.), px(125.)),
+            ),
+        ] {
+            window
+                .update(cx, |view, _, cx| {
+                    view.target = Bounds::new(point(px(x), px(y)), size(px(width), px(20.)));
+                    cx.notify();
+                })
+                .unwrap();
+            assert_eq!(
+                menu_bounds(window, cx).corner(corner),
+                expected,
+                "{corner:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn snapping_adds_client_inset_to_each_margin_and_preserves_oversized_content(
+        cx: &mut TestAppContext,
+    ) {
+        for (viewport, origin, expected) in [
+            (
+                size(px(800.), px(600.)),
+                point(px(-20.), px(-20.)),
+                point(px(13.), px(15.)),
+            ),
+            (
+                size(px(800.), px(600.)),
+                point(px(700.), px(500.)),
+                point(px(583.), px(281.)),
+            ),
+            (
+                size(px(150.), px(250.)),
+                point(px(40.), px(40.)),
+                point(px(13.), px(15.)),
+            ),
+        ] {
+            let window = cx.open_window(viewport, |window, _| {
+                window.set_client_inset(px(10.));
+                AttachedTestView {
+                    target: Bounds::new(origin, size(px(20.), px(20.))),
+                    corner: Anchor::TopLeft,
+                    anchor: Anchor::TopLeft,
+                    margin: Edges {
+                        left: px(3.),
+                        top: px(5.),
+                        right: px(7.),
+                        bottom: px(9.),
+                    },
+                }
+            });
+            assert_eq!(
+                menu_bounds(window, cx),
+                Bounds::new(expected, size(px(200.), px(300.)))
             );
         }
     }
