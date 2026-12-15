@@ -1381,11 +1381,15 @@ impl WindowsWindowInner {
 
                 if new_appearance != self.state.appearance.get() {
                     self.state.appearance.set(new_appearance);
-                    let mut callback = self.state.callbacks.appearance_changed.take()?;
-
-                    callback();
-                    self.state.callbacks.appearance_changed.set(Some(callback));
-                    configure_dwm_dark_mode(handle, new_appearance);
+                    configure_dwm_dark_mode(
+                        handle,
+                        new_appearance,
+                        self.resources.windows_build_number,
+                    );
+                    if let Some(mut callback) = self.state.callbacks.appearance_changed.take() {
+                        callback();
+                        self.state.callbacks.appearance_changed.set(Some(callback));
+                    }
                 }
             }
         }

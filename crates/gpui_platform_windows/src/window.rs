@@ -862,7 +862,7 @@ impl WindowResources {
 
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, !fullscreen);
-        configure_dwm_dark_mode(hwnd, appearance);
+        configure_dwm_dark_mode(hwnd, appearance, windows_build_number);
         let is_popup = params.kind == WindowKind::PopUp;
         if is_popup {
             hide_dwm_border(hwnd, windows_build_number);
@@ -3141,6 +3141,72 @@ mod tests {
         assert_eq!(unhandled, Some((-3, 17)));
         assert_eq!(explicit, Some(expected));
         Ok(())
+    }
+
+    #[test]
+    fn dark_mode_follows_system_theme_without_an_appearance_callback() -> anyhow::Result<()> {
+        use gpui::{TitlebarOptions, WindowAppearance, WindowBounds};
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::LPARAM,
+            Graphics::Dwm::{
+                DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmGetWindowAttribute,
+            },
+            UI::WindowsAndMessaging::{SendMessageW, WM_SETTINGCHANGE},
+        };
+        use windows::core::{BOOL, w};
+
+        let build = crate::util::windows_build_number();
+        let attribute = match build {
+            ..17763 => return Ok(()),
+            17763..18985 => DWMWINDOWATTRIBUTE(19),
+            18985.. => DWMWA_USE_IMMERSIVE_DARK_MODE,
+        };
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            Some(TitlebarOptions::default()),
+            async move |_, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let dark = crate::util::system_appearance()? == WindowAppearance::Dark;
+                let read_frame = || -> windows::core::Result<bool> {
+                    let mut value = BOOL::default();
+                    // SAFETY: The live window's dark mode attribute writes one BOOL.
+                    unsafe {
+                        DwmGetWindowAttribute(
+                            hwnd,
+                            attribute,
+                            (&raw mut value).cast(),
+                            std::mem::size_of::<BOOL>() as u32,
+                        )?;
+                    }
+                    Ok(value.as_bool())
+                };
+                anyhow::ensure!(read_frame()? == dark, "incorrect initial frame");
+
+                inner.state.callbacks.appearance_changed.take();
+                let opposite = if dark {
+                    WindowAppearance::Light
+                } else {
+                    WindowAppearance::Dark
+                };
+                inner.state.appearance.set(opposite);
+                super::configure_dwm_dark_mode(hwnd, opposite, build);
+                anyhow::ensure!(read_frame()? != dark, "could not set opposite frame");
+                // SAFETY: The static setting name outlives the synchronous message.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_SETTINGCHANGE,
+                        None,
+                        Some(LPARAM(w!("ImmersiveColorSet").as_ptr() as isize)),
+                    );
+                }
+                anyhow::ensure!(read_frame()? == dark, "frame did not follow theme change");
+                Ok(())
+            },
+        )?
     }
 
     #[test]
