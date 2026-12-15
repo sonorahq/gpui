@@ -13,7 +13,7 @@ use crate::{
     CursorStyle, Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter,
     FileDropEvent, FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
     HitboxId, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext,
-    KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, Modifiers, ModifiersChangedEvent,
+    KeyDownEvent, KeyEvent, Keystroke, LayoutId, Modifiers, ModifiersChangedEvent,
     MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId,
     PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
     PlatformWindow, Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems,
@@ -28,7 +28,7 @@ use crate::{
     app::Effect,
     arena::Arena,
     element::PathHash,
-    key_dispatch::{DispatchActionListener, DispatchNodeId, DispatchTree, Replay},
+    key_dispatch::{DispatchNodeId, DispatchTree, Replay},
     point,
     prelude::*,
     px, rems,
@@ -77,6 +77,7 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) mod a11y;
+mod dispatch;
 mod focus;
 mod native_view;
 mod prompts;
@@ -3034,49 +3035,6 @@ impl Window {
         })
     }
 
-    pub(crate) fn dispatch_keystroke_observers(
-        &mut self,
-        keystroke: &Keystroke,
-        input_preference: InputPreference,
-        action: Option<&dyn Action>,
-        context_stack: Vec<KeyContext>,
-        cx: &mut App,
-    ) {
-        cx.keystroke_observers.clone().retain(move |callback| {
-            (callback)(
-                &KeystrokeEvent {
-                    keystroke: keystroke.clone(),
-                    input_preference,
-                    action: action.map(|action| action.boxed_clone()),
-                    context_stack: context_stack.clone(),
-                },
-                self,
-                cx,
-            )
-        });
-    }
-
-    pub(crate) fn dispatch_keystroke_interceptors(
-        &mut self,
-        keystroke: &Keystroke,
-        input_preference: InputPreference,
-        context_stack: Vec<KeyContext>,
-        cx: &mut App,
-    ) {
-        cx.keystroke_interceptors.clone().retain(move |callback| {
-            (callback)(
-                &KeystrokeEvent {
-                    keystroke: keystroke.clone(),
-                    input_preference,
-                    action: None,
-                    context_stack: context_stack.clone(),
-                },
-                self,
-                cx,
-            )
-        });
-    }
-
     /// Schedules the given function to be run at the end of the current effect cycle, allowing entities
     /// that are currently on the stack to be returned to the app.
     pub fn defer(&self, cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'static) {
@@ -4011,9 +3969,7 @@ impl Window {
         self.rendered_frame
             .dispatch_tree
             .is_action_available(action, node_id)
-            || cx
-                .global_action_listeners
-                .contains_key(&action.as_any().type_id())
+            || cx.has_global_action_listener(action)
     }
 
     /// The position of the mouse relative to the window.
@@ -6612,8 +6568,7 @@ impl Window {
             self.refresh();
         }
 
-        // Handlers may set this to false by calling `stop_propagation`.
-        cx.propagate_event = true;
+        cx.propagate();
         // Handlers may set this to true by calling `prevent_default`.
         self.default_prevented = false;
 
@@ -6752,7 +6707,7 @@ impl Window {
         self.window_profiler.end_input(caused_invalidation);
 
         DispatchEventResult {
-            propagate: cx.propagate_event,
+            propagate: cx.is_propagating(),
             default_prevented: self.default_prevented,
         }
     }
@@ -6835,19 +6790,19 @@ impl Window {
         match gesture {
             RecognizedTouchGesture::Scroll(scroll_wheel) => {
                 self.mouse_position = scroll_wheel.position;
-                cx.propagate_event = true;
+                cx.propagate();
                 self.dispatch_mouse_event(&scroll_wheel, cx);
             }
             RecognizedTouchGesture::Tap { down, up } => {
                 self.mouse_position = up.position;
-                cx.propagate_event = true;
+                cx.propagate();
                 self.dispatch_mouse_event(&down, cx);
-                cx.propagate_event = true;
+                cx.propagate();
                 self.dispatch_mouse_event(&up, cx);
             }
             RecognizedTouchGesture::TouchDrag(touch_drag) => {
                 self.mouse_position = touch_drag.start_position;
-                cx.propagate_event = true;
+                cx.propagate();
                 self.default_prevented = false;
                 let started = touch_drag.phase == crate::TouchPhase::Started;
                 self.dispatch_mouse_event(&touch_drag, cx);
@@ -6862,7 +6817,7 @@ impl Window {
                 } else {
                     long_press.position
                 };
-                cx.propagate_event = true;
+                cx.propagate();
                 self.default_prevented = false;
                 let started = long_press.phase == crate::TouchPhase::Started;
                 let ended = matches!(
@@ -6936,17 +6891,17 @@ impl Window {
         for listener in &mut mouse_listeners {
             let listener = listener.as_mut().unwrap();
             listener(event, DispatchPhase::Capture, self, cx);
-            if !cx.propagate_event {
+            if !cx.is_propagating() {
                 break;
             }
         }
 
         // Bubble phase, where most normal handlers do their work.
-        if cx.propagate_event {
+        if cx.is_propagating() {
             for listener in mouse_listeners.iter_mut().rev() {
                 let listener = listener.as_mut().unwrap();
                 listener(event, DispatchPhase::Bubble, self, cx);
-                if !cx.propagate_event {
+                if !cx.is_propagating() {
                     break;
                 }
             }
@@ -7058,14 +7013,14 @@ impl Window {
 
         let input_preference = self.input_preference(event, cx);
 
-        cx.propagate_event = true;
-        self.dispatch_keystroke_interceptors(
+        cx.propagate();
+        cx.dispatch_keystroke_interceptors(
             &keystroke,
             input_preference,
             self.context_stack(),
-            cx,
+            self,
         );
-        if !cx.propagate_event {
+        if !cx.is_propagating() {
             self.finish_dispatch_key_event(
                 event,
                 Some(&keystroke),
@@ -7090,7 +7045,7 @@ impl Window {
 
         if !match_result.to_replay.is_empty() {
             self.replay_pending_input(match_result.to_replay, cx);
-            cx.propagate_event = true;
+            cx.propagate();
         }
 
         if !match_result.pending.is_empty() {
@@ -7129,7 +7084,7 @@ impl Window {
             };
             self.pending_input = Some(currently_pending);
             self.pending_input_changed(cx);
-            cx.propagate_event = false;
+            cx.stop_propagation();
             return;
         }
 
@@ -7138,13 +7093,13 @@ impl Window {
         if input_preference == InputPreference::KeyBindings {
             for binding in match_result.bindings {
                 self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
-                if !cx.propagate_event {
-                    self.dispatch_keystroke_observers(
+                if !cx.is_propagating() {
+                    cx.dispatch_keystroke_observers(
                         &keystroke,
                         input_preference,
                         Some(binding.action.as_ref()),
                         match_result.context_stack,
-                        cx,
+                        self,
                     );
                     self.pending_input_changed(cx);
                     return;
@@ -7221,17 +7176,17 @@ impl Window {
         cx: &mut App,
     ) {
         self.dispatch_key_down_up_event(event, &dispatch_path, cx);
-        if !cx.propagate_event {
+        if !cx.is_propagating() {
             return;
         }
 
         self.dispatch_modifiers_changed_event(event, &dispatch_path, cx);
-        if !cx.propagate_event {
+        if !cx.is_propagating() {
             return;
         }
 
         if let Some(keystroke) = recognized_keystroke {
-            self.dispatch_keystroke_observers(keystroke, input_preference, None, context_stack, cx);
+            cx.dispatch_keystroke_observers(keystroke, input_preference, None, context_stack, self);
         }
     }
 
@@ -7266,7 +7221,7 @@ impl Window {
 
             for key_listener in node.key_listeners.clone() {
                 key_listener(event, DispatchPhase::Capture, self, cx);
-                if !cx.propagate_event {
+                if !cx.is_propagating() {
                     return;
                 }
             }
@@ -7278,7 +7233,7 @@ impl Window {
             let node = self.rendered_frame.dispatch_tree.node(*node_id);
             for key_listener in node.key_listeners.clone() {
                 key_listener(event, DispatchPhase::Bubble, self, cx);
-                if !cx.propagate_event {
+                if !cx.is_propagating() {
                     return;
                 }
             }
@@ -7298,7 +7253,7 @@ impl Window {
             let node = self.rendered_frame.dispatch_tree.node(*node_id);
             for listener in node.modifiers_changed_listeners.clone() {
                 listener(event, self, cx);
-                if !cx.propagate_event {
+                if !cx.is_propagating() {
                     return;
                 }
             }
@@ -7429,23 +7384,23 @@ impl Window {
                 prefer_character_input: true,
             };
 
-            cx.propagate_event = true;
+            cx.propagate();
             for binding in replay.bindings {
                 self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
-                if !cx.propagate_event {
-                    self.dispatch_keystroke_observers(
+                if !cx.is_propagating() {
+                    cx.dispatch_keystroke_observers(
                         &replay.keystroke,
                         InputPreference::KeyBindings,
                         Some(binding.action.as_ref()),
                         Vec::default(),
-                        cx,
+                        self,
                     );
                     continue 'replay;
                 }
             }
 
             self.dispatch_key_down_up_event(&event, &dispatch_path, cx);
-            if !cx.propagate_event {
+            if !cx.is_propagating() {
                 continue 'replay;
             }
             if let Some(input) = replay.keystroke.key_char.as_ref().cloned()
@@ -7465,137 +7420,6 @@ impl Window {
                     .focusable_node_id(focus_id)
             })
             .unwrap_or_else(|| self.rendered_frame.dispatch_tree.root_node_id())
-    }
-
-    fn dispatch_action_on_node(
-        &mut self,
-        node_id: DispatchNodeId,
-        action: &dyn Action,
-        cx: &mut App,
-    ) {
-        self.dispatch_action_on_node_inner(node_id, action, cx);
-
-        if !cx.propagate_event
-            && cx.cursor_hide_mode == CursorHideMode::OnTypingAndAction
-            && self.last_input_was_keyboard()
-        {
-            cx.platform.hide_cursor_until_mouse_moves();
-        }
-    }
-
-    fn dispatch_action_on_node_inner(
-        &mut self,
-        node_id: DispatchNodeId,
-        action: &dyn Action,
-        cx: &mut App,
-    ) {
-        let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
-
-        // Capture phase for global actions.
-        cx.propagate_event = true;
-        if let Some(mut global_listeners) = cx
-            .global_action_listeners
-            .remove(&action.as_any().type_id())
-        {
-            for listener in &global_listeners {
-                #[cfg(feature = "profiler")]
-                self.window_profiler.begin_action_handler(action, cx);
-                listener(action.as_any(), DispatchPhase::Capture, cx);
-                #[cfg(feature = "profiler")]
-                self.window_profiler.end_action_handler();
-                if !cx.propagate_event {
-                    break;
-                }
-            }
-
-            global_listeners.extend(
-                cx.global_action_listeners
-                    .remove(&action.as_any().type_id())
-                    .unwrap_or_default(),
-            );
-
-            cx.global_action_listeners
-                .insert(action.as_any().type_id(), global_listeners);
-        }
-
-        if !cx.propagate_event {
-            return;
-        }
-
-        // Capture phase for window actions.
-        for node_id in &dispatch_path {
-            let node = self.rendered_frame.dispatch_tree.node(*node_id);
-            for DispatchActionListener {
-                action_type,
-                listener,
-            } in node.action_listeners.clone()
-            {
-                let any_action = action.as_any();
-                if action_type == any_action.type_id() {
-                    #[cfg(feature = "profiler")]
-                    self.window_profiler.begin_action_handler(action, cx);
-                    listener(any_action, DispatchPhase::Capture, self, cx);
-                    #[cfg(feature = "profiler")]
-                    self.window_profiler.end_action_handler();
-
-                    if !cx.propagate_event {
-                        return;
-                    }
-                }
-            }
-        }
-
-        // Bubble phase for window actions.
-        for node_id in dispatch_path.iter().rev() {
-            let node = self.rendered_frame.dispatch_tree.node(*node_id);
-            for DispatchActionListener {
-                action_type,
-                listener,
-            } in node.action_listeners.clone()
-            {
-                let any_action = action.as_any();
-                if action_type == any_action.type_id() {
-                    cx.propagate_event = false; // Actions stop propagation by default during the bubble phase
-                    #[cfg(feature = "profiler")]
-                    self.window_profiler.begin_action_handler(action, cx);
-                    listener(any_action, DispatchPhase::Bubble, self, cx);
-                    #[cfg(feature = "profiler")]
-                    self.window_profiler.end_action_handler();
-
-                    if !cx.propagate_event {
-                        return;
-                    }
-                }
-            }
-        }
-
-        // Bubble phase for global actions.
-        if let Some(mut global_listeners) = cx
-            .global_action_listeners
-            .remove(&action.as_any().type_id())
-        {
-            for listener in global_listeners.iter().rev() {
-                cx.propagate_event = false; // Actions stop propagation by default during the bubble phase
-
-                #[cfg(feature = "profiler")]
-                self.window_profiler.begin_action_handler(action, cx);
-                listener(action.as_any(), DispatchPhase::Bubble, cx);
-                #[cfg(feature = "profiler")]
-                self.window_profiler.end_action_handler();
-                if !cx.propagate_event {
-                    break;
-                }
-            }
-
-            global_listeners.extend(
-                cx.global_action_listeners
-                    .remove(&action.as_any().type_id())
-                    .unwrap_or_default(),
-            );
-
-            cx.global_action_listeners
-                .insert(action.as_any().type_id(), global_listeners);
-        }
     }
 
     /// Register the given handler to be invoked whenever the global of the given type
@@ -7738,14 +7562,7 @@ impl Window {
     pub fn available_actions(&self, cx: &App) -> Vec<Box<dyn Action>> {
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let mut actions = self.rendered_frame.dispatch_tree.available_actions(node_id);
-        for action_type in cx.global_action_listeners.keys() {
-            if let Err(ix) = actions.binary_search_by_key(action_type, |a| a.as_any().type_id()) {
-                let action = cx.actions.build_action_type(action_type).ok();
-                if let Some(action) = action {
-                    actions.insert(ix, action);
-                }
-            }
-        }
+        cx.include_global_actions(&mut actions);
         actions
     }
 
@@ -11751,6 +11568,32 @@ mod tests {
                     this.action_count += 1;
                 }))
         }
+    }
+
+    #[gpui::test]
+    fn global_action_propagation(cx: &mut TestAppContext) {
+        actions!(window_test, [TraceGlobalAction]);
+
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let first = calls.clone();
+            cx.on_action(move |_: &TraceGlobalAction, _| first.borrow_mut().push(1));
+            let second = calls.clone();
+            cx.on_action(move |_: &TraceGlobalAction, cx| {
+                second.borrow_mut().push(2);
+                let third = second.clone();
+                cx.on_action(move |_: &TraceGlobalAction, cx| {
+                    third.borrow_mut().push(3);
+                    cx.propagate();
+                });
+            });
+            cx.dispatch_action(&TraceGlobalAction);
+        });
+        assert_eq!(calls.take(), [2, 1]);
+
+        let window = cx.add_window(|_, _| EmptyView);
+        cx.dispatch_action(window.into(), TraceGlobalAction);
+        assert_eq!(calls.take(), [3, 2]);
     }
 
     #[gpui::test]

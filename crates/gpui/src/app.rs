@@ -73,6 +73,7 @@ use crate::{
     window::{PromptBuilder, WindowInvalidator},
 };
 
+mod actions;
 mod async_context;
 #[cfg(feature = "bench-support")]
 mod bench_context;
@@ -998,14 +999,13 @@ pub struct App {
     menus: RefCell<Option<Vec<Menu>>>,
     keyboard_layout: Box<dyn PlatformKeyboardLayout>,
     keyboard_mapper: Rc<dyn PlatformKeyboardMapper>,
-    pub(crate) global_action_listeners:
-        TypeIdHashMap<Vec<Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Self)>>>,
+    global_action_listeners: TypeIdHashMap<Vec<Box<dyn Fn(&dyn Any, DispatchPhase, &mut Self)>>>,
     pending_effects: VecDeque<Effect>,
 
     observers: SubscriberSet<EntityId, Handler>,
     event_listeners: SubscriberSet<EntityId, (TypeId, Listener)>,
-    pub(crate) keystroke_observers: SingleSubscriberSet<KeystrokeObserver>,
-    pub(crate) keystroke_interceptors: SingleSubscriberSet<KeystrokeObserver>,
+    keystroke_observers: SingleSubscriberSet<KeystrokeObserver>,
+    keystroke_interceptors: SingleSubscriberSet<KeystrokeObserver>,
     keyboard_layout_observers: SingleSubscriberSet<Handler>,
     text_scale_factor_observers: SingleSubscriberSet<Handler>,
     missing_glyph_callback: Rc<MissingGlyphCallbackSlot>,
@@ -1055,7 +1055,7 @@ pub struct App {
     restart_path: Option<PathBuf>,
     restart_arguments: Vec<OsString>,
     pub(crate) layout_id_buffer: Vec<LayoutId>, // We recycle this memory across layout requests.
-    pub(crate) propagate_event: bool,
+    propagate_event: bool,
     pub(crate) prompt_builder: Option<PromptBuilder>,
     window_invalidators_by_entity: FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
     tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
@@ -3038,23 +3038,51 @@ impl App {
         self.keymap.clone()
     }
 
-    /// Register a global handler for actions invoked via the keyboard. These handlers are run at
-    /// the end of the bubble phase for actions, and so will only be invoked if there are no other
-    /// handlers or if they called `cx.propagate()`.
-    pub fn on_action<A: Action>(
+    pub(crate) fn dispatch_keystroke_observers(
         &mut self,
-        listener: impl Fn(&A, &mut Self) + 'static,
-    ) -> &mut Self {
-        self.global_action_listeners
-            .entry(TypeId::of::<A>())
-            .or_default()
-            .push(Rc::new(move |action, phase, cx| {
-                if phase == DispatchPhase::Bubble {
-                    let action = action.downcast_ref().unwrap();
-                    listener(action, cx)
-                }
-            }));
-        self
+        keystroke: &Keystroke,
+        input_preference: InputPreference,
+        action: Option<&dyn Action>,
+        context_stack: Vec<KeyContext>,
+        window: &mut Window,
+    ) {
+        self.keystroke_observers.clone().retain(|callback| {
+            callback(
+                &KeystrokeEvent {
+                    keystroke: keystroke.clone(),
+                    input_preference,
+                    action: action.map(|action| action.boxed_clone()),
+                    context_stack: context_stack.clone(),
+                },
+                window,
+                self,
+            )
+        });
+    }
+
+    pub(crate) fn dispatch_keystroke_interceptors(
+        &mut self,
+        keystroke: &Keystroke,
+        input_preference: InputPreference,
+        context_stack: Vec<KeyContext>,
+        window: &mut Window,
+    ) {
+        self.keystroke_interceptors.clone().retain(|callback| {
+            callback(
+                &KeystrokeEvent {
+                    keystroke: keystroke.clone(),
+                    input_preference,
+                    action: None,
+                    context_stack: context_stack.clone(),
+                },
+                window,
+                self,
+            )
+        });
+    }
+
+    pub(crate) fn is_propagating(&self) -> bool {
+        self.propagate_event
     }
 
     /// Event handlers propagate events by default. Call this method to stop dispatching to
@@ -3176,20 +3204,6 @@ impl App {
         }
     }
 
-    /// Checks if the given action is bound in the current context, as defined by the app's current focus,
-    /// the bindings in the element tree, and any global action listeners.
-    pub fn is_action_available(&mut self, action: &dyn Action) -> bool {
-        if let Some(window) = self.active_window()
-            && let Ok(window_action_available) =
-                window.update(self, |_, window, cx| window.is_action_available(action, cx))
-        {
-            return window_action_available;
-        }
-
-        self.global_action_listeners
-            .contains_key(&action.as_any().type_id())
-    }
-
     /// Sets the menu bar for this application. This will replace any existing menu bar.
     pub fn set_menus(&self, menus: impl IntoIterator<Item = Menu>) {
         let menus: Vec<Menu> = menus.into_iter().collect();
@@ -3228,67 +3242,6 @@ impl App {
         entries: Vec<SmallVec<[PathBuf; 2]>>,
     ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
         self.platform.update_jump_list(menus, entries)
-    }
-
-    /// Dispatch an action to the currently active window or global action handler
-    /// See [`crate::Action`] for more information on how actions work
-    pub fn dispatch_action(&mut self, action: &dyn Action) {
-        if let Some(active_window) = self.active_window() {
-            active_window
-                .update(self, |_, window, cx| {
-                    window.dispatch_action(action.boxed_clone(), cx)
-                })
-                .log_err();
-        } else {
-            self.dispatch_global_action(action);
-        }
-    }
-
-    fn dispatch_global_action(&mut self, action: &dyn Action) {
-        self.propagate_event = true;
-
-        if let Some(mut global_listeners) = self
-            .global_action_listeners
-            .remove(&action.as_any().type_id())
-        {
-            for listener in &global_listeners {
-                listener(action.as_any(), DispatchPhase::Capture, self);
-                if !self.propagate_event {
-                    break;
-                }
-            }
-
-            global_listeners.extend(
-                self.global_action_listeners
-                    .remove(&action.as_any().type_id())
-                    .unwrap_or_default(),
-            );
-
-            self.global_action_listeners
-                .insert(action.as_any().type_id(), global_listeners);
-        }
-
-        if self.propagate_event
-            && let Some(mut global_listeners) = self
-                .global_action_listeners
-                .remove(&action.as_any().type_id())
-        {
-            for listener in global_listeners.iter().rev() {
-                listener(action.as_any(), DispatchPhase::Bubble, self);
-                if !self.propagate_event {
-                    break;
-                }
-            }
-
-            global_listeners.extend(
-                self.global_action_listeners
-                    .remove(&action.as_any().type_id())
-                    .unwrap_or_default(),
-            );
-
-            self.global_action_listeners
-                .insert(action.as_any().type_id(), global_listeners);
-        }
     }
 
     /// Set the prompt renderer for GPUI. This will replace the default or platform specific
