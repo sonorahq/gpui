@@ -1132,9 +1132,17 @@ impl MacWindow {
                 ),
             );
 
+            // `bounds` is the frame, as `bounds()` reports it, so leave room for
+            // the title bar inside it. `setFrameTopLeftPoint:` positions the frame
+            // below; only the content size matters here.
+            let content_rect: NSRect = msg_send![
+                class!(NSWindow),
+                contentRectForFrameRect: window_rect,
+                styleMask: style_mask
+            ];
             let native_window: *mut AnyObject = msg_send![
                 native_window,
-                initWithContentRect: window_rect,
+                initWithContentRect: content_rect,
                 styleMask: style_mask,
                 backing: NSBackingStoreType::Buffered,
                 defer: Bool::NO,
