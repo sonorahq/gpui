@@ -1044,32 +1044,14 @@ impl PlatformWindow for WindowsWindow {
             .ok();
     }
 
-    fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
-        self.state.background_appearance.set(background_appearance);
-        let hwnd = self.inner.hwnd;
-        let build_number = self.inner.windows_build_number;
-
-        // using Dwm APIs for Mica and MicaAlt backdrops.
-        // others follow the set_window_composition_attribute approach
-        match background_appearance {
-            WindowBackgroundAppearance::Opaque => {
-                set_window_composition_attribute(hwnd, build_number, None, 0);
-            }
-            WindowBackgroundAppearance::Transparent => {
-                set_window_composition_attribute(hwnd, build_number, None, 2);
-            }
-            WindowBackgroundAppearance::Blurred => {
-                set_window_composition_attribute(hwnd, build_number, Some((0, 0, 0, 0)), 4);
-            }
-            WindowBackgroundAppearance::MicaBackdrop => {
-                // DWMSBT_MAINWINDOW => MicaBase
-                dwm_set_window_composition_attribute(hwnd, build_number, 2);
-            }
-            WindowBackgroundAppearance::MicaAltBackdrop => {
-                // DWMSBT_TABBEDWINDOW => MicaAlt
-                dwm_set_window_composition_attribute(hwnd, build_number, 4);
-            }
-        }
+    fn set_background_appearance(&self, next: WindowBackgroundAppearance) {
+        apply_background_appearance(
+            self.inner.hwnd,
+            self.inner.windows_build_number,
+            &self.state.background_appearance,
+            next,
+        )
+        .log_err();
     }
 
     fn minimize(&self) {
@@ -1931,25 +1913,54 @@ fn restore_bounds(display: WindowsDisplay, requested: Bounds<Pixels>) -> Bounds<
     bounds.to_device_pixels(display.scale_factor())
 }
 
-fn dwm_set_window_composition_attribute(hwnd: HWND, windows_build_number: u32, backdrop_type: u32) {
-    // DWMWA_SYSTEMBACKDROP_TYPE is available only on version 22621 or later
-    // using SetWindowCompositionAttributeType as a fallback
-    if windows_build_number < 22621 {
-        return;
+fn system_backdrop(
+    previous: WindowBackgroundAppearance,
+    next: WindowBackgroundAppearance,
+) -> Option<DWM_SYSTEMBACKDROP_TYPE> {
+    use WindowBackgroundAppearance::*;
+
+    match next {
+        MicaBackdrop => Some(DWMSBT_MAINWINDOW),
+        MicaAltBackdrop => Some(DWMSBT_TABBEDWINDOW),
+        // The accent policy doesn't clear a system backdrop. Leave DWM's default
+        // alone until the window has used Mica.
+        Opaque | Transparent | Blurred => match previous {
+            MicaBackdrop | MicaAltBackdrop => Some(DWMSBT_NONE),
+            Opaque | Transparent | Blurred => None,
+        },
     }
+}
 
-    unsafe {
-        let result = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop_type as *const _ as *const _,
-            std::mem::size_of_val(&backdrop_type) as u32,
-        );
+fn apply_background_appearance(
+    hwnd: HWND,
+    build_number: u32,
+    current: &Cell<WindowBackgroundAppearance>,
+    next: WindowBackgroundAppearance,
+) -> Result<()> {
+    use WindowBackgroundAppearance::{Blurred, MicaAltBackdrop, MicaBackdrop, Opaque, Transparent};
 
-        if !result.is_ok() {
-            return;
+    if build_number >= 22621
+        && let Some(backdrop) = system_backdrop(current.get(), next)
+    {
+        // SAFETY: DWM reads one DWM_SYSTEMBACKDROP_TYPE for the duration of the call.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&raw const backdrop).cast(),
+                std::mem::size_of_val(&backdrop) as u32,
+            )?;
         }
     }
+
+    current.set(next);
+    match next {
+        Opaque => set_window_composition_attribute(hwnd, build_number, None, 0),
+        Transparent => set_window_composition_attribute(hwnd, build_number, None, 2),
+        Blurred => set_window_composition_attribute(hwnd, build_number, Some((0, 0, 0, 0)), 4),
+        MicaBackdrop | MicaAltBackdrop => {}
+    }
+    Ok(())
 }
 
 fn visible_frame_thickness(hwnd: HWND) -> Result<i32> {
@@ -2069,7 +2080,7 @@ fn is_cloaked(hwnd: HWND) -> bool {
 mod tests {
     use super::{
         ClickState, WindowBorderOffset, calculate_client_rect, calculate_window_rect,
-        drop_files_global,
+        drop_files_global, system_backdrop,
     };
     use anyhow::Context as _;
     use gpui::{Bounds, DevicePixels, FileDragPaths, MouseButton, point, px, size};
@@ -2419,6 +2430,80 @@ mod tests {
         assert_eq!(unhandled, Some((-3, 17)));
         assert_eq!(explicit, Some(expected));
         Ok(())
+    }
+
+    #[test]
+    fn leaving_mica_clears_the_window_backdrop() -> anyhow::Result<()> {
+        use gpui::WindowBackgroundAppearance::{MicaBackdrop, Opaque};
+        use windows::Win32::Graphics::Dwm::{
+            DWM_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+            DwmGetWindowAttribute,
+        };
+
+        if crate::util::windows_build_number() < 22621 {
+            return Ok(());
+        }
+        let (before, after) = with_custom_title_bar(|window, hwnd, _, _| {
+            let backdrop = || -> windows::core::Result<_> {
+                let mut value = DWM_SYSTEMBACKDROP_TYPE::default();
+                // SAFETY: The live window's backdrop attribute writes one DWM_SYSTEMBACKDROP_TYPE.
+                unsafe {
+                    DwmGetWindowAttribute(
+                        hwnd,
+                        DWMWA_SYSTEMBACKDROP_TYPE,
+                        (&raw mut value).cast(),
+                        std::mem::size_of_val(&value) as u32,
+                    )?;
+                }
+                Ok(value)
+            };
+            window.set_background_appearance(MicaBackdrop);
+            let before = backdrop();
+            window.set_background_appearance(Opaque);
+            (before, backdrop())
+        })?;
+        assert_eq!(before?, DWMSBT_MAINWINDOW);
+        assert_eq!(after?, DWMSBT_NONE);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_backdrop_clear_keeps_mica_for_retry() {
+        use gpui::WindowBackgroundAppearance::{MicaBackdrop, Transparent};
+        use windows::Win32::Foundation::HWND;
+
+        let current = Cell::new(MicaBackdrop);
+        let result =
+            super::apply_background_appearance(HWND::default(), 22621, &current, Transparent);
+        assert!(result.is_err());
+        assert_eq!(current.get(), MicaBackdrop);
+    }
+
+    #[test]
+    fn test_system_backdrop_transitions() {
+        use gpui::WindowBackgroundAppearance::*;
+        use windows::Win32::Graphics::Dwm::{DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW};
+
+        let ordinary = [Opaque, Transparent, Blurred];
+        let mica = [MicaBackdrop, MicaAltBackdrop];
+        for previous in ordinary.into_iter().chain(mica) {
+            assert_eq!(
+                system_backdrop(previous, MicaBackdrop),
+                Some(DWMSBT_MAINWINDOW)
+            );
+            assert_eq!(
+                system_backdrop(previous, MicaAltBackdrop),
+                Some(DWMSBT_TABBEDWINDOW)
+            );
+        }
+        for next in ordinary {
+            for previous in mica {
+                assert_eq!(system_backdrop(previous, next), Some(DWMSBT_NONE));
+            }
+            for previous in ordinary {
+                assert_eq!(system_backdrop(previous, next), None);
+            }
+        }
     }
 
     fn border(width: i32, height: i32, left: i32, top: i32) -> WindowBorderOffset {
