@@ -461,6 +461,81 @@ impl PlatformWindow for TestWindow {
         lock.bounds.size = size;
     }
 
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
+        let (platform, size_changed, origin_changed, display_changed) = {
+            let mut lock = self.0.lock();
+            if lock.is_fullscreen {
+                return;
+            }
+            let platform = lock.platform.upgrade();
+            let display_changed = if let Some(display_id) = display_id {
+                let Some(display) = platform
+                    .as_ref()
+                    .and_then(|p| p.displays().into_iter().find(|d| d.id() == display_id))
+                else {
+                    return;
+                };
+                let changed = lock.display.id() != display.id();
+                lock.display = display;
+                changed
+            } else {
+                false
+            };
+            let prev = std::mem::replace(&mut lock.bounds, bounds);
+            (
+                platform,
+                prev.size != bounds.size,
+                prev.origin != bounds.origin,
+                display_changed,
+            )
+        };
+        if !(size_changed || origin_changed || display_changed) {
+            return;
+        }
+        let Some(platform) = platform else {
+            return;
+        };
+        let state = Rc::downgrade(&self.0);
+        platform
+            .foreground_executor()
+            .spawn(async move {
+                let Some(state) = state.upgrade() else {
+                    return;
+                };
+                if display_changed {
+                    let callback = state.lock().display_changed_callback.take();
+                    if let Some(mut callback) = callback {
+                        callback();
+                        state
+                            .lock()
+                            .display_changed_callback
+                            .get_or_insert(callback);
+                    }
+                }
+                if size_changed {
+                    let (size, scale, callback) = {
+                        let mut lock = state.lock();
+                        (
+                            lock.bounds.size,
+                            lock.scale_factor,
+                            lock.resize_callback.take(),
+                        )
+                    };
+                    if let Some(mut callback) = callback {
+                        callback(size, scale);
+                        state.lock().resize_callback.get_or_insert(callback);
+                    }
+                } else if origin_changed {
+                    let callback = state.lock().moved_callback.take();
+                    if let Some(mut callback) = callback {
+                        callback();
+                        state.lock().moved_callback.get_or_insert(callback);
+                    }
+                }
+            })
+            .detach();
+    }
+
     fn scale_factor(&self) -> f32 {
         self.0.lock().scale_factor
     }

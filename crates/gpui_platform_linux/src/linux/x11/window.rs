@@ -3,12 +3,12 @@ use x11rb::connection::RequestConnection;
 
 use crate::linux::X11ClientStatePtr;
 use gpui::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, ForegroundExecutor, GpuSpecs, Modifiers,
-    Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
-    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size,
-    Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
-    px,
+    AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, ForegroundExecutor, GpuSpecs,
+    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
+    ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
+    popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
 
@@ -72,6 +72,7 @@ x11rb::atom_manager! {
         _NET_WM_SYNC_REQUEST_COUNTER,
         _NET_WM_BYPASS_COMPOSITOR,
         _NET_WM_MOVERESIZE,
+        _NET_MOVERESIZE_WINDOW,
         _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_NOTIFICATION,
         _NET_WM_WINDOW_TYPE_DIALOG,
@@ -317,9 +318,13 @@ pub(crate) struct X11WindowState {
     /// Owned by the client's `WindowRef`, which combines the mapped state with
     /// `VisibilityNotify`; this is the last value it reported.
     visibility: WindowVisibility,
+    /// Mirrors `WindowRef::is_mapped` so `set_bounds` only sends EWMH
+    /// `_NET_MOVERESIZE_WINDOW` messages while the window manager manages it.
+    is_mapped: bool,
     hovered: bool,
     force_render_after_recovery: bool,
     client_side_decorations_supported: bool,
+    supports_net_moveresize_window: bool,
     decorations: WindowDecorations,
     edge_constraints: Option<EdgeConstraints>,
     pub(super) handle: AnyWindowHandle,
@@ -498,6 +503,7 @@ impl X11WindowState {
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
+        net_moveresize_supported_by_screen: &[bool],
         x_main_screen_index: usize,
         x_window: xproto::Window,
         atoms: &XcbAtoms,
@@ -859,6 +865,11 @@ impl X11WindowState {
             }
 
             let display = Rc::new(X11Display::new(xcb, scale_factor, x_screen_index)?);
+            let supports_net_moveresize_window = params.kind != WindowKind::PopUp
+                && net_moveresize_supported_by_screen
+                    .get(x_screen_index)
+                    .copied()
+                    .unwrap_or(false);
 
             Ok(Self {
                 parent,
@@ -877,12 +888,14 @@ impl X11WindowState {
                 wm_state: WmState::default(),
                 // The window is not mapped until the client sees `MapNotify`.
                 visibility: WindowVisibility::Hidden,
+                is_mapped: false,
                 hovered: false,
                 force_render_after_recovery: false,
                 appearance,
                 handle,
                 background_appearance: WindowBackgroundAppearance::Opaque,
                 client_side_decorations_supported,
+                supports_net_moveresize_window,
                 decorations: WindowDecorations::Server,
                 last_insets: [0, 0, 0, 0],
                 edge_constraints: None,
@@ -958,6 +971,7 @@ impl X11Window {
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
+        net_moveresize_supported_by_screen: &[bool],
         x_main_screen_index: usize,
         x_window: xproto::Window,
         atoms: &XcbAtoms,
@@ -977,6 +991,7 @@ impl X11Window {
                 params,
                 xcb,
                 client_side_decorations_supported,
+                net_moveresize_supported_by_screen,
                 x_main_screen_index,
                 x_window,
                 atoms,
@@ -1318,27 +1333,52 @@ impl X11WindowStatePtr {
         bounds.map(|b| b.scale(scale_factor))
     }
 
-    pub(crate) fn set_bounds(&self, bounds: Bounds<i32>) -> anyhow::Result<()> {
-        let (is_resize, content_size, scale_factor) = {
+    pub(crate) fn set_bounds(&self, bounds: Bounds<i32>, is_synthetic: bool) -> anyhow::Result<()> {
+        let (did_move, is_resize, content_size, scale_factor) = {
             let mut state = self.state.borrow_mut();
             let bounds = bounds.map(|f| px(f as f32 / state.scale_factor));
 
             let is_resize = bounds.size.width != state.bounds.size.width
                 || bounds.size.height != state.bounds.size.height;
+            let previous_origin = state.bounds.origin;
 
-            // If it's a resize event (only width/height changed), we ignore `bounds.origin`
-            // because it contains wrong values.
-            if is_resize {
-                state.bounds.size = bounds.size;
+            if is_synthetic {
+                // Per ICCCM §4.1.5, synthetic ConfigureNotify events carry root-relative
+                // coordinates directly.
+                state.bounds.origin = bounds.origin;
             } else {
-                state.bounds = bounds;
+                // Real server ConfigureNotify coordinates are parent-relative (frame-relative
+                // under a reparenting WM), so translate `(0, 0)` to root coordinates.
+                match get_reply(
+                    || "X11 TranslateCoordinates failed.",
+                    self.xcb
+                        .translate_coordinates(self.x_window, state.x_root_window, 0, 0),
+                ) {
+                    Ok(reply) => {
+                        state.bounds.origin = Point::new(
+                            px(reply.dst_x as f32 / state.scale_factor),
+                            px(reply.dst_y as f32 / state.scale_factor),
+                        );
+                    }
+                    Err(error) => {
+                        log::debug!("X11 TranslateCoordinates failed on ConfigureNotify: {error}");
+                    }
+                }
             }
+            state.bounds.size = bounds.size;
+
+            let did_move = state.bounds.origin != previous_origin;
 
             let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(gpu_size);
             }
-            let result = (is_resize, state.content_size(), state.scale_factor);
+            let result = (
+                did_move,
+                is_resize,
+                state.content_size(),
+                state.scale_factor,
+            );
             if let Some(value) = state.last_sync_counter.take() {
                 check_reply(
                     || "X11 sync SetCounter failed.",
@@ -1348,13 +1388,18 @@ impl X11WindowStatePtr {
             result
         };
 
-        let mut callbacks = self.callbacks.borrow_mut();
-        if let Some(ref mut fun) = callbacks.resize {
-            fun(content_size, scale_factor)
-        }
-
-        if !is_resize && let Some(ref mut fun) = callbacks.moved {
-            fun();
+        if is_resize {
+            let callback = self.callbacks.borrow_mut().resize.take();
+            if let Some(mut fun) = callback {
+                fun(content_size, scale_factor);
+                self.callbacks.borrow_mut().resize.get_or_insert(fun);
+            }
+        } else if did_move {
+            let callback = self.callbacks.borrow_mut().moved.take();
+            if let Some(mut fun) = callback {
+                fun();
+                self.callbacks.borrow_mut().moved.get_or_insert(fun);
+            }
         }
 
         Ok(())
@@ -1389,6 +1434,10 @@ impl X11WindowStatePtr {
             fun(focus);
             self.callbacks.borrow_mut().hovered_status_change = Some(fun);
         }
+    }
+
+    pub(crate) fn set_mapped(&self, is_mapped: bool) {
+        self.state.borrow_mut().is_mapped = is_mapped;
     }
 
     pub(crate) fn set_visibility(&self, visibility: WindowVisibility) {
@@ -1494,6 +1543,73 @@ impl PlatformWindow for X11Window {
             ),
         )
         .log_err();
+        xcb_flush(&self.0.xcb);
+    }
+
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, _display_id: Option<DisplayId>) {
+        let (x, y, width, height, use_ewmh, x_root_window, moveresize_atom) = {
+            let state = self.0.state.borrow();
+            if state.wm_state.fullscreen || state.wm_state.is_maximized() {
+                return;
+            }
+            let bounds = bounds.to_device_pixels(state.scale_factor);
+            (
+                bounds.origin.x.0,
+                bounds.origin.y.0,
+                bounds.size.width.0.max(1) as u32,
+                bounds.size.height.0.max(1) as u32,
+                state.supports_net_moveresize_window && state.is_mapped,
+                state.x_root_window,
+                state.atoms._NET_MOVERESIZE_WINDOW,
+            )
+        };
+
+        // Prefer `_NET_MOVERESIZE_WINDOW` with `StaticGravity` (10) for mapped,
+        // WM-managed windows so EWMH reparenting window managers interpret
+        // `(x, y)` as the client window's origin rather than the server-side
+        // frame's origin. Fall back to `ConfigureWindow` for override-redirect
+        // popups, unmapped windows, or when no EWMH window manager advertises
+        // support. Both requests are sent without blocking on a round-trip
+        // reply; `ConfigureNotify` delivers the authoritative geometry.
+        if use_ewmh {
+            const STATIC_GRAVITY: u32 = 10;
+            const FLAG_X: u32 = 1 << 8;
+            const FLAG_Y: u32 = 1 << 9;
+            const FLAG_WIDTH: u32 = 1 << 10;
+            const FLAG_HEIGHT: u32 = 1 << 11;
+            const SOURCE_APPLICATION: u32 = 1 << 12;
+            let flags =
+                STATIC_GRAVITY | FLAG_X | FLAG_Y | FLAG_WIDTH | FLAG_HEIGHT | SOURCE_APPLICATION;
+            let message = ClientMessageEvent::new(
+                32,
+                self.0.x_window,
+                moveresize_atom,
+                [flags, x as u32, y as u32, width, height],
+            );
+            if let Err(error) = self.0.xcb.send_event(
+                false,
+                x_root_window,
+                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+                message,
+            ) {
+                log::error!(
+                    "X11 _NET_MOVERESIZE_WINDOW failed. x: {x}, y: {y}, width: {width}, height: {height}: {error}"
+                );
+                return;
+            }
+        } else if let Err(error) = self.0.xcb.configure_window(
+            self.0.x_window,
+            &xproto::ConfigureWindowAux::new()
+                .x(x)
+                .y(y)
+                .width(width)
+                .height(height),
+        ) {
+            log::error!(
+                "X11 ConfigureWindow failed. x: {x}, y: {y}, width: {width}, height: {height}: {error}"
+            );
+            return;
+        }
         xcb_flush(&self.0.xcb);
     }
 

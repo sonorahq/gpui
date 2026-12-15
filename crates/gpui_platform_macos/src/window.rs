@@ -8,12 +8,12 @@ use anyhow::Result;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{
-    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
-    ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent,
-    KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
+    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DisplayId,
+    ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
+    KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
+    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
     WindowVisibility, point, px, size,
 };
@@ -967,26 +967,11 @@ impl MacWindowState {
     }
 
     fn bounds(&self) -> Bounds<Pixels> {
-        let mut window_frame = self.native_window().frame();
+        let window_frame = self.native_window().frame();
         let Some(screen) = self.native_window().screen() else {
             return Bounds::new(point(px(0.), px(0.)), gpui::DEFAULT_WINDOW_SIZE);
         };
-        let screen_frame = screen.frame();
-
-        // Flip the y coordinate to be top-left origin
-        window_frame.origin.y =
-            screen_frame.size.height - window_frame.origin.y - window_frame.size.height;
-
-        Bounds::new(
-            point(
-                px((window_frame.origin.x - screen_frame.origin.x) as f32),
-                px((window_frame.origin.y + screen_frame.origin.y) as f32),
-            ),
-            size(
-                px(window_frame.size.width as f32),
-                px(window_frame.size.height as f32),
-            ),
-        )
+        bounds_from_ns_rect(window_frame, screen.frame())
     }
 
     fn content_size(&self) -> Size<Pixels> {
@@ -1588,6 +1573,71 @@ impl PlatformWindow for MacWindow {
                         width: size.width.as_f32() as f64,
                         height: size.height.as_f32() as f64,
                     }];
+                })
+            })
+            .detach();
+    }
+
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
+        let state = self.0.clone();
+        let (window, closed, foreground_executor) = {
+            let this = self.0.lock();
+            (
+                this.native_window,
+                this.closed.clone(),
+                this.foreground_executor.clone(),
+            )
+        };
+        let marker = self.1;
+        foreground_executor
+            .spawn(async move {
+                if_window_not_closed(closed, || {
+                    {
+                        let this = state.lock();
+                        if this.is_fullscreen() || this.simple_fullscreen_state.is_some() {
+                            return;
+                        }
+                    }
+
+                    let target_screen = match display_id {
+                        Some(display_id) => {
+                            let Some(screen) =
+                                NSScreen::screens(marker).into_iter().find(|screen| {
+                                    display_id_for_screen(
+                                        Retained::as_ptr(screen).cast_mut().cast(),
+                                    )
+                                    .is_some_and(|id| DisplayId::new(id as u64) == display_id)
+                                })
+                            else {
+                                return;
+                            };
+                            Some(screen)
+                        }
+                        None => {
+                            // SAFETY: `window` is a live `NSWindow` checked by
+                            // `if_window_not_closed` and we are on the main thread.
+                            unsafe { (&*window.cast::<NSWindow>()).screen() }
+                                .or_else(|| NSScreen::mainScreen(marker))
+                        }
+                    };
+
+                    // SAFETY: `window` is a live `NSWindow` checked by
+                    // `if_window_not_closed` and we are on the main thread.
+                    unsafe {
+                        let frame = if let Some(screen) = target_screen {
+                            ns_rect_from_bounds(bounds, screen.frame())
+                        } else {
+                            let current = (&*window.cast::<NSWindow>()).frame();
+                            NSRect::new(
+                                current.origin,
+                                NSSize::new(
+                                    bounds.size.width.as_f32() as f64,
+                                    bounds.size.height.as_f32() as f64,
+                                ),
+                            )
+                        };
+                        let _: () = msg_send![window, setFrame: frame, display: Bool::YES];
+                    }
                 })
             })
             .detach();
@@ -4465,9 +4515,65 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
     }
 }
 
+fn bounds_from_ns_rect(window_frame: NSRect, screen_frame: NSRect) -> Bounds<Pixels> {
+    // Flip the y coordinate to be top-left origin.
+    let flipped_y = screen_frame.size.height - window_frame.origin.y - window_frame.size.height;
+
+    Bounds::new(
+        point(
+            px((window_frame.origin.x - screen_frame.origin.x) as f32),
+            px((flipped_y + screen_frame.origin.y) as f32),
+        ),
+        size(
+            px(window_frame.size.width as f32),
+            px(window_frame.size.height as f32),
+        ),
+    )
+}
+
+fn ns_rect_from_bounds(bounds: Bounds<Pixels>, screen_frame: NSRect) -> NSRect {
+    NSRect::new(
+        NSPoint::new(
+            screen_frame.origin.x + bounds.origin.x.as_f32() as f64,
+            screen_frame.origin.y + screen_frame.size.height
+                - bounds.origin.y.as_f32() as f64
+                - bounds.size.height.as_f32() as f64,
+        ),
+        NSSize::new(
+            bounds.size.width.as_f32() as f64,
+            bounds.size.height.as_f32() as f64,
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ns_rect_bounds_round_trip_across_screen_origins() {
+        let requested = Bounds::new(point(px(120.), px(80.)), size(px(1604.), px(1318.)));
+        let cases = [
+            (
+                NSRect::new(NSPoint::new(0., 0.), NSSize::new(1728., 1117.)),
+                NSRect::new(NSPoint::new(120., -281.), NSSize::new(1604., 1318.)),
+            ),
+            (
+                NSRect::new(NSPoint::new(1728., 323.), NSSize::new(3008., 1692.)),
+                NSRect::new(NSPoint::new(1848., 617.), NSSize::new(1604., 1318.)),
+            ),
+            (
+                NSRect::new(NSPoint::new(-2560., -200.), NSSize::new(2560., 1440.)),
+                NSRect::new(NSPoint::new(-2440., -158.), NSSize::new(1604., 1318.)),
+            ),
+        ];
+
+        for (screen_frame, expected_frame) in cases {
+            let frame = ns_rect_from_bounds(requested, screen_frame);
+            assert_eq!(frame, expected_frame);
+            assert_eq!(bounds_from_ns_rect(frame, screen_frame), requested);
+        }
+    }
 
     #[test]
     fn display_id_for_screen_handles_missing_metadata() {

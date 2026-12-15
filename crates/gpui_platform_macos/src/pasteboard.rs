@@ -14,8 +14,6 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSData, NSString};
 use smallvec::SmallVec;
 use strum::IntoEnumIterator as _;
-#[cfg(test)]
-use uuid::Uuid;
 
 use gpui::{
     ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths, Image, ImageFormat, hash,
@@ -38,12 +36,6 @@ impl Pasteboard {
         let pasteboard: Option<Retained<NSPasteboard>> =
             unsafe { msg_send![class!(NSPasteboard), pasteboardWithName: NSPasteboardNameFind] };
         pasteboard.map(Self::new)
-    }
-
-    #[cfg(test)]
-    fn unique() -> Self {
-        let name = NSString::from_str(&format!("zed-test-pasteboard-{}", Uuid::new_v4()));
-        Self::new(NSPasteboard::pasteboardWithName(&name))
     }
 
     fn new(inner: Retained<NSPasteboard>) -> Self {
@@ -310,9 +302,46 @@ mod tests {
 
     use super::*;
 
+    /// A private named pasteboard for one test, released when dropped.
+    ///
+    /// Named pasteboards are shared system-wide, so the name includes the test
+    /// and the process: concurrent test runs on one machine then never share a
+    /// pasteboard, while names stay predictable within a run.
+    struct TestPasteboard(Pasteboard);
+
+    impl TestPasteboard {
+        fn new(test_name: &str) -> Self {
+            let name = NSString::from_str(&format!(
+                "zed-test-pasteboard-{}-{test_name}",
+                std::process::id()
+            ));
+            let pasteboard = Pasteboard::new(NSPasteboard::pasteboardWithName(&name));
+            // A crashed earlier run whose process ID was reused may have left
+            // contents behind.
+            pasteboard.inner.clearContents();
+            Self(pasteboard)
+        }
+    }
+
+    impl std::ops::Deref for TestPasteboard {
+        type Target = Pasteboard;
+
+        fn deref(&self) -> &Pasteboard {
+            &self.0
+        }
+    }
+
+    impl Drop for TestPasteboard {
+        fn drop(&mut self) {
+            // SAFETY: `releaseGlobally` takes no arguments and returns nothing,
+            // and the pasteboard is not used after this.
+            let _: () = unsafe { msg_send![&*self.0.inner, releaseGlobally] };
+        }
+    }
+
     #[test]
     fn test_string() {
-        let pasteboard = Pasteboard::unique();
+        let pasteboard = TestPasteboard::new("test_string");
         assert_eq!(pasteboard.read(), None);
 
         let item = ClipboardItem::new_string("1".to_string());
@@ -348,7 +377,9 @@ mod tests {
 
     #[test]
     fn test_custom_types_survive_creation_autorelease_pool() {
-        let pasteboard = autoreleasepool(|_| Pasteboard::unique());
+        let pasteboard = autoreleasepool(|_| {
+            TestPasteboard::new("test_custom_types_survive_creation_autorelease_pool")
+        });
 
         assert_eq!(pasteboard.text_hash_type.to_string(), "zed-text-hash");
         assert_eq!(pasteboard.metadata_type.to_string(), "zed-metadata");
@@ -365,7 +396,7 @@ mod tests {
 
     #[test]
     fn test_read_external_path() {
-        let pasteboard = Pasteboard::unique();
+        let pasteboard = TestPasteboard::new("test_read_external_path");
 
         unsafe {
             simulate_external_file_copy(&pasteboard, &["/test.txt"]);
@@ -395,7 +426,7 @@ mod tests {
 
     #[test]
     fn test_read_external_paths_with_spaces() {
-        let pasteboard = Pasteboard::unique();
+        let pasteboard = TestPasteboard::new("test_read_external_paths_with_spaces");
         let paths = ["/some file with spaces.txt"];
 
         unsafe {
@@ -414,7 +445,7 @@ mod tests {
 
     #[test]
     fn test_read_multiple_external_paths() {
-        let pasteboard = Pasteboard::unique();
+        let pasteboard = TestPasteboard::new("test_read_multiple_external_paths");
         let paths = ["/file.txt", "/image.png"];
 
         unsafe {
@@ -446,7 +477,7 @@ mod tests {
 
     #[test]
     fn test_read_image() {
-        let pasteboard = Pasteboard::unique();
+        let pasteboard = TestPasteboard::new("test_read_image");
 
         // Smallest valid PNG: 1x1 transparent pixel
         let png_bytes: &[u8] = &[

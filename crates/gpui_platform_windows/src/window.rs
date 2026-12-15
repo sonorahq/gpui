@@ -90,6 +90,11 @@ pub(crate) struct WindowsWindowState {
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
     fullscreen: Cell<Option<StyleAndBounds>>,
+    /// Client bounds in destination device pixels requested by `set_bounds`,
+    /// held across the synchronous `SetWindowPos` call so `WM_DPICHANGED`
+    /// applies them with the new DPI's border offsets instead of Windows'
+    /// suggested rectangle.
+    pub(crate) pending_dpi_change_bounds: Cell<Option<Bounds<DevicePixels>>>,
     pending_show: Cell<Option<SHOW_WINDOW_CMD>>,
     hwnd: HWND,
     pub(crate) a11y: A11yState,
@@ -200,6 +205,7 @@ impl WindowsWindowState {
             nc_button_pressed: Cell::new(nc_button_pressed),
             display: Cell::new(display),
             fullscreen: Cell::new(fullscreen),
+            pending_dpi_change_bounds: Cell::new(None),
             pending_show: Cell::new(None),
             hwnd,
             draw_coordinator,
@@ -782,6 +788,53 @@ impl PlatformWindow for WindowsWindow {
                     .context("unable to set window content size")
                     .log_err();
                 }
+            })
+            .detach();
+    }
+
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
+        let this = self.inner.clone();
+        self.inner
+            .executor
+            .spawn(async move {
+                if this.destroyed.get() || this.state.is_fullscreen() || this.state.is_maximized() {
+                    return;
+                }
+                // SAFETY: `this.hwnd` is still live (checked above) and this task runs on the UI thread.
+                if unsafe { IsIconic(this.hwnd) }.as_bool() {
+                    return;
+                }
+                let scale_factor = match display_id {
+                    Some(display_id) => {
+                        let Some(display) = WindowsDisplay::new(display_id) else {
+                            return;
+                        };
+                        display.scale_factor()
+                    }
+                    None => this.state.scale_factor.get(),
+                };
+                let physical_bounds = bounds.to_device_pixels(scale_factor);
+                let rect = calculate_window_rect(physical_bounds, &this.state.border_offset);
+
+                this.state
+                    .pending_dpi_change_bounds
+                    .set(Some(physical_bounds));
+                // SAFETY: `this.hwnd` is still live (checked above) and this task runs on the UI thread.
+                unsafe {
+                    SetWindowPos(
+                        this.hwnd,
+                        None,
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .context("unable to set window bounds")
+                    .log_err();
+                }
+                this.state.pending_dpi_change_bounds.set(None);
+                this.reconcile_display(this.hwnd);
             })
             .detach();
     }
@@ -1822,7 +1875,10 @@ fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
     Ok(())
 }
 
-fn calculate_window_rect(bounds: Bounds<DevicePixels>, border_offset: &WindowBorderOffset) -> RECT {
+pub(crate) fn calculate_window_rect(
+    bounds: Bounds<DevicePixels>,
+    border_offset: &WindowBorderOffset,
+) -> RECT {
     // NOTE:
     // The reason we're not using `AdjustWindowRectEx()` here is
     // that the size reported by this function is incorrect.
@@ -2097,6 +2153,90 @@ mod tests {
         assert_eq!(info.rcClient.top - info.rcWindow.top, thickness);
         assert_eq!(info.rcClient.top, requested.top().0);
         assert_eq!(info.rcClient.bottom, requested.bottom().0);
+        Ok(())
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn set_bounds_updates_client_rect_and_ignores_disconnected_display() -> anyhow::Result<()> {
+        use gpui::{AppContext, Application, DisplayId, Empty, WindowBounds, WindowOptions};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::HWND,
+            UI::WindowsAndMessaging::{GetWindowInfo, PostQuitMessage, WINDOWINFO},
+        };
+
+        let result = Rc::new(Cell::new(None));
+        let headless = Rc::new(Cell::new(false));
+        Application::with_platform(Rc::new(crate::WindowsPlatform::new(false)?)).run({
+            let result = result.clone();
+            let headless = headless.clone();
+            move |cx| {
+                if cx.graphical_environment().is_none() {
+                    headless.set(true);
+                    cx.quit();
+                    return;
+                }
+                let initial = Bounds::centered(None, size(px(400.), px(300.)), cx);
+                let requested = Bounds::new(
+                    initial.origin + point(px(30.), px(40.)),
+                    size(px(520.), px(360.)),
+                );
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(initial)),
+                    titlebar: None,
+                    show: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, move |window, cx| {
+                    window.set_bounds(requested, None);
+                    // Explicit disconnected monitor ID must not clobber the requested bounds.
+                    window.set_bounds(
+                        Bounds::new(point(px(0.), px(0.)), size(px(200.), px(200.))),
+                        Some(DisplayId::new(0)),
+                    );
+                    cx.new(|_| Empty)
+                });
+                let executor = cx.foreground_executor().clone();
+                cx.spawn(async move |cx| {
+                    let handle = window.await.unwrap();
+                    // Wait one foreground turn so the FIFO tasks queued by `set_bounds` run.
+                    executor.spawn(async {}).await;
+                    let (info, expected) = cx.update(|cx| {
+                        handle
+                            .update(cx, |_, window, _| {
+                                let RawWindowHandle::Win32(raw) =
+                                    HasWindowHandle::window_handle(window).unwrap().as_raw()
+                                else {
+                                    unreachable!()
+                                };
+                                let hwnd = HWND(raw.hwnd.get() as _);
+                                let mut info = WINDOWINFO {
+                                    cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+                                    ..Default::default()
+                                };
+                                // SAFETY: The window is alive and `info` has the required size.
+                                unsafe { GetWindowInfo(hwnd, &mut info) }.unwrap();
+                                (info, requested.to_device_pixels(window.scale_factor()))
+                            })
+                            .unwrap()
+                    });
+                    result.set(Some((info, expected)));
+                    // SAFETY: This is the test's own UI thread.
+                    unsafe { PostQuitMessage(0) };
+                })
+                .detach();
+            }
+        });
+        if headless.get() {
+            return Ok(());
+        }
+        let (info, expected) = result.take().expect("window did not open");
+        assert_eq!(info.rcClient.left, expected.left().0);
+        assert_eq!(info.rcClient.top, expected.top().0);
+        assert_eq!(info.rcClient.right, expected.right().0);
+        assert_eq!(info.rcClient.bottom, expected.bottom().0);
         Ok(())
     }
 
