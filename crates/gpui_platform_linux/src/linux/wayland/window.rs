@@ -1594,6 +1594,9 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn set_focused(&self, focus: bool) {
+        if self.state.borrow().active == focus {
+            return;
+        }
         self.state.borrow_mut().active = focus;
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
