@@ -2,6 +2,7 @@
 
 mod direct_manipulation;
 mod events;
+mod registry;
 
 use std::{
     cell::{Cell, RefCell},
@@ -48,8 +49,11 @@ use crate::util::{
 use crate::window::direct_manipulation::DirectManipulationHandler;
 use gpui::*;
 
+pub(crate) use registry::WindowRegistry;
+
 /// Shared by the windows of one platform, independent of the current GPU session.
 pub(crate) struct WindowResources {
+    registry: Rc<WindowRegistry>,
     platform: Weak<WindowsPlatformInner>,
     executor: ForegroundExecutor,
     platform_window_handle: HWND,
@@ -58,6 +62,8 @@ pub(crate) struct WindowResources {
     drop_target_helper: IDropTargetHelper,
     windows_build_number: u32,
     draw_coordinator: DrawCoordinator,
+    #[cfg(test)]
+    after_placement: Cell<Option<Box<dyn FnOnce(HWND)>>>,
 }
 
 impl WindowResources {
@@ -66,6 +72,7 @@ impl WindowResources {
         executor: ForegroundExecutor,
         platform_window_handle: HWND,
         validation_number: usize,
+        registry: Rc<WindowRegistry>,
         icon: HICON,
     ) -> Result<Rc<Self>> {
         // SAFETY: The platform initialized OLE on this UI thread before creating windows.
@@ -78,10 +85,13 @@ impl WindowResources {
             executor,
             platform_window_handle,
             validation_number,
+            registry,
             icon,
             drop_target_helper,
             windows_build_number: windows_build_number(),
             draw_coordinator: DrawCoordinator::new(),
+            #[cfg(test)]
+            after_placement: Cell::default(),
         }))
     }
 }
@@ -130,7 +140,7 @@ impl Drop for DrawWindowGuard<'_> {
     }
 }
 
-pub(crate) struct WindowsWindow {
+struct WindowsWindow {
     inner: Rc<WindowsWindowInner>,
 }
 
@@ -476,11 +486,6 @@ impl WindowsWindowInner {
         self.state.hovered.get()
     }
 
-    #[cfg(feature = "d3d11")]
-    pub(crate) fn is_destroyed(&self) -> bool {
-        self.destroyed.get()
-    }
-
     #[cfg(test)]
     pub(crate) fn hold_accessibility_adapter(&self) -> impl Drop + '_ {
         let a11y = &self.state.a11y;
@@ -503,9 +508,7 @@ impl WindowsWindowInner {
     }
 
     fn unregister(&self) {
-        if let Some(platform) = self.resources.platform.upgrade() {
-            platform.unregister_window(self.hwnd);
-        }
+        self.resources.registry.remove(self.hwnd);
     }
 
     /// Whether the window is being presented: shown and not minimized. Windows
@@ -707,19 +710,13 @@ struct WindowCreateContext {
     restore: Option<Restore>,
 }
 
-impl WindowsWindow {
-    pub(crate) fn frame_signal(&self) -> Arc<PlatformFrameSignal> {
-        self.state.frame_signal.clone()
-    }
-}
-
 impl WindowResources {
     pub(crate) fn open(
         self: &Rc<Self>,
         handle: AnyWindowHandle,
         params: WindowParams,
         graphics: WindowGraphics,
-    ) -> Result<WindowsWindow> {
+    ) -> Result<Box<dyn PlatformWindow>> {
         // Native popups are not implemented on Windows yet. Rejecting lets callers fall back to
         // gpui's in-window popovers.
         if let WindowKind::AnchoredPopup(_) = params.kind {
@@ -882,6 +879,12 @@ impl WindowResources {
         if let Some(size) = this.state.sync_geometry() {
             this.state.renderer.borrow_mut().resize(size);
         }
+        #[cfg(test)]
+        if let Some(after_placement) = self.after_placement.take() {
+            after_placement(hwnd);
+        }
+        self.registry.register(&this)?;
+
         // Both show the window in the state it was created in, while
         // `SW_SHOWNOACTIVATE` would restore a maximized window.
         let show = if params.show && !params.focus {
@@ -900,7 +903,7 @@ impl WindowResources {
                 .detach();
         }
 
-        Ok(WindowsWindow { inner: this })
+        Ok(Box::new(WindowsWindow { inner: this }))
     }
 }
 
@@ -2058,20 +2061,6 @@ unsafe extern "system" fn window_procedure(
     result
 }
 
-pub(crate) fn window_from_hwnd(hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
-    if hwnd.is_invalid() {
-        return None;
-    }
-
-    let ptr = get_window_long(hwnd, GWLP_USERDATA) as *mut Weak<WindowsWindowInner>;
-    if !ptr.is_null() {
-        let inner = unsafe { &*ptr };
-        inner.upgrade()
-    } else {
-        None
-    }
-}
-
 fn get_module_handle() -> HMODULE {
     unsafe {
         let mut h_module = std::mem::zeroed();
@@ -2305,7 +2294,7 @@ fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
 /// Whether the window's contents can reach the screen: it's shown, not
 /// minimized, and not cloaked by DWM, which hides windows on other virtual
 /// desktops without changing their visible state.
-pub(crate) fn is_window_presentable(hwnd: HWND) -> bool {
+fn is_window_presentable(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && !is_cloaked(hwnd) }
 }
 
@@ -2334,6 +2323,113 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON};
 
     #[test]
+    fn registry_skips_a_window_destroyed_during_dispatch() -> anyhow::Result<()> {
+        use gpui::{AppContext, Empty, WindowBounds, WindowOptions};
+        use std::rc::Rc;
+        use windows::Win32::{System::Ole::RevokeDragDrop, UI::WindowsAndMessaging::DestroyWindow};
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, first, _| {
+                let first_window = platform.window_for_test(first).unwrap();
+                let registry = &first_window.resources.registry;
+                let vsync = registry.vsync_windows().upgrade().unwrap();
+                let mut open = async || {
+                    let options = WindowOptions {
+                        show: false,
+                        ..Default::default()
+                    };
+                    let handle = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
+                    handle.update(cx, |_, window, _| window_hwnd(window))
+                };
+                let middle = open().await?;
+                let last = open().await?;
+                let middle_window = registry.get(middle).unwrap();
+                let last_window = registry.get(last).unwrap();
+                anyhow::ensure!(vsync.contains(middle));
+                let mut visited = Vec::new();
+                registry.for_each_live_window(|hwnd| {
+                    visited.push(hwnd);
+                    if hwnd == first {
+                        // SAFETY: The middle HWND is live on this thread. DestroyWindow
+                        // synchronously re-enters the registry through WM_DESTROY.
+                        unsafe {
+                            RevokeDragDrop(middle).unwrap();
+                            DestroyWindow(middle).unwrap();
+                        }
+                    }
+                });
+                anyhow::ensure!(visited == [first, last], "visited {visited:?}");
+                anyhow::ensure!(middle_window.destroyed.get());
+                anyhow::ensure!(registry.get(middle).is_none() && !vsync.contains(middle));
+                for (hwnd, window) in [(first, &first_window), (last, &last_window)] {
+                    anyhow::ensure!(Rc::ptr_eq(window, &registry.get(hwnd).unwrap()));
+                    anyhow::ensure!(vsync.contains(hwnd));
+                }
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn destruction_during_creation_does_not_register_a_dead_window() -> anyhow::Result<()> {
+        use gpui::{AppContext, Empty, WindowBounds, WindowOptions};
+        use std::rc::Rc;
+        use windows::Win32::{System::Ole::RevokeDragDrop, UI::WindowsAndMessaging::DestroyWindow};
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, first, _| {
+                let first_window = platform.window_for_test(first).unwrap();
+                let resources = &first_window.resources;
+                let vsync = resources.registry.vsync_windows().upgrade().unwrap();
+                let destroyed = Rc::new(Cell::new(None));
+                resources.after_placement.set(Some(Box::new({
+                    let destroyed = destroyed.clone();
+                    move |hwnd| {
+                        // SAFETY: The newly placed window is live and belongs to this UI thread.
+                        unsafe {
+                            RevokeDragDrop(hwnd).unwrap();
+                            DestroyWindow(hwnd).unwrap();
+                        }
+                        destroyed.set(Some(hwnd));
+                    }
+                })));
+                let options = || WindowOptions {
+                    show: false,
+                    ..Default::default()
+                };
+                let failed = cx.open_window(options(), |_, cx| cx.new(|_| Empty)).await;
+                let hwnd = destroyed.get().context("placement did not run")?;
+                anyhow::ensure!(
+                    !vsync.contains(hwnd),
+                    "destroyed window registered for vsync"
+                );
+                anyhow::ensure!(resources.registry.get(hwnd).is_none());
+                anyhow::ensure!(failed.is_err(), "opening a destroyed window succeeded");
+
+                let second = cx.open_window(options(), |_, cx| cx.new(|_| Empty)).await?;
+                let hwnd = second.update(cx, |_, window, _| window_hwnd(window))?;
+                anyhow::ensure!(resources.registry.get(hwnd).is_some() && vsync.contains(hwnd));
+                second.update(cx, |_, window, _| window.remove_window())?;
+                anyhow::ensure!(resources.registry.get(hwnd).is_none() && !vsync.contains(hwnd));
+                anyhow::ensure!(Rc::ptr_eq(
+                    &first_window,
+                    &resources.registry.get(first).unwrap()
+                ));
+                anyhow::ensure!(vsync.contains(first));
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
     fn caption_capture_loss_balances_mouse_down() -> anyhow::Result<()> {
         use gpui::{DispatchEventResult, PlatformInput};
         use std::rc::Rc;
@@ -2349,41 +2445,42 @@ mod tests {
 
         let mut counts = Vec::new();
         for (propagate, next_press) in [(true, false), (false, false), (true, true)] {
-            let (captured, released, releases) = with_custom_title_bar(move |_, hwnd, _, _| {
-                let inner = super::window_from_hwnd(hwnd).unwrap();
-                let releases = Rc::new(Cell::new(0));
-                inner.state.callbacks.input.set(Some(Box::new({
-                    let releases = releases.clone();
-                    move |event| {
-                        if let PlatformInput::MouseUp(event) = event
-                            && event.button == MouseButton::Left
-                        {
-                            releases.set(releases.get() + 1);
+            let (captured, released, releases) =
+                with_custom_title_bar(move |_, hwnd, _, platform| {
+                    let inner = platform.window_for_test(hwnd).unwrap();
+                    let releases = Rc::new(Cell::new(0));
+                    inner.state.callbacks.input.set(Some(Box::new({
+                        let releases = releases.clone();
+                        move |event| {
+                            if let PlatformInput::MouseUp(event) = event
+                                && event.button == MouseButton::Left
+                            {
+                                releases.set(releases.get() + 1);
+                            }
+                            DispatchEventResult {
+                                propagate,
+                                default_prevented: false,
+                            }
                         }
-                        DispatchEventResult {
-                            propagate,
-                            default_prevented: false,
+                    })));
+                    // SAFETY: Both HWNDs are live on this UI thread. The messages carry no pointers.
+                    unsafe {
+                        SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCLOSE as usize)), None);
+                        let captured = GetCapture() == hwnd;
+                        if propagate {
+                            SendMessageW(hwnd, WM_CANCELMODE, None, None);
+                        } else {
+                            SetCapture(inner.resources.platform_window_handle);
+                            ReleaseCapture().unwrap();
                         }
+                        let released = GetCapture().is_invalid();
+                        if next_press {
+                            SendMessageW(hwnd, WM_LBUTTONDOWN, None, None);
+                            ReleaseCapture().unwrap();
+                        }
+                        (captured, released, releases)
                     }
-                })));
-                // SAFETY: Both HWNDs are live on this UI thread. The messages carry no pointers.
-                unsafe {
-                    SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCLOSE as usize)), None);
-                    let captured = GetCapture() == hwnd;
-                    if propagate {
-                        SendMessageW(hwnd, WM_CANCELMODE, None, None);
-                    } else {
-                        SetCapture(inner.resources.platform_window_handle);
-                        ReleaseCapture().unwrap();
-                    }
-                    let released = GetCapture().is_invalid();
-                    if next_press {
-                        SendMessageW(hwnd, WM_LBUTTONDOWN, None, None);
-                        ReleaseCapture().unwrap();
-                    }
-                    (captured, released, releases)
-                }
-            })?;
+                })?;
             assert!(captured && released);
             counts.push(releases.get());
         }
@@ -2407,8 +2504,8 @@ mod tests {
             },
         };
 
-        let (border, results) = with_custom_title_bar(|_, hwnd, _, _| {
-            let inner = super::window_from_hwnd(hwnd).unwrap();
+        let (border, results) = with_custom_title_bar(|_, hwnd, _, platform| {
+            let inner = platform.window_for_test(hwnd).unwrap();
             let pack = |p: POINT| LPARAM((p.x as u16 as u32 | (p.y as u32) << 16) as isize);
             // SAFETY: The HWND belongs to this thread, and rect and edge are writable.
             let (down, edge, border) = unsafe {
@@ -2600,7 +2697,7 @@ mod tests {
         };
 
         let (captured, released) = with_custom_title_bar(|_, hwnd, _, platform| {
-            let inner = super::window_from_hwnd(hwnd).unwrap();
+            let inner = platform.window_for_test(hwnd).unwrap();
             let arrow = load_cursor(CursorStyle::Arrow).unwrap();
             // SAFETY: Dispatch only the platform's cursor notification on its UI thread.
             let refresh = || unsafe {
@@ -2739,16 +2836,22 @@ mod tests {
     fn maximize_keeps_the_windowed_frame_when_the_hwnd_dpi_differs() -> anyhow::Result<()> {
         use gpui::WindowBounds;
 
-        let (frame, saved) = inspect_window(WindowBounds::Windowed, None, async |cx, hwnd, _| {
-            let frame = save(cx).0.get_bounds();
-            let inner = super::window_from_hwnd(hwnd).unwrap();
-            let scale = inner.state.scale_factor.get();
-            inner.state.scale_factor.set(scale + 1.);
-            maximize(hwnd);
-            let saved = save(cx).0;
-            inner.state.scale_factor.set(scale);
-            (frame, saved)
-        })?;
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let (frame, saved) = inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let frame = save(cx).0.get_bounds();
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let scale = inner.state.scale_factor.get();
+                inner.state.scale_factor.set(scale + 1.);
+                maximize(hwnd);
+                let saved = save(cx).0;
+                inner.state.scale_factor.set(scale);
+                (frame, saved)
+            },
+        )?;
         assert_eq!(saved, WindowBounds::Maximized(frame));
         Ok(())
     }
@@ -2867,9 +2970,14 @@ mod tests {
         if crate::util::windows_build_number() < 22000 {
             return Ok(());
         }
-        let (monitor, requested, before, fullscreen, restored, notifications) =
-            inspect_window(gpui::WindowBounds::Windowed, None, async |cx, hwnd, _| {
-                let monitor = super::window_from_hwnd(hwnd)
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let (monitor, requested, before, fullscreen, restored, notifications) = inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let monitor = platform
+                    .window_for_test(hwnd)
                     .unwrap()
                     .state
                     .display
@@ -2906,7 +3014,8 @@ mod tests {
                     restored,
                     notifications,
                 )
-            })?;
+            },
+        )?;
         assert_eq!(before, (monitor.size, requested, requested));
         assert_eq!(fullscreen, (monitor.size, monitor, monitor));
         assert_eq!(restored, before);
@@ -2972,8 +3081,8 @@ mod tests {
         };
 
         let (consumed, prevented, unhandled, explicit, expected) =
-            with_custom_title_bar(|window, hwnd, _, _| {
-                let inner = super::window_from_hwnd(hwnd).unwrap();
+            with_custom_title_bar(|window, hwnd, _, platform| {
+                let inner = platform.window_for_test(hwnd).unwrap();
                 let request = || {
                     let mut msg = MSG::default();
                     // SAFETY: Inspect only this window's posted request, without entering a modal loop.

@@ -15,7 +15,7 @@ use anyhow::{Context as _, Result, anyhow};
 use futures::channel::oneshot::Receiver;
 use gpui_util::{ResultExt, get_powershell, new_std_command};
 use itertools::Itertools;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 use windows::{
     UI::ViewManagement::UISettings,
@@ -45,7 +45,7 @@ use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11, WindowGraphics}
 use crate::keyboard::WindowsKeyboardLayout;
 use crate::messages::{
     WM_GPUI_CURSOR_STYLE_CHANGED, WM_GPUI_DOCK_MENU_ACTION, WM_GPUI_FORCE_UPDATE_WINDOW,
-    WM_GPUI_GPU_DEVICE_LOST, WM_GPUI_KEYBOARD_LAYOUT_CHANGED, WM_GPUI_PRESENTABILITY_CHANGED,
+    WM_GPUI_GPU_DEVICE_LOST, WM_GPUI_KEYBOARD_LAYOUT_CHANGED,
     WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
 };
 use crate::system_notifications::SystemNotificationState;
@@ -54,30 +54,14 @@ use crate::util::{
     windows_credentials_target_name,
 };
 use crate::vsync::VSyncProvider;
-use crate::window::{WindowResources, WindowsWindowInner, is_window_presentable, window_from_hwnd};
+use crate::window::{WindowRegistry, WindowResources, WindowsWindowInner};
 use crate::wrapper::SafeHwnd;
 use gpui::*;
-use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
-
-struct TrackedWindow {
-    handle: SafeHwnd,
-    frame_signal: Arc<PlatformFrameSignal>,
-    /// Whether the window was presentable at the last vsync. Only the vsync
-    /// thread uses it.
-    presentable: AtomicBool,
-}
-
-impl TrackedWindow {
-    fn as_raw(&self) -> HWND {
-        self.handle.as_raw()
-    }
-}
 
 pub struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
     /// Absent only for a platform created headless. These resources survive GPU detachment.
     window_resources: Option<Rc<WindowResources>>,
-    raw_window_handles: Arc<RwLock<SmallVec<[TrackedWindow; 4]>>>,
     /// The windowing mode to start in, applied when `run` starts. Windowed when unset.
     initial_windowing: RefCell<Option<WindowingRequest>>,
     /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
@@ -95,9 +79,9 @@ pub struct WindowsPlatform {
 }
 
 pub(crate) struct WindowsPlatformInner {
+    windows: Rc<WindowRegistry>,
     state: WindowsPlatformState,
     clipboard_image_preferences: RefCell<Option<ClipboardImagePreferences>>,
-    raw_window_handles: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
     shutting_down: Cell<bool>,
     closing_windows: RefCell<Vec<Task<()>>>,
     // The below members will never change throughout the entire lifecycle of the app.
@@ -239,12 +223,10 @@ impl WindowsPlatform {
         } else {
             rand::random::<u32>() as usize
         };
-        let raw_window_handles = Arc::new(RwLock::new(SmallVec::new()));
 
         register_platform_window_class();
         let mut context = PlatformWindowCreateContext {
             inner: None,
-            raw_window_handles: Arc::downgrade(&raw_window_handles),
             validation_number,
         };
         // A hidden top-level window rather than a message-only one, since only
@@ -294,6 +276,7 @@ impl WindowsPlatform {
                 foreground_executor.clone(),
                 handle,
                 validation_number,
+                inner.windows.clone(),
                 load_icon().unwrap_or_default(),
             )?)
         };
@@ -302,7 +285,6 @@ impl WindowsPlatform {
             inner,
             handle,
             window_resources,
-            raw_window_handles,
             initial_windowing: RefCell::new(None),
             vsync_stop: RefCell::new(None),
             foreground_executor,
@@ -316,9 +298,14 @@ impl WindowsPlatform {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn window_for_test(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
+        self.inner.windows.get(hwnd)
+    }
+
     fn active_window_inner(&self) -> Option<Rc<WindowsWindowInner>> {
         // SAFETY: GetActiveWindow queries the calling UI thread.
-        self.inner.window_from_hwnd(unsafe { GetActiveWindow() })
+        self.inner.windows.get(unsafe { GetActiveWindow() })
     }
 
     fn dialog_owner(&self) -> Option<Rc<DialogOwner>> {
@@ -403,8 +390,7 @@ impl WindowsPlatform {
     fn begin_vsync_thread(&self, mut device_monitor: impl FnMut() -> Result<()> + Send + 'static) {
         let stop = Arc::new(AtomicBool::new(false));
         *self.vsync_stop.borrow_mut() = Some(stop.clone());
-        let validation_number = self.inner.validation_number;
-        let all_windows = Arc::downgrade(&self.raw_window_handles);
+        let all_windows = self.inner.windows.vsync_windows();
 
         self.foreground_executor
             .background_executor()
@@ -424,36 +410,7 @@ impl WindowsPlatform {
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
                     };
-                    for hwnd in all_windows.read().iter() {
-                        let presentable = is_window_presentable(hwnd.as_raw());
-                        if hwnd.presentable.swap(presentable, Ordering::Relaxed) != presentable {
-                            unsafe {
-                                PostMessageW(
-                                    Some(hwnd.as_raw()),
-                                    WM_GPUI_PRESENTABILITY_CHANGED,
-                                    WPARAM(validation_number),
-                                    LPARAM(0),
-                                )
-                            }
-                            .log_err();
-                        }
-                        if !presentable {
-                            // A hidden, minimized or cloaked window gets no
-                            // frames until it can be seen, as `WindowVisibility::Hidden`
-                            // promises, so don't latch a signal or invalidate it.
-                            // The first vsync that finds it presentable does both.
-                            hwnd.frame_signal.take();
-                            continue;
-                        }
-                        if let Some(signal_at) = signal_at {
-                            hwnd.frame_signal.record(signal_at, signal_source);
-                        }
-                        unsafe {
-                            RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
-                                .ok()
-                                .log_err();
-                        }
-                    }
+                    all_windows.request_frames(signal_at, signal_source);
                 }
             })
             .detach();
@@ -682,15 +639,7 @@ impl Platform for WindowsPlatform {
             .window_resources
             .as_ref()
             .context("cannot open windows while headless")?;
-        let window = resources.open(handle, options, graphics)?;
-        let handle = window.get_raw_handle();
-        self.raw_window_handles.write().push(TrackedWindow {
-            handle: handle.into(),
-            frame_signal: window.frame_signal(),
-            presentable: AtomicBool::new(false),
-        });
-
-        Ok(Box::new(window))
+        resources.open(handle, options, graphics)
     }
 
     fn window_appearance(&self) -> WindowAppearance {
@@ -1076,21 +1025,12 @@ impl WindowsPlatformInner {
         Ok(Rc::new(Self {
             state: WindowsPlatformState::new()?,
             clipboard_image_preferences: RefCell::default(),
-            raw_window_handles: context.raw_window_handles.clone(),
+            windows: WindowRegistry::new(context.validation_number),
             shutting_down: Cell::new(false),
             closing_windows: RefCell::default(),
             foreground: ForegroundQueue::new(hwnd, context.validation_number),
             validation_number: context.validation_number,
         }))
-    }
-
-    fn window_from_hwnd(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
-        self.raw_window_handles
-            .upgrade()?
-            .read()
-            .iter()
-            .find(|window| window.as_raw() == hwnd)
-            .and_then(|window| window_from_hwnd(window.as_raw()))
     }
 
     pub(crate) fn cursor_handle(&self) -> Option<HCURSOR> {
@@ -1118,7 +1058,7 @@ impl WindowsPlatformInner {
         } else {
             capture
         };
-        let Some(window) = self.window_from_hwnd(owner) else {
+        let Some(window) = self.windows.get(owner) else {
             return;
         };
         if capture.is_invalid() && !window.is_hovered() {
@@ -1132,7 +1072,8 @@ impl WindowsPlatformInner {
             return false;
         }
 
-        self.window_from_hwnd(msg.hwnd)
+        self.windows
+            .get(msg.hwnd)
             .is_some_and(|window| window.handle_keydown_msg(msg.wParam, msg.lParam) == Some(0))
     }
 
@@ -1290,12 +1231,6 @@ impl WindowsPlatformInner {
         closing.push(destruction);
     }
 
-    pub(crate) fn unregister_window(&self, hwnd: HWND) {
-        if let Some(windows) = self.raw_window_handles.upgrade() {
-            windows.write().retain(|window| window.as_raw() != hwnd);
-        }
-    }
-
     fn pump_paint_and_input(&self) {
         let mut msg = MSG::default();
         // SAFETY: PeekMessageW writes a message from this UI thread's queue.
@@ -1381,31 +1316,17 @@ impl WindowsPlatformInner {
 
     #[cfg(feature = "d3d11")]
     fn broadcast_recovery_message(&self, message: u32, lparam: LPARAM) {
-        let Some(windows) = self.raw_window_handles.upgrade() else {
-            return;
-        };
-        // A recovery callback can re-enter teardown. Never hold the registry lock
-        // while dispatching, or send to an HWND recycled since the snapshot.
-        let windows: SmallVec<[_; 4]> = windows
-            .read()
-            .iter()
-            .filter_map(|window| {
-                let hwnd = window.as_raw();
-                Some((hwnd, window_from_hwnd(hwnd)?))
-            })
-            .collect();
-        for (hwnd, window) in windows {
-            if !window.is_destroyed() {
-                unsafe {
-                    SendMessageW(
-                        hwnd,
-                        message,
-                        Some(WPARAM(self.validation_number)),
-                        Some(lparam),
-                    )
-                };
-            }
-        }
+        self.windows.for_each_live_window(|hwnd| {
+            // SAFETY: The monitor keeps the recovery payload alive until synchronous dispatch returns.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    message,
+                    Some(WPARAM(self.validation_number)),
+                    Some(lparam),
+                )
+            };
+        });
     }
 }
 
@@ -1449,7 +1370,6 @@ impl Drop for WindowsPlatform {
 
 struct PlatformWindowCreateContext {
     inner: Option<Result<Rc<WindowsPlatformInner>>>,
-    raw_window_handles: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
     validation_number: usize,
 }
 
@@ -1811,7 +1731,7 @@ mod tests {
         use gpui::{AppContext, Application, Empty, WindowOptions};
         use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
-        use super::{WindowsPlatform, window_from_hwnd};
+        use super::WindowsPlatform;
 
         enum QuitScenario {
             OpenWindow,
@@ -1837,13 +1757,16 @@ mod tests {
                     cx.spawn(async move |cx| {
                         let result: anyhow::Result<_> = async {
                             let handle = window.await?;
-                            let hwnd = platform
-                                .raw_window_handles
-                                .read()
-                                .first()
-                                .context("no registered window")?
-                                .as_raw();
-                            let inner = window_from_hwnd(hwnd).context("missing native window")?;
+                            let windows = &platform.inner.windows;
+                            let mut hwnd = None;
+                            windows.for_each_live_window(|handle| hwnd = Some(handle));
+                            let hwnd = hwnd.context("no registered window")?;
+                            let inner = windows.get(hwnd).context("missing native window")?;
+                            let vsync = windows
+                                .vsync_windows()
+                                .upgrade()
+                                .context("missing vsync list")?;
+                            anyhow::ensure!(vsync.contains(hwnd), "window missing from vsync");
                             let dialog = match scenario {
                                 QuitScenario::OpenWindow => None,
                                 QuitScenario::ClosingWindowWithDialog => {
@@ -1851,6 +1774,19 @@ mod tests {
                                         hold_dialog_until_quit(inner.dialog_owner.clone(), cx)
                                             .await?;
                                     handle.update(cx, |_, window, _| window.remove_window())?;
+                                    // SAFETY: IsWindow checks the handle without dereferencing it.
+                                    anyhow::ensure!(
+                                        unsafe { IsWindow(Some(hwnd)) }.as_bool(),
+                                        "dialog lost its owner"
+                                    );
+                                    anyhow::ensure!(
+                                        windows.get(hwnd).is_none(),
+                                        "closing window still registered"
+                                    );
+                                    anyhow::ensure!(
+                                        !vsync.contains(hwnd),
+                                        "closing window still receives vsync"
+                                    );
                                     Some(dialog)
                                 }
                             };
@@ -1958,7 +1894,7 @@ mod tests {
         let _desktop = WindowsPlatform::lock_desktop_for_test();
         let platform = Rc::new(WindowsPlatform::for_window_tests()?);
         let outcome = Rc::new(RefCell::new(None));
-        Application::with_platform(platform).run({
+        Application::with_platform(platform.clone()).run({
             let outcome = outcome.clone();
             move |cx| {
                 // Keep the window hidden so only the test sends WM_ACTIVATE.
@@ -1981,7 +1917,8 @@ mod tests {
                             }
                         })?;
                         let hwnd = hwnd.context("window has no HWND")?;
-                        let inner = crate::window::window_from_hwnd(HWND(hwnd as _))
+                        let inner = platform
+                            .window_for_test(HWND(hwnd as _))
                             .context("no window state for the HWND")?;
                         let activate = |state: u32| {
                             // SAFETY: `hwnd` is the window just opened, which is still open.
