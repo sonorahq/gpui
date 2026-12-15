@@ -236,7 +236,7 @@ impl WindowsWindowInner {
 
     fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
         if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
-            if let Some(platform) = self.platform.upgrade() {
+            if let Some(platform) = self.resources.platform.upgrade() {
                 platform.drain_during_resize();
             }
             self.handle_paint_msg(handle)
@@ -343,7 +343,7 @@ impl WindowsWindowInner {
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
-        if let Some(platform) = self.platform.upgrade() {
+        if let Some(platform) = self.resources.platform.upgrade() {
             platform.restore_cursor_visibility();
         }
         if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
@@ -435,12 +435,13 @@ impl WindowsWindowInner {
 
     fn handle_paste_msg(self: &Rc<Self>) -> Option<isize> {
         let focus_id = self.with_input_handler(|handler| handler.focus_id())??;
-        let item = self.platform.upgrade()?.read_from_clipboard()?;
+        let item = self.resources.platform.upgrade()?.read_from_clipboard()?;
 
         // WM_PASTE can be sent while App is mutably borrowed, so defer both the query and the edit
         // and check that the original field still has focus before pasting.
         let this = Rc::downgrade(self);
-        self.executor
+        self.resources
+            .executor
             .spawn(async move {
                 let Some(this) = this.upgrade() else { return };
                 this.with_input_handler(|handler| {
@@ -861,7 +862,7 @@ impl WindowsWindowInner {
 
         let this = self.clone();
 
-        if !activated && let Some(platform) = self.platform.upgrade() {
+        if !activated && let Some(platform) = self.resources.platform.upgrade() {
             platform.restore_cursor_visibility();
         }
 
@@ -883,7 +884,8 @@ impl WindowsWindowInner {
             }
         }
 
-        self.executor
+        self.resources
+            .executor
             .spawn(async move {
                 this.state.a11y.update_window_focus(activated);
                 if let Some(mut func) = this.state.callbacks.active_status_change.take() {
@@ -1017,7 +1019,8 @@ impl WindowsWindowInner {
     fn set_display(self: &Rc<Self>, display: WindowsDisplay) {
         self.state.display.set(display);
         let this = self.clone();
-        self.executor
+        self.resources
+            .executor
             .spawn(async move {
                 if let Some(mut callback) = this.state.callbacks.display_changed.take() {
                     callback();
@@ -1203,7 +1206,7 @@ impl WindowsWindowInner {
         // This runs in the window procedure, so the update waits for the
         // executor. A listener may still own the input callback at this point.
         let window = Rc::downgrade(self);
-        let cancel = self.executor.spawn(async move {
+        let cancel = self.resources.executor.spawn(async move {
             let Some(window) = window.upgrade() else {
                 return;
             };
@@ -1333,7 +1336,7 @@ impl WindowsWindowInner {
                 | HTBOTTOMRIGHT
         );
         self.state.resizing_cursor.set(resizing);
-        self.apply_cursor(self.platform.upgrade()?.cursor_handle())
+        self.apply_cursor(self.resources.platform.upgrade()?.cursor_handle())
             .then_some(1)
     }
 
@@ -1392,9 +1395,9 @@ impl WindowsWindowInner {
     fn handle_input_language_changed(&self) -> Option<isize> {
         unsafe {
             PostMessageW(
-                Some(self.platform_window_handle),
+                Some(self.resources.platform_window_handle),
                 WM_GPUI_KEYBOARD_LAYOUT_CHANGED,
-                WPARAM(self.validation_number),
+                WPARAM(self.resources.validation_number),
                 LPARAM(0),
             )
             .log_err();
@@ -1418,7 +1421,7 @@ impl WindowsWindowInner {
     /// Cloaking, e.g. switching virtual desktops, sends the window no message
     /// of its own.
     fn handle_presentability_changed(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
-        if wparam.0 != self.validation_number {
+        if wparam.0 != self.resources.validation_number {
             return None;
         }
         self.report_visibility();
@@ -1434,7 +1437,8 @@ impl WindowsWindowInner {
             return;
         }
         let this = self.clone();
-        self.executor
+        self.resources
+            .executor
             .spawn(async move {
                 let visibility = this.visibility();
                 if this.state.last_visibility.get() == Some(visibility) {
@@ -1456,7 +1460,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        if wparam.0 != self.validation_number {
+        if wparam.0 != self.resources.validation_number {
             return None;
         }
         match message {
@@ -1532,7 +1536,8 @@ impl WindowsWindowInner {
             self.state.callbacks.input.set(Some(func));
         } else {
             let this = self.clone();
-            self.executor
+            self.resources
+                .executor
                 .spawn(async move {
                     if let Some(mut func) = this.state.callbacks.input.take() {
                         func(ended);
@@ -1575,7 +1580,7 @@ impl WindowsWindowInner {
 
     #[inline]
     fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
-        let Some(_guard) = self.state.draw_coordinator.try_begin_draw() else {
+        let Some(_guard) = self.resources.draw_coordinator.try_begin_draw() else {
             log::debug!("deferring re-entrant draw of window {handle:?}");
             if force_render {
                 self.state.force_render_pending.set(true);
@@ -1662,7 +1667,7 @@ impl WindowsWindowInner {
 
     /// Clear the hidden flag and restore the cursor immediately
     fn restore_cursor_after_hide(&self) {
-        if let Some(platform) = self.platform.upgrade()
+        if let Some(platform) = self.resources.platform.upgrade()
             && platform.restore_cursor_visibility()
         {
             self.apply_cursor(platform.cursor_handle());

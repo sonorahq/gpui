@@ -50,13 +50,11 @@ use crate::messages::{
 };
 use crate::system_notifications::SystemNotificationState;
 use crate::util::{
-    get_window_long, load_cursor, set_window_long, system_appearance, windows_build_number,
+    get_window_long, load_cursor, set_window_long, system_appearance,
     windows_credentials_target_name,
 };
 use crate::vsync::VSyncProvider;
-use crate::window::{
-    DrawCoordinator, WindowsWindow, WindowsWindowInner, is_window_presentable, window_from_hwnd,
-};
+use crate::window::{WindowResources, WindowsWindowInner, is_window_presentable, window_from_hwnd};
 use crate::wrapper::SafeHwnd;
 use gpui::*;
 use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
@@ -77,23 +75,20 @@ impl TrackedWindow {
 
 pub struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
+    /// Absent only for a platform created headless. These resources survive GPU detachment.
+    window_resources: Option<Rc<WindowResources>>,
     raw_window_handles: Arc<RwLock<SmallVec<[TrackedWindow; 4]>>>,
     /// The windowing mode to start in, applied when `run` starts. Windowed when unset.
     initial_windowing: RefCell<Option<WindowingRequest>>,
     /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
     vsync_stop: RefCell<Option<Arc<AtomicBool>>>,
     // The below members will never change throughout the entire lifecycle of the app.
-    /// Created with `headless()`: never windowed, and without a real text system.
-    headless: bool,
-    icon: HICON,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
-    drop_target_helper: Option<IDropTargetHelper>,
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
     disable_direct_composition: bool,
-    windows_build_number: u32,
     has_package_identity: bool,
     app_identity: RefCell<Option<(String, String)>>,
     system_notifications: RefCell<SystemNotificationState>,
@@ -115,9 +110,6 @@ struct WindowsPlatformState {
     jump_list: RefCell<JumpList>,
     current_cursor: Cell<(CursorStyle, HCURSOR)>,
     cursor_visible: Cell<bool>,
-    /// Shared with each window to coordinate draws across windows on the UI
-    /// thread; see [`DrawCoordinator`].
-    draw_coordinator: Rc<DrawCoordinator>,
     graphics: RefCell<Option<WindowGraphics>>,
     low_power_mode_enabled: Cell<bool>,
 }
@@ -143,7 +135,6 @@ impl WindowsPlatformState {
             jump_list: RefCell::default(),
             current_cursor: Cell::new((CursorStyle::Arrow, load_cursor(CursorStyle::Arrow)?)),
             cursor_visible: Cell::new(true),
-            draw_coordinator: Rc::new(DrawCoordinator::new()),
             graphics: RefCell::new(None),
             low_power_mode_enabled: Cell::new(false),
         })
@@ -295,62 +286,33 @@ impl WindowsPlatform {
         let system_notifications =
             SystemNotificationState::new(foreground_executor.background_executor());
 
-        let drop_target_helper: Option<IDropTargetHelper> = if !headless {
-            Some(unsafe {
-                CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)
-                    .context("Error creating drop target helper.")?
-            })
-        } else {
+        let window_resources = if headless {
             None
-        };
-        let icon = if !headless {
-            load_icon().unwrap_or_default()
         } else {
-            HICON::default()
+            Some(WindowResources::new(
+                &inner,
+                foreground_executor.clone(),
+                handle,
+                validation_number,
+                load_icon().unwrap_or_default(),
+            )?)
         };
 
         Ok(Self {
             inner,
             handle,
+            window_resources,
             raw_window_handles,
             initial_windowing: RefCell::new(None),
             vsync_stop: RefCell::new(None),
-            headless,
-            icon,
             foreground_executor,
             text_system,
             suspend_resume_notification: RefCell::new(None),
             power_saving_notification: RefCell::new(None),
             disable_direct_composition,
-            windows_build_number: windows_build_number(),
             has_package_identity: has_package_identity(),
-            drop_target_helper,
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(system_notifications),
-        })
-    }
-
-    fn generate_creation_info(&self) -> Result<WindowCreationInfo> {
-        let graphics = self
-            .inner
-            .state
-            .graphics
-            .borrow()
-            .clone()
-            .context("cannot open windows while headless")?;
-        Ok(WindowCreationInfo {
-            icon: self.icon,
-            executor: self.foreground_executor.clone(),
-            drop_target_helper: self
-                .drop_target_helper
-                .clone()
-                .context("Windows drag-and-drop helper is unavailable")?,
-            validation_number: self.inner.validation_number,
-            platform_window_handle: self.handle,
-            platform: Rc::downgrade(&self.inner),
-            windows_build_number: self.windows_build_number,
-            graphics,
-            draw_coordinator: self.inner.state.draw_coordinator.clone(),
         })
     }
 
@@ -572,7 +534,7 @@ impl Platform for WindowsPlatform {
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
         self.inner.shutting_down.set(false);
-        if !self.headless {
+        if self.window_resources.is_some() {
             self.connect_initially();
         }
         on_finish_launching();
@@ -595,7 +557,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn request_windowing(&self, request: WindowingRequest) -> Task<Result<()>> {
-        if self.headless {
+        if self.window_resources.is_none() {
             return Task::ready(Err(anyhow!(
                 "a platform created headless can't switch windowing modes"
             )));
@@ -709,7 +671,18 @@ impl Platform for WindowsPlatform {
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
         anyhow::ensure!(!self.inner.shutting_down.get(), "app is quitting");
-        let window = WindowsWindow::new(handle, options, self.generate_creation_info()?)?;
+        let graphics = self
+            .inner
+            .state
+            .graphics
+            .borrow()
+            .clone()
+            .context("cannot open windows while headless")?;
+        let resources = self
+            .window_resources
+            .as_ref()
+            .context("cannot open windows while headless")?;
+        let window = resources.open(handle, options, graphics)?;
         let handle = window.get_raw_handle();
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),
@@ -1472,19 +1445,6 @@ impl Drop for WindowsPlatform {
             OleUninitialize();
         }
     }
-}
-
-pub(crate) struct WindowCreationInfo {
-    pub(crate) icon: HICON,
-    pub(crate) executor: ForegroundExecutor,
-    pub(crate) drop_target_helper: IDropTargetHelper,
-    pub(crate) validation_number: usize,
-    pub(crate) platform_window_handle: HWND,
-    pub(crate) platform: Weak<WindowsPlatformInner>,
-    pub(crate) windows_build_number: u32,
-    pub(crate) graphics: WindowGraphics,
-    /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
-    pub(crate) draw_coordinator: Rc<DrawCoordinator>,
 }
 
 struct PlatformWindowCreateContext {
