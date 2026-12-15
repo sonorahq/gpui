@@ -2688,18 +2688,8 @@ impl Interactivity {
                             window.with_content_mask(
                                 style.overflow_mask(bounds, window.rem_size()),
                                 |window| {
-                                    window.with_tab_group(tab_group, |window| {
-                                        // Register the container's own focus handle *inside* its
-                                        // tab group, so that focusing the container and then
-                                        // calling `focus_next` descends into this group's first
-                                        // item. Inserting it before `with_tab_group` would give the
-                                        // container a shallower tab path than its children; with
-                                        // sibling groups every container would then sort ahead of
-                                        // every item, and `focus_next` from a container would jump
-                                        // to the first item in the whole window instead of its own.
-                                        if let Some(focus_handle) = &self.tracked_focus_handle {
-                                            window.next_frame.tab_stops.insert(focus_handle);
-                                        }
+                                    let focus_handle = self.tracked_focus_handle.clone();
+                                    let paint = |window: &mut Window| {
                                         if let Some(hitbox) = hitbox {
                                             #[cfg(debug_assertions)]
                                             self.paint_debug_info(
@@ -2767,7 +2757,8 @@ impl Interactivity {
                                                 GroupHitboxes::pop(group, cx);
                                             }
                                         }
-                                    })
+                                    };
+                                    window.with_element_tab_group(tab_group, focus_handle, paint)
                                 },
                             );
                         });

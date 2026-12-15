@@ -21,11 +21,11 @@ use crate::{
     RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
     SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
     SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
-    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
-    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
-    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
-    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    SystemWindowTab, SystemWindowTabController, Task, TextInputConfiguration, TextInputStateChange,
+    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
+    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -74,10 +74,12 @@ pub(crate) mod a11y;
 mod native_view;
 mod prompts;
 mod replay;
+mod tab_stop;
 
 pub use a11y::A11ySubtreeBuilder;
 use native_view::NativeViewState;
 pub use native_view::{NativeView, NativeViewId};
+use tab_stop::TabStopMap;
 
 use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
@@ -1094,7 +1096,7 @@ pub(crate) struct Frame {
     next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
-    pub(crate) tab_stops: TabStopMap,
+    tab_stops: TabStopMap,
 }
 
 #[derive(Clone, Default)]
@@ -5206,8 +5208,8 @@ impl Window {
                 .map(|(id, type_id)| (id.clone(), *type_id)),
         );
         self.next_frame.tab_stops.replay(
-            &self.rendered_frame.tab_stops.insertion_history
-                [range.start.tab_handle_index..range.end.tab_handle_index],
+            &self.rendered_frame.tab_stops,
+            range.start.tab_handle_index..range.end.tab_handle_index,
         );
 
         self.text_system
@@ -5581,6 +5583,22 @@ impl Window {
             );
             result
         }
+    }
+
+    /// Registers the container before painting its children, inside the optional group,
+    /// so advancing from the container enters its group rather than a sibling group.
+    pub(crate) fn with_element_tab_group<R>(
+        &mut self,
+        index: Option<isize>,
+        focus_handle: Option<FocusHandle>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.with_tab_group(index, |window| {
+            if let Some(focus_handle) = focus_handle {
+                window.next_frame.tab_stops.insert(focus_handle);
+            }
+            f(window)
+        })
     }
 
     /// Executes the given closure within the context of a tab group.

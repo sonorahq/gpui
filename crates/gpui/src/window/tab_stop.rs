@@ -1,4 +1,4 @@
-use std::fmt::Debug;
+use std::{fmt::Debug, ops};
 
 use gpui_util::collections::FxHashMap;
 
@@ -10,9 +10,9 @@ use crate::{FocusHandle, FocusId};
 /// when the user moves focus with tab. So insertion just appends the node, and the nodes
 /// are sorted in place the first time the order is needed after an insertion.
 #[derive(Debug, Default)]
-pub(crate) struct TabStopMap {
+pub(super) struct TabStopMap {
     current_path: TabStopPath,
-    pub(crate) insertion_history: Vec<TabStopOperation>,
+    insertion_history: Vec<TabStopOperation>,
     /// Index into `nodes` of each focus handle's most recent insertion.
     by_id: FxHashMap<FocusId, usize>,
     nodes: Vec<TabStopNode>,
@@ -20,7 +20,7 @@ pub(crate) struct TabStopMap {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum TabStopOperation {
+enum TabStopOperation {
     Insert(FocusHandle),
     Group(TabIndex),
     GroupEnd,
@@ -80,32 +80,32 @@ impl PartialOrd for TabStopNode {
 }
 
 impl TabStopMap {
-    pub(crate) fn insert(&mut self, focus_handle: &FocusHandle) {
-        self.insertion_history
-            .push(TabStopOperation::Insert(focus_handle.clone()));
+    pub(super) fn insert(&mut self, focus_handle: FocusHandle) {
         let mut path = self.current_path.clone();
         path.0.push(focus_handle.tab_index);
         self.by_id.insert(focus_handle.id, self.nodes.len());
         self.sorted = false;
         self.nodes.push(TabStopNode {
-            node_insertion_index: self.insertion_history.len() - 1,
+            node_insertion_index: self.insertion_history.len(),
             tab_stop: focus_handle.tab_stop,
             path,
         });
+        self.insertion_history
+            .push(TabStopOperation::Insert(focus_handle));
     }
 
-    pub(crate) fn begin_group(&mut self, tab_index: isize) {
+    pub(super) fn begin_group(&mut self, tab_index: isize) {
         self.insertion_history
             .push(TabStopOperation::Group(tab_index));
         self.current_path.0.push(tab_index);
     }
 
-    pub(crate) fn end_group(&mut self) {
+    pub(super) fn end_group(&mut self) {
         self.insertion_history.push(TabStopOperation::GroupEnd);
         self.current_path.0.pop();
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.current_path.0.clear();
         self.insertion_history.clear();
         self.by_id.clear();
@@ -113,7 +113,7 @@ impl TabStopMap {
         self.sorted = false;
     }
 
-    pub(crate) fn next(&mut self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
+    pub(super) fn next(&mut self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
         self.ensure_sorted();
         let start = focused_id
             .and_then(|id| self.by_id.get(id))
@@ -125,7 +125,7 @@ impl TabStopMap {
         self.focus_handle_for_order(node)
     }
 
-    pub(crate) fn prev(&mut self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
+    pub(super) fn prev(&mut self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
         self.ensure_sorted();
         let end = focused_id
             .and_then(|id| self.by_id.get(id).copied())
@@ -162,21 +162,21 @@ impl TabStopMap {
         self.sorted = true;
     }
 
-    pub(crate) fn replay(&mut self, nodes: &[TabStopOperation]) {
-        for node in nodes {
+    pub(super) fn replay(&mut self, source: &Self, range: ops::Range<usize>) {
+        for node in &source.insertion_history[range] {
             match node {
-                TabStopOperation::Insert(focus_handle) => self.insert(focus_handle),
+                TabStopOperation::Insert(focus_handle) => self.insert(focus_handle.clone()),
                 TabStopOperation::Group(tab_index) => self.begin_group(*tab_index),
                 TabStopOperation::GroupEnd => self.end_group(),
             }
         }
     }
 
-    pub(crate) fn paint_index(&self) -> usize {
+    pub(super) fn paint_index(&self) -> usize {
         self.insertion_history.len()
     }
 
-    pub(crate) fn tab_stop_count(&self) -> usize {
+    pub(super) fn tab_stop_count(&self) -> usize {
         self.by_id
             .values()
             .filter(|index| self.nodes.get(**index).is_some_and(|node| node.tab_stop))
@@ -198,7 +198,8 @@ mod tests {
     use itertools::Itertools as _;
     use parking_lot::RwLock;
 
-    use crate::{FocusHandle, FocusId, FocusMap, TabStopMap};
+    use super::TabStopMap;
+    use crate::{FocusHandle, FocusId, FocusMap};
     use std::sync::Arc;
 
     #[test]
@@ -217,7 +218,7 @@ mod tests {
         ];
 
         for handle in focus_handles.iter() {
-            tab_index_map.insert(handle);
+            tab_index_map.insert(handle.clone());
         }
         let expected = [
             focus_handles[0].clone(),
@@ -298,16 +299,16 @@ mod tests {
         // Check that we can query next from a non-stop tab
         let tab_non_stop_1 = FocusHandle::new(&focus_map).tab_stop(false).tab_index(1);
         let tab_stop_2 = FocusHandle::new(&focus_map).tab_stop(true).tab_index(2);
-        tab_index_map.insert(&tab_non_stop_1);
-        tab_index_map.insert(&tab_stop_2);
+        tab_index_map.insert(tab_non_stop_1.clone());
+        tab_index_map.insert(tab_stop_2.clone());
         let result = tab_index_map.next(Some(&tab_non_stop_1.id)).unwrap();
         assert_eq!(result.id, tab_stop_2.id);
 
         // Check that we skip over non-stop tabs
         let tab_stop_0 = FocusHandle::new(&focus_map).tab_stop(true).tab_index(0);
         let tab_non_stop_0 = FocusHandle::new(&focus_map).tab_stop(false).tab_index(0);
-        tab_index_map.insert(&tab_stop_0);
-        tab_index_map.insert(&tab_non_stop_0);
+        tab_index_map.insert(tab_stop_0.clone());
+        tab_index_map.insert(tab_non_stop_0);
         let result = tab_index_map.next(Some(&tab_stop_0.id)).unwrap();
         assert_eq!(result.id, tab_stop_2.id);
     }
@@ -334,7 +335,7 @@ mod tests {
             let handle = FocusHandle::new(&self.focus_map)
                 .tab_stop(false)
                 .tab_index(index);
-            self.tab_map.insert(&handle);
+            self.tab_map.insert(handle);
             self
         }
 
@@ -343,8 +344,8 @@ mod tests {
             let handle = FocusHandle::new(&self.focus_map)
                 .tab_stop(true)
                 .tab_index(index);
-            self.tab_map.insert(&handle);
             self.expected.push((expected, handle.id));
+            self.tab_map.insert(handle);
             self.expected.sort_by_key(|(expected, _)| *expected);
             self
         }
@@ -424,10 +425,10 @@ mod tests {
         let second = FocusHandle::new(&focus_map).tab_stop(true).tab_index(1);
         let first = FocusHandle::new(&focus_map).tab_stop(true).tab_index(0);
 
-        tab_index_map.insert(&second);
+        tab_index_map.insert(second.clone());
         assert_eq!(tab_index_map.next(None), Some(second.clone()));
 
-        tab_index_map.insert(&first);
+        tab_index_map.insert(first.clone());
         assert_eq!(tab_index_map.next(None), Some(first.clone()));
         assert_eq!(tab_index_map.next(Some(&first.id)), Some(second.clone()));
         assert_eq!(tab_index_map.prev(Some(&first.id)), Some(second));

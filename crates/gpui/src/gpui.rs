@@ -62,7 +62,6 @@ mod style;
 mod styled;
 mod subscription;
 mod svg_renderer;
-mod tab_stop;
 mod taffy;
 mod text_system;
 mod transformation;
@@ -157,7 +156,6 @@ pub use pollster::block_on;
 
 pub(crate) use arena::*;
 pub(crate) use platform_scheduler::PlatformScheduler;
-pub(crate) use tab_stop::*;
 
 use std::{any::Any, future::Future};
 
