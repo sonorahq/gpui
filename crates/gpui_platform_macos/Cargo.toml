@@ -17,10 +17,10 @@ doctest = false
 
 [features]
 default = ["gpui/default"]
-bench-support = ["gpui/bench-support", "headless-renderer", "gpui_platform_apple/bench-support"]
-test-support = ["gpui/test-support", "headless-renderer", "gpui_platform_apple/test-support"]
-headless-renderer = ["gpui/headless-renderer", "gpui_platform_apple/headless-renderer"]
-runtime_shaders = ["gpui_platform_apple/runtime_shaders"]
+bench-support = ["gpui/bench-support", "headless-renderer", "gpui_renderer_metal/bench-support"]
+test-support = ["gpui/test-support", "headless-renderer", "gpui_renderer_metal/test-support"]
+headless-renderer = ["gpui/headless-renderer", "gpui_renderer_metal/headless-renderer"]
+runtime_shaders = ["gpui_renderer_metal/runtime_shaders"]
 font-kit = ["gpui_platform_apple/font-kit"]
 
 [dependencies]
@@ -39,6 +39,7 @@ dispatch2 = { workspace = true, features = ["block2", "objc2"] }
 foreign-types.workspace = true
 futures.workspace = true
 gpui_platform_apple.workspace = true
+gpui_renderer_metal.workspace = true
 gpui_util.workspace = true
 itertools.workspace = true
 log.workspace = true
@@ -63,7 +64,7 @@ uuid.workspace = true
 # `cfg(test)`, so dev-dependencies enable those APIs only for test builds.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-gpui_platform_apple = { workspace = true, features = ["test-support"] }
+gpui_renderer_metal = { workspace = true, features = ["test-support"] }
 
 [package.metadata.docs.rs]
 targets = ["aarch64-apple-darwin"]

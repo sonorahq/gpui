@@ -15,7 +15,7 @@ const SHADER_DIGEST_FILE: &str = "shaders.sha256";
 /// On macOS they are compiled with `xcrun metal` and `xcrun metallib`. Other hosts
 /// (e.g. cross-compiling from Linux) have no Metal toolchain, so set `GPUI_SHADERS_DIR`
 /// to a directory containing `shaders.metallib` (and optional `shaders.sha256` digest)
-/// from `gpui_platform_apple`'s `OUT_DIR` in a macOS build, or enable the
+/// from `gpui_renderer_metal`'s `OUT_DIR` in a macOS build, or enable the
 /// `runtime_shaders` feature to stitch `scene.h` and `shaders.metal` on any host.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -76,7 +76,7 @@ fn main() {
                     "Release builds for Apple targets compile Metal shaders with xcrun metal, \
                      which only runs on macOS. Set GPUI_SHADERS_DIR to a directory containing \
                      shaders.metallib (matching shader digest {expected_digest}, release \
-                     shaders-metal-{}) from gpui_platform_apple's OUT_DIR in a macOS build.",
+                     shaders-metal-{}) from gpui_renderer_metal's OUT_DIR in a macOS build.",
                     &expected_digest[..12],
                 );
             }

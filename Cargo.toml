@@ -12,6 +12,7 @@ members = [
     "crates/gpui_platform_web",
     "crates/gpui_platform_windows",
     "crates/gpui_renderer_d3d11",
+    "crates/gpui_renderer_metal",
     "crates/gpui_renderer_wgpu",
     "crates/gpui_scheduler",
     "crates/gpui_shared_string",
@@ -42,6 +43,7 @@ gpui_platform_macos = { path = "crates/gpui_platform_macos", version = "=0.3.0",
 gpui_platform_web = { path = "crates/gpui_platform_web", version = "=0.3.0", default-features = false }
 gpui_platform_windows = { path = "crates/gpui_platform_windows", version = "=0.3.0", default-features = false }
 gpui_renderer_d3d11 = { path = "crates/gpui_renderer_d3d11", version = "=0.3.0" }
+gpui_renderer_metal = { path = "crates/gpui_renderer_metal", version = "=0.3.0" }
 gpui_renderer_wgpu = { path = "crates/gpui_renderer_wgpu", version = "=0.3.0" }
 gpui_scheduler = { path = "crates/gpui_scheduler", version = "=0.3.0" }
 gpui_shared_string = { path = "crates/gpui_shared_string", version = "=0.3.0" }
@@ -109,7 +111,7 @@ objc2-core-graphics = { version = "=0.3.2", default-features = false, features =
 objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "CTFont", "CTFontDescriptor"] }
 objc2-core-video = { version = "=0.3.2", default-features = false, features = ["CVBuffer", "CVImageBuffer"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSArray", "NSAttributedString", "NSBundle", "NSCoder", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSNull", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSRange", "NSRunLoop", "NSSet", "NSString", "NSURL", "NSValue", "objc2-core-foundation", "std"] }
-objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-metal"] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CALayer"] }
 objc2-security = { version = "0.3.2", default-features = false, features = ["std", "SecBase", "SecItem"] }
 objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-quartz-core", "objc2-core-foundation", "NSText", "UIApplication", "UICommand", "UICornerConfiguration", "UICornerRadius", "UIEvent", "UIGeometry", "UIGestureRecognizer", "UIPanGestureRecognizer", "UIScreenEdgePanGestureRecognizer", "UIInterface", "UIOpenURLContext", "UIPasteboard", "UIResponder", "UIScene", "UISceneConfiguration", "UISceneDefinitions", "UISceneOptions", "UISceneSession", "UIScreen", "UITextInput", "UITextInputTraits", "UITouch", "UITraitCollection", "UIView", "UIViewController", "UIWindow", "UIWindowScene"] }
 objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTCoreTypes", "UTType"] }
