@@ -1,4 +1,4 @@
-use std::{cell::Cell, rc::Rc};
+use std::rc::Rc;
 
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -17,69 +17,28 @@ use windows::{
     core::{Owned, PCWSTR, w},
 };
 
+use crate::dispatcher::WindowsDispatcher;
+use crate::display::WindowsDisplay;
 #[cfg(feature = "d3d11")]
 use crate::graphics::GraphicsSession;
-use crate::*;
+use crate::keyboard::{current_capslock, current_modifiers, parse_normal_key};
+#[cfg(feature = "d3d11")]
+use crate::messages::WM_GPUI_GPU_DEVICE_LOST;
+use crate::messages::{
+    WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_KEYBOARD_LAYOUT_CHANGED, WM_GPUI_PRESENTABILITY_CHANGED,
+    WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG,
+};
+use crate::util::{HiLoWord, configure_dwm_dark_mode, logical_point, system_appearance};
+use crate::window::{
+    CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
+    is_window_presentable, start_file_drag,
+};
 use gpui::*;
-
-pub(crate) const WM_GPUI_CURSOR_STYLE_CHANGED: u32 = WM_USER + 1;
-pub(crate) const WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD: u32 = WM_GPUI_CURSOR_STYLE_CHANGED + 1;
-pub(crate) const WM_GPUI_DOCK_MENU_ACTION: u32 = WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD + 1;
-pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_GPUI_DOCK_MENU_ACTION + 1;
-pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_GPUI_FORCE_UPDATE_WINDOW + 1;
-pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_GPUI_KEYBOARD_LAYOUT_CHANGED + 1;
-pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
-pub(crate) const WM_GPUI_START_EXTERNAL_DRAG: u32 = WM_GPUI_PRESENTABILITY_CHANGED + 1;
-pub(crate) const WM_GPUI_SHOW_WINDOW_MENU: u32 = WM_GPUI_START_EXTERNAL_DRAG + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
-/// Coordinates window draws on the UI thread. While window A is drawing,
-/// a re-entrant paint request for window B must be deferred.
-pub(crate) struct DrawCoordinator {
-    /// Whether some window is currently inside `draw_window`. Win32 can
-    /// re-enter the window procedure while a draw is in progress (e.g.
-    /// cross-thread `SendMessage` dispatch during message pumping, or modal
-    /// message loops entered by COM calls), and drawing re-entrantly would
-    /// nest GPUI draws. Nested draws are wasted work whose output is
-    /// immediately redrawn, so we defer them instead.
-    drawing: Cell<bool>,
-}
-
-impl DrawCoordinator {
-    pub(crate) fn new() -> Self {
-        Self {
-            drawing: Cell::new(false),
-        }
-    }
-
-    fn try_begin_draw(&self) -> Option<DrawWindowGuard<'_>> {
-        // This only covers the `draw_window` span (which extends past the GPUI
-        // draw, through presentation and IME updates). Requests that arrive
-        // re-entrantly during GPUI-initiated draws (e.g. key dispatch or
-        // opening a window draws synchronously) are deferred by GPUI's
-        // `on_request_frame` callback itself, which no-ops in that case.
-        if self.drawing.get() {
-            None
-        } else {
-            self.drawing.set(true);
-            Some(DrawWindowGuard { coordinator: self })
-        }
-    }
-}
-
-struct DrawWindowGuard<'a> {
-    coordinator: &'a DrawCoordinator,
-}
-
-impl Drop for DrawWindowGuard<'_> {
-    fn drop(&mut self) {
-        self.coordinator.drawing.set(false);
-    }
-}
-
 impl WindowsWindowInner {
-    pub(crate) fn handle_msg(
+    pub(super) fn handle_msg(
         self: &Rc<Self>,
         handle: HWND,
         msg: u32,
@@ -760,7 +719,7 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    pub(crate) fn update_ime_position(&self, handle: HWND, caret_position: POINT) {
+    pub(super) fn update_ime_position(&self, handle: HWND, caret_position: POINT) {
         let Some(ctx) = ImeContext::get(handle) else {
             return;
         };
@@ -1021,7 +980,7 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    pub(crate) fn reconcile_display(self: &Rc<Self>, handle: HWND) {
+    pub(super) fn reconcile_display(self: &Rc<Self>, handle: HWND) {
         if self.destroyed.get() {
             return;
         }
@@ -1841,155 +1800,6 @@ where
     }
 }
 
-fn parse_immutable(vkey: VIRTUAL_KEY) -> Option<String> {
-    Some(
-        match vkey {
-            VK_SPACE => "space",
-            VK_BACK => "backspace",
-            VK_RETURN => "enter",
-            VK_TAB => "tab",
-            VK_UP => "up",
-            VK_DOWN => "down",
-            VK_RIGHT => "right",
-            VK_LEFT => "left",
-            VK_HOME => "home",
-            VK_END => "end",
-            VK_PRIOR => "pageup",
-            VK_NEXT => "pagedown",
-            VK_BROWSER_BACK => "back",
-            VK_BROWSER_FORWARD => "forward",
-            VK_ESCAPE => "escape",
-            VK_INSERT => "insert",
-            VK_DELETE => "delete",
-            VK_APPS => "menu",
-            VK_F1 => "f1",
-            VK_F2 => "f2",
-            VK_F3 => "f3",
-            VK_F4 => "f4",
-            VK_F5 => "f5",
-            VK_F6 => "f6",
-            VK_F7 => "f7",
-            VK_F8 => "f8",
-            VK_F9 => "f9",
-            VK_F10 => "f10",
-            VK_F11 => "f11",
-            VK_F12 => "f12",
-            VK_F13 => "f13",
-            VK_F14 => "f14",
-            VK_F15 => "f15",
-            VK_F16 => "f16",
-            VK_F17 => "f17",
-            VK_F18 => "f18",
-            VK_F19 => "f19",
-            VK_F20 => "f20",
-            VK_F21 => "f21",
-            VK_F22 => "f22",
-            VK_F23 => "f23",
-            VK_F24 => "f24",
-            _ => return None,
-        }
-        .to_string(),
-    )
-}
-
-fn parse_normal_key(
-    vkey: VIRTUAL_KEY,
-    lparam: LPARAM,
-    mut modifiers: Modifiers,
-) -> Option<(Keystroke, bool)> {
-    let (key_char, prefer_character_input) = process_key(vkey, lparam.hiword());
-
-    let key = parse_immutable(vkey).or_else(|| {
-        let scan_code = lparam.hiword() & 0xFF;
-        get_keystroke_key(vkey, scan_code as u32, &mut modifiers)
-    })?;
-
-    Some((
-        Keystroke {
-            modifiers,
-            key,
-            key_char,
-        },
-        prefer_character_input,
-    ))
-}
-
-fn process_key(vkey: VIRTUAL_KEY, scan_code: u16) -> (Option<String>, bool) {
-    let mut keyboard_state = [0u8; 256];
-    unsafe {
-        if GetKeyboardState(&mut keyboard_state).is_err() {
-            return (None, false);
-        }
-    }
-
-    let mut buffer_c = [0u16; 8];
-    let result_c = unsafe {
-        ToUnicode(
-            vkey.0 as u32,
-            scan_code as u32,
-            Some(&keyboard_state),
-            &mut buffer_c,
-            0x4,
-        )
-    };
-
-    if result_c == 0 {
-        return (None, false);
-    }
-
-    let c = &buffer_c[..result_c.unsigned_abs() as usize];
-    let key_char = String::from_utf16(c)
-        .ok()
-        .filter(|s| !s.is_empty() && !s.chars().next().unwrap().is_control());
-
-    if result_c < 0 {
-        return (key_char, true);
-    }
-
-    if key_char.is_none() {
-        return (None, false);
-    }
-
-    // Workaround for some bug that makes the compiler think keyboard_state is still zeroed out
-    let keyboard_state = std::hint::black_box(keyboard_state);
-    let ctrl_down = (keyboard_state[VK_CONTROL.0 as usize] & 0x80) != 0;
-    let alt_down = (keyboard_state[VK_MENU.0 as usize] & 0x80) != 0;
-    let win_down = (keyboard_state[VK_LWIN.0 as usize] & 0x80) != 0
-        || (keyboard_state[VK_RWIN.0 as usize] & 0x80) != 0;
-
-    let has_modifiers = ctrl_down || alt_down || win_down;
-    if !has_modifiers {
-        return (key_char, false);
-    }
-
-    let mut state_no_modifiers = keyboard_state;
-    state_no_modifiers[VK_CONTROL.0 as usize] = 0;
-    state_no_modifiers[VK_LCONTROL.0 as usize] = 0;
-    state_no_modifiers[VK_RCONTROL.0 as usize] = 0;
-    state_no_modifiers[VK_MENU.0 as usize] = 0;
-    state_no_modifiers[VK_LMENU.0 as usize] = 0;
-    state_no_modifiers[VK_RMENU.0 as usize] = 0;
-    state_no_modifiers[VK_LWIN.0 as usize] = 0;
-    state_no_modifiers[VK_RWIN.0 as usize] = 0;
-
-    let mut buffer_c_no_modifiers = [0u16; 8];
-    let result_c_no_modifiers = unsafe {
-        ToUnicode(
-            vkey.0 as u32,
-            scan_code as u32,
-            Some(&state_no_modifiers),
-            &mut buffer_c_no_modifiers,
-            0x4,
-        )
-    };
-
-    let c_no_modifiers = &buffer_c_no_modifiers[..result_c_no_modifiers.unsigned_abs() as usize];
-    (
-        key_char,
-        result_c != result_c_no_modifiers || c != c_no_modifiers,
-    )
-}
-
 fn parse_ime_composition_string(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) -> Option<Vec<u16>> {
     unsafe {
         let string_len = ImmGetCompositionStringW(ctx, comp_type, None, 0);
@@ -2046,28 +1856,6 @@ fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
     at_cursor_is_input || before_cursor_is_input
 }
 
-#[inline]
-fn is_virtual_key_pressed(vkey: VIRTUAL_KEY) -> bool {
-    unsafe { GetKeyState(vkey.0 as i32) < 0 }
-}
-
-#[inline]
-pub(crate) fn current_modifiers() -> Modifiers {
-    Modifiers {
-        control: is_virtual_key_pressed(VK_CONTROL),
-        alt: is_virtual_key_pressed(VK_MENU),
-        shift: is_virtual_key_pressed(VK_SHIFT),
-        platform: is_virtual_key_pressed(VK_LWIN) || is_virtual_key_pressed(VK_RWIN),
-        function: false,
-    }
-}
-
-#[inline]
-pub(crate) fn current_capslock() -> Capslock {
-    let on = unsafe { GetKeyState(VK_CAPITAL.0 as i32) & 1 } > 0;
-    Capslock { on }
-}
-
 fn hidden_titlebar_getobject_result(hide_title_bar: bool, lparam: LPARAM) -> Option<isize> {
     if hide_title_bar && (lparam.0 as i32) == OBJID_TITLEBAR.0 {
         Some(E_NOINTERFACE.0 as isize)
@@ -2076,7 +1864,7 @@ fn hidden_titlebar_getobject_result(hide_title_bar: bool, lparam: LPARAM) -> Opt
     }
 }
 
-pub(crate) fn notify_frame_changed(handle: HWND) {
+pub(super) fn notify_frame_changed(handle: HWND) {
     unsafe {
         SetWindowPos(
             handle,

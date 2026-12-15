@@ -1,5 +1,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod direct_manipulation;
+mod events;
+
 use std::{
     cell::{Cell, RefCell},
     num::NonZeroIsize,
@@ -29,10 +32,64 @@ use windows::{
     core::*,
 };
 
-use crate::direct_manipulation::DirectManipulationHandler;
+use crate::clipboard::with_file_names;
+use crate::display::{
+    WindowsDisplay, available_monitors, get_monitor_info, get_scale_factor_for_monitor,
+};
 use crate::graphics::{GraphicsRenderer, WindowGraphics};
-use crate::*;
+use crate::keyboard::{current_capslock, current_modifiers};
+use crate::messages::{WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG};
+use crate::platform::{WindowCreationInfo, WindowsPlatformInner};
+use crate::system_settings::WindowsSystemSettings;
+use crate::util::{
+    configure_dwm_dark_mode, get_window_long, logical_point, set_window_long, system_appearance,
+};
+use crate::window::direct_manipulation::DirectManipulationHandler;
 use gpui::*;
+
+/// Coordinates window draws on the UI thread. While window A is drawing,
+/// a re-entrant paint request for window B must be deferred.
+pub(crate) struct DrawCoordinator {
+    /// Whether some window is currently inside `draw_window`. Win32 can
+    /// re-enter the window procedure while a draw is in progress (e.g.
+    /// cross-thread `SendMessage` dispatch during message pumping, or modal
+    /// message loops entered by COM calls), and drawing re-entrantly would
+    /// nest GPUI draws. Nested draws are wasted work whose output is
+    /// immediately redrawn, so we defer them instead.
+    drawing: Cell<bool>,
+}
+
+impl DrawCoordinator {
+    pub(crate) fn new() -> Self {
+        Self {
+            drawing: Cell::new(false),
+        }
+    }
+
+    fn try_begin_draw(&self) -> Option<DrawWindowGuard<'_>> {
+        // This only covers the `draw_window` span (which extends past the GPUI
+        // draw, through presentation and IME updates). Requests that arrive
+        // re-entrantly during GPUI-initiated draws (e.g. key dispatch or
+        // opening a window draws synchronously) are deferred by GPUI's
+        // `on_request_frame` callback itself, which no-ops in that case.
+        if self.drawing.get() {
+            None
+        } else {
+            self.drawing.set(true);
+            Some(DrawWindowGuard { coordinator: self })
+        }
+    }
+}
+
+struct DrawWindowGuard<'a> {
+    coordinator: &'a DrawCoordinator,
+}
+
+impl Drop for DrawWindowGuard<'_> {
+    fn drop(&mut self) {
+        self.coordinator.drawing.set(false);
+    }
+}
 
 pub(crate) struct WindowsWindow {
     inner: Rc<WindowsWindowInner>,
@@ -46,31 +103,31 @@ impl std::ops::Deref for WindowsWindow {
     }
 }
 
-pub(crate) struct WindowsWindowState {
+struct WindowsWindowState {
     frame: Cell<Bounds<DevicePixels>>,
     client_size: Cell<Size<DevicePixels>>,
-    pub(crate) min_size: Option<Size<Pixels>>,
+    min_size: Option<Size<Pixels>>,
     restore: Cell<Option<Restore>>,
-    pub(crate) border_offset: WindowBorderOffset,
-    pub(crate) window_theme: RefCell<Option<Owned<HTHEME>>>,
-    pub(crate) appearance: Cell<WindowAppearance>,
+    border_offset: WindowBorderOffset,
+    window_theme: RefCell<Option<Owned<HTHEME>>>,
+    appearance: Cell<WindowAppearance>,
     background_appearance: Cell<WindowBackgroundAppearance>,
-    pub(crate) scale_factor: Cell<f32>,
-    pub(crate) restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
+    scale_factor: Cell<f32>,
+    restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 
-    pub(crate) callbacks: Callbacks,
-    pub(crate) frame_signal: Arc<PlatformFrameSignal>,
-    pub(crate) input_handler: Cell<Option<PlatformInputHandler>>,
-    pub(crate) ime_enabled: Cell<bool>,
-    pub(crate) pending_surrogate: Cell<Option<u16>>,
-    pub(crate) last_reported_modifiers: Cell<Option<Modifiers>>,
-    pub(crate) last_reported_capslock: Cell<Option<Capslock>>,
-    pub(crate) hovered: Cell<bool>,
-    pub(crate) mouse_tracking: Cell<bool>,
-    pub(crate) last_visibility: Cell<Option<WindowVisibility>>,
-    pub(crate) direct_manipulation: DirectManipulationHandler,
+    callbacks: Callbacks,
+    frame_signal: Arc<PlatformFrameSignal>,
+    input_handler: Cell<Option<PlatformInputHandler>>,
+    ime_enabled: Cell<bool>,
+    pending_surrogate: Cell<Option<u16>>,
+    last_reported_modifiers: Cell<Option<Modifiers>>,
+    last_reported_capslock: Cell<Option<Capslock>>,
+    hovered: Cell<bool>,
+    mouse_tracking: Cell<bool>,
+    last_visibility: Cell<Option<WindowVisibility>>,
+    direct_manipulation: DirectManipulationHandler,
 
-    pub(crate) renderer: RefCell<GraphicsRenderer>,
+    renderer: RefCell<GraphicsRenderer>,
     /// Set when the next `draw_window` call must be treated as a forced
     /// render. Used after a GPU device-lost recovery, where the next frame
     /// must both re-enable drawing (via `mark_drawable`) and bypass the GPUI
@@ -78,47 +135,47 @@ pub(crate) struct WindowsWindowState {
     /// from the previous frame),
     /// and when a forced render was requested while another draw was in
     /// progress and had to be deferred.
-    pub(crate) force_render_pending: Cell<bool>,
+    force_render_pending: Cell<bool>,
 
-    pub(crate) click_state: ClickState,
+    click_state: ClickState,
     /// Windows owns the cursor on resize borders until the next WM_SETCURSOR.
-    pub(crate) resizing_cursor: Cell<bool>,
-    pub(crate) caption_button_press: Cell<CaptionButtonPress>,
-    pub(crate) pending_caption_cancel: Cell<Option<Task<()>>>,
+    resizing_cursor: Cell<bool>,
+    caption_button_press: Cell<CaptionButtonPress>,
+    pending_caption_cancel: Cell<Option<Task<()>>>,
 
-    pub(crate) display: Cell<WindowsDisplay>,
-    /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
-    pub(crate) draw_coordinator: Rc<DrawCoordinator>,
+    display: Cell<WindowsDisplay>,
+    /// Shared by all windows on the UI thread.
+    draw_coordinator: Rc<DrawCoordinator>,
     /// An explicit placement or a restore is already sized for the destination.
     /// WM_DPICHANGED must only adjust its invisible borders, not scale it again.
-    pub(crate) pending_dpi_change_frame: Cell<Option<Bounds<DevicePixels>>>,
+    pending_dpi_change_frame: Cell<Option<Bounds<DevicePixels>>>,
     pending_show: Cell<Option<SHOW_WINDOW_CMD>>,
     hwnd: HWND,
-    pub(crate) a11y: A11yState,
-    pub(crate) mouse_position: Cell<Point<Pixels>>,
+    a11y: A11yState,
+    mouse_position: Cell<Point<Pixels>>,
     /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
-    pub(crate) pending_external_drag: RefCell<Option<Owned<HGLOBAL>>>,
+    pending_external_drag: RefCell<Option<Owned<HGLOBAL>>>,
 }
 
 pub(crate) struct WindowsWindowInner {
     hwnd: HWND,
-    pub(crate) platform: Weak<WindowsPlatformInner>,
-    pub(crate) destroyed: Cell<bool>,
+    platform: Weak<WindowsPlatformInner>,
+    destroyed: Cell<bool>,
     pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
     drop_target_helper: IDropTargetHelper,
-    pub(crate) state: WindowsWindowState,
+    state: WindowsWindowState,
     system_settings: WindowsSystemSettings,
     pub(crate) handle: AnyWindowHandle,
-    pub(crate) hide_title_bar: bool,
-    pub(crate) is_movable: bool,
-    pub(crate) is_resizable: bool,
-    pub(crate) is_minimizable: bool,
-    pub(crate) executor: ForegroundExecutor,
-    pub(crate) validation_number: usize,
-    pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
-    pub(crate) platform_window_handle: HWND,
-    pub(crate) parent_hwnd: Option<HWND>,
+    hide_title_bar: bool,
+    is_movable: bool,
+    is_resizable: bool,
+    is_minimizable: bool,
+    executor: ForegroundExecutor,
+    validation_number: usize,
+    main_receiver: PriorityQueueReceiver<RunnableVariant>,
+    platform_window_handle: HWND,
+    parent_hwnd: Option<HWND>,
     windows_build_number: u32,
 }
 
@@ -191,11 +248,11 @@ impl WindowsWindowState {
     }
 
     #[inline]
-    pub(crate) fn is_fullscreen(&self) -> bool {
+    fn is_fullscreen(&self) -> bool {
         matches!(self.restore.get(), Some(Restore::Fullscreen { .. }))
     }
 
-    pub(crate) fn is_maximized(&self) -> bool {
+    fn is_maximized(&self) -> bool {
         !self.is_fullscreen() && unsafe { IsZoomed(self.hwnd) }.as_bool()
     }
 
@@ -203,12 +260,12 @@ impl WindowsWindowState {
         self.frame.get().to_pixels(self.scale_factor.get())
     }
 
-    pub(crate) fn window_rect_for_frame(&self, frame: Bounds<DevicePixels>) -> RECT {
+    fn window_rect_for_frame(&self, frame: Bounds<DevicePixels>) -> RECT {
         self.border_offset
             .window_rect_for_frame(frame, visible_frame_thickness(self.hwnd).unwrap_or(1))
     }
 
-    pub(crate) fn place_rect(&self, rect: RECT, flags: SET_WINDOW_POS_FLAGS) -> Result<()> {
+    fn place_rect(&self, rect: RECT, flags: SET_WINDOW_POS_FLAGS) -> Result<()> {
         // SAFETY: This task runs on the owner thread of the live HWND.
         unsafe {
             SetWindowPos(
@@ -231,7 +288,7 @@ impl WindowsWindowState {
         self.pending_dpi_change_frame.set(None);
     }
 
-    pub(crate) fn place_maximized(&self, monitor: HMONITOR) -> Result<()> {
+    fn place_maximized(&self, monitor: HMONITOR) -> Result<()> {
         // Windows doesn't always adjust the maximized overhang after a DPI change.
         let work = get_monitor_info(monitor)?.monitorInfo.rcWork;
         let (border, _, _, _) = self.border_offset.sides();
@@ -241,7 +298,7 @@ impl WindowsWindowState {
         )
     }
 
-    pub(crate) fn sync_geometry(&self) -> Option<Size<DevicePixels>> {
+    fn sync_geometry(&self) -> Option<Size<DevicePixels>> {
         // SAFETY: This window's HWND is live on the UI thread.
         if unsafe { IsIconic(self.hwnd) }.as_bool() {
             return None;
@@ -291,7 +348,7 @@ impl WindowsWindowState {
         }
     }
 
-    pub(crate) fn notify_moved(&self) {
+    fn notify_moved(&self) {
         if let Some(mut callback) = self.callbacks.moved.take() {
             callback();
             self.callbacks.moved.set(Some(callback));
@@ -380,12 +437,31 @@ impl WindowsWindowState {
     ///
     /// Currently, GPUI uses the logical size of the app to handle mouse interactions (such as
     /// whether the mouse collides with other elements of GPUI).
-    pub(crate) fn content_size(&self) -> Size<Pixels> {
+    fn content_size(&self) -> Size<Pixels> {
         self.client_size.get().to_pixels(self.scale_factor.get())
     }
 }
 
 impl WindowsWindowInner {
+    pub(crate) fn is_hovered(&self) -> bool {
+        self.state.hovered.get()
+    }
+
+    #[cfg(feature = "d3d11")]
+    pub(crate) fn is_destroyed(&self) -> bool {
+        self.destroyed.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_accessibility_adapter(&self) -> impl Drop + '_ {
+        let a11y = &self.state.a11y;
+        let adapter = a11y.adapter.borrow_mut();
+        gpui_util::defer(move || {
+            drop(adapter);
+            a11y.flush_pending_focus();
+        })
+    }
+
     pub(crate) fn apply_cursor(&self, cursor: Option<HCURSOR>) -> bool {
         // SAFETY: The window and the shared system cursor belong to the live UI thread.
         unsafe {
@@ -397,7 +473,7 @@ impl WindowsWindowInner {
         true
     }
 
-    pub(crate) fn unregister(&self) {
+    fn unregister(&self) {
         if let Some(platform) = self.platform.upgrade() {
             platform.unregister_window(self.hwnd);
         }
@@ -406,7 +482,7 @@ impl WindowsWindowInner {
     /// Whether the window is being presented: shown and not minimized. Windows
     /// has no notification for a window fully covered by other windows, so
     /// that case reports `Visible`.
-    pub(crate) fn visibility(&self) -> WindowVisibility {
+    fn visibility(&self) -> WindowVisibility {
         if is_window_presentable(self.hwnd) {
             WindowVisibility::Visible
         } else {
@@ -482,12 +558,12 @@ impl WindowsWindowInner {
         // The window rect can stay the same while the client area moves below a
         // reserved top border, so recompute the client area explicitly.
         if self.state.border_offset.top_offset.get() != previous_top {
-            crate::events::notify_frame_changed(self.hwnd);
+            events::notify_frame_changed(self.hwnd);
         }
         Ok(())
     }
 
-    pub(crate) fn request_window_menu(&self, screen_position: LPARAM) {
+    fn request_window_menu(&self, screen_position: LPARAM) {
         // TrackPopupMenu pumps messages. Start it outside the GPUI update that requested it.
         // SAFETY: The message carries only the window token and signed screen coordinates.
         unsafe {
@@ -570,25 +646,25 @@ impl WindowsWindowInner {
         self.state.sync_after_placement();
     }
 
-    pub(crate) fn system_settings(&self) -> &WindowsSystemSettings {
+    fn system_settings(&self) -> &WindowsSystemSettings {
         &self.system_settings
     }
 }
 
 #[derive(Default)]
-pub(crate) struct Callbacks {
-    pub(crate) request_frame: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
-    pub(crate) input: Cell<Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>>,
-    pub(crate) active_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
-    pub(crate) visibility_change: Cell<Option<Box<dyn FnMut(WindowVisibility)>>>,
-    pub(crate) hovered_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
-    pub(crate) resize: Cell<Option<Box<dyn FnMut(Size<Pixels>, f32)>>>,
-    pub(crate) moved: Cell<Option<Box<dyn FnMut()>>>,
-    pub(crate) display_changed: Cell<Option<Box<dyn FnMut()>>>,
-    pub(crate) should_close: Cell<Option<Box<dyn FnMut() -> bool>>>,
-    pub(crate) close: Cell<Option<Box<dyn FnOnce()>>>,
-    pub(crate) hit_test_window_control: Cell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
-    pub(crate) appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
+struct Callbacks {
+    request_frame: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
+    input: Cell<Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>>,
+    active_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
+    visibility_change: Cell<Option<Box<dyn FnMut(WindowVisibility)>>>,
+    hovered_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
+    resize: Cell<Option<Box<dyn FnMut(Size<Pixels>, f32)>>>,
+    moved: Cell<Option<Box<dyn FnMut()>>>,
+    display_changed: Cell<Option<Box<dyn FnMut()>>>,
+    should_close: Cell<Option<Box<dyn FnMut() -> bool>>>,
+    close: Cell<Option<Box<dyn FnOnce()>>>,
+    hit_test_window_control: Cell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
+    appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
 }
 
 struct WindowCreateContext {
@@ -616,6 +692,10 @@ struct WindowCreateContext {
 }
 
 impl WindowsWindow {
+    pub(crate) fn frame_signal(&self) -> Arc<PlatformFrameSignal> {
+        self.state.frame_signal.clone()
+    }
+
     pub(crate) fn new(
         handle: AnyWindowHandle,
         params: WindowParams,
@@ -1140,7 +1220,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn is_hovered(&self) -> bool {
-        self.state.hovered.get()
+        self.inner.is_hovered()
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
@@ -1404,28 +1484,16 @@ impl PlatformWindow for WindowsWindow {
 }
 
 #[derive(Default)]
-pub(crate) struct A11yState {
+struct A11yState {
     adapter: RefCell<Option<A11yAdapter>>,
     pending_focus: Cell<Option<bool>>,
 }
 
 impl A11yState {
-    pub(crate) fn with_adapter<T>(
-        &self,
-        f: impl FnOnce(&mut A11yAdapter) -> Option<T>,
-    ) -> Option<T> {
+    fn with_adapter<T>(&self, f: impl FnOnce(&mut A11yAdapter) -> Option<T>) -> Option<T> {
         let result = self.adapter.borrow_mut().as_mut().and_then(f);
         self.flush_pending_focus();
         result
-    }
-
-    #[cfg(test)]
-    pub(crate) fn hold_adapter(&self) -> impl Drop + '_ {
-        let adapter = self.adapter.borrow_mut();
-        gpui_util::defer(move || {
-            drop(adapter);
-            self.flush_pending_focus();
-        })
     }
 
     fn flush_pending_focus(&self) {
@@ -1434,7 +1502,7 @@ impl A11yState {
         }
     }
 
-    pub(crate) fn update_window_focus(&self, focused: bool) {
+    fn update_window_focus(&self, focused: bool) {
         // A nested message loop can run the activation task while AccessKit is still
         // building the tree. The outer borrow will apply the latest focus on return.
         let Ok(mut adapter) = self.adapter.try_borrow_mut() else {
@@ -1451,12 +1519,12 @@ impl A11yState {
     }
 }
 
-pub(crate) struct A11yAdapter {
-    pub(crate) adapter: accesskit_windows::Adapter,
-    pub(crate) activation_handler: A11yActivationHandler,
+struct A11yAdapter {
+    adapter: accesskit_windows::Adapter,
+    activation_handler: A11yActivationHandler,
 }
 
-pub(crate) struct A11yActivationHandler {
+struct A11yActivationHandler {
     callback: Box<dyn Fn() -> Option<accesskit::TreeUpdate> + Send + 'static>,
 }
 
@@ -1620,7 +1688,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
 }
 
 /// Runs the OS drag loop for `global`, the `CF_HDROP` data built by [`drop_files_global`].
-pub(crate) fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
+fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
     // SAFETY: `hwnd` is the source window's handle. `format` and `medium` describe `global`,
     // a valid moveable global holding `CF_HDROP` data, and both outlive the `SetData` call.
     // With `fRelease` set, a successful `SetData` takes ownership of `global`, so it is
@@ -1698,14 +1766,14 @@ fn drop_files_global(paths: &FileDragPaths) -> Result<Owned<HGLOBAL>> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CaptionButton {
+enum CaptionButton {
     Minimize,
     Maximize,
     Close,
 }
 
 impl CaptionButton {
-    pub(crate) fn from_hit(hit: u32) -> Option<Self> {
+    fn from_hit(hit: u32) -> Option<Self> {
         match hit {
             HTMINBUTTON => Some(Self::Minimize),
             HTMAXBUTTON => Some(Self::Maximize),
@@ -1717,7 +1785,7 @@ impl CaptionButton {
 
 /// Tracks capture separately from permission to perform the caption action.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum CaptionButtonPress {
+enum CaptionButtonPress {
     #[default]
     Idle,
     /// The app consumed the down but still needs a matching release.
@@ -1726,24 +1794,24 @@ pub(crate) enum CaptionButtonPress {
 }
 
 impl CaptionButtonPress {
-    pub(crate) fn is_held(self) -> bool {
+    fn is_held(self) -> bool {
         self != Self::Idle
     }
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ClickState {
+struct ClickState {
     button: Cell<MouseButton>,
     last_click: Cell<Instant>,
     last_position: Cell<Point<DevicePixels>>,
     double_click_spatial_tolerance_width: Cell<i32>,
     double_click_spatial_tolerance_height: Cell<i32>,
     double_click_interval: Cell<Duration>,
-    pub(crate) current_count: Cell<usize>,
+    current_count: Cell<usize>,
 }
 
 impl ClickState {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         let double_click_spatial_tolerance_width = unsafe { GetSystemMetrics(SM_CXDOUBLECLK) };
         let double_click_spatial_tolerance_height = unsafe { GetSystemMetrics(SM_CYDOUBLECLK) };
         let double_click_interval = Duration::from_millis(unsafe { GetDoubleClickTime() } as u64);
@@ -1760,7 +1828,7 @@ impl ClickState {
     }
 
     /// update self and return the needed click count
-    pub(crate) fn update(&self, button: MouseButton, new_position: Point<DevicePixels>) -> usize {
+    fn update(&self, button: MouseButton, new_position: Point<DevicePixels>) -> usize {
         if self.button.get() == button && self.is_double_click(new_position) {
             self.current_count.update(|it| it + 1);
         } else {
@@ -1773,7 +1841,7 @@ impl ClickState {
         self.current_count.get()
     }
 
-    pub(crate) fn system_update(&self, wparam: usize) {
+    fn system_update(&self, wparam: usize) {
         match wparam {
             // SPI_SETDOUBLECLKWIDTH
             29 => self
@@ -1908,13 +1976,13 @@ impl WorkspaceOffset {
 }
 
 #[derive(Debug, Default, Clone)]
-pub(crate) struct WindowBorderOffset {
-    pub(crate) width_offset: Cell<i32>,
-    pub(crate) height_offset: Cell<i32>,
+struct WindowBorderOffset {
+    width_offset: Cell<i32>,
+    height_offset: Cell<i32>,
     /// Distance from the window rect's top-left corner to the client area's, in device pixels.
     /// Without a system title bar only the visible DWM border remains above the client.
-    pub(crate) left_offset: Cell<i32>,
-    pub(crate) top_offset: Cell<i32>,
+    left_offset: Cell<i32>,
+    top_offset: Cell<i32>,
     caption_height: Cell<i32>,
 }
 
@@ -1924,7 +1992,7 @@ impl WindowBorderOffset {
         self.height_offset.set(self.height_offset.get() + delta);
     }
 
-    pub(crate) fn new(
+    fn new(
         style: WINDOW_STYLE,
         ex_style: WINDOW_EX_STYLE,
         dpi: u32,
@@ -1943,7 +2011,7 @@ impl WindowBorderOffset {
     }
 
     /// Recomputes the frame from the window's current styles at `dpi`.
-    pub(crate) fn update(&self, hwnd: HWND, dpi: u32, hide_title_bar: bool) -> anyhow::Result<()> {
+    fn update(&self, hwnd: HWND, dpi: u32, hide_title_bar: bool) -> anyhow::Result<()> {
         let style = WINDOW_STYLE(get_window_long(hwnd, GWL_STYLE) as _);
         let ex_style = WINDOW_EX_STYLE(get_window_long(hwnd, GWL_EXSTYLE) as _);
         let new = Self::new(style, ex_style, dpi, hide_title_bar)?;
@@ -1982,12 +2050,12 @@ impl WindowBorderOffset {
         )
     }
 
-    pub(crate) fn caption_height(&self) -> i32 {
+    fn caption_height(&self) -> i32 {
         self.caption_height.get()
     }
 
     /// Frame thickness on the left, top, right and bottom, in device pixels.
-    pub(crate) fn sides(&self) -> (i32, i32, i32, i32) {
+    fn sides(&self) -> (i32, i32, i32, i32) {
         let (width, height) = (self.width_offset.get(), self.height_offset.get());
         let left = self.left_offset.get().clamp(0, width.max(0));
         let top = self.top_offset.get().clamp(0, height.max(0));
@@ -2511,7 +2579,7 @@ mod tests {
 
     #[test]
     fn cursor_selection_reads_the_latest_style_before_dispatch() -> anyhow::Result<()> {
-        use crate::load_cursor;
+        use crate::util::load_cursor;
         use gpui::{CursorStyle, Platform};
         use windows::Win32::{
             Foundation::{LPARAM, WPARAM},
@@ -2541,7 +2609,7 @@ mod tests {
 
     #[test]
     fn restoring_the_cursor_leaves_resize_borders_to_windows() -> anyhow::Result<()> {
-        use crate::load_cursor;
+        use crate::util::load_cursor;
         use gpui::{CursorStyle, Platform};
         use windows::Win32::{
             Foundation::{LPARAM, WPARAM},
@@ -2592,7 +2660,8 @@ mod tests {
 
     #[test]
     fn cursor_refresh_respects_capture_but_not_stale_hover() -> anyhow::Result<()> {
-        use crate::{WM_GPUI_CURSOR_STYLE_CHANGED, load_cursor};
+        use crate::messages::WM_GPUI_CURSOR_STYLE_CHANGED;
+        use crate::util::load_cursor;
         use gpui::{CursorStyle, Platform};
         use windows::Win32::UI::{
             Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
@@ -2960,7 +3029,8 @@ mod tests {
 
     #[test]
     fn custom_caption_requests_the_window_menu_at_the_release_point() -> anyhow::Result<()> {
-        use crate::{HiLoWord, WM_GPUI_SHOW_WINDOW_MENU};
+        use crate::messages::WM_GPUI_SHOW_WINDOW_MENU;
+        use crate::util::HiLoWord;
         use gpui::DispatchEventResult;
         use windows::Win32::{
             Foundation::{LPARAM, WPARAM},
@@ -3254,7 +3324,7 @@ mod tests {
         ]);
         let global = drop_files_global(&paths).unwrap();
         let mut names = Vec::new();
-        crate::with_file_names(HDROP(global.0), |name| names.push(name));
+        crate::clipboard::with_file_names(HDROP(global.0), |name| names.push(name));
         assert_eq!(
             names,
             [

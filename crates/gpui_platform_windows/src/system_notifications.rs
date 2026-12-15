@@ -28,7 +28,7 @@ use windows::UI::Notifications::{
 use windows::Win32::System::Com::COINIT_MULTITHREADED;
 use windows::core::{IInspectable, Interface as _, h};
 
-use crate::ComApartment;
+use crate::util::ComApartment;
 
 type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationResponse)>>>>;
 

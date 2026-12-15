@@ -11,14 +11,15 @@ use windows::Win32::{
     UI::{Input::Pointer::*, WindowsAndMessaging::*},
 };
 
-use crate::*;
+use crate::keyboard::current_modifiers;
+use crate::util::{HiLoWord, logical_point};
 
 /// Default viewport size in pixels. The actual content size doesn't matter
 /// because we're using the viewport only for gesture recognition, not for
 /// visual output.
 const DEFAULT_VIEWPORT_SIZE: i32 = 1000;
 
-pub(crate) struct DirectManipulationHandler {
+pub(super) struct DirectManipulationHandler {
     manager: IDirectManipulationManager,
     update_manager: IDirectManipulationUpdateManager,
     viewport: IDirectManipulationViewport,
@@ -29,7 +30,7 @@ pub(crate) struct DirectManipulationHandler {
 }
 
 impl DirectManipulationHandler {
-    pub(crate) fn new(window: HWND, scale_factor: f32) -> Result<Self> {
+    pub(super) fn new(window: HWND, scale_factor: f32) -> Result<Self> {
         unsafe {
             let manager: IDirectManipulationManager =
                 CoCreateInstance(&DirectManipulationManager, None, CLSCTX_INPROC_SERVER)?;
@@ -90,11 +91,11 @@ impl DirectManipulationHandler {
         }
     }
 
-    pub(crate) fn set_scale_factor(&self, scale_factor: f32) {
+    pub(super) fn set_scale_factor(&self, scale_factor: f32) {
         self.scale_factor.set(scale_factor);
     }
 
-    pub(crate) fn on_pointer_hit_test(&self, wparam: WPARAM) {
+    pub(super) fn on_pointer_hit_test(&self, wparam: WPARAM) {
         unsafe {
             let pointer_id = wparam.loword() as u32;
             let mut pointer_type = POINTER_INPUT_TYPE::default();
@@ -105,13 +106,13 @@ impl DirectManipulationHandler {
         }
     }
 
-    pub(crate) fn update(&self) {
+    pub(super) fn update(&self) {
         unsafe {
             self.update_manager.Update(None).log_err();
         }
     }
 
-    pub(crate) fn drain_events(&self) -> Vec<PlatformInput> {
+    pub(super) fn drain_events(&self) -> Vec<PlatformInput> {
         std::mem::take(&mut *self.pending_events.borrow_mut())
     }
 }

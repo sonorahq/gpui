@@ -430,7 +430,7 @@ pub(crate) fn read_raw_clipboard_text() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ComApartment;
+    use crate::util::ComApartment;
     use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
 
     const GIF: &[u8] = b"GIF89a\x02\0\x02\0\x80\0\0\xff\0\0\0\0\0\

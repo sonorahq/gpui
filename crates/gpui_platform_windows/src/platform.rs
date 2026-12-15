@@ -34,8 +34,28 @@ use windows::{
     core::*,
 };
 
+use crate::clipboard::{read_from_clipboard, write_to_clipboard};
+use crate::destination_list::{DockMenuItem, JumpList, update_jump_list};
+use crate::direct_write::DirectWriteTextSystem;
+use crate::dispatcher::WindowsDispatcher;
+use crate::display::WindowsDisplay;
 use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11, WindowGraphics};
-use crate::*;
+use crate::keyboard::WindowsKeyboardLayout;
+use crate::messages::{
+    WM_GPUI_CURSOR_STYLE_CHANGED, WM_GPUI_DOCK_MENU_ACTION, WM_GPUI_FORCE_UPDATE_WINDOW,
+    WM_GPUI_GPU_DEVICE_LOST, WM_GPUI_KEYBOARD_LAYOUT_CHANGED, WM_GPUI_PRESENTABILITY_CHANGED,
+    WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
+};
+use crate::system_notifications::SystemNotificationState;
+use crate::util::{
+    get_window_long, load_cursor, set_window_long, system_appearance, windows_build_number,
+    windows_credentials_target_name,
+};
+use crate::vsync::VSyncProvider;
+use crate::window::{
+    DrawCoordinator, WindowsWindow, WindowsWindowInner, is_window_presentable, window_from_hwnd,
+};
+use crate::wrapper::SafeHwnd;
 use gpui::*;
 use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
 
@@ -90,14 +110,14 @@ pub(crate) struct WindowsPlatformInner {
     foreground_executor: ForegroundExecutor,
 }
 
-pub(crate) struct WindowsPlatformState {
+struct WindowsPlatformState {
     callbacks: PlatformCallbacks,
     jump_list: RefCell<JumpList>,
     current_cursor: Cell<(CursorStyle, HCURSOR)>,
     cursor_visible: Cell<bool>,
     /// Shared with each window to coordinate draws across windows on the UI
     /// thread; see [`DrawCoordinator`].
-    pub(crate) draw_coordinator: Rc<DrawCoordinator>,
+    draw_coordinator: Rc<DrawCoordinator>,
     graphics: RefCell<Option<WindowGraphics>>,
     low_power_mode_enabled: Cell<bool>,
 }
@@ -315,7 +335,7 @@ impl WindowsPlatform {
         })
     }
 
-    pub(crate) fn window_from_hwnd(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
+    fn window_from_hwnd(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
         self.inner.window_from_hwnd(hwnd)
     }
 
@@ -759,7 +779,7 @@ impl Platform for WindowsPlatform {
         let handle = window.get_raw_handle();
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),
-            frame_signal: window.state.frame_signal.clone(),
+            frame_signal: window.frame_signal(),
             presentable: AtomicBool::new(false),
         });
 
@@ -1202,7 +1222,7 @@ impl WindowsPlatformInner {
         let Some(window) = self.window_from_hwnd(owner) else {
             return;
         };
-        if capture.is_invalid() && !window.state.hovered.get() {
+        if capture.is_invalid() && !window.is_hovered() {
             return;
         }
         window.apply_cursor(self.cursor_handle());
@@ -1518,7 +1538,7 @@ impl WindowsPlatformInner {
             })
             .collect();
         for (hwnd, window) in windows {
-            if !window.destroyed.get() {
+            if !window.is_destroyed() {
                 unsafe {
                     SendMessageW(
                         hwnd,
@@ -1970,8 +1990,7 @@ unsafe fn username_and_password(credential: &CREDENTIALW) -> Result<(String, Vec
 mod tests {
     use std::ffi::{OsStr, OsString};
 
-    use crate::clipboard::read_raw_clipboard_text;
-    use crate::write_to_clipboard;
+    use crate::clipboard::{read_raw_clipboard_text, write_to_clipboard};
     use gpui::ClipboardItem;
     use windows::Win32::Security::Credentials::{
         CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
@@ -2175,7 +2194,7 @@ mod tests {
                         {
                             // Let the activation tasks run while the adapter is still busy,
                             // without recursively polling the foreground executor.
-                            let _in_use = inner.state.a11y.hold_adapter();
+                            let _in_use = inner.hold_accessibility_adapter();
                             activate(WA_INACTIVE);
                             cx.spawn(async |_| {}).await;
                             activate(WA_ACTIVE);
@@ -2377,7 +2396,7 @@ mod tests {
 
     #[test]
     fn test_clipboard() {
-        let read_from_clipboard = || crate::read_from_clipboard(None);
+        let read_from_clipboard = || crate::clipboard::read_from_clipboard(None);
         let item = ClipboardItem::new_string("你好，我是张小白".to_string());
         write_to_clipboard(item.clone());
         assert_eq!(read_from_clipboard(), Some(item));

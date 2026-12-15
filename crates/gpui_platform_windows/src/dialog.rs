@@ -27,7 +27,8 @@ use windows::{
     core::{BOOL, HRESULT, w},
 };
 
-use crate::{ComApartment, SafeHwnd};
+use crate::util::ComApartment;
+use crate::wrapper::SafeHwnd;
 
 pub(crate) struct DialogOwner {
     hwnd: HWND,
