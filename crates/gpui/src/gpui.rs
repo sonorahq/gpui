@@ -286,15 +286,11 @@ pub use spring::{
     AnimationPhase, Interpolate, SpringAnimation, SpringConfig, SpringPlayback, SpringState,
     SpringTarget, sampled_easing,
 };
-#[cfg(debug_assertions)]
-pub use style::DebugBelow;
 pub use style::{
     AlignContent, AlignItems, AlignSelf, BoxShadow, Display, Fill, FlexDirection, FlexWrap,
     GridTemplate, GridTemplateMinSize, GridTemplateRefinement, HighlightStyle, JustifyContent,
-    JustifyItems, JustifySelf, ObjectFit, Overflow, Position, StrikethroughStyle,
-    StrikethroughStyleRefinement, Style, StyleRefinement, TextAlign, TextOverflow, TextStyle,
-    TextStyleRefinement, UnderlineStyle, UnderlineStyleRefinement, Visibility, WhiteSpace,
-    combine_highlights,
+    JustifyItems, JustifySelf, ObjectFit, Overflow, Position, Style, StyleRefinement, TextOverflow,
+    TextStyle, TextStyleRefinement, Visibility, WhiteSpace, combine_highlights,
 };
 #[cfg(all(any(feature = "inspector", debug_assertions), not(rust_analyzer)))]
 pub use styled::styled_reflection;
@@ -314,8 +310,9 @@ pub use text_system::{
     FontMetrics, FontRun, FontStyle, FontWeight, GlyphId, GlyphRasterData, IndentAdjustment,
     InvalidFontFeatureTag, LineFragment, LineLayout, LineWrapper, LineWrapperHandle, MissingGlyph,
     MissingGlyphSink, PlacedLine, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
-    ShapedGlyph, ShapedGlyphs, ShapedLine, ShapedLineCursor, ShapedRun, TextRun, TextSystem,
-    TruncateFrom, VisualRow, WindowTextSystem, WrapAffinity, WrapBoundary, WrappedLine,
+    ShapedGlyph, ShapedGlyphs, ShapedLine, ShapedLineCursor, ShapedRun, StrikethroughStyle,
+    StrikethroughStyleRefinement, TextAlign, TextRun, TextSystem, TruncateFrom, UnderlineStyle,
+    UnderlineStyleRefinement, VisualRow, WindowTextSystem, WrapAffinity, WrapBoundary, WrappedLine,
     WrappedLineLayout, font, font_name_with_fallbacks, font_name_with_fallbacks_shared,
     underline_y_offset,
 };
@@ -324,6 +321,8 @@ pub use util::{FutureExt, Timeout};
 #[doc(hidden)]
 pub use view::ViewElement;
 pub use view::{AnyView, AnyWeakView, EmptyView, View};
+#[cfg(debug_assertions)]
+pub use window::DebugBelow;
 pub use window::{
     A11ySubtreeBuilder, AnyWindowHandle, ArenaClearNeeded, ContentMask,
     DEFAULT_ADDITIONAL_WINDOW_SIZE, DEFAULT_WINDOW_SIZE, DismissEvent, DispatchEventResult,

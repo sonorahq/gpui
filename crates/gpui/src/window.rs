@@ -85,11 +85,14 @@ pub(crate) mod a11y;
 mod native_view;
 mod prompts;
 mod replay;
+mod style;
 mod tab_stop;
 
 pub use a11y::A11ySubtreeBuilder;
 use native_view::NativeViewState;
 pub use native_view::{NativeView, NativeViewId};
+#[cfg(debug_assertions)]
+pub use style::DebugBelow;
 use tab_stop::TabStopMap;
 
 use self::a11y::A11y;
