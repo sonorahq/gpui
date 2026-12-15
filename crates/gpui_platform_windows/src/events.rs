@@ -1,4 +1,4 @@
-use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
+use std::{cell::Cell, rc::Rc};
 
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -34,10 +34,8 @@ pub(crate) const WM_GPUI_SHOW_WINDOW_MENU: u32 = WM_GPUI_START_EXTERNAL_DRAG + 1
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
-/// Coordinates window draws on the UI thread. Owned by the platform and
-/// shared with every window (like `WindowsPlatformState::cursor_visible`),
-/// because the coordination is inherently cross-window: while window A is
-/// drawing, a re-entrant paint request for window B must be deferred.
+/// Coordinates window draws on the UI thread. While window A is drawing,
+/// a re-entrant paint request for window B must be deferred.
 pub(crate) struct DrawCoordinator {
     /// Whether some window is currently inside `draw_window`. Win32 can
     /// re-enter the window procedure while a draw is in progress (e.g.
@@ -156,15 +154,14 @@ impl WindowsWindowInner {
             WM_PASTE => self.handle_paste_msg(),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
-            WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
+            WM_SETCURSOR => self.handle_set_cursor(lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
-            WM_GPUI_CURSOR_STYLE_CHANGED
-            | WM_GPUI_FORCE_UPDATE_WINDOW
+            WM_GPUI_FORCE_UPDATE_WINDOW
             | WM_GPUI_SHOW_WINDOW_MENU
             | WM_GPUI_START_EXTERNAL_DRAG => self.handle_gpui_events(handle, msg, wparam, lparam),
             #[cfg(feature = "d3d11")]
@@ -357,7 +354,6 @@ impl WindowsWindowInner {
 
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
         self.start_tracking_mouse(handle, TME_LEAVE);
-        self.restore_cursor_after_hide();
 
         let x = lparam.signed_loword() as f32;
         let y = lparam.signed_hiword() as f32;
@@ -384,6 +380,7 @@ impl WindowsWindowInner {
         if pressed_button.is_none() && new_position == self.state.mouse_position.get() {
             return Some(1);
         }
+        self.restore_cursor_after_hide();
         self.state.mouse_position.set(new_position);
 
         let Some(mut func) = self.state.callbacks.input.take() else {
@@ -413,7 +410,9 @@ impl WindowsWindowInner {
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
-        self.state.cursor_visible.store(true, Ordering::Relaxed);
+        if let Some(platform) = self.platform.upgrade() {
+            platform.restore_cursor_visibility();
+        }
         if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
             callback(false);
             self.state
@@ -853,8 +852,8 @@ impl WindowsWindowInner {
 
         let this = self.clone();
 
-        if !activated {
-            this.state.cursor_visible.store(true, Ordering::Relaxed);
+        if !activated && let Some(platform) = self.platform.upgrade() {
+            platform.restore_cursor_visibility();
         }
 
         // When the window is activated (gains focus), reset the modifier tracking state.
@@ -1332,55 +1331,21 @@ impl WindowsWindowInner {
         None
     }
 
-    fn handle_cursor_changed(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-        self.state.current_cursor.set(if lparam.0 == 0 {
-            None
-        } else {
-            Some(HCURSOR(lparam.0 as _))
-        });
-
-        if !self.state.hovered.get() {
-            return Some(0);
-        }
-
-        let mut point = POINT::default();
-        // SAFETY: `point` outlives the write and WindowFromPoint takes it by value.
-        if unsafe { GetCursorPos(&mut point).is_err() || WindowFromPoint(point) != handle } {
-            return Some(0);
-        }
-
-        let position = (point.x as u16 as isize) | ((point.y as u16 as isize) << 16);
-        // SAFETY: `handle` is this live window and the message carries only screen coordinates.
-        let hit_test = unsafe { SendMessageW(handle, WM_NCHITTEST, None, Some(LPARAM(position))) };
-        self.handle_set_cursor(handle, LPARAM(hit_test.0));
-        Some(0)
-    }
-
-    fn handle_set_cursor(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-        if unsafe { !IsWindowEnabled(handle).as_bool() }
-            || matches!(
-                lparam.loword() as u32,
-                HTLEFT
-                    | HTRIGHT
-                    | HTTOP
-                    | HTTOPLEFT
-                    | HTTOPRIGHT
-                    | HTBOTTOM
-                    | HTBOTTOMLEFT
-                    | HTBOTTOMRIGHT
-            )
-        {
-            return None;
-        }
-        let cursor = if self.state.cursor_visible.load(Ordering::Relaxed) {
-            self.state.current_cursor.get()
-        } else {
-            None
-        };
-        unsafe {
-            SetCursor(cursor);
-        };
-        Some(0)
+    fn handle_set_cursor(&self, lparam: LPARAM) -> Option<isize> {
+        let resizing = matches!(
+            lparam.loword() as u32,
+            HTLEFT
+                | HTRIGHT
+                | HTTOP
+                | HTTOPLEFT
+                | HTTOPRIGHT
+                | HTBOTTOM
+                | HTBOTTOMLEFT
+                | HTBOTTOMRIGHT
+        );
+        self.state.resizing_cursor.set(resizing);
+        self.apply_cursor(self.platform.upgrade()?.cursor_handle())
+            .then_some(1)
     }
 
     fn handle_system_settings_changed(
@@ -1506,7 +1471,6 @@ impl WindowsWindowInner {
             return None;
         }
         match message {
-            WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(handle, lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
@@ -1706,10 +1670,10 @@ impl WindowsWindowInner {
 
     /// Clear the hidden flag and restore the cursor immediately
     fn restore_cursor_after_hide(&self) {
-        if !self.state.cursor_visible.swap(true, Ordering::Relaxed) {
-            unsafe {
-                SetCursor(self.state.current_cursor.get());
-            }
+        if let Some(platform) = self.platform.upgrade()
+            && platform.restore_cursor_visibility()
+        {
+            self.apply_cursor(platform.cursor_handle());
         }
     }
 
