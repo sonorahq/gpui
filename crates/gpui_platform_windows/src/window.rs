@@ -2690,14 +2690,88 @@ mod tests {
         Ok(())
     }
 
+    fn dispatch_cursor_refresh(platform_window: super::HWND) -> bool {
+        use crate::messages::WM_GPUI_REFRESH_CURSOR;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+        };
+
+        let mut msg = MSG::default();
+        // SAFETY: Dispatch only the platform's cursor notification on its UI thread.
+        unsafe {
+            if !PeekMessageW(
+                &mut msg,
+                Some(platform_window),
+                WM_GPUI_REFRESH_CURSOR,
+                WM_GPUI_REFRESH_CURSOR,
+                PM_REMOVE,
+            )
+            .as_bool()
+            {
+                return false;
+            }
+            DispatchMessageW(&msg);
+        }
+        true
+    }
+
+    #[test]
+    fn typing_defers_cursor_refresh_until_after_input_dispatch() -> anyhow::Result<()> {
+        use crate::util::load_cursor;
+        use gpui::{CursorStyle, Keystroke, Platform};
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+            WindowsAndMessaging::{SendMessageW, SetCursor, WM_MOUSEMOVE},
+        };
+
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let arrow = load_cursor(CursorStyle::Arrow)?;
+        let (visible, immediate, hidden, restored) = inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let target = inner.resources.platform_window_handle;
+                let mut type_key = || {
+                    cx.update(|window, cx| {
+                        window.dispatch_keystroke(Keystroke::parse("a").unwrap(), cx);
+                    })
+                    .unwrap();
+                };
+                // SAFETY: Capture routes cursor updates to the live hidden window on this thread.
+                unsafe {
+                    SetCapture(hwnd);
+                    let previous = SetCursor(Some(arrow));
+                    type_key();
+                    let visible = platform.is_cursor_visible();
+                    let immediate = SetCursor(Some(arrow));
+                    let hidden = dispatch_cursor_refresh(target).then(|| SetCursor(Some(arrow)));
+                    SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(super::LPARAM(0x0010_0010)));
+                    type_key();
+                    SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(super::LPARAM(0x0010_0011)));
+                    SetCursor(None);
+                    let restored = dispatch_cursor_refresh(target).then(|| SetCursor(None));
+                    SetCursor((!previous.is_invalid()).then_some(previous));
+                    ReleaseCapture().unwrap();
+                    (visible, immediate, hidden, restored)
+                }
+            },
+        )?;
+        assert!(!visible);
+        assert_eq!(immediate, arrow);
+        assert!(hidden.is_some_and(|cursor| cursor.is_invalid()));
+        assert_eq!(restored, Some(arrow));
+        Ok(())
+    }
+
     #[test]
     fn cursor_refresh_respects_capture_but_not_stale_hover() -> anyhow::Result<()> {
-        use crate::messages::WM_GPUI_CURSOR_STYLE_CHANGED;
         use crate::util::load_cursor;
         use gpui::{CursorStyle, Platform};
         use windows::Win32::UI::{
             Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
-            WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SetCursor},
+            WindowsAndMessaging::SetCursor,
         };
 
         let (captured, released) = with_custom_title_bar(|_, hwnd, _, platform| {
@@ -2705,19 +2779,8 @@ mod tests {
             let arrow = load_cursor(CursorStyle::Arrow).unwrap();
             // SAFETY: Dispatch only the platform's cursor notification on its UI thread.
             let refresh = || unsafe {
-                let mut msg = MSG::default();
                 let previous = SetCursor(Some(arrow));
-                let posted = PeekMessageW(
-                    &mut msg,
-                    Some(inner.resources.platform_window_handle),
-                    WM_GPUI_CURSOR_STYLE_CHANGED,
-                    WM_GPUI_CURSOR_STYLE_CHANGED,
-                    PM_REMOVE,
-                )
-                .as_bool();
-                if posted {
-                    DispatchMessageW(&msg);
-                }
+                let posted = dispatch_cursor_refresh(inner.resources.platform_window_handle);
                 let displayed = SetCursor((!previous.is_invalid()).then_some(previous));
                 posted.then_some(displayed)
             };

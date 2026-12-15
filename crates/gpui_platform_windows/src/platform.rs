@@ -44,8 +44,8 @@ use crate::display::WindowsDisplay;
 use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11, WindowGraphics};
 use crate::keyboard::WindowsKeyboardLayout;
 use crate::messages::{
-    WM_GPUI_CURSOR_STYLE_CHANGED, WM_GPUI_DOCK_MENU_ACTION, WM_GPUI_FORCE_UPDATE_WINDOW,
-    WM_GPUI_GPU_DEVICE_LOST, WM_GPUI_KEYBOARD_LAYOUT_CHANGED,
+    WM_GPUI_DOCK_MENU_ACTION, WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_GPU_DEVICE_LOST,
+    WM_GPUI_KEYBOARD_LAYOUT_CHANGED, WM_GPUI_REFRESH_CURSOR,
     WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
 };
 use crate::system_notifications::SystemNotificationState;
@@ -301,6 +301,20 @@ impl WindowsPlatform {
     #[cfg(test)]
     pub(crate) fn window_for_test(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
         self.inner.windows.get(hwnd)
+    }
+
+    fn request_cursor_refresh(&self) {
+        // WindowFromPoint can send WM_NCHITTEST and re-enter App during input dispatch.
+        // SAFETY: Only the platform token crosses the queue. Dispatch reads the latest cursor state.
+        unsafe {
+            PostMessageW(
+                Some(self.handle),
+                WM_GPUI_REFRESH_CURSOR,
+                WPARAM(self.inner.validation_number),
+                LPARAM(0),
+            )
+            .log_err();
+        }
     }
 
     fn active_window_inner(&self) -> Option<Rc<WindowsWindowInner>> {
@@ -850,21 +864,12 @@ impl Platform for WindowsPlatform {
         if handle == previous_handle || !state.cursor_visible.get() {
             return;
         }
-        // SAFETY: Only the platform token crosses the queue. Dispatch reads the latest style.
-        unsafe {
-            PostMessageW(
-                Some(self.handle),
-                WM_GPUI_CURSOR_STYLE_CHANGED,
-                WPARAM(self.inner.validation_number),
-                LPARAM(0),
-            )
-            .log_err();
-        }
+        self.request_cursor_refresh();
     }
 
     fn hide_cursor_until_mouse_moves(&self) {
         if self.inner.state.cursor_visible.replace(false) {
-            self.inner.refresh_cursor();
+            self.request_cursor_refresh();
         }
     }
 
@@ -1098,7 +1103,7 @@ impl WindowsPlatformInner {
         lparam: LPARAM,
     ) -> LRESULT {
         let handled = match msg {
-            WM_GPUI_CURSOR_STYLE_CHANGED
+            WM_GPUI_REFRESH_CURSOR
             | WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
             | WM_GPUI_DOCK_MENU_ACTION
             | WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_gpui_events(msg, wparam, lparam),
@@ -1130,7 +1135,7 @@ impl WindowsPlatformInner {
                 self.broadcast_recovery_message(message, lparam);
                 Some(0)
             }
-            WM_GPUI_CURSOR_STYLE_CHANGED => {
+            WM_GPUI_REFRESH_CURSOR => {
                 self.refresh_cursor();
                 Some(0)
             }
