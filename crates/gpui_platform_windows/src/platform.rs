@@ -34,7 +34,7 @@ use windows::{
     core::*,
 };
 
-use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11};
+use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11, WindowGraphics};
 use crate::*;
 use gpui::*;
 use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
@@ -98,7 +98,7 @@ pub(crate) struct WindowsPlatformState {
     /// Shared with each window to coordinate draws across windows on the UI
     /// thread; see [`DrawCoordinator`].
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
-    graphics: RefCell<Option<GraphicsSession>>,
+    graphics: RefCell<Option<WindowGraphics>>,
     low_power_mode_enabled: Cell<bool>,
 }
 
@@ -183,6 +183,22 @@ impl WindowsPlatform {
             headless || cfg!(feature = "d3d11"),
             WINDOWING_REQUIRES_D3D11
         );
+        Self::create(headless)
+    }
+
+    /// Runs the native message loop for hidden test windows without a GPU or vsync.
+    #[cfg(test)]
+    pub(crate) fn for_window_tests() -> Result<Self> {
+        let platform = Self::create(false)?;
+        platform
+            .inner
+            .state
+            .graphics
+            .replace(Some(WindowGraphics::Unrendered));
+        Ok(platform)
+    }
+
+    fn create(headless: bool) -> Result<Self> {
         keep_winrt_factories_loaded()?;
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
@@ -389,6 +405,13 @@ impl WindowsPlatform {
     /// Panics if graphics can't be initialized, since the app can't start. Starts headless if this
     /// process can't show windows, for example when started over SSH.
     fn connect_initially(&self) {
+        #[cfg(test)]
+        if matches!(
+            *self.inner.state.graphics.borrow(),
+            Some(WindowGraphics::Unrendered)
+        ) {
+            return;
+        }
         let request = self
             .initial_windowing
             .borrow_mut()
@@ -430,7 +453,7 @@ impl WindowsPlatform {
                 );
             }
         });
-        *self.inner.state.graphics.borrow_mut() = Some(graphics);
+        *self.inner.state.graphics.borrow_mut() = Some(WindowGraphics::D3D11(graphics));
         self.begin_vsync_thread(device_monitor);
         Ok(())
     }
@@ -1452,16 +1475,15 @@ impl WindowsPlatformInner {
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         let graphics = unsafe { (lparam.0 as *const GraphicsSession).as_ref()? };
         // A detached monitor can finish recovery after a new session has started.
-        if !self
-            .state
-            .graphics
-            .borrow()
-            .as_ref()
-            .is_some_and(|active| active.same_session(graphics))
-        {
+        if !matches!(
+            self.state.graphics.borrow().as_ref(),
+            Some(WindowGraphics::D3D11(active)) if active.same_session(graphics)
+        ) {
             return Some(0);
         }
-        self.state.graphics.replace(Some(graphics.clone()));
+        self.state
+            .graphics
+            .replace(Some(WindowGraphics::D3D11(graphics.clone())));
         self.broadcast_recovery_message(WM_GPUI_GPU_DEVICE_LOST, lparam);
         Some(0)
     }
@@ -1543,7 +1565,7 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) platform_window_handle: HWND,
     pub(crate) platform: Weak<WindowsPlatformInner>,
     pub(crate) windows_build_number: u32,
-    pub(crate) graphics: GraphicsSession,
+    pub(crate) graphics: WindowGraphics,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
 }
@@ -1945,7 +1967,6 @@ mod tests {
 
     use super::{encode_restart_arguments, username_and_password};
 
-    #[cfg(feature = "d3d11")]
     #[test]
     fn quitting_with_an_open_window_releases_it() -> anyhow::Result<()> {
         use std::{cell::RefCell, rc::Rc};
@@ -1965,17 +1986,12 @@ mod tests {
             QuitScenario::OpenWindow,
             QuitScenario::ClosingWindowWithDialog,
         ] {
-            let platform = Rc::new(WindowsPlatform::new(false)?);
+            let platform = Rc::new(WindowsPlatform::for_window_tests()?);
             let weak_platform = Rc::downgrade(&platform);
             let outcome = Rc::new(RefCell::new(None));
             Application::with_platform(platform.clone()).run({
                 let outcome = outcome.clone();
                 move |cx| {
-                    if cx.graphical_environment().is_none() {
-                        *outcome.borrow_mut() = Some(Ok(None));
-                        cx.quit();
-                        return;
-                    }
                     let options = WindowOptions {
                         show: false,
                         ..Default::default()
@@ -2001,7 +2017,7 @@ mod tests {
                                     Some(dialog)
                                 }
                             };
-                            Ok(Some((hwnd, Rc::downgrade(&inner), dialog)))
+                            Ok((hwnd, Rc::downgrade(&inner), dialog))
                         }
                         .await;
                         *outcome.borrow_mut() = Some(result);
@@ -2011,11 +2027,7 @@ mod tests {
                 }
             });
 
-            let Some((hwnd, window, dialog)) =
-                outcome.take().context("launch task did not run")??
-            else {
-                return Ok(());
-            };
+            let (hwnd, window, dialog) = outcome.take().context("launch task did not run")??;
             assert!(
                 weak_platform.upgrade().is_none(),
                 "platform retained after quit"
@@ -2033,7 +2045,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "d3d11")]
     async fn hold_dialog_until_quit(
         owner: std::rc::Rc<crate::dialog::DialogOwner>,
         cx: &mut gpui::AsyncApp,
@@ -2062,62 +2073,9 @@ mod tests {
         Ok(dialog)
     }
 
-    #[cfg(not(feature = "d3d11"))]
-    #[test]
-    fn test_platform_runs_headless_without_d3d11() -> anyhow::Result<()> {
-        use std::{cell::RefCell, rc::Rc};
-
-        use anyhow::Context as _;
-        use gpui::{
-            AppContext, Application, Empty, GraphicalEnvironment, WindowOptions, WindowingRequest,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::PostQuitMessage;
-
-        use super::{WINDOWING_REQUIRES_D3D11, WindowsPlatform};
-
-        let error = WindowsPlatform::new(false)
-            .err()
-            .context("non-headless construction should fail without d3d11")?;
-        assert_eq!(error.to_string(), WINDOWING_REQUIRES_D3D11);
-        let platform = Rc::new(WindowsPlatform::new(true)?);
-        let environment = GraphicalEnvironment::detect();
-        let outcome = Rc::new(RefCell::new(None));
-        Application::with_platform(platform).run({
-            let outcome = outcome.clone();
-            move |cx| {
-                let headless = cx.graphical_environment().is_none();
-                let windowing = cx.request_windowing(WindowingRequest::Windowed(environment));
-                let window = cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
-                cx.foreground_executor()
-                    .spawn(async move {
-                        let windowing = windowing.await;
-                        let window = window.await;
-                        *outcome.borrow_mut() = Some((headless, windowing, window));
-                        unsafe { PostQuitMessage(0) };
-                    })
-                    .detach();
-            }
-        });
-
-        let (headless, windowing, window) = outcome.take().context("launch task did not run")?;
-        assert!(headless);
-        assert_eq!(
-            windowing.expect_err("windowing should fail").to_string(),
-            "a platform created headless can't switch windowing modes",
-        );
-        assert_eq!(
-            window
-                .expect_err("opening a window should fail")
-                .to_string(),
-            "cannot open windows while headless",
-        );
-        Ok(())
-    }
-
     /// A window activated while its accessibility adapter is in use, as when a screen reader
     /// asks for the tree just as the window comes up, still tells the adapter, so the screen
     /// reader finds the focused element.
-    #[cfg(feature = "d3d11")]
     #[test]
     fn test_activation_reaches_a_busy_accessibility_adapter() -> anyhow::Result<()> {
         use std::{cell::RefCell, rc::Rc};
@@ -2160,18 +2118,11 @@ mod tests {
             }
         }
 
-        let platform = Rc::new(WindowsPlatform::new(false)?);
+        let platform = Rc::new(WindowsPlatform::for_window_tests()?);
         let outcome = Rc::new(RefCell::new(None));
         Application::with_platform(platform).run({
             let outcome = outcome.clone();
             move |cx| {
-                // Like the Windows window smoke test in CI, skip where no window can be shown.
-                if cx.graphical_environment().is_none() {
-                    *outcome.borrow_mut() = Some(Ok(None));
-                    // SAFETY: called on the thread whose message loop `run` drives.
-                    unsafe { PostQuitMessage(0) };
-                    return;
-                }
                 // Keep the window hidden so only the test sends WM_ACTIVATE.
                 let options = WindowOptions {
                     show: false,
@@ -2219,7 +2170,6 @@ mod tests {
                             .name("screen-reader")
                             .spawn(move |_| async move { screen_reader_finds_focus(hwnd) })
                             .await
-                            .map(Some)
                     }
                     .await;
                     *outcome.borrow_mut() = Some(result);
@@ -2240,10 +2190,7 @@ mod tests {
             }
         });
 
-        let Some(found_focus) = outcome.take().context("launch task did not run")?? else {
-            eprintln!("skipped: the platform started headless, so no window can be shown");
-            return Ok(());
-        };
+        let found_focus = outcome.take().context("launch task did not run")??;
         assert!(found_focus, "the screen reader found no focused element");
         Ok(())
     }

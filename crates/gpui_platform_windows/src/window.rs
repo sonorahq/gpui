@@ -30,7 +30,7 @@ use windows::{
 };
 
 use crate::direct_manipulation::DirectManipulationHandler;
-use crate::graphics::{GraphicsRenderer, GraphicsSession};
+use crate::graphics::{GraphicsRenderer, WindowGraphics};
 use crate::*;
 use gpui::*;
 
@@ -127,7 +127,7 @@ pub(crate) struct WindowsWindowInner {
 impl WindowsWindowState {
     fn new(
         hwnd: HWND,
-        graphics: &GraphicsSession,
+        graphics: &WindowGraphics,
         client_bounds: Bounds<DevicePixels>,
         restore_bounds: Bounds<DevicePixels>,
         fullscreen: Option<StyleAndBounds>,
@@ -156,10 +156,7 @@ impl WindowsWindowState {
             size: restore_bounds.size.to_pixels(scale_factor),
         };
         let restore_from_minimized = None;
-        let font_params = system_font_rendering_params();
-        #[cfg(feature = "d3d11")]
-        let font_params = font_params.into();
-        let mut renderer = graphics.create_renderer(hwnd, font_params)?;
+        let mut renderer = graphics.create_renderer(hwnd)?;
         renderer.resize(client_bounds.size);
         let callbacks = Callbacks::default();
         let input_handler = None;
@@ -488,7 +485,7 @@ struct WindowCreateContext {
     platform: Weak<WindowsPlatformInner>,
     appearance: WindowAppearance,
     windows_build_number: u32,
-    graphics: GraphicsSession,
+    graphics: WindowGraphics,
     draw_coordinator: Rc<DrawCoordinator>,
     parent_hwnd: Option<HWND>,
     border_offset: WindowBorderOffset,
@@ -521,6 +518,11 @@ impl WindowsWindow {
             graphics,
             draw_coordinator,
         } = creation_info;
+        #[cfg(test)]
+        anyhow::ensure!(
+            !params.show || !matches!(graphics, WindowGraphics::Unrendered),
+            "unrendered test windows must stay hidden"
+        );
         register_window_class(icon);
         let parent_hwnd = if params.kind == WindowKind::Dialog {
             let parent_window = unsafe { GetActiveWindow() };
@@ -1201,7 +1203,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
-        self.state.renderer.borrow().gpu_specs().log_err()
+        self.state.renderer.borrow().gpu_specs()
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -1322,7 +1324,7 @@ impl A11yState {
         result
     }
 
-    #[cfg(all(test, feature = "d3d11"))]
+    #[cfg(test)]
     pub(crate) fn hold_adapter(&self) -> impl Drop + '_ {
         let adapter = self.adapter.borrow_mut();
         gpui_util::defer(move || {
@@ -2069,11 +2071,11 @@ mod tests {
         ClickState, WindowBorderOffset, calculate_client_rect, calculate_window_rect,
         drop_files_global,
     };
+    use anyhow::Context as _;
     use gpui::{Bounds, DevicePixels, FileDragPaths, MouseButton, point, px, size};
     use std::{cell::Cell, path::PathBuf, time::Duration};
     use windows::Win32::UI::Shell::HDROP;
 
-    #[cfg(feature = "d3d11")]
     fn with_custom_title_bar<T: 'static>(
         inspect: impl FnOnce(
             &gpui::Window,
@@ -2082,24 +2084,17 @@ mod tests {
             &crate::WindowsPlatform,
         ) -> T
         + 'static,
-    ) -> anyhow::Result<Option<T>> {
+    ) -> anyhow::Result<T> {
         use gpui::{AppContext, Application, Empty, WindowBounds, WindowOptions};
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use std::rc::Rc;
         use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::PostQuitMessage};
 
         let result = Rc::new(Cell::new(None));
-        let headless = Rc::new(Cell::new(false));
-        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
         Application::with_platform(platform.clone()).run({
             let result = result.clone();
-            let headless = headless.clone();
             move |cx| {
-                if cx.graphical_environment().is_none() {
-                    headless.set(true);
-                    cx.quit();
-                    return;
-                }
                 let bounds = Bounds::centered(None, size(px(400.), px(300.)), cx);
                 let options = WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2120,20 +2115,16 @@ mod tests {
                 });
                 cx.foreground_executor()
                     .spawn(async move {
-                        let _ = window.await;
+                        window.await.expect("hidden window did not open");
                         // SAFETY: This is the test's own UI thread.
                         unsafe { PostQuitMessage(0) };
                     })
                     .detach();
             }
         });
-        if headless.get() {
-            return Ok(None);
-        }
-        Ok(Some(result.take().expect("window did not open")))
+        result.take().context("hidden window did not open")
     }
 
-    #[cfg(feature = "d3d11")]
     #[test]
     fn cursor_selection_reads_the_latest_style_before_dispatch() -> anyhow::Result<()> {
         use crate::load_cursor;
@@ -2143,7 +2134,7 @@ mod tests {
             UI::WindowsAndMessaging::{HTCLIENT, SendMessageW, SetCursor, WM_SETCURSOR},
         };
 
-        let Some((displayed, hand)) = with_custom_title_bar(|_, hwnd, _, platform| {
+        let (displayed, hand) = with_custom_title_bar(|_, hwnd, _, platform| {
             let hand = load_cursor(CursorStyle::PointingHand).unwrap();
             platform.set_cursor_style(CursorStyle::IBeam);
             platform.set_cursor_style(CursorStyle::PointingHand);
@@ -2159,15 +2150,11 @@ mod tests {
                 SetCursor((!previous.is_invalid()).then_some(previous))
             };
             (displayed, hand)
-        })?
-        else {
-            return Ok(());
-        };
+        })?;
         assert_eq!(displayed, hand);
         Ok(())
     }
 
-    #[cfg(feature = "d3d11")]
     #[test]
     fn restoring_the_cursor_leaves_resize_borders_to_windows() -> anyhow::Result<()> {
         use crate::load_cursor;
@@ -2179,7 +2166,7 @@ mod tests {
             },
         };
 
-        let Some(displayed) = with_custom_title_bar(|_, hwnd, _, platform| {
+        let displayed = with_custom_title_bar(|_, hwnd, _, platform| {
             platform.hide_cursor_until_mouse_moves();
             // SAFETY: Both messages target the live test HWND and carry only scalar values.
             unsafe {
@@ -2193,21 +2180,17 @@ mod tests {
                 SendMessageW(hwnd, WM_NCMOUSEMOVE, Some(WPARAM(HTLEFT as usize)), None);
                 SetCursor((!previous.is_invalid()).then_some(previous))
             }
-        })?
-        else {
-            return Ok(());
-        };
+        })?;
         assert_eq!(displayed, load_cursor(CursorStyle::ResizeLeftRight)?);
         Ok(())
     }
 
-    #[cfg(feature = "d3d11")]
     #[test]
     fn synthetic_mouse_move_keeps_the_cursor_hidden() -> anyhow::Result<()> {
         use gpui::Platform;
         use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_MOUSEMOVE};
 
-        let Some((stationary, moved)) = with_custom_title_bar(|_, hwnd, _, platform| {
+        let (stationary, moved) = with_custom_title_bar(|_, hwnd, _, platform| {
             // SAFETY: The messages target the live test window and carry client coordinates.
             unsafe {
                 SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(super::LPARAM(0x0010_0010)));
@@ -2217,16 +2200,12 @@ mod tests {
                 SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(super::LPARAM(0x0010_0011)));
                 (stationary, platform.is_cursor_visible())
             }
-        })?
-        else {
-            return Ok(());
-        };
+        })?;
         assert!(!stationary);
         assert!(moved);
         Ok(())
     }
 
-    #[cfg(feature = "d3d11")]
     #[test]
     fn cursor_refresh_respects_capture_but_not_stale_hover() -> anyhow::Result<()> {
         use crate::{WM_GPUI_CURSOR_STYLE_CHANGED, load_cursor};
@@ -2236,7 +2215,7 @@ mod tests {
             WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SetCursor},
         };
 
-        let Some((captured, released)) = with_custom_title_bar(|_, hwnd, _, platform| {
+        let (captured, released) = with_custom_title_bar(|_, hwnd, _, platform| {
             let inner = super::window_from_hwnd(hwnd).unwrap();
             let arrow = load_cursor(CursorStyle::Arrow).unwrap();
             // SAFETY: Dispatch only the platform's cursor notification on its UI thread.
@@ -2267,23 +2246,19 @@ mod tests {
             inner.state.hovered.set(true);
             let released = refresh();
             (captured, released)
-        })?
-        else {
-            return Ok(());
-        };
+        })?;
         assert_eq!(captured, Some(load_cursor(CursorStyle::PointingHand)?));
         assert_eq!(released, Some(load_cursor(CursorStyle::Arrow)?));
         Ok(())
     }
 
-    #[cfg(feature = "d3d11")]
     #[test]
     fn custom_title_bar_keeps_the_client_below_the_visible_frame() -> anyhow::Result<()> {
         use windows::Win32::UI::WindowsAndMessaging::{GetWindowInfo, WINDOWINFO};
         if crate::util::windows_build_number() < 22000 {
             return Ok(());
         }
-        let Some((info, thickness, requested)) = with_custom_title_bar(|_, hwnd, requested, _| {
+        let (info, thickness, requested) = with_custom_title_bar(|_, hwnd, requested, _| {
             let mut info = WINDOWINFO {
                 cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
                 ..Default::default()
@@ -2295,17 +2270,13 @@ mod tests {
                 super::visible_frame_thickness(hwnd).unwrap(),
                 requested,
             )
-        })?
-        else {
-            return Ok(());
-        };
+        })?;
         assert_eq!(info.rcClient.top - info.rcWindow.top, thickness);
         assert_eq!(info.rcClient.top, requested.top().0);
         assert_eq!(info.rcClient.bottom, requested.bottom().0);
         Ok(())
     }
 
-    #[cfg(feature = "d3d11")]
     #[test]
     fn set_bounds_updates_client_rect_and_ignores_disconnected_display() -> anyhow::Result<()> {
         use gpui::{AppContext, Application, DisplayId, Empty, WindowBounds, WindowOptions};
@@ -2317,16 +2288,9 @@ mod tests {
         };
 
         let result = Rc::new(Cell::new(None));
-        let headless = Rc::new(Cell::new(false));
-        Application::with_platform(Rc::new(crate::WindowsPlatform::new(false)?)).run({
+        Application::with_platform(Rc::new(crate::WindowsPlatform::for_window_tests()?)).run({
             let result = result.clone();
-            let headless = headless.clone();
             move |cx| {
-                if cx.graphical_environment().is_none() {
-                    headless.set(true);
-                    cx.quit();
-                    return;
-                }
                 let initial = Bounds::centered(None, size(px(400.), px(300.)), cx);
                 let requested = Bounds::new(
                     initial.origin + point(px(30.), px(40.)),
@@ -2378,9 +2342,6 @@ mod tests {
                 .detach();
             }
         });
-        if headless.get() {
-            return Ok(());
-        }
         let (info, expected) = result.take().expect("window did not open");
         assert_eq!(info.rcClient.left, expected.left().0);
         assert_eq!(info.rcClient.top, expected.top().0);
@@ -2389,7 +2350,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "d3d11")]
     #[test]
     fn custom_caption_requests_the_window_menu_at_the_release_point() -> anyhow::Result<()> {
         use crate::{HiLoWord, WM_GPUI_SHOW_WINDOW_MENU};
@@ -2402,7 +2362,7 @@ mod tests {
             },
         };
 
-        let Some((consumed, prevented, unhandled, explicit, expected)) =
+        let (consumed, prevented, unhandled, explicit, expected) =
             with_custom_title_bar(|window, hwnd, bounds, _| {
                 let inner = super::window_from_hwnd(hwnd).unwrap();
                 let request = || {
@@ -2453,10 +2413,7 @@ mod tests {
                     bounds.origin.y.0 + offset.height.0,
                 );
                 (consumed, prevented, unhandled, request(), expected)
-            })?
-        else {
-            return Ok(());
-        };
+            })?;
         assert_eq!(consumed, None);
         assert_eq!(prevented, None);
         assert_eq!(unhandled, Some((-3, 17)));
