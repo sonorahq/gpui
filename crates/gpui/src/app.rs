@@ -290,6 +290,16 @@ impl Application {
         self
     }
 
+    /// Prefers these clipboard image representations without rejecting other formats.
+    /// Pass `decoder.formats()` to prefer the decoder's formats, or choose independently.
+    pub fn with_clipboard_image_preferences(self, formats: &[crate::ImageFormat]) -> Self {
+        self.0
+            .borrow()
+            .platform
+            .set_clipboard_image_preferences(crate::ClipboardImagePreferences::new(formats));
+        self
+    }
+
     /// Sets the HTTP client for the application.
     pub fn with_http_client(self, http_client: Arc<dyn HttpClient>) -> Self {
         let mut context_lock = self.0.borrow_mut();

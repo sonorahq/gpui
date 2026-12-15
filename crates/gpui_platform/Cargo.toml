@@ -18,7 +18,7 @@ doctest = false
 
 [features]
 default = ["multithreaded", "image"]
-image = ["gpui/image", "gpui_platform_windows/image"]
+image = ["gpui/image"]
 # Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
 # page. Off, gpui_platform_web builds on stable.
 multithreaded = ["gpui_platform_web/multithreaded"]
@@ -85,7 +85,6 @@ criterion.workspace = true
 # `cargo test --workspace` doesn't enable features on its own. Not `test-support`: benchmarks
 # share dev-dependencies and must not build with it.
 gpui_platform = { workspace = true, features = ["headless-renderer", "text-system"] }
-image.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform_macos.workspace = true

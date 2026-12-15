@@ -29,10 +29,10 @@ use crate::linux::{
     select_backend,
 };
 use gpui::{
-    ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle, ForegroundExecutor,
-    GraphicalEnvironment, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant, Task, WindowAppearance,
-    WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, CursorStyle,
+    ForegroundExecutor, GraphicalEnvironment, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant,
+    Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{BackgroundExecutor, Pixels, Point, px};
@@ -287,6 +287,7 @@ pub(crate) struct LinuxPlatform {
     event_loop: RefCell<Option<EventLoop<'static, ()>>>,
     loop_handle: LoopHandle<'static, ()>,
     connection: RefCell<DisplayConnection>,
+    clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
     allowed_modes: WindowingModes,
     /// The mode to start in, applied when `run` starts. Windowed in the process's own
     /// environment when unset.
@@ -332,6 +333,7 @@ impl LinuxPlatform {
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
             connection: RefCell::new(DisplayConnection::Headless(HeadlessConnection::new())),
+            clipboard_image_preferences: RefCell::default(),
             allowed_modes,
             initial_windowing: RefCell::new(None),
             startup_environment: RefCell::new(Some(startup)),
@@ -1109,12 +1111,24 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().write_to_clipboard(item)
     }
 
+    fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
+        self.clipboard_image_preferences.replace(preferences);
+        #[cfg(feature = "wayland")]
+        if let DisplayConnection::Wayland(connection) = &*self.connection.borrow() {
+            connection.invalidate_clipboard_reads();
+        }
+    }
+
     fn read_from_primary(&self) -> Option<ClipboardItem> {
-        self.connection.borrow().read_from_primary()
+        self.connection
+            .borrow()
+            .read_from_primary(&self.clipboard_image_preferences.borrow())
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.connection.borrow().read_from_clipboard()
+        self.connection
+            .borrow()
+            .read_from_clipboard(&self.clipboard_image_preferences.borrow())
     }
 
     fn add_recent_document(&self, _path: &Path) {}

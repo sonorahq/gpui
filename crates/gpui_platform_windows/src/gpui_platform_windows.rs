@@ -15,6 +15,7 @@ mod system_notifications;
 mod system_settings;
 mod util;
 mod vsync;
+mod wic;
 mod window;
 mod wrapper;
 

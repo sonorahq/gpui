@@ -22,11 +22,11 @@ mod visual_test;
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds, Corners,
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Edges, ExternalDragPayload, Font,
-    FontId, FontMetrics, FontRun, ForegroundExecutor, Global, GlyphId, GpuSpecs, Hsla, ImageSource,
-    Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point, Priority,
-    RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Scene, ShapedGlyph,
-    ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, Window, WindowControlArea,
-    hash, point, px, size,
+    FontId, FontMetrics, FontRun, ForegroundExecutor, Global, GlyphId, GpuSpecs, Hsla, ImageFormat,
+    ImageSource, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput,
+    Point, Priority, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Scene,
+    ShapedGlyph, ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, Window,
+    WindowControlArea, hash, point, px, size,
 };
 #[cfg(test)]
 use anyhow::Context as _;
@@ -38,8 +38,6 @@ use futures::channel::oneshot;
 use gpui_scheduler::Instant;
 pub use gpui_scheduler::RunnableMeta;
 use gpui_util::collections::FxHashMap;
-#[cfg(any(test, feature = "headless-renderer"))]
-use image::RgbaImage;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use schemars::JsonSchema;
 use seahash::SeaHasher;
@@ -607,6 +605,9 @@ pub trait Platform: 'static {
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     fn write_to_clipboard(&self, item: ClipboardItem);
+
+    /// Sets the order for choosing between representations of one clipboard image.
+    fn set_clipboard_image_preferences(&self, _preferences: crate::ClipboardImagePreferences) {}
 
     /// Reads the clipboard, resolving once its contents are available.
     ///
@@ -1528,11 +1529,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         None
     }
 
-    /// Renders the given scene to a texture and returns the pixel data as an RGBA image.
+    /// Renders the given scene to a texture and returns the pixel data as a BGRA image.
     /// This does not present the frame to screen - useful for visual testing where we want
     /// to capture what would be rendered without displaying it or requiring the window to be visible.
     #[cfg(any(test, feature = "test-support"))]
-    fn render_to_image(&self, _scene: &Scene) -> Result<RgbaImage> {
+    fn render_to_image(&self, _scene: &Scene) -> Result<crate::BgraImage> {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
 }
@@ -1540,12 +1541,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 /// A renderer for headless windows that can produce real rendered output.
 #[cfg(any(test, feature = "headless-renderer"))]
 pub trait PlatformHeadlessRenderer {
-    /// Render a scene and return the result as an RGBA image.
+    /// Render a scene and return the result as a BGRA image.
     fn render_scene_to_image(
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> Result<RgbaImage>;
+    ) -> Result<crate::BgraImage>;
 
     /// Render a scene to an offscreen target without reading the result back.
     ///
@@ -2931,7 +2932,7 @@ pub struct WindowOptions {
     pub window_decorations: Option<WindowDecorations>,
 
     /// Window icon in BGRA order (X11 only).
-    pub icon: Option<Arc<crate::ImageFrame>>,
+    pub icon: Option<Arc<crate::BgraImage>>,
 
     /// Tab group name, allows opening the window as a native tab on macOS 10.12+. Windows with the same tabbing identifier will be grouped together.
     pub tabbing_identifier: Option<String>,
@@ -2993,7 +2994,7 @@ pub struct WindowParams {
 
     /// An image to set as the window icon (x11 only)
     #[cfg_attr(feature = "wayland", allow(dead_code))]
-    pub icon: Option<Arc<crate::ImageFrame>>,
+    pub icon: Option<Arc<crate::BgraImage>>,
 
     #[cfg_attr(feature = "wayland", allow(dead_code))]
     pub display_id: Option<DisplayId>,
@@ -3531,83 +3532,6 @@ impl From<Image> for ClipboardItem {
     }
 }
 
-/// One of the editor's supported image formats (e.g. PNG, JPEG) - used when dealing with images in the clipboard
-#[derive(Clone, Copy, Debug, Eq, PartialEq, EnumIter, Hash)]
-pub enum ImageFormat {
-    // Sorted from most to least likely to be pasted into an editor,
-    // which matters when we iterate through them trying to see if
-    // clipboard content matches them.
-    /// .png
-    Png,
-    /// .jpeg or .jpg
-    Jpeg,
-    /// .webp
-    Webp,
-    /// .gif
-    Gif,
-    /// .svg
-    Svg,
-    /// .bmp
-    Bmp,
-    /// .tif or .tiff
-    Tiff,
-    /// .ico
-    Ico,
-    /// Netpbm image formats (.pbm, .ppm, .pgm).
-    Pnm,
-}
-
-impl ImageFormat {
-    /// Returns the mime type for the ImageFormat
-    pub const fn mime_type(self) -> &'static str {
-        match self {
-            ImageFormat::Png => "image/png",
-            ImageFormat::Jpeg => "image/jpeg",
-            ImageFormat::Webp => "image/webp",
-            ImageFormat::Gif => "image/gif",
-            ImageFormat::Svg => "image/svg+xml",
-            ImageFormat::Bmp => "image/bmp",
-            ImageFormat::Tiff => "image/tiff",
-            ImageFormat::Ico => "image/ico",
-            ImageFormat::Pnm => "image/x-portable-anymap",
-        }
-    }
-
-    /// Returns the file extension for this image format (without leading dot).
-    pub const fn extension(self) -> &'static str {
-        match self {
-            ImageFormat::Png => "png",
-            ImageFormat::Jpeg => "jpg",
-            ImageFormat::Webp => "webp",
-            ImageFormat::Gif => "gif",
-            ImageFormat::Svg => "svg",
-            ImageFormat::Bmp => "bmp",
-            ImageFormat::Tiff => "tiff",
-            ImageFormat::Ico => "ico",
-            ImageFormat::Pnm => "pnm",
-        }
-    }
-
-    /// Returns the ImageFormat for the given mime type, including known aliases.
-    pub fn from_mime_type(mime_type: &str) -> Option<Self> {
-        use strum::IntoEnumIterator;
-        Self::iter()
-            .find(|format| format.mime_type() == mime_type)
-            .or_else(|| Self::from_mime_type_alias(mime_type))
-    }
-
-    /// Non-canonical mime types that some producers use in the wild.
-    /// Unlike `mime_type()` which returns the single canonical form,
-    /// these are legacy or shortened variants we still need to recognize.
-    fn from_mime_type_alias(mime_type: &str) -> Option<Self> {
-        match mime_type {
-            "image/jpg" => Some(Self::Jpeg),
-            "image/tif" => Some(Self::Tiff),
-            _ => None,
-        }
-    }
-}
-
 /// An image, with a format and certain bytes
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
@@ -3638,13 +3562,13 @@ impl Hash for Image {
 impl Image {
     /// An empty image containing no data
     pub fn empty() -> Self {
-        Self::from_bytes(ImageFormat::Png, Vec::new())
+        Self::from_bytes(ImageFormat::PNG, Vec::new())
     }
 
     /// Create an image from a format and bytes
     pub fn from_bytes(format: ImageFormat, bytes: Vec<u8>) -> Self {
         Self {
-            id: hash(&bytes),
+            id: hash(&(&format, &bytes)),
             format,
             bytes,
         }
@@ -3722,13 +3646,13 @@ impl Image {
         svg_renderer: SvgRenderer,
         decoder: &dyn crate::ImageDecoder,
     ) -> Result<Arc<RenderImage>> {
-        if self.format == ImageFormat::Svg {
+        if self.format == ImageFormat::SVG {
             return Ok(svg_renderer.render_single_frame(&self.bytes, 1.0)?);
         }
         decoder
             .decode(
                 &self.bytes,
-                Some(self.format),
+                Some(&self.format),
                 crate::ImageDecodeLimits::default(),
             )?
             .map(Arc::new)
@@ -3737,7 +3661,7 @@ impl Image {
 
     /// Get the format of the clipboard image
     pub fn format(&self) -> ImageFormat {
-        self.format
+        self.format.clone()
     }
 
     /// Get the raw bytes of the clipboard image
@@ -3813,7 +3737,7 @@ impl From<String> for ClipboardString {
 mod image_tests {
     use super::*;
     use crate::{DefaultImageDecoder, ImageDecodeLimits, ImageDecoder};
-    use image::DynamicImage;
+    use image::{DynamicImage, RgbaImage};
     use std::io::Cursor;
     use std::sync::Arc;
 
@@ -3827,7 +3751,7 @@ mod image_tests {
     #[test]
     fn test_image_to_image_data_applies_exif_orientation() {
         let image = Image::from_bytes(
-            ImageFormat::Jpeg,
+            ImageFormat::JPEG,
             include_bytes!("../examples/image/exif-orientation-rotate-180.jpg").to_vec(),
         );
 
@@ -3843,7 +3767,7 @@ mod image_tests {
     #[test]
     fn test_svg_image_to_image_data_converts_to_bgra() {
         let image = Image::from_bytes(
-            ImageFormat::Svg,
+            ImageFormat::SVG,
             br##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">
 <rect width="1" height="1" fill="#38BDF8"/>
 </svg>"##
@@ -3991,17 +3915,17 @@ mod image_tests {
         // header against the real limits can produce this error.
 
         // 12000x12000 needs 576 MB as RGBA, which is over the limit for still images.
-        let pnm = Image::from_bytes(ImageFormat::Pnm, b"P5\n12000 12000\n255\n".to_vec());
+        let pnm = Image::from_bytes(ImageFormat::PNM, b"P5\n12000 12000\n255\n".to_vec());
         assert_too_large(pnm.to_image_data(svg_renderer()));
 
         // 6000x6000 needs 144 MB, which is over the limit for animation frames.
-        let gif = Image::from_bytes(ImageFormat::Gif, gif_with_canvas(6000, 6000));
+        let gif = Image::from_bytes(ImageFormat::GIF, gif_with_canvas(6000, 6000));
         assert_too_large(gif.to_image_data(svg_renderer()));
     }
 
     #[test]
     fn test_animated_webp_image_to_image_data_decodes_frames() {
-        let image = Image::from_bytes(ImageFormat::Webp, ANIMATED_WEBP.to_vec());
+        let image = Image::from_bytes(ImageFormat::WEBP, ANIMATED_WEBP.to_vec());
         let render_image = image.to_image_data(svg_renderer()).unwrap();
 
         assert_eq!(render_image.frame_count(), 2);

@@ -1121,9 +1121,13 @@ mod tests {
         fn headless_decoder_handles_resources_and_declared_formats() {
             use crate::{ImageDecoder, ImageFormat, ImageFrame};
 
-            struct Decoder;
+            struct Decoder([ImageFormat; 1]);
 
             impl ImageDecoder for Decoder {
+                fn formats(&self) -> &[ImageFormat] {
+                    &self.0
+                }
+
                 fn extensions(&self) -> &'static [&'static str] {
                     &["custom"]
                 }
@@ -1131,7 +1135,7 @@ mod tests {
                 fn decode(
                     &self,
                     bytes: &[u8],
-                    format: Option<ImageFormat>,
+                    format: Option<&ImageFormat>,
                     limits: ImageDecodeLimits,
                 ) -> Result<Option<RenderImage>> {
                     assert_eq!(limits.max_image_bytes, 512 * 1024 * 1024);
@@ -1139,7 +1143,7 @@ mod tests {
                     assert_eq!(bytes, b"custom");
                     let pixel = match format {
                         None => vec![1, 2, 3, 255],
-                        Some(ImageFormat::Tiff) => vec![4, 5, 6, 255],
+                        Some(format) if self.formats().contains(format) => vec![4, 5, 6, 255],
                         Some(other) => panic!("unexpected format: {other:?}"),
                     };
                     Ok(Some(RenderImage::from_frames([ImageFrame::from_bgra(
@@ -1153,9 +1157,10 @@ mod tests {
 
             let mut cx = crate::HeadlessAppContext::new(Arc::new(crate::NoopTextSystem::new()));
             let resource = Resource::Uri(test_uri());
-            let image = Arc::new(Image::from_bytes(ImageFormat::Tiff, b"custom".to_vec()));
+            let format = ImageFormat::from_mime_type("image/x-custom").unwrap();
+            let image = Arc::new(Image::from_bytes(format.clone(), b"custom".to_vec()));
             cx.update(|cx| {
-                cx.set_image_decoder(Arc::new(Decoder));
+                cx.set_image_decoder(Arc::new(Decoder([format])));
                 assert!(Img::extensions_for(cx).eq(["custom", "svg"]));
                 cx.set_http_client(client_with_response(200, None, || {
                     AsyncBody::from("custom")
@@ -1185,7 +1190,7 @@ mod tests {
                 fn decode(
                     &self,
                     _: &[u8],
-                    _: Option<crate::ImageFormat>,
+                    _: Option<&crate::ImageFormat>,
                     _: ImageDecodeLimits,
                 ) -> Result<Option<RenderImage>> {
                     anyhow::bail!("rejected")

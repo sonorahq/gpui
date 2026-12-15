@@ -271,8 +271,8 @@ impl WgpuContext {
         let required_usages =
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
         [
-            wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
         ]
         .into_iter()
         .find(|format| {

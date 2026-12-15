@@ -66,7 +66,7 @@ mod unavailable {
             &mut self,
             _scene: &Scene,
             _background_appearance: WindowBackgroundAppearance,
-        ) -> Result<image::RgbaImage> {
+        ) -> Result<gpui::BgraImage> {
             match *self {}
         }
 

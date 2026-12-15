@@ -503,7 +503,7 @@ impl WindowsWindowInner {
 
     fn handle_paste_msg(self: &Rc<Self>) -> Option<isize> {
         let focus_id = self.with_input_handler(|handler| handler.focus_id())??;
-        let item = read_from_clipboard()?;
+        let item = self.platform.upgrade()?.read_from_clipboard()?;
 
         // WM_PASTE can be sent while App is mutably borrowed, so defer both the query and the edit
         // and check that the original field still has focus before pasting.

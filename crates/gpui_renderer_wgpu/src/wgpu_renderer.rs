@@ -2684,7 +2684,7 @@ impl WgpuHeadlessRenderer {
 
     /// Copies the current render target back to the CPU. Dimensions come from the
     /// target texture itself, so the copy can never disagree with what was rendered.
-    fn read_image(&mut self) -> anyhow::Result<image::RgbaImage> {
+    fn read_image(&mut self) -> anyhow::Result<gpui::BgraImage> {
         let target = self
             .render_target
             .as_ref()
@@ -2784,14 +2784,13 @@ impl WgpuHeadlessRenderer {
         drop(mapped_data);
         readback_buffer.unmap();
 
-        if self.core.target_format == wgpu::TextureFormat::Bgra8Unorm {
+        if self.core.target_format == wgpu::TextureFormat::Rgba8Unorm {
             for pixel in pixels.chunks_exact_mut(4) {
                 pixel.swap(0, 2);
             }
         }
 
-        image::RgbaImage::from_raw(width, height, pixels)
-            .ok_or_else(|| anyhow::anyhow!("Failed to create image from headless pixel data"))
+        gpui::BgraImage::from_bgra(width, height, pixels)
     }
 }
 
@@ -2801,7 +2800,7 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> anyhow::Result<image::RgbaImage> {
+    ) -> anyhow::Result<gpui::BgraImage> {
         self.render(scene, size, false)?;
         self.read_image()
     }

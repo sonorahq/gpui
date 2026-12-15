@@ -19,14 +19,13 @@ doctest = false
 bench-support = ["gpui/bench-support", "headless-renderer"]
 test-support = ["gpui/test-support", "headless-renderer"]
 # A renderer that draws scenes into an offscreen texture and reads them back.
-headless-renderer = ["gpui/headless-renderer", "dep:image"]
+headless-renderer = ["gpui/headless-renderer"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
 anyhow.workspace = true
 etagere.workspace = true
 gpui.workspace = true
 gpui_util.workspace = true
-image = { workspace = true, optional = true }
 itertools.workspace = true
 log.workspace = true
 parking_lot.workspace = true
@@ -42,7 +41,6 @@ find-msvc-tools.workspace = true
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-image.workspace = true
 
 [package.metadata.docs.rs]
 targets = ["x86_64-pc-windows-msvc"]

@@ -1883,16 +1883,22 @@ impl X11Client {
         state.clipboard_item.replace(item);
     }
 
-    pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
+    pub(crate) fn read_from_primary(
+        &self,
+        preferences: &gpui::ClipboardImagePreferences,
+    ) -> Option<gpui::ClipboardItem> {
         let state = self.0.borrow_mut();
         state
             .clipboard
-            .get_any(clipboard::ClipboardKind::Primary)
+            .get_any(clipboard::ClipboardKind::Primary, preferences)
             .context("X11: Failed to read from clipboard (primary)")
             .log_with_level(log::Level::Debug)
     }
 
-    pub(crate) fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
+    pub(crate) fn read_from_clipboard(
+        &self,
+        preferences: &gpui::ClipboardImagePreferences,
+    ) -> Option<gpui::ClipboardItem> {
         let state = self.0.borrow_mut();
         // if the last copy was from this app, return our cached item
         // which has metadata attached.
@@ -1904,7 +1910,7 @@ impl X11Client {
         }
         state
             .clipboard
-            .get_any(clipboard::ClipboardKind::Clipboard)
+            .get_any(clipboard::ClipboardKind::Clipboard, preferences)
             .context("X11: Failed to read from clipboard (clipboard)")
             .log_with_level(log::Level::Debug)
     }

@@ -10,11 +10,11 @@ use ctor::ctor;
 use dispatch2::DispatchQueue;
 use futures::channel::oneshot;
 use gpui::{
-    Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GraphicalEnvironment, KeyContext, Keymap, Menu, MenuItem, OsMenu,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, SystemMenuType, Task, ThermalState, WindowAppearance,
-    WindowKind, WindowParams, WindowingRequest, popup::PopupNotSupportedError,
+    Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardImagePreferences,
+    ClipboardItem, CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyContext, Keymap, Menu,
+    MenuItem, OsMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType, Task, ThermalState,
+    WindowAppearance, WindowKind, WindowParams, WindowingRequest, popup::PopupNotSupportedError,
 };
 use gpui_platform_apple::{
     keychain,
@@ -171,6 +171,7 @@ pub(crate) struct MacPlatformState {
     activation_policy: ActivationPolicy,
     application_created: bool,
     general_pasteboard: Option<Pasteboard>,
+    clipboard_image_preferences: ClipboardImagePreferences,
     find_pasteboard: Option<Pasteboard>,
     reopen: Option<Box<dyn FnMut()>>,
     on_keyboard_layout_change: Option<Box<dyn FnMut()>>,
@@ -236,6 +237,7 @@ impl MacPlatform {
             foreground_executor,
             renderer_context: renderer::Context::default(),
             general_pasteboard: Pasteboard::general(),
+            clipboard_image_preferences: ClipboardImagePreferences::default(),
             find_pasteboard: Pasteboard::find(),
             reopen: None,
             quit: None,
@@ -1207,9 +1209,16 @@ impl Platform for MacPlatform {
         NSScroller::preferredScrollerStyle(self.1) == NSScrollerStyle::Overlay
     }
 
+    fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
+        self.0.lock().clipboard_image_preferences = preferences;
+    }
+
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         let state = self.0.lock();
-        state.general_pasteboard.as_ref()?.read()
+        state
+            .general_pasteboard
+            .as_ref()?
+            .read(&state.clipboard_image_preferences)
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
@@ -1221,7 +1230,10 @@ impl Platform for MacPlatform {
 
     fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
         let state = self.0.lock();
-        state.find_pasteboard.as_ref()?.read()
+        state
+            .find_pasteboard
+            .as_ref()?
+            .read(&ClipboardImagePreferences::default())
     }
 
     fn write_to_find_pasteboard(&self, item: ClipboardItem) {

@@ -16,14 +16,13 @@ path = "src/gpui_platform_windows.rs"
 doctest = false
 
 [features]
-default = ["gpui/default", "d3d11", "windows-manifest", "image"]
-image = ["dep:image", "gpui/image"]
+default = ["gpui/default", "d3d11", "windows-manifest"]
 windows-manifest = ["dep:embed-resource"]
 # Without a renderer, the Windows platform can run headless but cannot open windows.
 d3d11 = ["dep:gpui_renderer_d3d11"]
 bench-support = ["gpui/bench-support", "headless-renderer", "gpui_renderer_d3d11?/bench-support"]
 test-support = ["gpui/test-support", "headless-renderer", "gpui_renderer_d3d11?/test-support"]
-headless-renderer = ["gpui/headless-renderer", "gpui_renderer_d3d11?/headless-renderer", "dep:image"]
+headless-renderer = ["gpui/headless-renderer", "gpui_renderer_d3d11?/headless-renderer"]
 
 [build-dependencies]
 embed-resource = { version = "3.0", optional = true }
@@ -37,7 +36,6 @@ futures.workspace = true
 gpui.workspace = true
 gpui_renderer_d3d11 = { workspace = true, optional = true }
 gpui_util.workspace = true
-image = { workspace = true, optional = true }
 itertools.workspace = true
 log.workspace = true
 parking_lot.workspace = true
@@ -45,7 +43,6 @@ rand.workspace = true
 raw-window-handle.workspace = true
 gpui_scheduler.workspace = true
 smallvec.workspace = true
-strum.workspace = true
 unicode-bidi.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 windows = { workspace = true, features = [
@@ -56,6 +53,7 @@ windows = { workspace = true, features = [
     "Win32_Graphics_DirectManipulation",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Imaging",
     "Win32_Media",
     "Win32_Security_Credentials",
     "Win32_Storage_Packaging_Appx",
@@ -76,7 +74,7 @@ windows-numerics = "0.3"
 windows-registry.workspace = true
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-image.workspace = true
+image = { workspace = true, features = ["png"] }
 # For a UI Automation client in tests, which sees what a screen reader sees.
 windows = { workspace = true, features = ["Win32_UI_Accessibility"] }
 

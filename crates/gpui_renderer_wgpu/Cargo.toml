@@ -21,7 +21,7 @@ bench-support = ["gpui/bench-support", "headless-renderer"]
 font-kit = ["dep:font-kit"]
 test-support = ["gpui/test-support", "headless-renderer"]
 # A renderer that draws scenes into an offscreen texture and reads them back.
-headless-renderer = ["gpui/headless-renderer", "dep:image"]
+headless-renderer = ["gpui/headless-renderer"]
 
 [dependencies]
 gpui.workspace = true
@@ -30,7 +30,6 @@ bytemuck.workspace = true
 cosmic-text = { version = "0.19.0", features = ["peniko"] }
 etagere.workspace = true
 itertools.workspace = true
-image = { workspace = true, optional = true }
 log.workspace = true
 parking_lot.workspace = true
 profiling.workspace = true
@@ -60,7 +59,6 @@ wgpu = { workspace = true, features = ["webgl"] }
 [dev-dependencies]
 criterion.workspace = true
 gpui = { workspace = true, features = ["bench-support"] }
-image.workspace = true
 # Validate shaders with the same Naga version that wgpu uses at runtime.
 naga = { version = "31.0.1", features = ["wgsl-in"] }
 

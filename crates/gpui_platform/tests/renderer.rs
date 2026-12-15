@@ -61,7 +61,7 @@ fn gradient_midpoint(
         height: DevicePixels(height),
     };
     let image = renderer.render_scene_to_image(&scene, size)?;
-    Ok(image.get_pixel(width as u32 / 2, height as u32 / 2).0)
+    Ok(rgba_pixel(&image, width as usize / 2, height as usize / 2))
 }
 
 #[track_caller]
@@ -112,7 +112,7 @@ fn quads_draw_with_distinct_colors() -> Result<()> {
     scene.finish();
 
     let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
-    assert_eq!(image.dimensions(), (64, 32));
+    assert_eq!(image.size(), device_size(64, 32));
     assert_pixel(&image, 8, 16, RED);
     assert_pixel(&image, 24, 16, RED);
     assert_pixel(&image, 40, 16, BLUE);
@@ -129,19 +129,19 @@ fn images_have_each_requested_size() -> Result<()> {
 
     // 13 px rows are 52 bytes, so readback must strip any row padding the GPU adds.
     let image = renderer.render_scene_to_image(&scene, device_size(13, 7))?;
-    assert_eq!(image.dimensions(), (13, 7));
+    assert_eq!(image.size(), device_size(13, 7));
     assert_pixel(&image, 0, 0, BLACK);
     assert_pixel(&image, 3, 3, RED);
     assert_pixel(&image, 12, 6, BLACK);
 
     let image = renderer.render_scene_to_image(&scene, device_size(17, 9))?;
-    assert_eq!(image.dimensions(), (17, 9));
+    assert_eq!(image.size(), device_size(17, 9));
     assert_pixel(&image, 3, 3, RED);
     assert_pixel(&image, 16, 8, BLACK);
 
     let image = renderer.render_scene_to_image(&Scene::default(), device_size(13, 7))?;
-    assert_eq!(image.dimensions(), (13, 7));
-    assert!(image.pixels().all(|pixel| pixel.0 == BLACK));
+    assert_eq!(image.size(), device_size(13, 7));
+    assert!(image.pixels().iter().all(|pixel| *pixel == BLACK));
     Ok(())
 }
 
@@ -171,8 +171,8 @@ fn invalid_sizes_are_rejected() -> Result<()> {
 
     let image = renderer.render_scene_to_image(&Scene::default(), device_size(4, 4))?;
     assert_eq!(
-        image.dimensions(),
-        (4, 4),
+        image.size(),
+        device_size(4, 4),
         "a rejected size leaves the renderer usable"
     );
     Ok(())
@@ -456,9 +456,14 @@ fn insert_blank_image(
     insert_image(atlas, id, size, &bytes)
 }
 
+fn rgba_pixel(image: &gpui::BgraImage, x: usize, y: usize) -> [u8; 4] {
+    let [blue, green, red, alpha] = image.pixels()[y * usize::from(image.size().width) + x];
+    [red, green, blue, alpha]
+}
+
 #[track_caller]
-fn assert_pixel(image: &image::RgbaImage, x: u32, y: u32, expected: [u8; 4]) {
-    let actual = image.get_pixel(x, y).0;
+fn assert_pixel(image: &gpui::BgraImage, x: usize, y: usize, expected: [u8; 4]) {
+    let actual = rgba_pixel(image, x, y);
     assert!(
         colors_match(actual, expected),
         "pixel ({x}, {y}) was {actual:?}, expected {expected:?}"

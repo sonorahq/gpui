@@ -1508,12 +1508,22 @@ impl WaylandConnection {
         }
     }
 
-    pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
-        self.0.borrow_mut().clipboard.read_primary()
+    pub(crate) fn invalidate_clipboard_reads(&self) {
+        self.0.borrow_mut().clipboard.invalidate_reads();
     }
 
-    pub(crate) fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
-        self.0.borrow_mut().clipboard.read()
+    pub(crate) fn read_from_primary(
+        &self,
+        preferences: &gpui::ClipboardImagePreferences,
+    ) -> Option<gpui::ClipboardItem> {
+        self.0.borrow_mut().clipboard.read_primary(preferences)
+    }
+
+    pub(crate) fn read_from_clipboard(
+        &self,
+        preferences: &gpui::ClipboardImagePreferences,
+    ) -> Option<gpui::ClipboardItem> {
+        self.0.borrow_mut().clipboard.read(preferences)
     }
 
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {

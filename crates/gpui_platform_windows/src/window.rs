@@ -106,7 +106,7 @@ pub(crate) struct WindowsWindowState {
 
 pub(crate) struct WindowsWindowInner {
     hwnd: HWND,
-    platform: Weak<WindowsPlatformInner>,
+    pub(crate) platform: Weak<WindowsPlatformInner>,
     pub(crate) destroyed: Cell<bool>,
     pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
     drop_target_helper: IDropTargetHelper,
@@ -1186,7 +1186,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     #[cfg(feature = "test-support")]
-    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
         self.state
             .renderer
             .borrow_mut()

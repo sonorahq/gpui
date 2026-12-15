@@ -68,9 +68,10 @@ impl gpui::PlatformHeadlessRenderer for D3D11HeadlessRenderer {
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> Result<image::RgbaImage> {
+    ) -> Result<gpui::BgraImage> {
         self.render(scene, size)?;
-        self.renderer.read_render_target()
+        self.renderer
+            .read_render_target(gpui::WindowBackgroundAppearance::Opaque)
     }
 
     fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {

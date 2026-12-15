@@ -38,9 +38,15 @@ pub trait ImageDecoder: Send + Sync + 'static {
     fn decode(
         &self,
         bytes: &[u8],
-        format: Option<ImageFormat>,
+        format: Option<&ImageFormat>,
         limits: ImageDecodeLimits,
     ) -> Result<Option<RenderImage>>;
+
+    /// Declared raster formats this decoder accepts, most preferred first.
+    /// This does not restrict which encoded images the clipboard can carry.
+    fn formats(&self) -> &[ImageFormat] {
+        &[]
+    }
 
     /// Raster extensions without leading dots, excluding SVG.
     fn extensions(&self) -> &'static [&'static str] {
@@ -56,7 +62,7 @@ impl ImageDecoder for DefaultImageDecoder {
     fn decode(
         &self,
         _: &[u8],
-        _: Option<ImageFormat>,
+        _: Option<&ImageFormat>,
         _: ImageDecodeLimits,
     ) -> Result<Option<RenderImage>> {
         Ok(None)
@@ -93,15 +99,14 @@ pub struct RenderImageParams {
     pub frame_index: usize,
 }
 
-/// A full frame of tightly packed, straight-alpha BGRA8 pixels.
-#[derive(Clone, Debug)]
-pub struct ImageFrame {
+/// Tightly packed, straight-alpha BGRA8 pixels in top-to-bottom row order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BgraImage {
     size: Size<DevicePixels>,
     pixels: Vec<u8>,
-    delay: Duration,
 }
 
-impl ImageFrame {
+impl BgraImage {
     /// Dimensions in device pixels.
     pub fn size(&self) -> Size<DevicePixels> {
         self.size
@@ -112,8 +117,27 @@ impl ImageFrame {
         &self.pixels
     }
 
+    /// Returns the pixels as `[blue, green, red, alpha]` arrays in row-major order.
+    pub fn pixels(&self) -> &[[u8; 4]] {
+        self.pixels.as_chunks().0
+    }
+
+    /// Returns the backing BGRA8 buffer without copying.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.pixels
+    }
+
+    /// Converts the premultiplied BGRA8 output of a transparent render target in place.
+    pub fn from_premultiplied_bgra(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self> {
+        let mut image = Self::from_bgra(width, height, pixels)?;
+        for pixel in image.pixels.chunks_exact_mut(4) {
+            crate::color::unpremultiply(pixel);
+        }
+        Ok(image)
+    }
+
     /// Takes ownership of exactly `width * height * 4` bytes without copying.
-    pub fn from_bgra(width: u32, height: u32, pixels: Vec<u8>, delay: Duration) -> Result<Self> {
+    pub fn from_bgra(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self> {
         anyhow::ensure!(
             width > 0
                 && height > 0
@@ -127,8 +151,36 @@ impl ImageFrame {
                 DevicePixels(height.try_into()?),
             ),
             pixels,
+        })
+    }
+}
+
+/// One full image and its playback duration.
+#[derive(Clone, Debug)]
+pub struct ImageFrame {
+    /// The frame's pixels.
+    pub image: BgraImage,
+    /// Time to display this frame.
+    pub delay: Duration,
+}
+
+impl ImageFrame {
+    /// Takes ownership of a tightly packed BGRA8 frame.
+    pub fn from_bgra(width: u32, height: u32, pixels: Vec<u8>, delay: Duration) -> Result<Self> {
+        Ok(Self {
+            image: BgraImage::from_bgra(width, height, pixels)?,
             delay,
         })
+    }
+
+    /// Dimensions in device pixels.
+    pub fn size(&self) -> Size<DevicePixels> {
+        self.image.size()
+    }
+
+    /// Tightly packed BGRA8 pixels in row-major order.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.image.as_bytes()
     }
 }
 
@@ -179,16 +231,14 @@ impl RenderImage {
 
     /// Convert this image into a byte slice.
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
-        self.data
-            .get(frame_index)
-            .map(|frame| frame.pixels.as_slice())
+        self.data.get(frame_index).map(ImageFrame::as_bytes)
     }
 
     /// Get the size of this image, in pixels.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
         self.data
             .get(frame_index)
-            .map(|frame| frame.size)
+            .map(ImageFrame::size)
             .unwrap_or_default()
     }
 
@@ -216,7 +266,7 @@ impl fmt::Debug for RenderImage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImageData")
             .field("id", &self.id)
-            .field("size", &self.data.first().map(|f| f.size))
+            .field("size", &self.data.first().map(ImageFrame::size))
             .finish()
     }
 }
@@ -224,6 +274,16 @@ impl fmt::Debug for RenderImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transparent_readback_preserves_bgra_order_and_reuses_the_buffer() {
+        let pixels = vec![16, 32, 85, 85, 0, 0, 0, 0, 1, 2, 3, 255];
+        let ptr = pixels.as_ptr();
+        let image = BgraImage::from_premultiplied_bgra(3, 1, pixels).unwrap();
+        assert_eq!(image.pixels(), &[[48, 96, 255, 85], [0; 4], [1, 2, 3, 255]]);
+        let pixels = image.into_bytes();
+        assert_eq!(pixels.as_ptr(), ptr);
+    }
 
     #[test]
     fn frames_require_exactly_four_bytes_per_pixel() {

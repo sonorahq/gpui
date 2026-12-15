@@ -65,7 +65,6 @@ libc.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 smallvec.workspace = true
-strum.workspace = true
 url.workspace = true
 uuid.workspace = true
 
