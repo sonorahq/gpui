@@ -182,25 +182,15 @@ impl WindowsWindowInner {
             self.state.scale_factor.get(),
         );
         self.state.origin.set(origin);
-        let size = self.state.logical_size.get();
-        let center_x = origin.x.as_f32() + size.width.as_f32() / 2.;
-        let center_y = origin.y.as_f32() + size.height.as_f32() / 2.;
-        let monitor_bounds = self.state.display.get().bounds();
-        if center_x < monitor_bounds.left().as_f32()
-            || center_x > monitor_bounds.right().as_f32()
-            || center_y < monitor_bounds.top().as_f32()
-            || center_y > monitor_bounds.bottom().as_f32()
-        {
-            // center of the window may have moved to another monitor
-            let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
-            // minimize the window can trigger this event too, in this case,
-            // monitor is invalid, we do nothing.
-            if !monitor.is_invalid() && self.state.display.get().handle != monitor {
-                // we will get the same monitor if we only have one
-                self.set_display(WindowsDisplay::new(
-                    WindowsDisplay::display_id_for_monitor(monitor),
-                )?);
-            }
+        // WM_MOVE can precede WM_SIZE, as when restoring a maximized window, so
+        // the previous client size can't tell whether the window changed monitor.
+        // SAFETY: `handle` is the live HWND receiving WM_MOVE on its UI thread.
+        let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
+        // Minimizing also sends WM_MOVE, with no monitor.
+        if !monitor.is_invalid() && self.state.display.get().handle != monitor {
+            self.set_display(WindowsDisplay::new(
+                WindowsDisplay::display_id_for_monitor(monitor),
+            )?);
         }
         if let Some(mut callback) = self.state.callbacks.moved.take() {
             callback();
