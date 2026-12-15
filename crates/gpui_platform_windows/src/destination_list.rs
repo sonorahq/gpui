@@ -19,50 +19,54 @@ use windows::{
     core::{GUID, HSTRING, Interface},
 };
 
-use gpui::{Action, MenuItem, SharedString};
+use gpui::{Action, BackgroundExecutor, MenuItem, SharedString, Task};
+use gpui_util::ResultExt;
 
+#[derive(Default)]
 pub(crate) struct JumpList {
-    pub(crate) dock_menus: Vec<DockMenuItem>,
-    pub(crate) recent_workspaces: Arc<[SmallVec<[PathBuf; 2]>]>,
+    actions: Vec<Box<dyn Action>>,
+    recent_workspaces: Arc<[SmallVec<[PathBuf; 2]>]>,
 }
 
 impl JumpList {
-    pub(crate) fn new() -> Self {
-        Self {
-            dock_menus: Vec::default(),
-            recent_workspaces: Arc::default(),
-        }
+    pub(crate) fn action(&self, index: usize) -> Option<Box<dyn Action>> {
+        self.actions.get(index).map(|action| action.boxed_clone())
     }
-}
 
-pub(crate) struct DockMenuItem {
-    pub(crate) name: SharedString,
-    pub(crate) description: SharedString,
-    pub(crate) action: Box<dyn Action>,
-}
-
-impl DockMenuItem {
-    pub(crate) fn new(item: MenuItem) -> anyhow::Result<Self> {
-        match item {
-            MenuItem::Action { name, action, .. } => Ok(Self {
-                name: name.clone(),
-                description: if name == "New Window" {
-                    "Opens a new window".into()
-                } else {
-                    name
-                },
-                action,
-            }),
-            _ => anyhow::bail!("Only `MenuItem::Action` is supported for dock menu on Windows."),
+    pub(crate) fn update(
+        &mut self,
+        executor: BackgroundExecutor,
+        menus: Vec<MenuItem>,
+        entries: Option<Vec<SmallVec<[PathBuf; 2]>>>,
+    ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
+        if let Some(entries) = entries {
+            self.recent_workspaces = entries.into();
         }
+        let (names, actions): (Vec<_>, _) = menus
+            .into_iter()
+            .filter_map(|item| match item {
+                MenuItem::Action { name, action, .. } => Some((name, action)),
+                MenuItem::Separator | MenuItem::Submenu(_) | MenuItem::SystemMenu(_) => {
+                    log::error!("Only `MenuItem::Action` is supported for dock menu on Windows.");
+                    None
+                }
+            })
+            .unzip();
+        self.actions = actions;
+        let recent_workspaces = self.recent_workspaces.clone();
+        executor.spawn(async move {
+            update_jump_list(&recent_workspaces, &names)
+                .log_err()
+                .unwrap_or_default()
+        })
     }
 }
 
 // This code is based on the example from Microsoft:
 // https://github.com/microsoft/Windows-classic-samples/blob/main/Samples/Win7Samples/winui/shell/appshellintegration/RecipePropertyHandler/RecipePropertyHandler.cpp
-pub(crate) fn update_jump_list(
+fn update_jump_list(
     recent_workspaces: &[SmallVec<[PathBuf; 2]>],
-    dock_menus: &[(SharedString, SharedString)],
+    dock_menus: &[SharedString],
 ) -> anyhow::Result<Vec<SmallVec<[PathBuf; 2]>>> {
     let (list, removed) = create_destination_list()?;
     add_recent_folders(&list, recent_workspaces, removed.as_ref())?;
@@ -115,17 +119,17 @@ fn create_destination_list() -> anyhow::Result<(ICustomDestinationList, Vec<Smal
     Ok((list, removed))
 }
 
-fn add_dock_menu(
-    list: &ICustomDestinationList,
-    dock_menus: &[(SharedString, SharedString)],
-) -> anyhow::Result<()> {
+fn add_dock_menu(list: &ICustomDestinationList, dock_menus: &[SharedString]) -> anyhow::Result<()> {
     unsafe {
         let tasks: IObjectCollection =
             CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)?;
-        for (idx, (name, description)) in dock_menus.iter().enumerate() {
-            let argument = HSTRING::from(format!("--dock-action {}", idx));
-            let description = HSTRING::from(description.as_str());
+        for (idx, name) in dock_menus.iter().enumerate() {
+            let argument = HSTRING::from(format!("--dock-action {idx}"));
             let display = name.as_str();
+            let description = HSTRING::from(match display {
+                "New Window" => "Opens a new window",
+                name => name,
+            });
             let task = create_shell_link(argument, description, None, display)?;
             tasks.AddObject(&task)?;
         }

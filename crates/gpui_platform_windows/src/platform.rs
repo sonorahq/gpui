@@ -35,7 +35,7 @@ use windows::{
 };
 
 use crate::clipboard::{read_from_clipboard, write_to_clipboard};
-use crate::destination_list::{DockMenuItem, JumpList, update_jump_list};
+use crate::destination_list::JumpList;
 use crate::direct_write::DirectWriteTextSystem;
 use crate::dispatcher::WindowsDispatcher;
 use crate::display::WindowsDisplay;
@@ -138,11 +138,9 @@ struct PlatformCallbacks {
 impl WindowsPlatformState {
     fn new() -> Result<Self> {
         let callbacks = PlatformCallbacks::default();
-        let jump_list = JumpList::new();
-
         Ok(Self {
             callbacks,
-            jump_list: RefCell::new(jump_list),
+            jump_list: RefCell::default(),
             current_cursor: Cell::new((CursorStyle::Arrow, load_cursor(CursorStyle::Arrow)?)),
             cursor_visible: Cell::new(true),
             draw_coordinator: Rc::new(DrawCoordinator::new()),
@@ -362,58 +360,6 @@ impl WindowsPlatform {
             graphics,
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
         })
-    }
-
-    fn set_dock_menus(&self, menus: Vec<MenuItem>) {
-        let mut actions = Vec::new();
-        menus.into_iter().for_each(|menu| {
-            if let Some(dock_menu) = DockMenuItem::new(menu).log_err() {
-                actions.push(dock_menu);
-            }
-        });
-        self.inner.state.jump_list.borrow_mut().dock_menus = actions;
-        let borrow = self.inner.state.jump_list.borrow();
-        let dock_menus = borrow
-            .dock_menus
-            .iter()
-            .map(|menu| (menu.name.clone(), menu.description.clone()))
-            .collect::<Vec<_>>();
-        let recent_workspaces = borrow.recent_workspaces.clone();
-        self.foreground_executor
-            .background_executor()
-            .spawn(async move {
-                update_jump_list(&recent_workspaces, &dock_menus).log_err();
-            })
-            .detach();
-    }
-
-    fn update_jump_list(
-        &self,
-        menus: Vec<MenuItem>,
-        entries: Vec<SmallVec<[PathBuf; 2]>>,
-    ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
-        let mut actions = Vec::new();
-        menus.into_iter().for_each(|menu| {
-            if let Some(dock_menu) = DockMenuItem::new(menu).log_err() {
-                actions.push(dock_menu);
-            }
-        });
-        let mut jump_list = self.inner.state.jump_list.borrow_mut();
-        jump_list.dock_menus = actions;
-        jump_list.recent_workspaces = entries.into();
-        let dock_menus = jump_list
-            .dock_menus
-            .iter()
-            .map(|menu| (menu.name.clone(), menu.description.clone()))
-            .collect::<Vec<_>>();
-        let recent_workspaces = jump_list.recent_workspaces.clone();
-        self.foreground_executor
-            .background_executor()
-            .spawn(async move {
-                update_jump_list(&recent_workspaces, &dock_menus)
-                    .log_err()
-                    .unwrap_or_default()
-            })
     }
 
     fn find_current_active_window(&self) -> Option<HWND> {
@@ -965,7 +911,12 @@ impl Platform for WindowsPlatform {
     }
 
     fn set_dock_menu(&self, menus: Vec<MenuItem>, _keymap: &Keymap) {
-        self.set_dock_menus(menus);
+        self.inner
+            .state
+            .jump_list
+            .borrow_mut()
+            .update(self.foreground_executor.background_executor(), menus, None)
+            .detach();
     }
 
     fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>) {
@@ -1155,7 +1106,11 @@ impl Platform for WindowsPlatform {
         menus: Vec<MenuItem>,
         entries: Vec<SmallVec<[PathBuf; 2]>>,
     ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
-        self.update_jump_list(menus, entries)
+        self.inner.state.jump_list.borrow_mut().update(
+            self.foreground_executor.background_executor(),
+            menus,
+            Some(entries),
+        )
     }
 }
 
@@ -1454,14 +1409,7 @@ impl WindowsPlatformInner {
     }
 
     fn handle_dock_action_event(&self, action_idx: usize) -> Option<isize> {
-        let Some(action) = self
-            .state
-            .jump_list
-            .borrow()
-            .dock_menus
-            .get(action_idx)
-            .map(|dock_menu| dock_menu.action.boxed_clone())
-        else {
+        let Some(action) = self.state.jump_list.borrow().action(action_idx) else {
             log::error!("Dock menu for index {action_idx} not found");
             return Some(1);
         };
