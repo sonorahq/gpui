@@ -1556,14 +1556,11 @@ impl WindowsWindowInner {
         let graphics = lparam.0 as *const GraphicsSession;
         // The sender keeps the graphics handle alive for the synchronous message.
         let graphics = unsafe { &*graphics };
-        match &mut *self.state.renderer.borrow_mut() {
-            crate::graphics::GraphicsRenderer::D3D11(renderer) => {
-                if let Err(err) = graphics.recover_renderer(renderer) {
-                    panic!("Device lost: {err}");
-                }
-            }
-            #[cfg(test)]
-            crate::graphics::GraphicsRenderer::Unrendered => return Some(0),
+        let Some(result) = self.state.renderer.borrow_mut().recover(graphics) else {
+            return Some(0);
+        };
+        if let Err(err) = result {
+            panic!("Device lost: {err}");
         }
         // Make sure the first `draw_window` after recovery (whether it comes
         // from the forced WM_GPUI_FORCE_UPDATE_WINDOW or a stray WM_PAINT in

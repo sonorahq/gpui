@@ -73,6 +73,15 @@ pub(crate) enum GraphicsRenderer {
 }
 
 impl GraphicsRenderer {
+    #[cfg(feature = "d3d11")]
+    pub(crate) fn recover(&mut self, session: &GraphicsSession) -> Option<Result<()>> {
+        match self {
+            Self::D3D11(renderer) => Some(session.recover_renderer(renderer)),
+            #[cfg(test)]
+            Self::Unrendered => None,
+        }
+    }
+
     pub(crate) fn mark_drawable(&mut self) {
         match *self {
             #[cfg(feature = "d3d11")]
