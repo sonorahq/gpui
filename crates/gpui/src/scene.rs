@@ -1,15 +1,17 @@
 // todo("windows"): remove
 #![cfg_attr(windows, allow(dead_code))]
 
+mod bounds_tree;
+
+use bounds_tree::BoundsTree;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
-    NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
-    bounds_tree::BoundsTree,
+    NativeViewId, Path, PathCurve, PathTile, Pixels, Point, ScaledPixels, TimedTransformation,
+    TransformationMatrix, path::PathTiles,
 };
-use gpui_util::canonical_float_bits;
 use smallvec::SmallVec;
 use std::{
     collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
@@ -536,7 +538,7 @@ pub fn quad_depth(quad_id: u32, scale: f32) -> f32 {
     ),
     allow(dead_code)
 )]
-pub(crate) enum PrimitiveKind {
+enum PrimitiveKind {
     Shadow,
     #[default]
     Quad,
@@ -602,7 +604,7 @@ pub enum Primitive {
 
 #[expect(missing_docs)]
 impl Primitive {
-    pub(crate) fn kind(&self) -> PrimitiveKind {
+    fn kind(&self) -> PrimitiveKind {
         match self {
             Primitive::Shadow(_) => PrimitiveKind::Shadow,
             Primitive::Quad(_) => PrimitiveKind::Quad,
@@ -1039,148 +1041,6 @@ pub enum BorderStyle {
     Dashed = 1,
 }
 
-/// A data type representing a 2 dimensional transformation that can be applied to an element.
-#[derive(Debug, Clone, Copy)]
-#[repr(C)]
-pub struct TransformationMatrix {
-    /// 2x2 matrix containing rotation and scale,
-    /// stored row-major
-    pub rotation_scale: [[f32; 2]; 2],
-    /// translation vector
-    pub translation: [f32; 2],
-}
-
-impl PartialEq for TransformationMatrix {
-    fn eq(&self, other: &Self) -> bool {
-        let Self {
-            rotation_scale,
-            translation,
-        } = self;
-        rotation_scale.map(|row| row.map(canonical_float_bits))
-            == other
-                .rotation_scale
-                .map(|row| row.map(canonical_float_bits))
-            && translation.map(canonical_float_bits) == other.translation.map(canonical_float_bits)
-    }
-}
-
-impl Eq for TransformationMatrix {}
-
-impl TransformationMatrix {
-    /// The unit matrix, has no effect.
-    pub fn unit() -> Self {
-        Self {
-            rotation_scale: [[1.0, 0.0], [0.0, 1.0]],
-            translation: [0.0, 0.0],
-        }
-    }
-
-    /// Move the origin by a given point
-    pub fn translate(self, point: Point<ScaledPixels>) -> Self {
-        self.compose(Self {
-            rotation_scale: [[1.0, 0.0], [0.0, 1.0]],
-            translation: [point.x.0, point.y.0],
-        })
-    }
-
-    /// Clockwise rotation in radians around the origin
-    pub fn rotate(self, angle: Radians) -> Self {
-        self.compose(Self {
-            rotation_scale: [
-                [angle.0.cos(), -angle.0.sin()],
-                [angle.0.sin(), angle.0.cos()],
-            ],
-            translation: [0.0, 0.0],
-        })
-    }
-
-    /// Scale around the origin
-    pub fn scale(self, size: Size<f32>) -> Self {
-        self.compose(Self {
-            rotation_scale: [[size.width, 0.0], [0.0, size.height]],
-            translation: [0.0, 0.0],
-        })
-    }
-
-    /// Perform matrix multiplication with another transformation
-    /// to produce a new transformation that is the result of
-    /// applying both transformations: first, `other`, then `self`.
-    #[inline]
-    pub fn compose(self, other: TransformationMatrix) -> TransformationMatrix {
-        if other == Self::unit() {
-            return self;
-        }
-        // Perform matrix multiplication
-        TransformationMatrix {
-            rotation_scale: [
-                [
-                    self.rotation_scale[0][0] * other.rotation_scale[0][0]
-                        + self.rotation_scale[0][1] * other.rotation_scale[1][0],
-                    self.rotation_scale[0][0] * other.rotation_scale[0][1]
-                        + self.rotation_scale[0][1] * other.rotation_scale[1][1],
-                ],
-                [
-                    self.rotation_scale[1][0] * other.rotation_scale[0][0]
-                        + self.rotation_scale[1][1] * other.rotation_scale[1][0],
-                    self.rotation_scale[1][0] * other.rotation_scale[0][1]
-                        + self.rotation_scale[1][1] * other.rotation_scale[1][1],
-                ],
-            ],
-            translation: [
-                self.translation[0]
-                    + self.rotation_scale[0][0] * other.translation[0]
-                    + self.rotation_scale[0][1] * other.translation[1],
-                self.translation[1]
-                    + self.rotation_scale[1][0] * other.translation[0]
-                    + self.rotation_scale[1][1] * other.translation[1],
-            ],
-        }
-    }
-
-    /// The smallest bounds that contain `bounds` once it is transformed.
-    pub(crate) fn transform_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
-        if *self == Self::unit() {
-            return bounds;
-        }
-        let [[xx, xy], [yx, yy]] = self.rotation_scale;
-        let [translate_x, translate_y] = self.translation;
-        let corners = [
-            bounds.origin,
-            bounds.top_right(),
-            bounds.bottom_left(),
-            bounds.bottom_right(),
-        ]
-        .map(|corner| {
-            Point::new(
-                ScaledPixels(xx * corner.x.0 + xy * corner.y.0 + translate_x),
-                ScaledPixels(yx * corner.x.0 + yy * corner.y.0 + translate_y),
-            )
-        });
-        let [first, rest @ ..] = corners;
-        let top_left = rest.iter().fold(first, |min, corner| min.min(corner));
-        let bottom_right = rest.iter().fold(first, |max, corner| max.max(corner));
-        Bounds::from_corners(top_left, bottom_right)
-    }
-
-    /// Apply transformation to a point, mainly useful for debugging
-    pub fn apply(&self, point: Point<Pixels>) -> Point<Pixels> {
-        let input = [point.x.0, point.y.0];
-        let mut output = self.translation;
-        for (i, output_cell) in output.iter_mut().enumerate() {
-            for (k, input_cell) in input.iter().enumerate() {
-                *output_cell += self.rotation_scale[i][k] * *input_cell;
-            }
-        }
-        Point::new(output[0].into(), output[1].into())
-    }
-}
-
-impl Default for TransformationMatrix {
-    fn default() -> Self {
-        Self::unit()
-    }
-}
-
 #[derive(Copy, Clone, Debug)]
 #[repr(C)]
 #[expect(missing_docs)]
@@ -1329,18 +1189,6 @@ impl From<PaintNativeView> for Primitive {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-#[expect(missing_docs)]
-pub struct PathCurve {
-    pub p0: Point<f32>,
-    pub p1: Point<f32>,
-    pub a: Point<f32>,
-    pub b: Point<f32>,
-    pub sign: f32,
-    pub pad: u32, // align to 8 bytes
-}
-
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 #[expect(missing_docs)]
@@ -1351,21 +1199,6 @@ pub struct PathPaint {
     pub color: Background,
     pub even_odd: PaddedBool32,
     pub pad: u32, // align to 8 bytes
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-#[expect(missing_docs)]
-pub struct PathTile {
-    pub paint: u32,
-    pub curve_start: u32,
-    pub curve_count: u32,
-    pub backdrop: i32,
-    pub top_left: Point<f32>,
-    pub bottom_right: Point<f32>,
-    pub reference: Point<f32>,
-    pub curves_top_left: Point<f32>,
-    pub curves_bottom_right: Point<f32>,
 }
 
 #[derive(Clone, Debug)]

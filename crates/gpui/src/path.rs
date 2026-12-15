@@ -1,14 +1,17 @@
+mod winding;
+
 use anyhow::{Error, bail};
 use etagere::euclid::{Point2D, Vector2D};
 use lyon_path::geom::{Angle, CubicBezierSegment, QuadraticBezierSegment};
 use lyon_path::math::{Vector, vector};
 use lyon_path::traits::SvgPathBuilder;
 use lyon_path::{ArcFlags, Event, Polygon};
+pub(crate) use winding::PathTiles;
 
 pub use lyon_path::math::Transform;
 pub use lyon_path::{FillRule, LineCap, LineJoin};
 
-use crate::{PathCurve, PathTiles, Pixels, Point, point, px};
+use crate::{Pixels, Point, point, px};
 use std::sync::Arc;
 
 /// Style of the PathBuilder
@@ -287,7 +290,7 @@ impl PathBuilder {
     }
 
     /// The closed contours to fill, and the rule to fill them by.
-    pub(crate) fn outline(self) -> Result<(Vec<PathCurve>, FillRule), Error> {
+    fn outline(self) -> Result<(Vec<PathCurve>, FillRule), Error> {
         let path = if let Some(transform) = self.transform {
             self.raw.build().transformed(&transform)
         } else {
@@ -382,6 +385,33 @@ impl PathBuilder {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct PathCurve {
+    pub p0: Point<f32>,
+    pub p1: Point<f32>,
+    pub a: Point<f32>,
+    pub b: Point<f32>,
+    pub sign: f32,
+    pub pad: u32, // align to 8 bytes
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct PathTile {
+    pub paint: u32,
+    pub curve_start: u32,
+    pub curve_count: u32,
+    pub backdrop: i32,
+    pub top_left: Point<f32>,
+    pub bottom_right: Point<f32>,
+    pub reference: Point<f32>,
+    pub curves_top_left: Point<f32>,
+    pub curves_bottom_right: Point<f32>,
+}
+
 /// A filled path, ready to paint. Build one with [`PathBuilder`].
 #[derive(Clone, Debug)]
 pub struct Path {
@@ -391,7 +421,7 @@ pub struct Path {
 }
 
 impl Path {
-    pub(crate) fn from_curves(curves: Vec<PathCurve>, fill_rule: FillRule) -> Self {
+    fn from_curves(curves: Vec<PathCurve>, fill_rule: FillRule) -> Self {
         Self {
             curves: curves.into(),
             even_odd: matches!(fill_rule, FillRule::EvenOdd),
@@ -405,13 +435,13 @@ impl Path {
     /// Bin the curves into tiles in device pixels, for painting at the given
     /// display scale.
     pub(crate) fn bin(&self, scale: f32) -> PathTiles {
-        crate::path_winding::bin(&self.curves, self.even_odd, scale)
+        winding::bin(&self.curves, self.even_odd, scale)
     }
 }
 
 /// A path's contours as monotone curves, collected by [`PathBuilder`].
 #[derive(Default)]
-pub(crate) struct Outline {
+struct Outline {
     curves: Vec<PathCurve>,
     start: Point<f32>,
     current: Point<f32>,
@@ -428,7 +458,7 @@ impl Outline {
     }
 
     /// Close the current contour and start a new one at the given point.
-    pub(crate) fn move_to(&mut self, to: Point<f32>) {
+    fn move_to(&mut self, to: Point<f32>) {
         if !self.accepts(&[to]) {
             return;
         }
@@ -437,14 +467,14 @@ impl Outline {
         self.current = to;
     }
 
-    pub(crate) fn line_to(&mut self, to: Point<f32>) {
+    fn line_to(&mut self, to: Point<f32>) {
         if self.accepts(&[to]) && to != self.current {
             self.curves.push(PathCurve::line(self.current, to));
             self.current = to;
         }
     }
 
-    pub(crate) fn curve_to(&mut self, to: Point<f32>, ctrl: Point<f32>) {
+    fn curve_to(&mut self, to: Point<f32>, ctrl: Point<f32>) {
         if !self.accepts(&[to, ctrl]) || (to == self.current && ctrl == self.current) {
             return;
         }
@@ -452,7 +482,7 @@ impl Outline {
         self.current = to;
     }
 
-    pub(crate) fn cubic_to(&mut self, to: Point<f32>, ctrl1: Point<f32>, ctrl2: Point<f32>) {
+    fn cubic_to(&mut self, to: Point<f32>, ctrl1: Point<f32>, ctrl2: Point<f32>) {
         /// Maximum error, in logical pixels.
         const TOLERANCE: f32 = 0.25;
         if !self.accepts(&[to, ctrl1, ctrl2]) {
@@ -474,13 +504,13 @@ impl Outline {
     }
 
     /// Close the current contour with a straight line back to its start.
-    pub(crate) fn close(&mut self) {
+    fn close(&mut self) {
         let start = self.start;
         self.line_to(start);
     }
 
     /// The curves, with every contour closed.
-    pub(crate) fn into_curves(mut self) -> Result<Vec<PathCurve>, Error> {
+    fn into_curves(mut self) -> Result<Vec<PathCurve>, Error> {
         if self.non_finite {
             bail!("path has a non-finite point");
         }

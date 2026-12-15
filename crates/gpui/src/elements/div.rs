@@ -40,7 +40,7 @@ use std::{
     time::Duration,
 };
 
-use super::{ImageCacheProvider, uniform_list::UniformChildBounds};
+use crate::{ImageCacheProvider, elements::uniform_list::UniformChildBounds};
 
 #[cfg(feature = "stacker")]
 type StackSafe<T> = stacksafe::StackSafe<T>;

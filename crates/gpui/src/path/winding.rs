@@ -98,7 +98,7 @@ impl PathTiles {
     }
 }
 
-pub(crate) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles {
+pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles {
     debug_assert!(scale > 0.0 && scale.is_finite(), "invalid scale {scale}");
     if curves.is_empty() {
         return PathTiles::default();
@@ -706,7 +706,7 @@ fn monotone_quadratic_root(a: f32, b: f32, c: f32, direction: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::{
-        ContentMask, Outline, PaintedPath, Path, PathBuilder, Pixels, Scene, black, px, size,
+        ContentMask, PaintedPath, Path, PathBuilder, Pixels, Scene, black, path::Outline, px, size,
     };
     use gpui_util::collections::FxHashMap;
 

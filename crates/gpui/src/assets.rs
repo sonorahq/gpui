@@ -9,8 +9,20 @@ use std::{
     time::Duration,
 };
 
+mod image;
 #[cfg(feature = "image")]
 mod image_adapter;
+mod image_cache;
+mod image_loader;
+mod image_source;
+
+pub use image::Image;
+pub use image_cache::{
+    AnyImageCache, ImageCache, ImageCacheItem, ImageCacheProvider, RetainAllImageCache,
+    RetainAllImageCacheProvider, retain_all,
+};
+pub use image_loader::{ImageAssetLoader, ImageCacheError, ImgResourceLoader};
+pub use image_source::ImageSource;
 
 /// Allocation limits a decoder must enforce before allocating pixel buffers.
 #[derive(Clone, Copy, Debug)]

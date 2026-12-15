@@ -74,7 +74,7 @@ fn heuristic_center(min: i32, max: i32) -> f32 {
 /// Search pruning requires each internal slot's key to equal its child's
 /// maximum key exactly, though its bounds may be looser.
 #[derive(Debug, Default)]
-pub(crate) struct BoundsTree {
+pub(super) struct BoundsTree {
     /// From largest to smallest bounds.
     tiers: [PageTree; TIER_COUNT],
     /// The union of every stored bounds.
@@ -727,7 +727,7 @@ impl PageTree {
 
 impl BoundsTree {
     /// Clears all bounds from the tree.
-    pub(crate) fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         for tier in &mut self.tiers {
             tier.clear();
         }
@@ -744,7 +744,7 @@ impl BoundsTree {
     /// bounds that intersect with the new bounds. The new bounds share that
     /// maximum ordering instead if every intersecting bounds there has a kind
     /// of at most `max_shared_kind`, since those are drawn first.
-    pub(crate) fn insert(
+    pub(super) fn insert(
         &mut self,
         new_bounds: Bounds<ScaledPixels>,
         kind: PrimitiveKind,
