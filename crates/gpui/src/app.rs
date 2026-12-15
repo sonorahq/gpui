@@ -981,7 +981,7 @@ enum PlatformOwnedDragState {
 /// Other [Context] derefs to this type.
 /// You need a reference to an `App` to access the state of a [Entity].
 pub struct App {
-    pub(crate) this: Weak<AppCell>,
+    this: Weak<AppCell>,
     pub(crate) platform: Rc<dyn Platform>,
     text_system: Arc<TextSystem>,
 
@@ -995,39 +995,39 @@ pub struct App {
     #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
     hang_monitor: Option<crate::profiler::hang::HangMonitor>,
     pub(crate) entities: EntityMap,
-    pub(crate) new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
+    new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
-    pub(crate) window_handles: FxHashMap<WindowId, AnyWindowHandle>,
+    window_handles: FxHashMap<WindowId, AnyWindowHandle>,
     pub(crate) focus_handles: Arc<RwLock<FocusMap>>,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
     menus: RefCell<Option<Vec<Menu>>>,
-    pub(crate) keyboard_layout: Box<dyn PlatformKeyboardLayout>,
-    pub(crate) keyboard_mapper: Rc<dyn PlatformKeyboardMapper>,
+    keyboard_layout: Box<dyn PlatformKeyboardLayout>,
+    keyboard_mapper: Rc<dyn PlatformKeyboardMapper>,
     pub(crate) global_action_listeners:
         TypeIdHashMap<Vec<Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Self)>>>,
     pending_effects: VecDeque<Effect>,
 
-    pub(crate) observers: SubscriberSet<EntityId, Handler>,
-    pub(crate) event_listeners: SubscriberSet<EntityId, (TypeId, Listener)>,
+    observers: SubscriberSet<EntityId, Handler>,
+    event_listeners: SubscriberSet<EntityId, (TypeId, Listener)>,
     pub(crate) keystroke_observers: SingleSubscriberSet<KeystrokeObserver>,
     pub(crate) keystroke_interceptors: SingleSubscriberSet<KeystrokeObserver>,
-    pub(crate) keyboard_layout_observers: SingleSubscriberSet<Handler>,
-    pub(crate) text_scale_factor_observers: SingleSubscriberSet<Handler>,
+    keyboard_layout_observers: SingleSubscriberSet<Handler>,
+    text_scale_factor_observers: SingleSubscriberSet<Handler>,
     missing_glyph_callback: Rc<MissingGlyphCallbackSlot>,
-    pub(crate) thermal_state_observers: SingleSubscriberSet<Handler>,
-    pub(crate) display_observers: SingleSubscriberSet<DisplayHandler>,
+    thermal_state_observers: SingleSubscriberSet<Handler>,
+    display_observers: SingleSubscriberSet<DisplayHandler>,
     /// The connected displays, as of the platform's last display change
     /// notification.
     displays: FxHashMap<DisplayId, DisplayState>,
-    pub(crate) system_sleep_observers: SingleSubscriberSet<Handler>,
+    system_sleep_observers: SingleSubscriberSet<Handler>,
     pub(crate) system_wake_observers: SingleSubscriberSet<Handler>,
     app_lifecycle_observers: SingleSubscriberSet<AppLifecycleHandler>,
     memory_warning_observers: SingleSubscriberSet<Handler>,
     pub(crate) release_listeners: SubscriberSet<EntityId, ReleaseListener>,
     pub(crate) global_observers: SubscriberSet<TypeId, Handler>,
-    pub(crate) quit_observers: SingleSubscriberSet<QuitHandler>,
-    pub(crate) restart_observers: SingleSubscriberSet<Handler>,
-    pub(crate) window_closed_observers: SingleSubscriberSet<WindowClosedHandler>,
+    quit_observers: SingleSubscriberSet<QuitHandler>,
+    restart_observers: SingleSubscriberSet<Handler>,
+    window_closed_observers: SingleSubscriberSet<WindowClosedHandler>,
 
     /// Per-App element arena. This isolates element allocations between different
     /// App instances (important for tests where multiple Apps run concurrently).
@@ -1038,16 +1038,16 @@ pub struct App {
     /// exclusively, which is undefined behavior.
     pub(crate) element_arena: Rc<RefCell<Arena>>,
     /// Per-App event arena.
-    pub(crate) event_arena: Arena,
+    event_arena: Arena,
 
     // Drop globals last. We need to ensure all tasks owned by entities and
     // callbacks are marked cancelled at this point as this will also shutdown
     // the tokio runtime. As any task attempting to spawn a blocking tokio task,
     // might panic.
-    pub(crate) globals_by_type: TypeIdHashMap<Box<dyn Any>>,
+    globals_by_type: TypeIdHashMap<Box<dyn Any>>,
 
     // assets
-    pub(crate) loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
+    loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
     asset_source: Arc<dyn AssetSource>,
     file_system: Arc<dyn FileSystem>,
     image_decoder: Arc<dyn crate::ImageDecoder>,
@@ -1055,29 +1055,28 @@ pub struct App {
     http_client: Arc<dyn HttpClient>,
 
     // below is plain data, the drop order is insignificant here
-    pub(crate) pending_notifications: FxHashSet<EntityId>,
-    pub(crate) pending_global_notifications: TypeIdHashSet,
-    pub(crate) restart_path: Option<PathBuf>,
-    pub(crate) restart_arguments: Vec<OsString>,
+    pending_notifications: FxHashSet<EntityId>,
+    pending_global_notifications: TypeIdHashSet,
+    restart_path: Option<PathBuf>,
+    restart_arguments: Vec<OsString>,
     pub(crate) layout_id_buffer: Vec<LayoutId>, // We recycle this memory across layout requests.
     pub(crate) propagate_event: bool,
     pub(crate) prompt_builder: Option<PromptBuilder>,
-    pub(crate) window_invalidators_by_entity:
-        FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
-    pub(crate) tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
-    pub(crate) current_window_by_entity: FxHashMap<EntityId, WindowId>,
+    window_invalidators_by_entity: FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
+    tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
+    current_window_by_entity: FxHashMap<EntityId, WindowId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_renderer: Option<crate::InspectorRenderer>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_element_registry: InspectorElementRegistry,
     #[cfg(any(test, feature = "test-support", debug_assertions))]
-    pub(crate) name: Option<&'static str>,
+    name: Option<&'static str>,
     pub(crate) text_rendering_mode: Rc<Cell<TextRenderingMode>>,
 
-    pub(crate) window_update_stack: Vec<WindowUpdateEntry>,
+    window_update_stack: Vec<WindowUpdateEntry>,
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
-    pub(crate) reduce_motion: bool,
+    reduce_motion: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
     power_mode: PowerMode,
@@ -1573,8 +1572,7 @@ impl App {
                 let Some(Some(window)) = self.windows.get(*window_id) else {
                     return true;
                 };
-                let dispatch_tree = &window.rendered_frame.dispatch_tree;
-                dispatch_tree.view_path_reversed(entity_id).next().is_none()
+                !window.was_view_rendered(entity_id)
             })
     }
 

@@ -206,13 +206,8 @@ impl Element for Img {
                 |mut style, window, cx| {
                     let mut replacement_id = None;
 
-                    match self.source.use_data(
-                        self.image_cache
-                            .clone()
-                            .or_else(|| window.image_cache_stack.last().cloned()),
-                        window,
-                        cx,
-                    ) {
+                    let cache = window.resolve_image_cache(self.image_cache.as_ref());
+                    match self.source.use_data(cache, window, cx) {
                         Some(Ok(data)) => {
                             let frame_count = data.frame_count();
                             let max_frame_index = frame_count.saturating_sub(1);
@@ -385,13 +380,8 @@ impl Element for Img {
             window,
             cx,
             |style, window, cx| {
-                if let Some(Ok(data)) = source.use_data(
-                    self.image_cache
-                        .clone()
-                        .or_else(|| window.image_cache_stack.last().cloned()),
-                    window,
-                    cx,
-                ) {
+                let cache = window.resolve_image_cache(self.image_cache.as_ref());
+                if let Some(Ok(data)) = source.use_data(cache, window, cx) {
                     if data.frame_count() == 0 {
                         return;
                     }
