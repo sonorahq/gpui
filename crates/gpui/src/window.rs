@@ -73,6 +73,7 @@ use uuid::Uuid;
 pub(crate) mod a11y;
 mod native_view;
 mod prompts;
+mod replay;
 
 pub use a11y::A11ySubtreeBuilder;
 use native_view::NativeViewState;
@@ -1074,7 +1075,7 @@ pub(crate) struct DeferredDraw {
 }
 
 pub(crate) struct Frame {
-    pub(crate) generation: u64,
+    generation: u64,
     focus: Option<FocusId>,
     window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
@@ -1104,7 +1105,7 @@ pub(crate) struct Frame {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct PrepaintStateIndex {
+struct PrepaintStateIndex {
     hitboxes_index: usize,
     native_view_hitboxes_index: usize,
     tooltips_index: usize,
@@ -1168,7 +1169,7 @@ impl PrepaintCheckpoint {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct PaintIndex {
+struct PaintIndex {
     scene_index: usize,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds_index: usize,
@@ -1731,7 +1732,7 @@ pub struct Window {
     next_tooltip_id: TooltipId,
     tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
-    pub(crate) dirty_views: FxHashSet<EntityId>,
+    dirty_views: FxHashSet<EntityId>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -1758,13 +1759,13 @@ pub struct Window {
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     input_rate_tracker: Rc<RefCell<InputRateTracker>>,
     #[cfg(feature = "profiler")]
-    pub(crate) window_profiler: profiler::WindowProfiler,
+    window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
-    pub(crate) refreshing: bool,
+    refreshing: bool,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
@@ -3217,13 +3218,17 @@ impl Window {
     /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
     pub fn refresh(&mut self) {
         if self.invalidator.not_drawing() {
-            self.refreshing = true;
-            self.invalidator.set_dirty(
-                true,
-                #[cfg(feature = "profiler")]
-                || self.window_profiler.now(),
-            );
+            self.invalidate_for_refresh();
         }
+    }
+
+    pub(crate) fn invalidate_for_refresh(&mut self) {
+        self.refreshing = true;
+        self.invalidator.set_dirty(
+            true,
+            #[cfg(feature = "profiler")]
+            || self.window_profiler.now(),
+        );
     }
 
     /// Close this window.
@@ -4472,7 +4477,7 @@ impl Window {
         }
         self.can_use_subpixel_rendering = can_use_subpixel_rendering(self.platform_window.as_ref());
         self.invalidate_entities();
-        cx.entities.clear_accessed();
+        cx.clear_accessed_entities();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(
             false,
@@ -4480,7 +4485,7 @@ impl Window {
             || self.window_profiler.now(),
         );
         self.requested_autoscroll = None;
-        self.next_frame.generation = self.rendered_frame.generation.wrapping_add(1);
+        self.begin_replay_frame();
 
         // Restore the previously-used input handler.
         // Place it back into a None slot (left by a previous .take()) so that
@@ -4638,7 +4643,7 @@ impl Window {
         }
 
         debug_assert!(self.rendered_entity_stack.is_empty());
-        self.record_entities_accessed(cx);
+        cx.record_frame_entity_accesses(self.handle, self.invalidator.clone());
         self.reset_cursor_style(cx);
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
@@ -4664,18 +4669,6 @@ impl Window {
         // Exit the scope to obtain the arena-clear token this draw owes; the
         // scope's teardown itself happens in `ElementArenaScope::drop`.
         arena_scope.exit(&cx.element_arena)
-    }
-
-    fn record_entities_accessed(&mut self, cx: &mut App) {
-        let entities = cx.entities.take_accessed();
-        let handle = self.handle;
-        cx.record_entities_accessed(
-            handle,
-            // Try moving window invalidator into the Window
-            self.invalidator.clone(),
-            &entities,
-        );
-        cx.entities.restore_accessed(entities);
     }
 
     fn invalidate_entities(&mut self) {
@@ -5007,36 +5000,35 @@ impl Window {
                 };
                 self.next_frame.dispatch_tree.set_active_node(parent_node);
 
-                let prepaint_start = self.prepaint_index();
-                if let Some(mut element) = element {
-                    let content_mask =
-                        self.next_frame.deferred_draws[deferred_draw_ix].content_mask;
-                    let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                        self.with_rendered_view(current_view, |window| {
-                            window.with_rem_size(Some(rem_size), |window| {
-                                window.with_absolute_element_offset(absolute_offset, |window| {
-                                    window.with_content_mask(content_mask, |window| {
-                                        element.prepaint(window, cx);
-                                    });
+                let ((), prepaint_range) = self.capture_prepaint(|window| {
+                    if let Some(mut element) = element {
+                        let content_mask =
+                            window.next_frame.deferred_draws[deferred_draw_ix].content_mask;
+                        let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
+                            window.with_rendered_view(current_view, |window| {
+                                window.with_rem_size(Some(rem_size), |window| {
+                                    window.with_absolute_element_offset(
+                                        absolute_offset,
+                                        |window| {
+                                            window.with_content_mask(content_mask, |window| {
+                                                element.prepaint(window, cx);
+                                            });
+                                        },
+                                    );
                                 });
                             });
                         });
-                    });
-                    self.next_frame.deferred_draws[deferred_draw_ix].accessed_entities =
-                        accessed_entities;
-                    self.next_frame.deferred_draws[deferred_draw_ix].element = Some(element);
-                } else {
-                    cx.entities.extend_accessed(
-                        self.next_frame.deferred_draws[deferred_draw_ix]
-                            .accessed_entities
-                            .iter()
-                            .copied(),
-                    );
-                    self.reuse_prepaint(prepaint_range);
-                }
-                let prepaint_end = self.prepaint_index();
-                self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
-                    prepaint_start..prepaint_end;
+                        let deferred_draw = &mut window.next_frame.deferred_draws[deferred_draw_ix];
+                        deferred_draw.accessed_entities = accessed_entities;
+                        deferred_draw.element = Some(element);
+                    } else {
+                        cx.replay_accessed_entities(
+                            &window.next_frame.deferred_draws[deferred_draw_ix].accessed_entities,
+                        );
+                        window.reuse_prepaint(prepaint_range);
+                    }
+                });
+                self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range = prepaint_range;
             }
 
             self.element_id_stack.clear();
@@ -5070,24 +5062,24 @@ impl Window {
                 .dispatch_tree
                 .set_active_node(deferred_draw.parent_node);
 
-            let paint_start = self.paint_index();
-            let content_mask = deferred_draw.content_mask;
-            if let Some(element) = deferred_draw.element.as_mut() {
-                let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                    self.with_rendered_view(deferred_draw.current_view, |window| {
-                        window.with_content_mask(content_mask, |window| {
-                            window.with_rem_size(Some(deferred_draw.rem_size), |window| {
-                                element.paint(window, cx);
-                            });
+            let ((), paint_range) = self.capture_paint(|window| {
+                let content_mask = deferred_draw.content_mask;
+                if let Some(element) = deferred_draw.element.as_mut() {
+                    let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
+                        window.with_rendered_view(deferred_draw.current_view, |window| {
+                            window.with_content_mask(content_mask, |window| {
+                                window.with_rem_size(Some(deferred_draw.rem_size), |window| {
+                                    element.paint(window, cx);
+                                });
+                            })
                         })
-                    })
-                });
-                deferred_draw.accessed_entities.extend(accessed_entities);
-            } else {
-                self.reuse_paint(deferred_draw.paint_range.clone());
-            }
-            let paint_end = self.paint_index();
-            deferred_draw.paint_range = paint_start..paint_end;
+                    });
+                    deferred_draw.accessed_entities.extend(accessed_entities);
+                } else {
+                    window.reuse_paint(deferred_draw.paint_range.clone());
+                }
+            });
+            deferred_draw.paint_range = paint_range;
         }
         self.next_frame.deferred_draws = deferred_draws;
         self.element_id_stack.clear();
@@ -5100,7 +5092,7 @@ impl Window {
         sorted_indices
     }
 
-    pub(crate) fn prepaint_index(&self) -> PrepaintStateIndex {
+    fn prepaint_index(&self) -> PrepaintStateIndex {
         PrepaintStateIndex {
             hitboxes_index: self.next_frame.hitboxes.len(),
             native_view_hitboxes_index: self.next_frame.native_view_hitboxes.len(),
@@ -5112,7 +5104,7 @@ impl Window {
         }
     }
 
-    pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+    fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
         let hitboxes_start = self.next_frame.hitboxes.len();
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
@@ -5171,7 +5163,7 @@ impl Window {
         );
     }
 
-    pub(crate) fn paint_index(&self) -> PaintIndex {
+    fn paint_index(&self) -> PaintIndex {
         PaintIndex {
             scene_index: self.next_frame.scene.len(),
             #[cfg(any(test, feature = "test-support"))]
@@ -5187,7 +5179,7 @@ impl Window {
         }
     }
 
-    pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+    fn reuse_paint(&mut self, range: Range<PaintIndex>) {
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
@@ -6759,6 +6751,28 @@ impl Window {
         explicit: Option<&AnyImageCache>,
     ) -> Option<AnyImageCache> {
         explicit.or_else(|| self.image_cache_stack.last()).cloned()
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn record_a11y_view_type(&mut self, view_id: EntityId, name: &'static str) {
+        self.a11y.view_type_names.insert(view_id, name);
+    }
+
+    #[cfg(feature = "profiler")]
+    #[inline]
+    pub(crate) fn begin_view_profile(&mut self) -> Instant {
+        self.window_profiler.begin_view()
+    }
+
+    #[cfg(feature = "profiler")]
+    #[inline]
+    pub(crate) fn end_view_profile(
+        &mut self,
+        start: Instant,
+        name: &'static str,
+        phase: profiler::ViewPhase,
+    ) {
+        self.window_profiler.end_view(start, name, phase);
     }
 
     /// Executes the provided function with the specified image cache.

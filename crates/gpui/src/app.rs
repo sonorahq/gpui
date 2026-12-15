@@ -994,7 +994,7 @@ pub struct App {
     foreground_journal: crate::profiler::journal::ForegroundJournal,
     #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
     hang_monitor: Option<crate::profiler::hang::HangMonitor>,
-    pub(crate) entities: EntityMap,
+    entities: EntityMap,
     new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
     window_handles: FxHashMap<WindowId, AnyWindowHandle>,
@@ -1620,12 +1620,20 @@ impl App {
         (result, self.entities.pop_access_scope())
     }
 
-    pub(crate) fn record_entities_accessed(
+    pub(crate) fn clear_accessed_entities(&mut self) {
+        self.entities.clear_accessed();
+    }
+
+    pub(crate) fn replay_accessed_entities(&mut self, entities: &FxHashSet<EntityId>) {
+        self.entities.extend_accessed(entities.iter().copied());
+    }
+
+    pub(crate) fn record_frame_entity_accesses(
         &mut self,
         window_handle: AnyWindowHandle,
         invalidator: WindowInvalidator,
-        entities: &FxHashSet<EntityId>,
     ) {
+        let entities = self.entities.take_accessed();
         let mut tracked_entities =
             std::mem::take(self.tracked_entities.entry(window_handle.id).or_default());
         for entity in tracked_entities.iter() {
@@ -1647,6 +1655,7 @@ impl App {
         tracked_entities.extend(entities.iter().copied());
         self.tracked_entities
             .insert(window_handle.id, tracked_entities);
+        self.entities.restore_accessed(entities);
     }
 
     pub(crate) fn new_observer(&mut self, key: EntityId, value: Handler) -> Subscription {
@@ -2583,12 +2592,7 @@ impl App {
     fn apply_refresh_effect(&mut self) {
         for window in self.windows.values_mut() {
             if let Some(window) = window.as_deref_mut() {
-                window.refreshing = true;
-                window.invalidator.set_dirty(
-                    true,
-                    #[cfg(feature = "profiler")]
-                    || window.window_profiler.now(),
-                );
+                window.invalidate_for_refresh();
             }
         }
     }
