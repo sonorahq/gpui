@@ -5966,8 +5966,10 @@ impl Window {
                             .expect("It's the caller's job to pass a valid frame index"),
                     ),
                 )))
-            })?
-            .expect("Callback above only returns Some");
+            })?;
+        let Some(tile) = tile else {
+            return Ok(());
+        };
 
         let key = ImageTileKey::Frame(params);
         self.next_frame.painted_images.push(key);
@@ -12632,6 +12634,33 @@ mod tests {
         assert!(!cx.update(|window, _| window.has_atlas_key(&stale_glyph)));
         assert!(!cx.update(|window, _| window.has_atlas_key(&stale_svg)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+    }
+
+    #[gpui::test]
+    fn test_paint_image_skips_missing_atlas_tile(cx: &mut TestAppContext) {
+        let image = make_test_render_image(1, 8, 8);
+        let params = crate::RenderImageParams {
+            image_id: image.id,
+            frame_index: 0,
+        };
+        let atlas = Arc::new(FixedTextureBytesAtlas::new(0));
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            window.sprite_atlas = atlas.clone();
+            window.replace_root(cx, |_, _| AtlasTestView {
+                image: Some(image),
+                frame_index: Rc::new(Cell::new(0)),
+                cached_child: None,
+            });
+
+            window.draw(cx).clear(cx);
+            assert!(window.rendered_frame.scene.polychrome_sprites.is_empty());
+            assert!(window.rendered_frame.painted_images.is_empty());
+
+            atlas.insert_image_on_texture(params, 0).unwrap();
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 1);
+        });
     }
 
     #[test]
