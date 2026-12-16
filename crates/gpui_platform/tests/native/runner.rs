@@ -14,18 +14,7 @@ inventory::collect!(NativeTest);
 pub(crate) fn run() {
     let mut args = Arguments::from_args();
     args.test_threads = Some(1);
-    cfg_select! {
-        any(target_os = "linux", target_os = "freebsd") => {
-            use std::env::var_os;
-            let x11 = cfg!(feature = "x11") && var_os("DISPLAY").is_some();
-            let wayland = cfg!(feature = "wayland")
-                && (var_os("WAYLAND_DISPLAY").is_some() || var_os("WAYLAND_SOCKET").is_some());
-            // A missing display in a smoke job must fail rather than skip.
-            let ignore = var_os("GPUI_SMOKE_COMPOSITOR").is_none()
-                && (var_os("GPUI_HEADLESS").is_some() || !(x11 || wayland));
-        }
-        _ => { let ignore = false; }
-    }
+    let ignore = crate::desktop::skip_without_display();
     let (send, mut cases) = unbounded();
     let trials = inventory::iter::<NativeTest>
         .into_iter()
@@ -60,20 +49,14 @@ pub(crate) fn run() {
     // The synchronous runner waits off-thread so the platform can keep dispatching
     // events on main, including while a test awaits a native callback.
     // Closing the last window between cases must not exit the application.
-    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
-    // On macOS this hides the Dock icon without disabling native windows.
-    #[cfg(target_os = "macos")]
-    let app = app.with_windowing(gpui::WindowingRequest::Headless);
+    let app = crate::desktop::application(QuitMode::Explicit);
     app.background_executor()
         .dedicated()
         .name("native-test-runner")
         .spawn(move |_| async move { libtest_mimic::run(&args, trials).exit() })
         .detach();
     app.run(move |cx| {
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if let Ok(expected) = std::env::var("GPUI_SMOKE_COMPOSITOR") {
-            assert_eq!(cx.compositor_name(), expected);
-        }
+        crate::desktop::check_compositor(cx);
         cx.spawn(async move |cx| {
             while let Some((case, reply)) = cases.next().await {
                 let result = panic::AssertUnwindSafe((case.run)(cx)).catch_unwind().await;

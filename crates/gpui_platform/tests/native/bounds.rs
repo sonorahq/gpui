@@ -1,6 +1,7 @@
 use crate::{
+    desktop::window_options,
     test,
-    window::{open_window, open_with_options, window_options},
+    window::{open_window, open_with_options},
 };
 use futures::channel::oneshot;
 use gpui::{

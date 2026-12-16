@@ -39,6 +39,11 @@ name = "native"
 path = "tests/native/main.rs"
 harness = false
 
+[[test]]
+name = "lifecycle"
+path = "tests/lifecycle/main.rs"
+harness = false
+
 [[bench]]
 name = "atlas_upload"
 harness = false
@@ -92,6 +97,8 @@ criterion.workspace = true
 gpui_platform = { workspace = true, features = ["headless-renderer", "text-system"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
+async-io.workspace = true
+async-process.workspace = true
 futures.workspace = true
 gpui_macros.workspace = true
 inventory.workspace = true

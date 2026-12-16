@@ -3,22 +3,11 @@ use std::{cell::Cell, rc::Rc};
 use crate::test;
 use futures::channel::oneshot;
 use gpui::{
-    AnyWindowHandle, AppContext, AsyncApp, Bounds, Context, Empty, EmptyView, IntoElement, Render,
-    Window, WindowBounds, WindowHandle, WindowOptions, point, px, size,
+    AnyWindowHandle, AppContext, AsyncApp, Context, Empty, EmptyView, IntoElement, Render, Window,
+    WindowHandle, WindowOptions, px, size,
 };
 
-pub(crate) fn window_options() -> WindowOptions {
-    WindowOptions {
-        app_id: Some("gpui-native-test".into()),
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-            point(px(40.), px(40.)),
-            size(px(360.), px(240.)),
-        ))),
-        show: cfg!(any(target_os = "linux", target_os = "freebsd")),
-        focus: false,
-        ..Default::default()
-    }
-}
+use crate::desktop::window_options;
 
 pub(crate) async fn open_window(cx: &mut AsyncApp) -> WindowHandle<EmptyView> {
     open_with_options(window_options(), cx).await
