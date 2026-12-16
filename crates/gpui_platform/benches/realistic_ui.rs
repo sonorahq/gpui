@@ -5,11 +5,7 @@
 //! in a left dock, two split panes with tab bars, breadcrumbs and syntax-highlighted
 //! editors, a chat panel with wrapped prose and code blocks in a right dock, and a
 //! status bar. Docks and panes are `.cached()` views, as in Zed. Text uses the fonts
-//! Zed ships and icons are Zed's SVGs loaded by path through an asset source.
-//!
-//! Expected failure in the standalone repository: the Zed icon fixtures are not
-//! distributed here. Keep this target buildable, but do not measure iconless
-//! frames. Restore it to `script/gpui-bench-compare` once fixtures are available.
+//! Zed ships, and inline SVG icons are loaded by path through an asset source.
 //!
 //! Shape targets, from Zed frames: most divs are plain layout wrappers, roughly one
 //! in six is interactive, most primitives are glyphs, icons are monochrome sprites,
@@ -29,7 +25,7 @@
 //! The randomized element tree benchmarks remain the place for adversarial shapes;
 //! this one trades coverage for fidelity.
 
-use std::{borrow::Cow, fmt, ops::Range, path::Path, sync::LazyLock, time::Duration};
+use std::{borrow::Cow, fmt, ops::Range, sync::LazyLock, time::Duration};
 
 use anyhow::Result;
 use gpui::{
@@ -55,42 +51,66 @@ const PROJECT_ENTRY_COUNT: usize = 600;
 const CHAT_MESSAGE_COUNT: usize = 24;
 const TABS_PER_PANE: usize = 7;
 
-const ICON_NAMES: &[&str] = &[
-    "file_rust",
-    "file_code",
-    "folder",
-    "chevron_right",
-    "chevron_down",
-    "close",
-    "git_branch",
-    "magnifying_glass",
-    "settings",
-    "bell",
-    "ai_zed",
-    "sparkle",
-    "warning",
-    "arrow_up",
-    "split",
-    "ellipsis",
-    "plus",
-    "copy",
-    "tool_terminal",
-    "check",
-    "terminal",
-    "debug",
+const ICON_PATHS: &[(&str, &str)] = &[
+    ("file_rust", "M3 2h7l3 3v9H3V2zm6 1v3h3M5 9h6M5 11.5h4"),
+    (
+        "file_code",
+        "M3 2h7l3 3v9H3V2zm3 6l-1.5 1.5L6 11m4-3l1.5 1.5L10 11",
+    ),
+    ("folder", "M2 4h4l1.5 2H14v7H2V4z"),
+    ("chevron_right", "M6 4l4 4-4 4"),
+    ("chevron_down", "M4 6l4 4 4-4"),
+    ("close", "M4 4l8 8M12 4l-8 8"),
+    (
+        "git_branch",
+        "M5 3a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zm6 2a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zM5 6v7m0-3c0-1.5 6-1 6-2",
+    ),
+    (
+        "magnifying_glass",
+        "M7 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm3 7l3.5 3.5",
+    ),
+    (
+        "settings",
+        "M8 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM8 2v1.5M8 12.5V14M2 8h1.5M12.5 8H14M3.8 3.8l1 1m6.4 6.4l1 1m0-8.4l-1 1m-6.4 6.4l-1 1",
+    ),
+    (
+        "bell",
+        "M8 2a4 4 0 0 0-4 4v3l-1.5 2h11L12 9V6a4 4 0 0 0-4-4zm-1.5 11a1.5 1.5 0 0 0 3 0",
+    ),
+    ("ai_zed", "M3 4h10L5 12h8"),
+    (
+        "sparkle",
+        "M8 1.5l1.8 4.7 4.7 1.8-4.7 1.8L8 14.5l-1.8-4.7L1.5 8l4.7-1.8z",
+    ),
+    ("warning", "M8 2.5L14 13H2L8 2.5zM8 6.5v3m0 2v.5"),
+    ("arrow_up", "M8 13V3M4 7l4-4 4 4"),
+    ("split", "M2.5 3h11v10h-11V3zM8 3v10"),
+    ("ellipsis", "M3.5 8h.5M8 8h.5M12.5 8h.5"),
+    ("plus", "M8 3v10M3 8h10"),
+    ("copy", "M5.5 5.5h7v8h-7v-8zM3.5 10.5V3.5h7"),
+    (
+        "tool_terminal",
+        "M2.5 3h11v10h-11V3zM5 6.5l2 1.5-2 1.5M8.5 10h2.5",
+    ),
+    ("check", "M3.5 8.5l3 3 6-6.5"),
+    ("terminal", "M3 4.5l3.5 3.5L3 11.5M8 11.5h5"),
+    (
+        "debug",
+        "M5 6h6v5a3 3 0 0 1-6 0V6zm1-2.5h4M3 8h2m6 0h2M3.5 11l1.5-.5m6 0l1.5.5",
+    ),
 ];
 
+fn inline_svg(path_data: &str) -> Vec<u8> {
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><path d="{path_data}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
+    )
+    .into_bytes()
+}
+
 static ICONS: LazyLock<Vec<(String, Vec<u8>)>> = LazyLock::new(|| {
-    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
-    ICON_NAMES
+    ICON_PATHS
         .iter()
-        .map(|name| {
-            let path = format!("icons/{name}.svg");
-            let bytes = std::fs::read(assets.join(&path)).unwrap_or_else(|error| {
-                panic!("realistic_ui requires Zed's icon fixtures ({path}: {error})")
-            });
-            (path, bytes)
-        })
+        .map(|(name, path_data)| (format!("icons/{name}.svg"), inline_svg(path_data)))
         .collect()
 });
 
