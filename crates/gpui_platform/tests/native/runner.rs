@@ -12,6 +12,22 @@ pub(crate) struct NativeTest {
 
 inventory::collect!(NativeTest);
 
+/// Only the window test script sets this marker, after starting its own server.
+/// `--ignored` and `GPUI_TEST_WINDOW_MANAGER` are not clipboard or input opt-ins.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) fn isolated_display(cx: &AsyncApp) -> bool {
+    use std::env::var_os;
+    let compositor = cx.update(|cx| cx.compositor_name());
+    let display = match compositor {
+        "X11" => var_os("DISPLAY"),
+        "Wayland" => var_os("WAYLAND_DISPLAY"),
+        _ => return false,
+    };
+    var_os("GPUI_TEST_COMPOSITOR").is_some_and(|name| name == compositor)
+        && display.is_some()
+        && var_os("GPUI_TEST_ISOLATED_DISPLAY") == display
+}
+
 pub(crate) fn run() {
     let mut args = Arguments::from_args();
     args.test_threads = Some(1);

@@ -19,6 +19,9 @@ mod wic;
 mod window;
 mod wrapper;
 
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use clipboard::read_raw_clipboard_text;
 pub use platform::WindowsPlatform;
 
 // `cfg(test)` here doesn't build `gpui_renderer_d3d11`'s headless renderer; only its features do.

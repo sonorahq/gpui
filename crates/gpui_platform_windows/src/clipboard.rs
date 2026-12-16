@@ -421,8 +421,8 @@ impl Drop for LockedGlobal {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn read_raw_clipboard_text() -> Option<String> {
+#[cfg(feature = "test-support")]
+pub fn read_raw_clipboard_text() -> Option<String> {
     let _clip = ClipboardGuard::open()?;
     get_clipboard_string(CF_UNICODETEXT.0 as u32)
 }

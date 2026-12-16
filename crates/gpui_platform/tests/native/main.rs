@@ -13,6 +13,9 @@ cfg_select! {
         #[path = "../desktop/mod.rs"]
         mod desktop;
         mod bounds;
+        // The private AppKit pasteboard and Win32 format probes are test-only.
+        #[cfg(any(feature = "test-support", target_os = "linux", target_os = "freebsd"))]
+        mod clipboard;
         mod runner;
         mod state;
         mod transition;

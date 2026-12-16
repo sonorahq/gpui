@@ -45,6 +45,9 @@ pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 pub(crate) use window::*;
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use pasteboard::TestPasteboard;
 pub use platform::MacPlatform;
 
 trait BoolExt {
