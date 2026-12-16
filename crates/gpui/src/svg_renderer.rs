@@ -314,8 +314,8 @@ fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Erro
     }
     let scale = (MAX_SIZE / width).min(MAX_SIZE / height).min(1.0);
     if scale < 1.0 && width > 0.0 && height > 0.0 {
-        width = (width * scale).max(1.0);
-        height = (height * scale).max(1.0);
+        width = (width * scale).floor().max(1.0);
+        height = (height * scale).floor().max(1.0);
     }
 
     // Render the SVG to a pixmap with the specified width and height.
@@ -572,6 +572,26 @@ mod tests {
                 Size::new(DevicePixels(expected_width), DevicePixels(expected_height))
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn capped_svg_raster_keeps_the_far_edge() -> Result<()> {
+        let renderer = test_renderer();
+        let svg = renderer.parse_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="10000">
+                <rect x="1.3" width="0.7" height="10000"/>
+            </svg>"#,
+        )?;
+        let size = Size::new(DevicePixels(2), DevicePixels(10_000));
+        let image = renderer.render_parsed(&svg, SvgSize::ExactSize(size))?;
+
+        assert_eq!(
+            image.size(0),
+            Size::new(DevicePixels(1), DevicePixels(8192))
+        );
+        let alpha = image.as_bytes(0).unwrap()[3];
+        assert!(alpha > 0, "the only column should include the right edge");
         Ok(())
     }
 
