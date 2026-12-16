@@ -2,11 +2,12 @@ use std::{panic, sync::mpsc, time::Duration};
 
 use futures::{FutureExt, StreamExt, channel::mpsc::unbounded, future::LocalBoxFuture};
 use gpui::{AsyncApp, QuitMode};
-use libtest_mimic::{Arguments, Trial};
+use libtest_mimic::{Arguments, Completion, Trial};
 
 pub(crate) struct NativeTest {
     pub name: &'static str,
-    pub run: fn(&mut AsyncApp) -> LocalBoxFuture<'_, ()>,
+    pub window_manager: bool,
+    pub run: fn(&mut AsyncApp) -> LocalBoxFuture<'_, Completion>,
 }
 
 inventory::collect!(NativeTest);
@@ -15,16 +16,17 @@ pub(crate) fn run() {
     let mut args = Arguments::from_args();
     args.test_threads = Some(1);
     let ignore = crate::desktop::skip_without_display();
+    let managed = std::env::var("GPUI_TEST_WINDOW_MANAGER").as_deref() == Ok("1");
     let (send, mut cases) = unbounded();
     let trials = inventory::iter::<NativeTest>
         .into_iter()
         .map(|case| {
             let send = send.clone();
-            Trial::test(case.name, move || {
+            Trial::ignorable_test(case.name, move || {
                 let (reply, result) = mpsc::channel();
                 send.unbounded_send((case, reply)).unwrap();
                 match result.recv_timeout(Duration::from_secs(30)) {
-                    Ok(Ok(())) => Ok(()),
+                    Ok(Ok(completion)) => Ok(completion),
                     Ok(Err(payload)) => panic::resume_unwind(payload),
                     Err(error) => {
                         // The event loop may be wedged. Don't queue more cases behind this one.
@@ -33,7 +35,7 @@ pub(crate) fn run() {
                     }
                 }
             })
-            .with_ignored_flag(ignore)
+            .with_ignored_flag(ignore || (case.window_manager && !managed))
         })
         .collect::<Vec<_>>();
 
@@ -50,6 +52,16 @@ pub(crate) fn run() {
     // events on main, including while a test awaits a native callback.
     // Closing the last window between cases must not exit the application.
     let app = crate::desktop::application(QuitMode::Explicit);
+    // Managed cases need a regular app for fullscreen and Dock minimization.
+    // Keep the policy stable while AppKit finishes transitions between cases.
+    #[cfg(target_os = "macos")]
+    let app = if managed || args.ignored || args.include_ignored {
+        app.with_windowing(gpui::WindowingRequest::Windowed(
+            gpui::GraphicalEnvironment::detect(),
+        ))
+    } else {
+        app
+    };
     app.background_executor()
         .dedicated()
         .name("native-test-runner")

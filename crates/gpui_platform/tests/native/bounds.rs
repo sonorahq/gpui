@@ -1,6 +1,7 @@
 use crate::{
     desktop::window_options,
     test,
+    transition::{change_bounds, open_managed_window},
     window::{open_window, open_with_options},
 };
 use futures::channel::oneshot;
@@ -76,23 +77,17 @@ async fn change_size(
     change: impl FnOnce(&mut Window),
     cx: &mut AsyncApp,
 ) {
-    let (send, resized) = oneshot::channel();
-    let _subscription = handle
-        .update(cx, |_, window, cx| {
-            let mut send = Some(send);
-            let subscription = cx.observe_window_bounds(window, move |_, window, _| {
-                let scale = window.scale_factor();
-                if measure(window).to_device_pixels(scale) == requested.to_device_pixels(scale)
-                    && let Some(send) = send.take()
-                {
-                    let _ = send.send((window.bounds(), window.window_bounds()));
-                }
-            });
-            change(window);
-            subscription
-        })
-        .unwrap();
-    let (frame, restore) = resized.await.unwrap();
+    let (frame, restore) = change_bounds(
+        handle,
+        change,
+        move |window| {
+            let scale = window.scale_factor();
+            (measure(window).to_device_pixels(scale) == requested.to_device_pixels(scale))
+                .then(|| (window.bounds(), window.window_bounds()))
+        },
+        cx,
+    )
+    .await;
     assert_eq!(restore, WindowBounds::Windowed(frame));
     // A later notification in the same dispatch must not restore a stale size.
     let (actual, scale) = handle
@@ -207,6 +202,24 @@ async fn set_bounds_round_trips_through_reopening(cx: &mut AsyncApp) {
             restored.to_device_pixels(scale),
             frame.to_device_pixels(scale)
         );
+    }
+}
+
+#[test(window_manager)]
+async fn mapped_window_accepts_a_new_frame_size(cx: &mut AsyncApp) {
+    let handle = open_managed_window(cx).await;
+    let initial = handle.update(cx, |_, window, _| window.bounds()).unwrap();
+    let mut requested = initial;
+    requested.size = size(px(480.), px(320.));
+    for frame in [requested, initial] {
+        change_size(
+            handle,
+            frame.size,
+            |window| window.bounds().size,
+            |window| window.set_bounds(frame, None),
+            cx,
+        )
+        .await;
     }
 }
 

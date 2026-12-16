@@ -1,6 +1,8 @@
 //! Real desktop windows. Import `crate::test` instead of libtest's `#[test]`.
 //! Cases can be sync or async and optionally take `&mut AsyncApp`.
 //! On Linux and FreeBSD enable `x11` or `wayland` and provide a display.
+//! `#[test(window_manager)]` cases require a managed desktop. Enable them
+//! with `GPUI_TEST_WINDOW_MANAGER=1` on a dedicated test desktop.
 
 cfg_select! {
     any(target_os = "macos", target_os = "windows",
@@ -12,6 +14,8 @@ cfg_select! {
         mod desktop;
         mod bounds;
         mod runner;
+        mod state;
+        mod transition;
         mod window;
         #[cfg(target_os = "macos")]
         mod macos;

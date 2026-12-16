@@ -1202,13 +1202,7 @@ impl WindowsWindowInner {
                 unsafe { ShowWindowAsync(handle, SW_MINIMIZE).ok().log_err() };
             }
             CaptionButton::Maximize if self.is_resizable => {
-                let command = if self.state.is_maximized() {
-                    SW_NORMAL
-                } else {
-                    SW_MAXIMIZE
-                };
-                // SAFETY: The receiving window is still live and the command takes no pointers.
-                unsafe { ShowWindowAsync(handle, command).ok().log_err() };
+                self.toggle_maximize();
             }
             CaptionButton::Close => {
                 // SAFETY: WM_CLOSE carries no borrowed data to the receiving window.

@@ -602,6 +602,16 @@ impl WindowsWindowInner {
         .log_err();
     }
 
+    fn toggle_maximize(&self) {
+        let command = if self.state.is_maximized() {
+            SW_NORMAL
+        } else {
+            SW_MAXIMIZE
+        };
+        // SAFETY: The caller owns the live window and the command takes no pointers.
+        unsafe { ShowWindowAsync(self.hwnd, command).ok().log_err() };
+    }
+
     fn toggle_fullscreen(self: &Rc<Self>) {
         let this = self.clone();
         self.resources
@@ -1193,14 +1203,13 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn zoom(&self) {
-        unsafe {
-            if IsWindowVisible(self.inner.hwnd).as_bool() {
-                ShowWindowAsync(self.inner.hwnd, SW_MAXIMIZE).ok().log_err();
-            } else if self.state.pending_show.get().is_some() {
-                // Windows can't maximize a hidden window without showing it,
-                // so maximize it when it is first shown.
-                self.state.pending_show.set(Some(SW_SHOWMAXIMIZED));
-            }
+        // SAFETY: The window is live and belongs to this UI thread.
+        if unsafe { IsWindowVisible(self.inner.hwnd) }.as_bool() {
+            self.inner.toggle_maximize();
+        } else if self.state.pending_show.get().is_some() {
+            // Windows can't maximize a hidden window without showing it,
+            // so maximize it when it is first shown.
+            self.state.pending_show.set(Some(SW_SHOWMAXIMIZED));
         }
     }
 

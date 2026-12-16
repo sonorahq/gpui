@@ -21,8 +21,16 @@ pub(crate) async fn open_with_options(
         .open_window(options, |_, cx| cx.new(|_| EmptyView))
         .await
         .unwrap();
-    // Wayland's first configure can overwrite an early resize. The first
-    // callback precedes presentation; the next one follows the initial map.
+    // Wayland's first configure can overwrite an early resize.
+    wait_for_wayland_presentation(handle, cx).await;
+    handle
+}
+
+/// The first callback precedes presentation; the next follows the buffer commit.
+pub(crate) async fn wait_for_wayland_presentation(
+    handle: WindowHandle<EmptyView>,
+    cx: &mut AsyncApp,
+) {
     if cx.update(|cx| cx.compositor_name() == "Wayland") {
         let (send, mapped) = oneshot::channel();
         handle
@@ -36,7 +44,6 @@ pub(crate) async fn open_with_options(
             .unwrap();
         mapped.await.unwrap();
     }
-    handle
 }
 
 #[test]
