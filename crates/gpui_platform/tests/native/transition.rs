@@ -50,8 +50,8 @@ pub(crate) async fn open_managed_window(cx: &mut AsyncApp) -> WindowHandle<Empty
     handle
 }
 
-pub(crate) async fn wait_for_visibility(
-    handle: WindowHandle<EmptyView>,
+pub(crate) async fn wait_for_visibility<V: gpui::Render + 'static>(
+    handle: WindowHandle<V>,
     expected: gpui::WindowVisibility,
     cx: &mut AsyncApp,
 ) {

@@ -5,6 +5,40 @@ use crate::test;
 use gpui::{AsyncApp, ClipboardItem, Image, ImageFormat};
 use libtest_mimic::Completion;
 
+// An owner reading its own selection can get GPUI's cached item. Have an
+// independent client request the actual bytes from the display server.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+async fn another_client_can_paste_text_copied_on_key_down(cx: &mut AsyncApp) -> Completion {
+    use async_process::Command;
+
+    if !crate::runner::isolated_display(cx) {
+        return Completion::ignored_with("requires the isolated Xvfb or Sway session");
+    }
+    const TEXT: &str = "GPUI\n世界 🦀";
+    // Wayland selection ownership requires a serial from an actual input event.
+    crate::input::on_native_press(cx, |cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(TEXT.into()));
+    })
+    .await;
+    let output = if cx.update(|cx| cx.compositor_name() == "Wayland") {
+        Command::new("wl-paste").arg("--no-newline").output().await
+    } else {
+        Command::new("xclip")
+            .args(["-selection", "clipboard", "-out", "-target", "UTF8_STRING"])
+            .output()
+            .await
+    }
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, TEXT.as_bytes());
+    Completion::Completed
+}
+
 cfg_select! {
     target_os = "macos" => {
         use gpui_platform_macos::TestPasteboard as Clipboard;

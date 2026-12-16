@@ -16,6 +16,7 @@ cfg_select! {
         // The private AppKit pasteboard and Win32 format probes are test-only.
         #[cfg(any(feature = "test-support", target_os = "linux", target_os = "freebsd"))]
         mod clipboard;
+        mod input;
         mod runner;
         mod state;
         mod transition;

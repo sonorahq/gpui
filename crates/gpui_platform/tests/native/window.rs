@@ -27,8 +27,8 @@ pub(crate) async fn open_with_options(
 }
 
 /// The first callback precedes presentation; the next follows the buffer commit.
-pub(crate) async fn wait_for_wayland_presentation(
-    handle: WindowHandle<EmptyView>,
+pub(crate) async fn wait_for_wayland_presentation<V: Render + 'static>(
+    handle: WindowHandle<V>,
     cx: &mut AsyncApp,
 ) {
     if cx.update(|cx| cx.compositor_name() == "Wayland") {

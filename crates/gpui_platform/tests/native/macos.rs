@@ -7,6 +7,15 @@ use objc2_app_kit::{NSApplication, NSView};
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+pub(crate) fn native_view(window: &Window) -> objc2::rc::Retained<NSView> {
+    let RawWindowHandle::AppKit(raw) = HasWindowHandle::window_handle(window).unwrap().as_raw()
+    else {
+        panic!("expected an AppKit view");
+    };
+    // SAFETY: GPUI owns a live NSView for this update on the main thread.
+    unsafe { objc2::rc::Retained::retain(raw.ns_view.cast::<NSView>().as_ptr()) }.unwrap()
+}
+
 /// Bounds can change before AppKit finishes animating a transition. Wait for
 /// the specific window's completion notification before requesting the inverse.
 pub(crate) async fn change_and_wait(
@@ -22,13 +31,7 @@ pub(crate) async fn change_and_wait(
     });
     let observer = handle
         .update(cx, |_, window, _| {
-            let RawWindowHandle::AppKit(raw) =
-                HasWindowHandle::window_handle(window).unwrap().as_raw()
-            else {
-                panic!("expected an AppKit view");
-            };
-            // SAFETY: GPUI owns the live NSView for this update on the main thread.
-            let view = unsafe { raw.ns_view.cast::<NSView>().as_ref() };
+            let view = native_view(window);
             let native = view.window().expect("view is attached to its window");
             // SAFETY: The object matches the window notification. The center copies
             // the block, which only sends on a thread-safe channel.
