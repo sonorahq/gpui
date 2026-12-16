@@ -5971,6 +5971,10 @@ impl Window {
             return Ok(());
         };
 
+        if tile.bounds.is_empty() {
+            return Ok(());
+        }
+
         let key = ImageTileKey::Frame(params);
         self.next_frame.painted_images.push(key);
         self.image_atlas_cache
@@ -5999,10 +6003,10 @@ impl Window {
             let max_x = tile_origin_x + tile_width;
             let max_y = tile_origin_y + tile_height;
 
-            let clamped_origin_x = sub_origin_x.clamp(tile_origin_x, max_x);
-            let clamped_origin_y = sub_origin_y.clamp(tile_origin_y, max_y);
-            let clamped_width = sub_width.min(max_x - clamped_origin_x).max(0);
-            let clamped_height = sub_height.min(max_y - clamped_origin_y).max(0);
+            let clamped_origin_x = sub_origin_x.clamp(tile_origin_x, max_x - 1);
+            let clamped_origin_y = sub_origin_y.clamp(tile_origin_y, max_y - 1);
+            let clamped_width = sub_width.clamp(1, max_x - clamped_origin_x);
+            let clamped_height = sub_height.clamp(1, max_y - clamped_origin_y);
 
             AtlasTile {
                 bounds: Bounds {
@@ -12363,6 +12367,38 @@ mod tests {
             cursor_observer.test_platform().cursor_style(),
             CursorStyle::IBeam
         );
+    }
+
+    #[gpui::test]
+    fn image_crop_skips_empty_source_tile(cx: &mut TestAppContext) {
+        let image = make_test_render_image(1, 4, 4);
+        let (_, cx) = cx.add_window_view(|window, _| {
+            let params = crate::RenderImageParams {
+                image_id: image.id,
+                frame_index: 0,
+            };
+            let tile = window
+                .sprite_atlas
+                .get_or_insert_with(AtlasKey::from(params), &mut || {
+                    Ok(Some((
+                        size(DevicePixels(0), DevicePixels(4)),
+                        Cow::Borrowed(&[]),
+                    )))
+                })
+                .unwrap()
+                .expect("headless atlas should return a tile");
+            assert!(tile.bounds.is_empty());
+            AtlasTestView {
+                image: Some(image),
+                frame_index: Rc::new(Cell::new(0)),
+                cached_child: None,
+            }
+        });
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.rendered_frame.scene.polychrome_sprites.is_empty());
+        });
     }
 
     #[gpui::test]
