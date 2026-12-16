@@ -278,10 +278,7 @@ impl PlatformTextSystem for DirectWriteTextSystem {
         let layout = state
             .layout_line(&self.components, text, font_size, runs)
             .log_err()
-            .unwrap_or(LineLayout {
-                font_size,
-                ..Default::default()
-            });
+            .unwrap_or_else(|| glyphless_layout(text, font_size));
         state.report_missing_glyphs(text, runs, &layout);
         layout
     }
@@ -710,11 +707,7 @@ impl DirectWriteState {
 
         // DirectWrite honors mandatory breaks even without wrapping. Keep each
         // separator at a segment's end so no subsequent text moves to a new baseline.
-        let mut layout = LineLayout {
-            font_size,
-            len: text.len(),
-            ..Default::default()
-        };
+        let mut layout = glyphless_layout(text, font_size);
         let mut remaining_runs = font_runs;
         let mut run_offset = 0;
         let mut text_offset = 0;
@@ -775,10 +768,7 @@ impl DirectWriteState {
         tab_interval: Option<Pixels>,
     ) -> Result<LineLayout> {
         if font_runs.is_empty() {
-            return Ok(LineLayout {
-                font_size,
-                ..Default::default()
-            });
+            return Ok(glyphless_layout(text, font_size));
         }
         // A paragraph's base direction is that of its first strong character (UAX #9, rules P2
         // and P3). Callers pass one paragraph at a time.
@@ -2391,6 +2381,14 @@ fn font_table(font_face: &IDWriteFontFace3, tag: [u8; 4]) -> Option<Vec<u8>> {
 
 const DEFAULT_LOCALE_NAME: PCWSTR = windows::core::w!("en-US");
 
+fn glyphless_layout(text: &str, font_size: Pixels) -> LineLayout {
+    LineLayout {
+        font_size,
+        len: text.len(),
+        ..Default::default()
+    }
+}
+
 fn is_line_separator(character: char) -> bool {
     matches!(
         character,
@@ -2415,6 +2413,29 @@ mod tests {
     use windows::Win32::Graphics::DirectWrite::{
         DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE,
     };
+
+    #[test]
+    fn unshaped_lines_preserve_cursor_boundaries() -> Result<()> {
+        let system = Arc::new(DirectWriteTextSystem::new()?);
+        let window = gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(system)));
+        let text = "éabc";
+        let runs = [gpui::TextRun {
+            len: text.len(),
+            font: gpui::font("Segoe UI"),
+            ..Default::default()
+        }];
+        // A zero font size makes DirectWrite reject the text format.
+        for (size, runs) in [(px(0.), &runs[..]), (px(14.), &[][..])] {
+            let line = window.shape_line(text.into(), size, runs, None);
+            assert!(line.runs.is_empty());
+            let mut cursor = line.cursor();
+            assert_eq!(cursor.take_until(2).text.as_ref(), "é");
+            assert_eq!(cursor.take_until(text.len()).text.as_ref(), "abc");
+            assert_eq!(line.x_for_index(2), px(0.));
+            assert_eq!(line.closest_index_for_x(px(1.)), text.len());
+        }
+        Ok(())
+    }
 
     #[test]
     fn font_data_owns_custom_font_stream_bytes() -> Result<()> {
