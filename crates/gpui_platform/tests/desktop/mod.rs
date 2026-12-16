@@ -22,8 +22,8 @@ pub(crate) fn skip_without_display() -> bool {
             let x11 = cfg!(feature = "x11") && var_os("DISPLAY").is_some();
             let wayland = cfg!(feature = "wayland")
                 && (var_os("WAYLAND_DISPLAY").is_some() || var_os("WAYLAND_SOCKET").is_some());
-            // A missing display in a smoke job must fail rather than skip.
-            var_os("GPUI_SMOKE_COMPOSITOR").is_none()
+            // A missing display in a window test job must fail rather than skip.
+            var_os("GPUI_TEST_COMPOSITOR").is_none()
                 && (var_os("GPUI_HEADLESS").is_some() || !(x11 || wayland))
         }
         _ => false,
@@ -39,7 +39,7 @@ pub(crate) fn application(mode: QuitMode) -> Application {
 }
 
 pub(crate) fn check_compositor(cx: &App) {
-    if let Ok(expected) = std::env::var("GPUI_SMOKE_COMPOSITOR") {
+    if let Ok(expected) = std::env::var("GPUI_TEST_COMPOSITOR") {
         assert_eq!(cx.compositor_name(), expected);
     }
 }

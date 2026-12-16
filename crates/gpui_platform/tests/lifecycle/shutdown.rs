@@ -2,7 +2,10 @@ use std::{env, rc::Rc, time::Duration};
 
 use async_process::Command;
 use futures::{FutureExt, channel::oneshot, select};
-use gpui::{AppContext, AsyncApp, EmptyView, QuitMode, WindowHandle, WindowKind, WindowOptions};
+use gpui::{
+    AppContext, AsyncApp, Context, IntoElement, QuitMode, Render, Styled, Window, WindowHandle,
+    WindowKind, WindowOptions, div, rgb,
+};
 use libtest_mimic::{Arguments, Failed, Trial};
 
 use crate::desktop;
@@ -92,46 +95,65 @@ async fn run_child(scenario: Scenario) -> Result<(), Failed> {
     Ok(())
 }
 
-async fn open(cx: &mut AsyncApp, kind: WindowKind) -> WindowHandle<EmptyView> {
-    // Only the cases that need frame delivery show a non-focusing popup.
-    let options = WindowOptions {
-        show: kind == WindowKind::PopUp,
-        kind,
-        ..desktop::window_options()
-    };
-    cx.open_window(options, |_, cx| cx.new(|_| EmptyView))
+struct LifecycleView;
+
+impl Render for LifecycleView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().bg(rgb(0x505050))
+    }
+}
+
+async fn open(cx: &mut AsyncApp, options: WindowOptions) -> WindowHandle<LifecycleView> {
+    cx.open_window(options, |_, cx| cx.new(|_| LifecycleView))
         .await
         .unwrap()
 }
 
 async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
-    let first = open(cx, WindowKind::Normal).await;
+    let hidden = || WindowOptions {
+        show: false,
+        ..desktop::window_options()
+    };
+    let first = open(cx, hidden()).await;
+    let popup = WindowOptions {
+        show: true,
+        kind: WindowKind::PopUp,
+        ..desktop::window_options()
+    };
     let (second, expected_open) = match scenario {
         Scenario::ExplicitQuit => {
             first
                 .update(cx, |_, window, _| window.remove_window())
                 .unwrap();
             assert!(cx.update(|cx| cx.windows().is_empty()));
-            (open(cx, WindowKind::PopUp).await, 1)
+            (open(cx, popup).await, 1)
         }
         Scenario::LastWindowClosed => {
-            let second = open(cx, WindowKind::PopUp).await;
+            // Exercise a normal application window except on AppKit, where
+            // an occluded window may never receive a frame signal.
+            let visible = cfg_select! {
+                target_os = "macos" => popup,
+                _ => WindowOptions { show: true, ..desktop::window_options() },
+            };
+            let second = open(cx, visible).await;
             first
                 .update(cx, |_, window, _| window.remove_window())
                 .unwrap();
             assert_eq!(cx.update(|cx| cx.windows()), vec![second.into()]);
             (second, 0)
         }
-        Scenario::QuitWithOpenWindows => (open(cx, WindowKind::Normal).await, 2),
+        Scenario::QuitWithOpenWindows => (open(cx, hidden()).await, 2),
     };
     if !matches!(scenario, Scenario::QuitWithOpenWindows) {
-        // Closing the first window must not have queued a quit. Wait for the
-        // surviving or reopened window to process a real frame before proceeding.
+        // Callbacks run before presentation. Keep the surviving or reopened
+        // window alive through the first frame and into the next one.
         let (send, frame) = oneshot::channel();
         second
             .update(cx, |_, window, _| {
-                window.on_next_frame(move |_, _| {
-                    let _ = send.send(());
+                window.on_next_frame(move |window, _| {
+                    window.on_next_frame(move |_, _| {
+                        let _ = send.send(());
+                    });
                 });
             })
             .unwrap();

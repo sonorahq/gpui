@@ -106,7 +106,7 @@ async fn maximize(handle: WindowHandle<EmptyView>, cx: &mut AsyncApp) -> Bounds<
 
 #[test(window_manager)]
 async fn zoom_twice_restores_the_windowed_frame(cx: &mut AsyncApp) -> Completion {
-    if std::env::var("GPUI_SMOKE_COMPOSITOR").as_deref() == Ok("Wayland") {
+    if std::env::var("GPUI_TEST_COMPOSITOR").as_deref() == Ok("Wayland") {
         return Completion::ignored_with("Sway does not implement xdg_toplevel maximization");
     }
 
