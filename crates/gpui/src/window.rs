@@ -16,15 +16,14 @@ use crate::{
     Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
     MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage,
-    RenderImageParams, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimationId,
-    StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility,
+    PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
+    ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
+    Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
+    SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, Task,
+    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
     app::Effect,
     arena::Arena,
     element::PathHash,
@@ -1051,9 +1050,7 @@ impl Frame {
             images: self
                 .painted_images
                 .iter()
-                .map(|image| match image {
-                    ImageTileKey::Frame(params) => (params.image_id, params.frame_index),
-                })
+                .map(|image| image.frame_id())
                 .collect(),
             mouse_listeners: self.mouse_listeners.len(),
         }
@@ -5712,7 +5709,11 @@ impl Window {
             return Ok(());
         }
 
-        let visible_bounds_snapped = self.snap_bounds(visible_bounds);
+        let svg_bounds = data.svg.is_some().then(|| self.snap_bounds(image_bounds));
+        let visible_bounds_snapped = match svg_bounds {
+            Some(svg_bounds) => self.snap_bounds(bounds).intersect(&svg_bounds),
+            None => self.snap_bounds(visible_bounds),
+        };
         let content_mask = self.snapped_content_mask();
         if visible_bounds_snapped
             .intersect(&content_mask.bounds)
@@ -5721,36 +5722,27 @@ impl Window {
             return Ok(());
         }
 
-        let params = RenderImageParams {
-            image_id: data.id,
-            frame_index,
-        };
-        let tile = self
-            .sprite_atlas
-            .get_or_insert_with(AtlasKey::from(params), &mut || {
-                Ok(Some((
-                    data.size(frame_index),
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
-            })?;
-        let Some(tile) = tile else {
+        let svg_size = svg_bounds.map(|bounds| bounds.size.map(DevicePixels::from));
+        let Some(tile) = self.image_tile_for_paint(&data, frame_index, svg_size)? else {
             return Ok(());
         };
-
-        if tile.bounds.is_empty() {
-            return Ok(());
-        }
-
-        let key = ImageTileKey::Frame(params);
-        self.next_frame.painted_images.push(key);
-        self.image_atlas_cache
-            .record_tile(&data, key, params, self.sprite_atlas.as_ref(), tile);
 
         let sub_tile = if visible_bounds == image_bounds {
             tile
+        } else if let Some(svg_bounds) = svg_bounds
+            && tile.bounds.size == svg_bounds.size.map(DevicePixels::from)
+        {
+            // Crop at the device-pixel edges the sprite is drawn at, so the raster stays
+            // texel for texel instead of stretching by a pixel.
+            let offset =
+                (visible_bounds_snapped.origin - svg_bounds.origin).map(DevicePixels::from);
+            AtlasTile {
+                bounds: Bounds {
+                    origin: tile.bounds.origin + offset,
+                    size: visible_bounds_snapped.size.map(DevicePixels::from),
+                },
+                ..tile
+            }
         } else {
             let x_offset_ratio =
                 (visible_bounds.origin.x - image_bounds.origin.x) / image_bounds.size.width;

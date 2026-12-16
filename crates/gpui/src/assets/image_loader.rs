@@ -62,8 +62,6 @@ impl Asset for ImageAssetLoader {
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let client = cx.http_client();
-        // TODO: Can we make SVGs always rescale?
-        // let scale_factor = cx.scale_factor();
         let svg_renderer = cx.svg_renderer();
         let asset_source = cx.asset_source().clone();
         let file_system = cx.file_system().clone();
@@ -100,7 +98,7 @@ impl Asset for ImageAssetLoader {
                 let svg = svg_renderer
                     .prepare_svg(&bytes, &path, &*file_system)
                     .await?;
-                svg_renderer.render_parsed(&svg, 1.0).map_err(Into::into)
+                svg.into_image(1.0).map_err(Into::into)
             } else {
                 svg_renderer
                     .render_single_frame(&bytes, 1.0)

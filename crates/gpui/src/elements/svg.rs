@@ -379,6 +379,29 @@ mod tests {
         );
     }
 
+    #[crate::test]
+    fn svg_image_from_path_rasterizes_at_painted_size(cx: &mut TestAppContext) {
+        struct LinkedImage;
+
+        impl Render for LinkedImage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                crate::img(Path::new("virtual/image.svg"))
+                    .w(px(96.))
+                    .h(px(48.))
+            }
+        }
+
+        cx.set_file_system(Arc::new(VirtualFiles::default()));
+        let (_, window) = cx.add_window_view(|_, _| LinkedImage);
+        window.update(|window, _| {
+            let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+            assert_eq!(
+                sprite.tile.bounds.size,
+                sprite.bounds.size.map(DevicePixels::from)
+            );
+        });
+    }
+
     const SQUARE_SVG: &[u8] =
         br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="8" height="16"/></svg>"#;
 

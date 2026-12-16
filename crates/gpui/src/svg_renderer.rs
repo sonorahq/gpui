@@ -3,7 +3,7 @@ use crate::{
     AssetSource, DevicePixels, Font, FontId, FontStyle, FontWeight, GenericFontFamily, IsZero,
     RenderImage, Result, SharedString, Size, TextSystem,
     file_system::{FileSystem, ReadLimit},
-    swap_rgba_pa_to_bgra,
+    size, swap_rgba_pa_to_bgra,
 };
 use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;
@@ -12,11 +12,14 @@ use smallvec::SmallVec;
 use std::{
     hash::Hash,
     path::Path,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use usvg::{FontData, FontKey, FontResolver};
 
-/// When rendering SVGs, we render them at twice the size to get a higher-quality result.
+/// Scale used when supersampling SVGs.
 pub const SMOOTH_SVG_SCALE_FACTOR: f32 = 2.;
 
 #[derive(Clone, PartialEq, Hash, Eq)]
@@ -39,7 +42,10 @@ pub struct SvgRenderer {
 /// [`SvgRenderer::render_parsed`]. Parsing resolves fonts and converts text
 /// to paths, so callers that need to rasterize the same SVG at multiple
 /// scales should retain this value to avoid re-paying the parse cost.
-pub struct ParsedSvg(usvg::Tree);
+pub struct ParsedSvg {
+    tree: usvg::Tree,
+    contains_raster_image: bool,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum SvgContent<'a> {
@@ -112,15 +118,27 @@ impl SvgRenderer {
         bytes: &[u8],
         resolve_string: usvg::ImageHrefStringResolverFn<'_>,
     ) -> Result<ParsedSvg, usvg::Error> {
+        let contains_raster_image = AtomicBool::new(false);
+        let resolve_data = usvg::ImageHrefResolver::default_data_resolver();
         let resolvers = usvg::Resolvers {
             font: &SvgFonts(&self.text_system),
             image_href: usvg::ImageHrefResolver {
-                resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+                resolve_data: Box::new(|mime, bytes, options, resolvers| {
+                    let image = resolve_data(mime, bytes, options, resolvers)?;
+                    if !matches!(image, usvg::ImageKind::SVG(_)) {
+                        contains_raster_image.store(true, Ordering::Relaxed);
+                    }
+                    Some(image)
+                }),
                 resolve_string,
             },
         };
         static OPTIONS: LazyLock<usvg::Options> = LazyLock::new(usvg::Options::default);
-        usvg::Tree::from_data(bytes, &OPTIONS, &resolvers).map(ParsedSvg)
+        let tree = usvg::Tree::from_data(bytes, &OPTIONS, &resolvers)?;
+        Ok(ParsedSvg {
+            tree,
+            contains_raster_image: contains_raster_image.load(Ordering::Relaxed),
+        })
     }
 
     /// Loads an SVG and its directly referenced images through `fs`. Relative
@@ -216,7 +234,7 @@ impl SvgRenderer {
         push_xml_escaped(&mut svg, text);
         svg.push_str("</text></svg>");
 
-        let ParsedSvg(tree) = self.parse_svg(svg.as_bytes())?;
+        let ParsedSvg { tree, .. } = self.parse_svg(svg.as_bytes())?;
         Ok(underline_width(tree.root()))
     }
 
@@ -226,37 +244,19 @@ impl SvgRenderer {
         svg: &ParsedSvg,
         size: impl Into<SvgSize>,
     ) -> Result<Arc<RenderImage>, usvg::Error> {
-        let (size, image_scale_factor) = match size.into() {
-            SvgSize::Size(size) => (SvgSize::Size(size), 1.0),
-            SvgSize::ExactSize(size) => (SvgSize::ExactSize(size), 1.0),
-            SvgSize::ScaleFactor(scale_factor) => (
-                SvgSize::ScaleFactor(scale_factor * SMOOTH_SVG_SCALE_FACTOR),
-                SMOOTH_SVG_SCALE_FACTOR,
-            ),
-        };
-        let pixmap = rasterize_tree(&svg.0, size)?;
-        let (width, height) = (pixmap.width(), pixmap.height());
-        let mut buffer = pixmap.take();
-
-        for pixel in buffer.chunks_exact_mut(4) {
-            swap_rgba_pa_to_bgra(pixel);
-        }
-
-        let frame = ImageFrame::from_bgra(width, height, buffer, std::time::Duration::ZERO)
-            .expect("pixmap has exactly four bytes per pixel");
-        let mut image = RenderImage::from_frames([frame]);
-        image.scale_factor = image_scale_factor;
-        Ok(Arc::new(image))
+        rasterize_image(&svg.tree, size.into()).map(Arc::new)
     }
 
     /// Renders the given bytes into an image buffer.
+    ///
+    /// Vector-only SVGs are rasterized again at their painted size. SVGs containing
+    /// raster images reuse the initial bitmap to avoid decoding them during paint.
     pub fn render_single_frame(
         &self,
         bytes: &[u8],
         scale_factor: f32,
     ) -> Result<Arc<RenderImage>, usvg::Error> {
-        let svg = self.parse_svg(bytes)?;
-        self.render_parsed(&svg, scale_factor)
+        self.parse_svg(bytes)?.into_image(scale_factor)
     }
 
     pub(crate) fn render_alpha_mask(
@@ -275,7 +275,7 @@ impl SvgRenderer {
                 self.render_pixmap(&bytes, size)?
             }
             SvgContent::Bytes(bytes) => self.render_pixmap(bytes, size)?,
-            SvgContent::Parsed(svg) => rasterize_tree(&svg.0, size)?,
+            SvgContent::Parsed(svg) => rasterize_tree(&svg.tree, size)?,
         };
         let size = Size::new(
             DevicePixels(pixmap.width() as i32),
@@ -286,18 +286,137 @@ impl SvgRenderer {
     }
 
     fn render_pixmap(&self, bytes: &[u8], size: SvgSize) -> Result<Pixmap, usvg::Error> {
-        let ParsedSvg(tree) = self.parse_svg(bytes)?;
+        let ParsedSvg { tree, .. } = self.parse_svg(bytes)?;
         rasterize_tree(&tree, size)
     }
 }
 
-fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Error> {
-    // Cap the size of the rendered pixmap to avoid texture allocation panics
-    // Related issue: #56466
-    const MAX_SIZE: f32 = 8192.0;
+impl ParsedSvg {
+    pub(crate) fn into_image(self, scale_factor: f32) -> Result<Arc<RenderImage>, usvg::Error> {
+        let mut image = rasterize_image(&self.tree, SvgSize::ScaleFactor(scale_factor))?;
+        if !self.contains_raster_image {
+            image.svg = Some(Arc::new(self));
+        }
+        Ok(Arc::new(image))
+    }
 
+    /// Dimensions of the atlas tile, limited to 64 MiB and the pixmap side limit.
+    pub(crate) fn paint_raster_size(requested_size: Size<DevicePixels>) -> Size<DevicePixels> {
+        const MAX_PAINT_PIXELS: f64 = 4096.0 * 4096.0;
+        let pixels = f64::from(requested_size.width.0) * f64::from(requested_size.height.0);
+        let requested_size = if pixels > MAX_PAINT_PIXELS {
+            let scale = (MAX_PAINT_PIXELS / pixels).sqrt();
+            requested_size.map(|length| DevicePixels((f64::from(length.0) * scale).max(1.0) as i32))
+        } else {
+            requested_size
+        };
+        let (width, height) = cap_pixmap_sides(
+            requested_size.width.0 as f32,
+            requested_size.height.0 as f32,
+        );
+        size(DevicePixels(width as i32), DevicePixels(height as i32))
+    }
+
+    /// Rasterizes in straight BGRA for the image atlas.
+    pub(crate) fn rasterize_for_paint(
+        &self,
+        requested_size: Size<DevicePixels>,
+    ) -> Result<(Size<DevicePixels>, Vec<u8>), usvg::Error> {
+        const MAX_SUPERSAMPLED_PIXELS: i64 = 256 * 256;
+        let requested_size = Self::paint_raster_size(requested_size);
+        let pixels = i64::from(requested_size.width.0) * i64::from(requested_size.height.0);
+        let factor = SMOOTH_SVG_SCALE_FACTOR as i32;
+        let supersample = pixels <= MAX_SUPERSAMPLED_PIXELS
+            && requested_size.width.0.max(requested_size.height.0) <= MAX_SIZE as i32 / factor;
+        let sample_size = if supersample {
+            requested_size.map(|length| DevicePixels(length.0 * factor))
+        } else {
+            requested_size
+        };
+        let pixmap = rasterize_tree(&self.tree, SvgSize::ExactSize(sample_size))?;
+        let mut bytes = if supersample {
+            downsample_premultiplied(pixmap.data(), pixmap.width() as usize)
+        } else {
+            pixmap.take()
+        };
+        convert_to_bgra(&mut bytes);
+        Ok((requested_size, bytes))
+    }
+}
+
+fn rasterize_image(tree: &usvg::Tree, size: SvgSize) -> Result<RenderImage, usvg::Error> {
+    let (size, image_scale_factor) = match size {
+        SvgSize::Size(size) => (SvgSize::Size(size), 1.0),
+        SvgSize::ExactSize(size) => (SvgSize::ExactSize(size), 1.0),
+        SvgSize::ScaleFactor(scale_factor) => (
+            SvgSize::ScaleFactor(scale_factor * SMOOTH_SVG_SCALE_FACTOR),
+            SMOOTH_SVG_SCALE_FACTOR,
+        ),
+    };
+    let pixmap = rasterize_tree(tree, size)?;
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let mut rgba = pixmap.take();
+    convert_to_bgra(&mut rgba);
+    let frame = ImageFrame::from_bgra(width, height, rgba, std::time::Duration::ZERO)
+        .expect("pixmap has exactly four bytes per pixel");
+    let mut image = RenderImage::from_frames([frame]);
+    image.scale_factor = image_scale_factor;
+    Ok(image)
+}
+
+/// Averages each 2x2 block of premultiplied RGBA pixels into one pixel.
+///
+/// Averaging premultiplied values weighs each color by its coverage, so transparent pixels
+/// don't darken the edge and two colors separated by a gap don't muddy each other.
+fn downsample_premultiplied(rgba: &[u8], width: usize) -> Vec<u8> {
+    const { assert!(SMOOTH_SVG_SCALE_FACTOR == 2.) }
+    let row = width * 4;
+    let mut out = vec![0; rgba.len() / 4];
+    for (rows, out_row) in rgba
+        .chunks_exact(row * 2)
+        .zip(out.chunks_exact_mut(row / 2))
+    {
+        let (top, bottom) = rows.split_at(row);
+        for ((top, bottom), pixel) in top
+            .chunks_exact(8)
+            .zip(bottom.chunks_exact(8))
+            .zip(out_row.chunks_exact_mut(4))
+        {
+            for channel in 0..4 {
+                let sum = u16::from(top[channel])
+                    + u16::from(top[channel + 4])
+                    + u16::from(bottom[channel])
+                    + u16::from(bottom[channel + 4]);
+                pixel[channel] = ((sum + 2) / 4) as u8;
+            }
+        }
+    }
+    out
+}
+
+fn convert_to_bgra(rgba: &mut [u8]) {
+    for pixel in rgba.chunks_exact_mut(4) {
+        swap_rgba_pa_to_bgra(pixel);
+    }
+}
+
+/// Limit pixmap dimensions to avoid texture allocation panics (#56466).
+const MAX_SIZE: f32 = 8192.0;
+
+fn cap_pixmap_sides(width: f32, height: f32) -> (f32, f32) {
+    if width.max(height) <= MAX_SIZE || width <= 0.0 || height <= 0.0 {
+        return (width, height);
+    }
+    let scale = MAX_SIZE / width.max(height);
+    (
+        (width * scale).floor().max(1.0),
+        (height * scale).floor().max(1.0),
+    )
+}
+
+fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Error> {
     let svg_size = tree.size();
-    let (mut width, mut height) = match size {
+    let (width, height) = match size {
         SvgSize::Size(size) => {
             let scale = i32::from(size.width) as f32 / svg_size.width();
             (svg_size.width() * scale, svg_size.height() * scale)
@@ -312,11 +431,7 @@ fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Erro
     if height > MAX_SIZE {
         log::warn!("Attempted to render pixmap where height ({height}) > MAX_SIZE ({MAX_SIZE})");
     }
-    let scale = (MAX_SIZE / width).min(MAX_SIZE / height).min(1.0);
-    if scale < 1.0 && width > 0.0 && height > 0.0 {
-        width = (width * scale).floor().max(1.0);
-        height = (height * scale).floor().max(1.0);
-    }
+    let (width, height) = cap_pixmap_sides(width, height);
 
     // Render the SVG to a pixmap with the specified width and height.
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width as u32, height as u32)
@@ -523,7 +638,7 @@ mod tests {
                     <image href="{href}" width="10" height="10"/>
                 </svg>"#
             );
-            let ParsedSvg(tree) = renderer.parse_svg(document.as_bytes()).unwrap();
+            let ParsedSvg { tree, .. } = renderer.parse_svg(document.as_bytes()).unwrap();
             tree.root().children().len()
         };
         assert_eq!(
@@ -549,6 +664,56 @@ mod tests {
         let image = renderer.render_parsed(&svg, SvgSize::ExactSize(requested_size))?;
 
         assert_eq!(image.size(0), requested_size);
+        Ok(())
+    }
+
+    #[test]
+    fn svg_raster_averages_colors_by_coverage() -> Result<()> {
+        // Red and blue each cover a quarter of the one pixel; the rest is transparent.
+        let image = test_renderer().render_single_frame(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="1" height="1" fill="#ff0000"/><rect x="1" width="1" height="1" fill="#0000ff"/></svg>"##,
+            1.0,
+        )?;
+        let (_, pixel) = image
+            .svg
+            .as_ref()
+            .unwrap()
+            .rasterize_for_paint(Size::new(DevicePixels(1), DevicePixels(1)))?;
+
+        // An even mix of red and blue at half alpha, in BGRA: not darkened by the
+        // transparent half.
+        assert!(
+            pixel[0].abs_diff(128) <= 1 && pixel[1] == 0 && pixel[2].abs_diff(128) <= 1,
+            "{pixel:?}"
+        );
+        assert_eq!(pixel[3], 128);
+        Ok(())
+    }
+
+    #[test]
+    fn wide_svg_supersamples_within_the_pixel_budget() -> Result<()> {
+        let svg = test_renderer().parse_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="512" height="128"><rect width=".5" height=".5"/><rect x=".5" y=".5" width=".5" height=".5"/></svg>"#,
+        )?;
+        let target = size(DevicePixels(512), DevicePixels(128));
+        let (dimensions, bytes) = svg.rasterize_for_paint(target)?;
+        assert_eq!(dimensions, target);
+        assert_eq!(bytes[3], 128);
+        Ok(())
+    }
+
+    #[test]
+    fn large_svg_raster_has_the_requested_size() -> Result<()> {
+        // Large rasters skip supersampling, so they take a different path than icons.
+        let image = test_renderer().render_single_frame(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="1" height="2" fill="#ff0000"/></svg>"##,
+            1.0,
+        )?;
+        let size = Size::new(DevicePixels(257), DevicePixels(300));
+        let (raster_size, bytes) = image.svg.as_ref().unwrap().rasterize_for_paint(size)?;
+
+        assert_eq!(raster_size, size);
+        assert_eq!(&bytes[..4], [0, 0, 255, 255], "left half is red");
         Ok(())
     }
 
@@ -678,8 +843,8 @@ mod tests {
         let document = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
             <text y="25" font-family="IBM Plex Sans">A</text>
         </svg>"#;
-        let ParsedSvg(first) = renderer.parse_svg(document)?;
-        let ParsedSvg(second) = renderer.parse_svg(document)?;
+        let first = renderer.parse_svg(document)?.tree;
+        let second = renderer.parse_svg(document)?.tree;
         assert!(!Arc::ptr_eq(
             &first.font(FontKey(0)).unwrap().data,
             &second.font(FontKey(0)).unwrap().data
@@ -689,7 +854,7 @@ mod tests {
 
     #[test]
     fn missing_family_retains_weight_and_style() -> Result<()> {
-        let ParsedSvg(tree) = test_renderer().parse_svg(
+        let ParsedSvg { tree, .. } = test_renderer().parse_svg(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
                 <text id="line" y="25" font-family="Missing" font-weight="bold" font-style="italic">A</text>
             </svg>"#,
@@ -704,7 +869,7 @@ mod tests {
 
     #[test]
     fn generic_family_uses_the_platform_mapping() -> Result<()> {
-        let ParsedSvg(tree) = test_renderer().parse_svg(
+        let ParsedSvg { tree, .. } = test_renderer().parse_svg(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
                 <text id="line" y="25" font-family="Missing, monospace">M</text>
             </svg>"#,
@@ -725,7 +890,7 @@ mod tests {
             .text_system
             .add_fonts(vec![Cow::Borrowed(fallback)])?;
         // Only Plex covers Å and only the format 13 font covers U+E000.
-        let ParsedSvg(tree) = renderer.parse_svg(
+        let ParsedSvg { tree, .. } = renderer.parse_svg(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
                 <text id="line" y="25" font-family="IBM Plex Sans">&#xC5;&#xE000;</text>
             </svg>"#,
