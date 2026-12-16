@@ -5943,6 +5943,15 @@ impl Window {
             return Ok(());
         }
 
+        let visible_bounds_snapped = self.snap_bounds(visible_bounds);
+        let content_mask = self.snapped_content_mask();
+        if visible_bounds_snapped
+            .intersect(&content_mask.bounds)
+            .is_empty()
+        {
+            return Ok(());
+        }
+
         let params = RenderImageParams {
             image_id: data.id,
             frame_index,
@@ -5964,8 +5973,6 @@ impl Window {
         self.next_frame.painted_images.push(key);
         self.image_atlas_cache
             .record_tile(&data, key, params, self.sprite_atlas.as_ref(), tile);
-
-        let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
         let sub_tile = if visible_bounds == image_bounds {
             tile
@@ -6007,7 +6014,6 @@ impl Window {
             }
         };
 
-        let content_mask = self.snapped_content_mask();
         let corner_radii = corner_radii
             .scale(self.scale_factor())
             .clamp_radii_for_quad_size(visible_bounds_snapped.size);
@@ -12451,6 +12457,48 @@ mod tests {
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_a.id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_b.id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_c.id, 0)));
+    }
+
+    #[gpui::test]
+    fn test_fully_clipped_images_skip_atlas_and_paint_recording(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            PaintTestView(Rc::new(|window| {
+                let mask = ContentMask {
+                    bounds: Bounds::new(point(px(0.), px(0.)), size(px(16.), px(16.))),
+                };
+                window.with_content_mask(Some(mask), |window| {
+                    for (left, visible) in [(12., true), (16., false), (20., false)] {
+                        let image = make_test_render_image(1, 8, 8);
+                        let image_id = image.id;
+                        let bounds = Bounds::new(point(px(left), px(0.)), size(px(8.), px(8.)));
+                        let painted_images = window.next_frame.painted_images.len();
+                        let sprites = window.next_frame.scene.polychrome_sprites.len();
+
+                        window
+                            .paint_image(bounds, bounds, Corners::default(), image, 0, false)
+                            .unwrap();
+
+                        assert_eq!(
+                            window.has_image_frame_atlas_entry(image_id, 0),
+                            visible,
+                            "atlas entry at x={left}"
+                        );
+                        assert_eq!(
+                            window.next_frame.painted_images.len() - painted_images,
+                            usize::from(visible),
+                            "paint record at x={left}"
+                        );
+                        assert_eq!(
+                            window.next_frame.scene.polychrome_sprites.len() - sprites,
+                            usize::from(visible),
+                            "sprite at x={left}"
+                        );
+                    }
+                });
+            }))
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
     }
 
     #[gpui::test]
