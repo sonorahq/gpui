@@ -6,6 +6,9 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "A Direct3D 11 renderer for GPUI"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "direct3d", "d3d11", "rendering"]
+categories = ["rendering", "os::windows-apis"]
 readme = "README.md"
 
 [lints]

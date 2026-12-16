@@ -1,4 +1,5 @@
 #![cfg(target_os = "windows")]
+#![doc = include_str!("../README.md")]
 
 mod directx_atlas;
 mod directx_devices;

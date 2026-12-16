@@ -6,6 +6,9 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "The macOS platform backend for GPUI"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "macos", "appkit"]
+categories = ["gui", "os::macos-apis"]
 readme = "README.md"
 
 [lints]

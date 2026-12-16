@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 mod cursor;
 #[cfg(any(test, feature = "test-support"))]
 pub mod property_test;

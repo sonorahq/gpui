@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 mod bench;
 mod derive_action;
 mod derive_app_context;

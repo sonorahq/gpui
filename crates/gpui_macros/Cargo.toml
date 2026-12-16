@@ -5,8 +5,11 @@ edition.workspace = true
 publish.workspace = true
 license = "Apache-2.0"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "macros", "derive"]
+categories = ["development-tools::procedural-macro-helpers"]
 readme = "README.md"
-description = "Macros used by gpui"
+description = "Procedural macros and derives for the GPUI framework"
 
 [lints]
 workspace = true

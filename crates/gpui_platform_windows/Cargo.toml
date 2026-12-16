@@ -6,6 +6,9 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "The Windows platform backend for GPUI"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "windows", "win32"]
+categories = ["gui", "os::windows-apis"]
 readme = "README.md"
 
 [lints]

@@ -1,5 +1,4 @@
-// FluentBuilder
-// pub use gpui_util::{FutureExt, Timeout, arc_cow::ArcCow};
+#![doc = include_str!("../README.md")]
 
 use std::{
     env,

@@ -1,5 +1,4 @@
-//! Convenience crate that re-exports GPUI's platform traits and the
-//! `current_platform` constructor so consumers don't need `#[cfg]` gating.
+#![doc = include_str!("../README.md")]
 
 pub use gpui::Platform;
 

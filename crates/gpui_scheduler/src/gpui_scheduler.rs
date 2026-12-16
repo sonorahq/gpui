@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 mod clock;
 mod executor;
 mod test_scheduler;

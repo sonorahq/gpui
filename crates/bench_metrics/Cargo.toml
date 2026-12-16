@@ -6,6 +6,9 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "Criterion measurements beyond wall time, such as hardware counters and allocations"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "criterion", "benchmark", "profiling"]
+categories = ["development-tools::profiling"]
 readme = "README.md"
 
 [lints]

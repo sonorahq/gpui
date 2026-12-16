@@ -6,6 +6,9 @@ edition.workspace = true
 license = "Apache-2.0"
 description = "An immutable, cheaply cloneable string type used by GPUI"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "string", "shared"]
+categories = ["data-structures"]
 readme = "README.md"
 
 [lib]

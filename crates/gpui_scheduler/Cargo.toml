@@ -6,6 +6,9 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "Task executors and the deterministic test scheduler used by GPUI"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "async", "executor", "testing"]
+categories = ["asynchronous", "concurrency", "development-tools::testing"]
 readme = "README.md"
 
 [lints]

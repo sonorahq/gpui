@@ -5,8 +5,11 @@ edition.workspace = true
 publish.workspace = true
 license = "Apache-2.0"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "btree", "tree", "persistent"]
+categories = ["data-structures"]
 readme = "README.md"
-description = "A sum tree data structure, a concurrency-friendly B-tree"
+description = "A persistent B-tree with configurable subtree summaries"
 
 [lints]
 workspace = true

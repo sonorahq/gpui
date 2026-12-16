@@ -5,8 +5,11 @@ edition.workspace = true
 publish.workspace = true
 license = "Apache-2.0"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "http", "client"]
+categories = ["web-programming::http-client"]
 readme = "README.md"
-description = "A HTTP client library for Zed and GPUI"
+description = "HTTP client abstractions for GPUI and Zed"
 
 [lints]
 workspace = true

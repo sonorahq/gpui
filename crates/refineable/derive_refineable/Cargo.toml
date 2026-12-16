@@ -5,8 +5,11 @@ edition.workspace = true
 publish.workspace = true
 license = "Apache-2.0"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "derive", "proc-macro"]
+categories = ["development-tools::procedural-macro-helpers"]
 readme = "README.md"
-description = "A derive macro for creating refinement types in Rust"
+description = "Derive macro implementation for gpui_refineable"
 
 
 [lints]

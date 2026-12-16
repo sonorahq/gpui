@@ -6,9 +6,9 @@ description = "Zed's GPU-accelerated UI framework"
 repository.workspace = true
 publish.workspace = true
 license = "Apache-2.0"
-homepage = "https://gpui.rs"
+homepage.workspace = true
 readme = "README.md"
-keywords = ["desktop", "gui", "immediate"]
+keywords = ["gui", "ui", "desktop", "gpu", "cross-platform"]
 categories = ["gui"]
 # The examples load this at runtime; it is most of the packaged size.
 exclude = ["examples/image/black-cat-typing.gif"]

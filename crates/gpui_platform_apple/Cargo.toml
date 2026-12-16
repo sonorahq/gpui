@@ -6,6 +6,9 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "Text rendering, task dispatch and system services shared by GPUI's Apple backends"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "apple", "macos", "ios"]
+categories = ["gui", "os::macos-apis"]
 readme = "README.md"
 
 [lints]
