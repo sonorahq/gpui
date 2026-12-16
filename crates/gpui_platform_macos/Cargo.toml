@@ -15,11 +15,6 @@ workspace = true
 path = "src/gpui_platform_macos.rs"
 doctest = false
 
-[[test]]
-name = "native"
-path = "tests/native/main.rs"
-harness = false
-
 [features]
 default = ["gpui/default"]
 bench-support = ["gpui/bench-support", "headless-renderer", "gpui_renderer_metal/bench-support"]
@@ -69,10 +64,7 @@ uuid.workspace = true
 # `cfg(test)`, so dev-dependencies enable those APIs only for test builds.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-gpui_macros.workspace = true
 gpui_renderer_metal = { workspace = true, features = ["test-support"] }
-inventory.workspace = true
-libtest-mimic = "0.8.2"
 
 [package.metadata.docs.rs]
 targets = ["aarch64-apple-darwin"]

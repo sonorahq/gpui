@@ -16,11 +16,11 @@ use proc_macro::TokenStream;
 use quote::quote;
 use syn::{DeriveInput, Ident};
 
-/// Registers a synchronous or async test with gpui_platform_macos's native runner.
+/// Registers a synchronous or async test with gpui_platform's native runner.
 /// The test may take a single `&mut AsyncApp` argument.
 #[doc(hidden)]
 #[proc_macro_attribute]
-pub fn macos_test(args: TokenStream, input: TokenStream) -> TokenStream {
+pub fn platform_test(args: TokenStream, input: TokenStream) -> TokenStream {
     syn::parse_macro_input!(args as syn::parse::Nothing);
     let function = syn::parse_macro_input!(input as syn::ItemFn);
     let name = &function.sig.ident;
