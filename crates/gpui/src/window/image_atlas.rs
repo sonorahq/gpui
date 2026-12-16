@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::Result;
 use gpui_util::{ResultExt, collections::FxHashMap};
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, collections::hash_map::Entry, sync::Arc};
 
 pub(super) const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
 
@@ -45,7 +45,8 @@ struct ResidentImageTile {
     texture_id: AtlasTextureId,
     bytes: usize,
     last_used_frame: u64,
-    evict_when_inactive: bool,
+    drop_requested: bool,
+    animation_over_budget: bool,
 }
 
 #[derive(Default)]
@@ -94,18 +95,20 @@ impl WindowImageAtlasCache {
             .entry(data.id)
             .or_insert_with(|| Arc::downgrade(data));
         let frame_count = data.frame_count();
-        let evict_when_inactive =
-            frame_count > 1 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes;
-        self.resident_tiles.insert(
-            key,
-            ResidentImageTile {
-                params,
-                texture_id: tile.texture_id,
-                bytes,
-                last_used_frame: self.frame_counter,
-                evict_when_inactive,
-            },
-        );
+        let entry = self.resident_tiles.entry(key);
+        let drop_requested = match &entry {
+            Entry::Occupied(entry) => entry.get().drop_requested,
+            Entry::Vacant(_) => false,
+        };
+        entry.insert_entry(ResidentImageTile {
+            params,
+            texture_id: tile.texture_id,
+            bytes,
+            last_used_frame: self.frame_counter,
+            drop_requested,
+            animation_over_budget: frame_count > 1
+                && bytes.saturating_mul(frame_count) > self.max_inactive_bytes,
+        });
     }
 
     fn svg_tile(
@@ -140,7 +143,7 @@ impl WindowImageAtlasCache {
             let key = ImageTileKey::Frame(params);
             if rendered_painted.contains(&key) || next_painted.contains(&key) {
                 if let Some(tile) = self.resident_tiles.get_mut(&key) {
-                    tile.evict_when_inactive = true;
+                    tile.drop_requested = true;
                 }
             } else {
                 self.resident_tiles.remove(&key);
@@ -153,7 +156,7 @@ impl WindowImageAtlasCache {
                     return true;
                 }
                 if rendered_painted.contains(key) || next_painted.contains(key) {
-                    tile.evict_when_inactive = true;
+                    tile.drop_requested = true;
                     return true;
                 }
                 sprite_atlas.remove(&AtlasKey::from(tile.params));
@@ -189,7 +192,7 @@ impl WindowImageAtlasCache {
             let image_dropped = live_images
                 .get(&key.image_id())
                 .is_some_and(|weak| weak.strong_count() == 0);
-            if tile.evict_when_inactive || image_dropped {
+            if tile.drop_requested || tile.animation_over_budget || image_dropped {
                 sprite_atlas.remove(&AtlasKey::from(tile.params));
                 return false;
             }
@@ -615,6 +618,35 @@ mod tests {
         drop(image);
         cx.update(|_, _| {});
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+    }
+
+    #[gpui::test]
+    fn test_drop_image_survives_repaint_until_inactive(cx: &mut TestAppContext) {
+        let image = make_test_render_image(1, 8, 8);
+        let (view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+            image: Some(image.clone()),
+            frame_index: Default::default(),
+            cached_child: None,
+        });
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.drop_image(image.clone()).unwrap();
+            assert!(window.has_image_atlas_entry(&image));
+
+            window.refresh();
+            window.draw(cx).clear(cx);
+            assert!(window.has_image_atlas_entry(&image));
+        });
+
+        view.update(cx, |view, cx| {
+            view.image = None;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(!window.has_image_atlas_entry(&image));
+        });
     }
 
     #[gpui::test]
