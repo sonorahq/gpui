@@ -141,6 +141,78 @@ fn typographic_bounds_follow_the_outline_not_the_advance() -> Result<()> {
 }
 
 #[test]
+fn raster_bounds_place_ink_at_the_scaled_outline() -> Result<()> {
+    let system = gpui_platform::current_text_system();
+    system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
+    let font_id = system.font_id(&font("IBM Plex Sans"))?;
+    let units = system.font_metrics(font_id).units_per_em as f32;
+    for ch in ['o', 'j'] {
+        let glyph_id = system
+            .glyph_for_char(font_id, ch)
+            .context("missing glyph")?;
+        // This static face has no optical sizing. Its outline scales with the em.
+        let outline = system.typographic_bounds(font_id, glyph_id)?;
+        for (font_size, scale_factor) in [(48., 1.), (128., 2.), (96., 3.)] {
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size: px(font_size),
+                scale_factor,
+                subpixel_variant: Default::default(),
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let bounds = system.glyph_raster_bounds(&params)?;
+            let (size, pixels) = system.rasterize_glyph(&params, bounds)?;
+            let label = format!("{ch:?} at {font_size}px, {scale_factor}x");
+            assert_eq!(size, bounds.size, "{label}");
+            let width = size.width.0 as usize;
+            assert_eq!(pixels.len(), width * size.height.0 as usize, "{label}");
+
+            // Ignore transparent padding and faint antialiasing fringes. Compare
+            // half-covered pixels in baseline coordinates, not bitmap coordinates.
+            let ink = pixels
+                .iter()
+                .enumerate()
+                .filter(|&(_, &alpha)| alpha >= 128)
+                .map(|(i, _)| {
+                    let x = bounds.origin.x.0 + (i % width) as i32;
+                    let y = bounds.origin.y.0 + (i / width) as i32;
+                    gpui::Bounds::new(gpui::point(x, y), gpui::size(1, 1))
+                })
+                .reduce(|a, b| a.union(&b))
+                .with_context(|| format!("{label}: blank glyph"))?;
+            let ink = [ink.left(), ink.top(), ink.right(), ink.bottom()];
+            let scale = font_size * scale_factor / units;
+            let expected = [
+                outline.left(),
+                -outline.bottom(),
+                outline.right(),
+                -outline.top(),
+            ]
+            .map(|edge| (edge * scale).round() as i32);
+            assert!(
+                ink.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+                "{label}: ink {ink:?}, expected {expected:?}, bounds {bounds:?}"
+            );
+
+            // A culled glyph can be drawn later from cached bounds, after another
+            // measurement has displaced any pending bitmap (notably on Swash).
+            let other = RenderGlyphParams {
+                glyph_id: system.glyph_for_char(font_id, 'A').context("missing A")?,
+                ..params
+            };
+            system.glyph_raster_bounds(&other)?;
+            let (later_size, later_pixels) = system.rasterize_glyph(&params, bounds)?;
+            assert_eq!(later_size, size, "{label}");
+            assert!(later_pixels == pixels, "{label}: deferred raster differs");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn variable_font_draws_bold_with_its_bold_instance() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
     text_system.add_fonts(vec![Cow::Borrowed(VARIABLE_FONT)])?;
