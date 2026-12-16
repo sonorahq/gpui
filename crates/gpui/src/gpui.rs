@@ -234,22 +234,23 @@ pub use platform::WindowingModes;
 #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
 pub use platform::layer_shell;
 pub use platform::{
-    A11yCallbacks, ActivationPolicy, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasKey,
-    Autocapitalize, Capslock, ClipboardEntry, ClipboardItem, ClipboardReadError, ClipboardString,
-    CursorStyle, CursorStyleIter, Decorations, DisplayChanges, DisplayEvent, DisplayId,
-    DummyKeyboardMapper, FontData, FrameRequestSource, GenericFontFamily, GraphicalEnvironment,
-    HeadlessAtlas, InputHandler, InvalidKeystrokeError, KEYSTROKE_PARSE_EXPECTED_MESSAGE,
-    KeybindingKeystroke, Keystroke, KeystrokeDisplay, MAX_BUTTONS_PER_SIDE, Menu, MenuItem,
-    Modifiers, NoopTextSystem, OperatingSystem, OsAction, OsMenu, PathPromptOptions, Platform,
-    PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInfo, PlatformInputHandler,
-    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem,
-    PlatformWindow, PowerMode, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
-    RunnableMeta, SystemMenuType, SystemNotification, SystemNotificationAction,
-    SystemNotificationResponse, TextInputAction, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, ThermalState, Tiling, TitlebarOptions, UTF16Selection, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowButton, WindowButtonLayout, WindowControls,
-    WindowDecorations, WindowInsets, WindowKind, WindowOptions, WindowParams, WindowVisibility,
-    WindowingRequest, get_gamma_correction_ratios, popup, refresh_interval_from_hz,
+    A11yCallbacks, ActivationPolicy, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasEntry,
+    AtlasKey, Autocapitalize, Capslock, ClipboardEntry, ClipboardItem, ClipboardReadError,
+    ClipboardString, CursorStyle, CursorStyleIter, Decorations, DisplayChanges, DisplayEvent,
+    DisplayId, DummyKeyboardMapper, FontData, FrameRequestSource, GenericFontFamily,
+    GraphicalEnvironment, HeadlessAtlas, InputHandler, InvalidKeystrokeError,
+    KEYSTROKE_PARSE_EXPECTED_MESSAGE, KeybindingKeystroke, Keystroke, KeystrokeDisplay,
+    MAX_BUTTONS_PER_SIDE, Menu, MenuItem, Modifiers, NoopTextSystem, OperatingSystem, OsAction,
+    OsMenu, PathPromptOptions, Platform, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
+    PlatformInfo, PlatformInputHandler, PlatformKeyboardLayout, PlatformKeyboardMapper,
+    PlatformTarget, PlatformTextSystem, PlatformWindow, PowerMode, PromptButton, PromptLevel,
+    RequestFrameOptions, ResizeEdge, RunnableMeta, SystemMenuType, SystemNotification,
+    SystemNotificationAction, SystemNotificationResponse, TextInputAction, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, ThermalState, Tiling, TitlebarOptions, UTF16Selection,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowButton, WindowButtonLayout,
+    WindowControls, WindowDecorations, WindowInsets, WindowKind, WindowOptions, WindowParams,
+    WindowVisibility, WindowingRequest, get_gamma_correction_ratios, popup,
+    refresh_interval_from_hz,
 };
 #[doc(hidden)]
 pub use platform::{
@@ -305,7 +306,8 @@ pub use styled::{
 };
 pub use subscription::Subscription;
 pub use svg_renderer::{
-    ParsedSvg, RenderSvgParams, SMOOTH_SVG_SCALE_FACTOR, SvgRenderer, SvgSize, SvgTextFont,
+    ParsedSvg, RenderSvgParams, SMOOTH_SVG_SCALE_FACTOR, SvgAlphaMask, SvgRenderer, SvgSize,
+    SvgTextFont,
 };
 pub use taffy::{AvailableSpace, LayoutId};
 pub use text_system::{

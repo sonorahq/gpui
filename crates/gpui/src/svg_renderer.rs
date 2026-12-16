@@ -29,6 +29,16 @@ pub struct RenderSvgParams {
     pub size: Size<DevicePixels>,
 }
 
+/// A monochrome SVG raster and its original document dimensions.
+pub struct SvgAlphaMask {
+    /// Dimensions in SVG units, before scaling and rounding.
+    pub intrinsic_size: Size<f32>,
+    /// Dimensions of the raster to upload.
+    pub size: Size<DevicePixels>,
+    /// One alpha byte per raster pixel.
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Clone)]
 /// A struct holding everything necessary to render SVGs.
 pub struct SvgRenderer {
@@ -259,39 +269,56 @@ impl SvgRenderer {
         self.parse_svg(bytes)?.into_image(scale_factor)
     }
 
-    pub(crate) fn render_alpha_mask(
+    pub(crate) fn with_svg<T>(
         &self,
-        params: &RenderSvgParams,
+        path: &str,
         content: SvgContent<'_>,
-    ) -> Result<Option<(Size<DevicePixels>, Vec<u8>)>> {
-        anyhow::ensure!(!params.size.is_zero(), "can't render at a zero size");
-
-        let size = SvgSize::Size(params.size);
-        let pixmap = match content {
+        f: impl FnOnce(&ParsedSvg) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let parsed;
+        let svg = match content {
             SvgContent::Embedded => {
-                let Some(bytes) = self.asset_source.load(&params.path)? else {
+                let Some(bytes) = self.asset_source.load(path)? else {
                     return Ok(None);
                 };
-                self.render_pixmap(&bytes, size)?
+                parsed = self.parse_svg(&bytes)?;
+                &parsed
             }
-            SvgContent::Bytes(bytes) => self.render_pixmap(bytes, size)?,
-            SvgContent::Parsed(svg) => rasterize_tree(&svg.tree, size)?,
+            SvgContent::Bytes(bytes) => {
+                parsed = self.parse_svg(bytes)?;
+                &parsed
+            }
+            SvgContent::Parsed(svg) => svg,
         };
-        let size = Size::new(
-            DevicePixels(pixmap.width() as i32),
-            DevicePixels(pixmap.height() as i32),
-        );
-        let alpha_mask = pixmap.pixels().iter().map(|p| p.alpha()).collect();
-        Ok(Some((size, alpha_mask)))
-    }
-
-    fn render_pixmap(&self, bytes: &[u8], size: SvgSize) -> Result<Pixmap, usvg::Error> {
-        let ParsedSvg { tree, .. } = self.parse_svg(bytes)?;
-        rasterize_tree(&tree, size)
+        f(svg).map(Some)
     }
 }
 
 impl ParsedSvg {
+    pub(crate) fn intrinsic_size(&self) -> Size<f32> {
+        let dimensions = self.tree.size();
+        size(dimensions.width(), dimensions.height())
+    }
+
+    pub(crate) fn render_alpha_mask(
+        &self,
+        requested_size: Size<DevicePixels>,
+        max_dimension: DevicePixels,
+    ) -> Result<SvgAlphaMask> {
+        anyhow::ensure!(!requested_size.is_zero(), "can't render at a zero size");
+        let pixmap = rasterize_tree(&self.tree, SvgSize::Size(requested_size), max_dimension)?;
+        let size = Size::new(
+            DevicePixels(pixmap.width() as i32),
+            DevicePixels(pixmap.height() as i32),
+        );
+        let bytes = pixmap.pixels().iter().map(|p| p.alpha()).collect();
+        Ok(SvgAlphaMask {
+            intrinsic_size: self.intrinsic_size(),
+            size,
+            bytes,
+        })
+    }
+
     pub(crate) fn into_image(self, scale_factor: f32) -> Result<Arc<RenderImage>, usvg::Error> {
         let mut image = rasterize_image(&self.tree, SvgSize::ScaleFactor(scale_factor))?;
         if !self.contains_raster_image {
@@ -300,8 +327,11 @@ impl ParsedSvg {
         Ok(Arc::new(image))
     }
 
-    /// Dimensions of the atlas tile, limited to 64 MiB and the pixmap side limit.
-    pub(crate) fn paint_raster_size(requested_size: Size<DevicePixels>) -> Size<DevicePixels> {
+    /// Dimensions of the atlas tile, limited to 64 MiB and both pixmap and atlas side limits.
+    pub(crate) fn paint_raster_size(
+        requested_size: Size<DevicePixels>,
+        max_dimension: DevicePixels,
+    ) -> Size<DevicePixels> {
         const MAX_PAINT_PIXELS: f64 = 4096.0 * 4096.0;
         let pixels = f64::from(requested_size.width.0) * f64::from(requested_size.height.0);
         let requested_size = if pixels > MAX_PAINT_PIXELS {
@@ -313,6 +343,7 @@ impl ParsedSvg {
         let (width, height) = cap_pixmap_sides(
             requested_size.width.0 as f32,
             requested_size.height.0 as f32,
+            max_dimension,
         );
         size(DevicePixels(width as i32), DevicePixels(height as i32))
     }
@@ -323,17 +354,17 @@ impl ParsedSvg {
         requested_size: Size<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>), usvg::Error> {
         const MAX_SUPERSAMPLED_PIXELS: i64 = 256 * 256;
-        let requested_size = Self::paint_raster_size(requested_size);
+        let requested_size = Self::paint_raster_size(requested_size, MAX_SIZE);
         let pixels = i64::from(requested_size.width.0) * i64::from(requested_size.height.0);
         let factor = SMOOTH_SVG_SCALE_FACTOR as i32;
         let supersample = pixels <= MAX_SUPERSAMPLED_PIXELS
-            && requested_size.width.0.max(requested_size.height.0) <= MAX_SIZE as i32 / factor;
+            && requested_size.width.0.max(requested_size.height.0) <= MAX_SIZE.0 / factor;
         let sample_size = if supersample {
             requested_size.map(|length| DevicePixels(length.0 * factor))
         } else {
             requested_size
         };
-        let pixmap = rasterize_tree(&self.tree, SvgSize::ExactSize(sample_size))?;
+        let pixmap = rasterize_tree(&self.tree, SvgSize::ExactSize(sample_size), MAX_SIZE)?;
         let mut bytes = if supersample {
             downsample_premultiplied(pixmap.data(), pixmap.width() as usize)
         } else {
@@ -353,7 +384,7 @@ fn rasterize_image(tree: &usvg::Tree, size: SvgSize) -> Result<RenderImage, usvg
             SMOOTH_SVG_SCALE_FACTOR,
         ),
     };
-    let pixmap = rasterize_tree(tree, size)?;
+    let pixmap = rasterize_tree(tree, size, MAX_SIZE)?;
     let (width, height) = (pixmap.width(), pixmap.height());
     let mut rgba = pixmap.take();
     convert_to_bgra(&mut rgba);
@@ -401,20 +432,25 @@ fn convert_to_bgra(rgba: &mut [u8]) {
 }
 
 /// Limit pixmap dimensions to avoid texture allocation panics (#56466).
-const MAX_SIZE: f32 = 8192.0;
+const MAX_SIZE: DevicePixels = DevicePixels(8192);
 
-fn cap_pixmap_sides(width: f32, height: f32) -> (f32, f32) {
-    if width.max(height) <= MAX_SIZE || width <= 0.0 || height <= 0.0 {
+fn cap_pixmap_sides(width: f32, height: f32, max_dimension: DevicePixels) -> (f32, f32) {
+    let limit = MAX_SIZE.min(max_dimension).0 as f32;
+    if width.max(height) <= limit || width <= 0.0 || height <= 0.0 {
         return (width, height);
     }
-    let scale = MAX_SIZE / width.max(height);
-    (
-        (width * scale).floor().max(1.0),
-        (height * scale).floor().max(1.0),
-    )
+    if width >= height {
+        (limit, (height / width * limit).floor().max(1.0))
+    } else {
+        ((width / height * limit).floor().max(1.0), limit)
+    }
 }
 
-fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Error> {
+fn rasterize_tree(
+    tree: &usvg::Tree,
+    size: SvgSize,
+    max_dimension: DevicePixels,
+) -> Result<Pixmap, usvg::Error> {
     let svg_size = tree.size();
     let (width, height) = match size {
         SvgSize::Size(size) => {
@@ -425,13 +461,13 @@ fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Erro
         SvgSize::ScaleFactor(scale) => (svg_size.width() * scale, svg_size.height() * scale),
     };
 
-    if width > MAX_SIZE {
-        log::warn!("Attempted to render pixmap where width ({width}) > MAX_SIZE ({MAX_SIZE})");
+    if width > MAX_SIZE.0 as f32 {
+        log::warn!("Attempted to render pixmap where width ({width}) > MAX_SIZE ({MAX_SIZE:?})");
     }
-    if height > MAX_SIZE {
-        log::warn!("Attempted to render pixmap where height ({height}) > MAX_SIZE ({MAX_SIZE})");
+    if height > MAX_SIZE.0 as f32 {
+        log::warn!("Attempted to render pixmap where height ({height}) > MAX_SIZE ({MAX_SIZE:?})");
     }
-    let (width, height) = cap_pixmap_sides(width, height);
+    let (width, height) = cap_pixmap_sides(width, height, max_dimension);
 
     // Render the SVG to a pixmap with the specified width and height.
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width as u32, height as u32)
@@ -934,7 +970,8 @@ mod tests {
         let svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="60"><text xml:space="preserve" x="10" y="45" font-family="IBM Plex Sans" font-size="40">{text}</text></svg>"#
         );
-        let pixmap = renderer.render_pixmap(svg.as_bytes(), SvgSize::ScaleFactor(1.))?;
+        let svg = renderer.parse_svg(svg.as_bytes())?;
+        let pixmap = rasterize_tree(&svg.tree, SvgSize::ScaleFactor(1.), MAX_SIZE)?;
         let width = pixmap.width() as usize;
         let inked_columns = (0..width)
             .filter(|column| {

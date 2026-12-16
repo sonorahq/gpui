@@ -268,8 +268,8 @@ mod tests {
     use super::{SvgAsset, SvgContent};
     use crate::{
         Context, DevicePixels, Easing, ImageAssetLoader, ImageCacheError, IntoElement, Render,
-        RenderSvgParams, Resource, SpriteAnimationId, Styled, TestAppContext, TimedTransformation,
-        Transformation, VisualTestContext, Window, div,
+        Resource, SpriteAnimationId, Styled, TestAppContext, TimedTransformation, Transformation,
+        VisualTestContext, Window, div,
         file_system::{FileSystem, ReadLimit},
         prelude::*,
         px, red, size, svg,
@@ -354,11 +354,8 @@ mod tests {
             let svg = cx.fetch_asset::<SvgAsset>(&icon).unwrap().unwrap();
             assert_ne!(svg.atlas_path, SvgContent::Embedded.atlas_path(&svg.atlas_path));
             for width in [32, 64] {
-                let params = RenderSvgParams {
-                    path: svg.atlas_path.clone(),
-                    size: size(DevicePixels(width), DevicePixels(width / 2)),
-                };
-                let (_, alpha) = cx.svg_renderer().render_alpha_mask(&params, SvgContent::Parsed(&svg.document)).unwrap().unwrap();
+                let dimensions = size(DevicePixels(width), DevicePixels(width / 2));
+                let alpha = svg.document.render_alpha_mask(dimensions, DevicePixels(64)).unwrap().bytes;
                 assert_eq!(alpha[width as usize / 2], 255);
                 assert_eq!(alpha[width as usize - 1], 0);
             }
@@ -400,6 +397,61 @@ mod tests {
                 sprite.bounds.size.map(DevicePixels::from)
             );
         });
+    }
+
+    #[crate::test]
+    fn monochrome_svg_bounds_are_independent_of_mask_resolution(cx: &mut TestAppContext) {
+        struct Icon {
+            data: &'static [u8],
+            width: f32,
+            height: f32,
+        }
+
+        impl Render for Icon {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                svg()
+                    .data(self.data)
+                    .w(px(self.width))
+                    .h(px(self.height))
+                    .text_color(red())
+            }
+        }
+
+        let wide = Icon {
+            data: br#"<svg xmlns="http://www.w3.org/2000/svg" width="5000" height="100"><rect width="5000" height="100"/></svg>"#,
+            width: 5000.,
+            height: 100.,
+        };
+        let fractional = Icon {
+            data: br#"<svg xmlns="http://www.w3.org/2000/svg" width="3" height="1"><rect width="3" height="1"/></svg>"#,
+            width: 10.,
+            height: 2.,
+        };
+        for (icon, expected) in [
+            (wide, (0., 0., 5000., 100.)),
+            (fractional, (0., -1., 10., 4.)),
+        ] {
+            let (_, window) = cx.add_window_view(move |_, _| icon);
+            window.update(|window, cx| {
+                window.set_scale_factor(1.);
+                let mut first_tile = None;
+                for _ in 0..2 {
+                    window.draw(cx).clear(cx);
+                    let sprite = window.rendered_frame.scene.monochrome_sprites[0];
+                    let bounds = sprite.bounds;
+                    assert_eq!(
+                        (
+                            bounds.origin.x.0,
+                            bounds.origin.y.0,
+                            bounds.size.width.0,
+                            bounds.size.height.0
+                        ),
+                        expected
+                    );
+                    assert_eq!(sprite.tile, *first_tile.get_or_insert(sprite.tile));
+                }
+            });
+        }
     }
 
     const SQUARE_SVG: &[u8] =

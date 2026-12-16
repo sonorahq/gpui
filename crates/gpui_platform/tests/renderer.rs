@@ -197,6 +197,35 @@ fn images_sample_only_inside_their_tile() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn svg_dimensions_follow_the_atlas_tile() -> Result<()> {
+    let renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let key = RenderSvgParams {
+        path: "fractional".into(),
+        size: device_size(20, 20),
+    };
+    for intrinsic_size in [Size::new(3., 1.), Size::new(3.1, 1.)] {
+        let entry = atlas
+            .get_or_insert_svg_with(key.clone(), &mut || {
+                Ok(Some(gpui::SvgAlphaMask {
+                    intrinsic_size,
+                    size: device_size(20, 6),
+                    bytes: vec![255; 120],
+                }))
+            })?
+            .context("missing SVG tile")?;
+        assert_eq!(entry.svg_size, Some(intrinsic_size));
+        let hit = atlas
+            .get_or_insert_svg_with(key.clone(), &mut || anyhow::bail!("unexpected rebuild"))?
+            .context("missing cached SVG tile")?;
+        assert_eq!(hit.tile, entry.tile);
+        assert_eq!(hit.svg_size, Some(intrinsic_size));
+        atlas.remove(&AtlasKey::Svg(key.clone()));
+    }
+    Ok(())
+}
+
 /// A monochrome sprite, such as an SVG icon, drawn bigger than its tile shows only its own
 /// coverage up to its edges, where filtering could otherwise blend in the coverage of the
 /// sprite next to it in the atlas.

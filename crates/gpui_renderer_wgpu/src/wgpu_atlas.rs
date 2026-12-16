@@ -273,6 +273,18 @@ impl WgpuAtlas {
 }
 
 impl PlatformAtlas for WgpuAtlas {
+    fn get_or_insert_svg_with(
+        &self,
+        key: gpui::RenderSvgParams,
+        build: &mut dyn FnMut() -> Result<Option<gpui::SvgAlphaMask>>,
+    ) -> Result<Option<gpui::AtlasEntry>> {
+        self.state.lock().get_or_insert_svg_with(key, build)
+    }
+
+    fn max_texture_dimension(&self) -> DevicePixels {
+        DevicePixels(self.state.lock().backend.max_texture_size as i32)
+    }
+
     fn get_or_insert_with<'a>(
         &self,
         key: AtlasKey,

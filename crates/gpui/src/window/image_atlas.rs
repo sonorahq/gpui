@@ -336,7 +336,7 @@ impl Window {
         let cache = &mut self.image_atlas_cache;
         let key = SvgRasterKey {
             image_id: image.id,
-            size: ParsedSvg::paint_raster_size(size),
+            size: ParsedSvg::paint_raster_size(size, sprite_atlas.max_texture_dimension()),
         };
         if let Some(raster) = cache.svg_tile(key, sprite_atlas) {
             return Some(raster);
@@ -896,14 +896,124 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn svg_image_respects_atlas_limit(cx: &mut TestAppContext) {
+        let image = test_svg_image(cx);
+        let window = cx.add_empty_window();
+        window.simulate_scale_factor_change(1.);
+        let atlas = Arc::new(ImageUploadAtlas {
+            limit: Some(DevicePixels(32)),
+            ..Default::default()
+        });
+        window.update(|window, cx| {
+            window.sprite_atlas = atlas.clone();
+            let full = Bounds::new(Point::default(), size(px(80.), px(40.)));
+            let view = window.replace_root(cx, |_, _| CroppedSvg {
+                image,
+                clip: full,
+                full,
+            });
+            for width in [80., 80., 100.] {
+                view.update(cx, |view, _| {
+                    view.full.size = size(px(width), px(width / 2.));
+                    view.clip = view.full;
+                });
+                window.draw(cx).clear(cx);
+                let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+                assert_eq!(
+                    sprite.tile.bounds.size,
+                    size(DevicePixels(32), DevicePixels(16))
+                );
+                assert_eq!(
+                    sprite.bounds.size,
+                    size(ScaledPixels(width), ScaledPixels(width / 2.))
+                );
+            }
+            assert_eq!(atlas.uploads.lock().len(), 1);
+            atlas.remove_where(&mut |_| true);
+            *atlas.reject_next.lock() = true;
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                window.rendered_frame.scene.polychrome_sprites[0]
+                    .tile
+                    .bounds
+                    .size,
+                size(DevicePixels(16), DevicePixels(16))
+            );
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                window.rendered_frame.scene.polychrome_sprites[0]
+                    .tile
+                    .bounds
+                    .size,
+                size(DevicePixels(32), DevicePixels(16))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn monochrome_svg_respects_atlas_limit(cx: &mut TestAppContext) {
+        struct Portrait;
+        impl Render for Portrait {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                canvas(
+                    |_, _, _| (),
+                    |_, _, window, cx| {
+                        window.paint_svg(
+                            Bounds::new(point(px(0.), px(20.)), size(px(30.), px(30.))),
+                            "portrait".into(),
+                            Some(br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="3"/>"#),
+                            crate::TransformationMatrix::unit(),
+                            crate::white(),
+                            cx,
+                        ).unwrap();
+                    },
+                ).size_full()
+            }
+        }
+        let window = cx.add_empty_window();
+        window.simulate_scale_factor_change(1.);
+        let atlas = Arc::new(ImageUploadAtlas {
+            limit: Some(DevicePixels(64)),
+            ..Default::default()
+        });
+        window.update(|window, cx| {
+            window.sprite_atlas = atlas.clone();
+            window.replace_root(cx, |_, _| Portrait);
+            for _ in 0..2 {
+                window.draw(cx).clear(cx);
+                let sprite = &window.rendered_frame.scene.monochrome_sprites[0];
+                assert_eq!(
+                    sprite.tile.bounds.size,
+                    size(DevicePixels(21), DevicePixels(64))
+                );
+                assert_eq!(
+                    sprite.bounds.size,
+                    size(ScaledPixels(30.), ScaledPixels(90.))
+                );
+                assert_eq!(sprite.bounds.origin.y, ScaledPixels(-10.));
+            }
+            assert_eq!(atlas.uploads.lock().len(), 1);
+            atlas.remove_where(&mut |_| true);
+            window.draw(cx).clear(cx);
+            assert_eq!(atlas.uploads.lock().len(), 2);
+        });
+    }
+
     #[derive(Default)]
     struct ImageUploadAtlas {
         atlas: crate::HeadlessAtlas,
-        reject: Option<crate::Size<DevicePixels>>,
+        limit: Option<DevicePixels>,
+        reject_next: parking_lot::Mutex<bool>,
         uploads: parking_lot::Mutex<Vec<(crate::Size<DevicePixels>, bool)>>,
     }
 
     impl crate::PlatformAtlas for ImageUploadAtlas {
+        fn max_texture_dimension(&self) -> DevicePixels {
+            self.limit
+                .unwrap_or_else(|| self.atlas.max_texture_dimension())
+        }
+
         fn get_or_insert_with<'a>(
             &self,
             key: AtlasKey,
@@ -911,13 +1021,19 @@ mod tests {
                 Option<(crate::Size<DevicePixels>, Cow<'a, [u8]>)>,
             >,
         ) -> anyhow::Result<Option<crate::AtlasTile>> {
+            let limit = self.max_texture_dimension();
             self.atlas.get_or_insert_with(key, &mut || {
                 let Some((size, bytes)) = build()? else {
                     return Ok(None);
                 };
                 let covered = bytes.chunks_exact(4).any(|pixel| pixel[3] > 0);
                 self.uploads.lock().push((size, covered));
-                Ok((self.reject != Some(size)).then_some((size, bytes)))
+                if size.width.max(size.height) > limit
+                    || std::mem::take(&mut *self.reject_next.lock())
+                {
+                    return Ok(None);
+                }
+                Ok(Some((size, bytes)))
             })
         }
 
