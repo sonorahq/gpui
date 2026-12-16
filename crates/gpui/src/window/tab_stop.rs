@@ -191,6 +191,33 @@ impl TabStopMap {
         );
         handle.cloned()
     }
+
+    #[cfg(test)]
+    pub(super) fn snapshot(
+        &self,
+        focus_index: impl Fn(FocusId) -> Option<usize>,
+    ) -> Vec<TabStopSnapshot> {
+        self.insertion_history
+            .iter()
+            .map(|op| match op {
+                TabStopOperation::Insert(handle) => TabStopSnapshot::Insert(
+                    focus_index(handle.id),
+                    handle.tab_index,
+                    handle.tab_stop,
+                ),
+                TabStopOperation::Group(index) => TabStopSnapshot::Group(*index),
+                TabStopOperation::GroupEnd => TabStopSnapshot::End,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+pub(crate) enum TabStopSnapshot {
+    Group(isize),
+    End,
+    Insert(Option<usize>, isize, bool),
 }
 
 #[cfg(test)]

@@ -825,6 +825,20 @@ pub(crate) struct Frame {
     tab_stops: TabStopMap,
 }
 
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+pub(crate) struct FrameOracleSnapshot {
+    pub(crate) dispatch: Vec<crate::key_dispatch::DispatchSnapshot>,
+    pub(crate) tabs: Vec<tab_stop::TabStopSnapshot>,
+    pub(crate) focus: Option<usize>,
+    pub(crate) deferred_hitboxes: (Range<usize>, Vec<Range<usize>>),
+    pub(crate) cursor_styles: Vec<(Option<usize>, CursorStyle)>,
+    pub(crate) tooltips: Vec<bool>,
+    pub(crate) input_handlers: Vec<bool>,
+    pub(crate) images: Vec<(crate::ImageId, usize)>,
+    pub(crate) mouse_listeners: usize,
+}
+
 #[derive(Clone, Default)]
 struct PrepaintStateIndex {
     hitboxes_index: usize,
@@ -991,6 +1005,56 @@ impl Frame {
                 })),
             })
             .into_inner()
+    }
+
+    /// Snapshot private frame state for cross-window oracle comparisons.
+    #[cfg(test)]
+    pub(crate) fn oracle_snapshot(&self) -> FrameOracleSnapshot {
+        assert!(
+            self.mouse_listeners.iter().all(Option::is_some),
+            "missing mouse listener"
+        );
+        let hitbox_indices: FxHashMap<_, _> = self
+            .hitboxes
+            .iter()
+            .enumerate()
+            .map(|(ix, hitbox)| (hitbox.id, ix))
+            .collect();
+        FrameOracleSnapshot {
+            dispatch: self.dispatch_tree.snapshot(),
+            tabs: self
+                .tab_stops
+                .snapshot(|id| self.dispatch_tree.focus_index(id)),
+            focus: self.focus.map(|id| {
+                self.dispatch_tree
+                    .focus_index(id)
+                    .expect("focused node missing")
+            }),
+            deferred_hitboxes: (
+                self.deferred_hitbox_range.clone(),
+                self.deferred_hitbox_order.clone(),
+            ),
+            cursor_styles: self
+                .cursor_styles
+                .iter()
+                .map(|request| {
+                    (
+                        request.hitbox_id.map(|id| hitbox_indices[&id]),
+                        request.style,
+                    )
+                })
+                .collect(),
+            tooltips: self.tooltip_requests.iter().map(Option::is_some).collect(),
+            input_handlers: self.input_handlers.iter().map(Option::is_some).collect(),
+            images: self
+                .painted_images
+                .iter()
+                .map(|image| match image {
+                    ImageTileKey::Frame(params) => (params.image_id, params.frame_index),
+                })
+                .collect(),
+            mouse_listeners: self.mouse_listeners.len(),
+        }
     }
 
     pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {

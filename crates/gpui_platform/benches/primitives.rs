@@ -7,6 +7,9 @@
 //! patterns isolate the geometry that decides an ordering structure's best and worst
 //! cases, such as many primitives overlapping one another (`overlap`, `nested`) or sharing
 //! one axis (`stripes`), so a change in `random` can be traced to the shape that caused it.
+//! `editor` instead puts text runs over row backgrounds, selections and diagnostics
+//! and paints an overlapping completion menu last. Counts refer to input records;
+//! a single text record expands to multiple glyphs.
 
 use std::{fmt, rc::Rc, time::Duration};
 
@@ -27,6 +30,7 @@ enum Pattern {
     Nested,
     Clusters,
     Overlay,
+    Editor,
     Random { seed: u64 },
 }
 
@@ -44,6 +48,7 @@ impl fmt::Display for Case {
             Pattern::Nested => "nested",
             Pattern::Clusters => "clusters",
             Pattern::Overlay => "overlay",
+            Pattern::Editor => "editor",
             Pattern::Random { seed } => {
                 return write!(formatter, "random-{}-seed-{seed}", self.count);
             }
@@ -68,6 +73,7 @@ fn cases() -> Vec<Case> {
                     Pattern::Nested,
                     Pattern::Clusters,
                     Pattern::Overlay,
+                    Pattern::Editor,
                 ])
                 .map(move |pattern| Case { pattern, count })
                 .collect::<Vec<_>>()
@@ -145,7 +151,120 @@ fn triangle(bounds: Bounds<Pixels>) -> Option<Path> {
     path.build().ok()
 }
 
+// Completion list, documentation, then a tooltip over the documentation.
+fn overlay_count(count: usize) -> usize {
+    match count {
+        256 => 1,
+        1024 => 2,
+        4096 => 3,
+        _ => unreachable!(),
+    }
+}
+
+fn editor_rectangles(count: usize, extent: f32) -> Rc<[Rectangle]> {
+    let mut output = Vec::with_capacity(count);
+    let mut push = |x: f32, y: f32, width: f32, height: f32, rgb, kind| {
+        let color = Hsla::from(gpui::rgb(rgb));
+        output.push(Rectangle {
+            bounds: Bounds::new(point(px(x + 32.), px(y + 32.)), size(px(width), px(height))),
+            background: color.into(),
+            color,
+            kind,
+        });
+    };
+    let rows = 32;
+    let line = extent / rows as f32;
+    // Scale text density rather than repeating the whole frame on top of itself.
+    let overlays = overlay_count(count);
+    let text_budget = count - rows * 2 - 16 - overlays * 16;
+    for row in 0..rows {
+        let runs = text_budget / rows + usize::from(row < text_budget % rows);
+        let y = row as f32 * line;
+        push(
+            0.,
+            y,
+            extent,
+            line,
+            if row == 7 { 0x354465 } else { 0x21252b },
+            Kind::Quad,
+        );
+        push(
+            4.,
+            y,
+            24.,
+            line,
+            0x798392,
+            Kind::Text(format!("{row:02}").into()),
+        );
+        let text_runs = runs.min(32);
+        let width = (extent - 48.) / text_runs as f32;
+        // The largest case also models a minimap: many small highlight blocks
+        // above the row background, without overprinting extra glyphs.
+        for block in 0..runs - text_runs {
+            let x = 36. + (block % 31) as f32 * 12.;
+            push(
+                x,
+                y + 1. + (block / 31) as f32 * 4.,
+                9.,
+                2.,
+                0x343945,
+                Kind::Quad,
+            );
+        }
+        for run in 0..text_runs {
+            let x = 36. + run as f32 * width;
+            let (token, color) = match (row + run) % 4 {
+                0 => ("let", 0xc678dd),
+                1 => ("item", 0xd5dce7),
+                2 => ("=", 0x56b6c2),
+                _ => ("42;", 0xd19a66),
+            };
+            let len = ((width / 8.).floor() as usize).clamp(1, token.len());
+            push(
+                x,
+                y,
+                width,
+                12.,
+                color,
+                Kind::Text(token[..len].to_owned().into()),
+            );
+        }
+        if row < rows / 2 {
+            push(36., y + line - 2., 54., 1., 0xed727c, Kind::Underline);
+        }
+    }
+    for (layer, label) in ["completion_item", "Documentation", "Go to definition"]
+        .into_iter()
+        .take(overlays)
+        .enumerate()
+    {
+        // Each shadow crosses text in the preceding layer. This forces a new
+        // ordering boundary rather than just adding more glyphs to one batch.
+        let left = 64. + layer as f32 * 84.;
+        let top = 72. + layer as f32 * 48.;
+        push(left, top, 220., 160., 0x151619, Kind::Shadow);
+        push(left, top, 220., 160., 0x343945, Kind::Quad);
+        for row in 0..7 {
+            let y = top + 4. + row as f32 * 21.;
+            push(
+                left + 4.,
+                y,
+                212.,
+                21.,
+                if row == 2 { 0x415b80 } else { 0x343945 },
+                Kind::Quad,
+            );
+            push(left + 14., y, 180., 14., 0xe2e7eb, Kind::Text(label.into()));
+        }
+    }
+    assert_eq!(output.len(), count);
+    output.into()
+}
+
 fn rectangles(case: &Case, extent: f32) -> Rc<[Rectangle]> {
+    if let Pattern::Editor = case.pattern {
+        return editor_rectangles(case.count, extent);
+    }
     if let Pattern::Random { seed } = case.pattern {
         return random_rectangles(seed, case.count, extent);
     }
@@ -184,6 +303,7 @@ fn rectangles(case: &Case, extent: f32) -> Rc<[Rectangle]> {
                 Pattern::Overlay if index % 64 == 0 => {
                     Bounds::new(point(px(32.), px(32.)), size(px(extent), px(extent)))
                 }
+                Pattern::Editor => unreachable!(),
                 Pattern::Overlay | Pattern::Random { .. } => {
                     Bounds::new(grid_origin, size(px(cell * 0.4), px(cell * 0.4)))
                 }
@@ -258,16 +378,15 @@ fn paint(rectangle: &Rectangle, window: &mut Window, cx: &mut App) {
             let line = window
                 .text_system()
                 .shape_line(text.clone(), font_size, &[run], None);
-            if let Err(error) = line.paint(
+            line.paint(
                 rectangle.bounds.origin,
                 font_size,
                 TextAlign::Left,
                 None,
                 window,
                 cx,
-            ) {
-                eprintln!("failed to paint text: {error}");
-            }
+            )
+            .expect("benchmark text must paint");
         }
     }
 }
@@ -394,13 +513,8 @@ fn scene_ordering(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) 
             });
         });
         report.print("  ");
-        if std::env::var("GPUI_BENCH_SCENE_STATS").as_deref() == Ok("1")
-            && let Some((_, scene)) = &fixture
-        {
-            eprintln!(
-                "scene stats Primitives/scene/{case}: batches={}",
-                scene.batches().count()
-            );
+        if let Some((_, scene)) = &fixture {
+            scene.report_scene_stats(format_args!("Primitives/scene/{case}"));
         }
     }
     group.finish();
@@ -483,12 +597,49 @@ fn paint_rectangles(case: &Case, cx: &mut BenchAppContext) {
     cx.run_until_idle();
     cx.bench_renderer(root, |_, _, cx| cx.notify());
     window.update(|window, _| {
-        if std::env::var("GPUI_BENCH_SCENE_STATS").as_deref() == Ok("1") {
-            eprintln!(
-                "scene stats Primitives/paint/{case}: batches={}",
-                window.rendered_scene().batches().count(),
+        if matches!(case.pattern, Pattern::Editor) {
+            let scene = window.rendered_scene();
+            let counts = scene.primitive_counts();
+            assert!(
+                counts.shadows == overlay_count(case.count)
+                    && counts.underlines == 16
+                    && counts.monochrome_sprites + counts.subpixel_sprites > 100,
+                "incomplete editor frame: {counts:?}"
             );
+            // Each popup must cover text drawn since the previous shadow,
+            // including the first popup over the editor. Don't fix a batch count.
+            assert!(
+                scene.shadows.windows(2).all(|pair| {
+                    pair[0].shape_bounds.intersects(&pair[1].shape_bounds)
+                        && pair[0].order < pair[1].order
+                }),
+                "editor overlays must overlap across draw orders"
+            );
+            let mut previous = None;
+            for shadow in &scene.shadows {
+                let covers = |order, bounds| {
+                    previous.is_none_or(|lower| order >= lower)
+                        && order < shadow.order
+                        && shadow.shape_bounds.intersects(bounds)
+                };
+                assert!(
+                    scene
+                        .monochrome_sprites
+                        .iter()
+                        .any(|s| covers(s.order, &s.bounds))
+                        || scene
+                            .subpixel_sprites
+                            .iter()
+                            .any(|s| covers(s.order, &s.bounds)),
+                    "{case}: overlay at order {} does not cover preceding text",
+                    shadow.order
+                );
+                previous = Some(shadow.order);
+            }
         }
+        window
+            .rendered_scene()
+            .report_scene_stats(format_args!("Primitives/paint/{case}"));
     });
     window.update(|window, _| window.remove_window());
     cx.run_until_idle();

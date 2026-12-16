@@ -1,5 +1,15 @@
 //! Frame cost of seeded element trees, text panels, layout churn and scrolling.
 //!
+//! `Controls` exercises 1k–10k non-virtualized elements, including offscreen
+//! content. `input cycle` measures 12 events from a fresh, warmed fixture. `deep color`
+//! and `deep size` target the same nested view; `shared` notifies a common
+//! preference read by many views. Compare these to `refresh` on the same seed.
+//! The new groups have separate baselines from the historical path stress cases.
+//!
+//! `WorkspaceTree/update cycle` measures 8 changes to a grid with labels, icons,
+//! popup changes and pointer input. The original tree groups deliberately stress
+//! paths. `GPUI_BENCH_SCENE_STATS=1` prints the final scene mix outside timing.
+//!
 //! The `mixed` groups are the general benchmark: each iteration applies a fixed, seeded
 //! sequence of many kinds of change to a freshly built [`RandomizedElementTree`], one per
 //! frame. The other tree groups each measure frames in which exactly one kind of thing
@@ -18,13 +28,16 @@
 //! `--bench randomized_element_tree -- 'tree/tall/'`. Each tree is described once, with
 //! the heap its window holds after the first frame, before it is measured.
 //!
-//! Benchmarks don't check their output; the randomized tree's tests check that what these
-//! workloads render is correct, so a faster frame here still needs those tests to pass.
-//! The only assertions are one-time setup checks before timing.
+//! Check the workload and draw counts outside timing. The randomized tree tests
+//! separately compare frame contents against a forced refresh.
 
 use std::{
     cell::RefCell,
     fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -248,15 +261,9 @@ fn measure_prepared<State>(
 }
 
 fn report_scene_stats(group: &str, input: &str, window: &Window) {
-    if std::env::var("GPUI_BENCH_SCENE_STATS").as_deref() == Ok("1") {
-        let scene = window.rendered_scene();
-        eprintln!(
-            "scene stats {group}/{input}: batches={}, paths={}, surfaces={}",
-            scene.batches().count(),
-            scene.paths.len(),
-            scene.surfaces.len(),
-        );
-    }
+    window
+        .rendered_scene()
+        .report_scene_stats(format_args!("{group}/{input}"));
 }
 
 thread_local! {
@@ -811,6 +818,298 @@ fn measure_mixed(
 fn mixed(family: &TreeFamily, mut rng: StdRng, cx: &mut BenchAppContext) {
     let input = family.sample(&mut rng);
     measure_mixed(family, &input, false, cx);
+}
+
+// Read the existing window histograms outside Criterion's timed loop. Don't
+// instrument Window::draw or the per-view paint path to validate a workload.
+fn draw_count(window: &Window) -> u64 {
+    window
+        .frame_duration_snapshot()
+        .draw_duration_histogram
+        .len()
+}
+
+fn warm_tree<'a, 'm>(
+    config: RandomizedElementTreeConfig,
+    cycle: Cycle,
+    cx: &mut BenchAppContext<'a, 'm>,
+) -> (
+    gpui::BenchWindowContext<'a, 'm>,
+    Entity<RandomizedElementTree>,
+    u64,
+) {
+    let mut window = cx.add_empty_window();
+    window.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+    let root = window.update(|window, cx| {
+        window.replace_root(cx, |_, cx| {
+            RandomizedElementTree::new_with_config(config, cx)
+        })
+    });
+    cx.run_until_idle();
+    window.update(|window, _| window.refresh());
+    cx.run_until_idle();
+    let before = window.update(|window, _| {
+        let counts = window.rendered_scene().primitive_counts();
+        let glyphs = counts.monochrome_sprites + counts.subpixel_sprites;
+        if matches!(cycle, Cycle::Workspace) {
+            assert!(
+                counts.quads > 1 && glyphs > config.element_count() / 4,
+                "expected a populated workspace with real text: {counts:?}"
+            );
+        } else {
+            assert!(
+                counts.quads > 50
+                    && counts.paths > 0
+                    && counts.polychrome_sprites > 0
+                    && glyphs > 100,
+                "missing visible content for {config:?}: {counts:?}"
+            );
+        }
+        draw_count(window)
+    });
+    (window, root, before)
+}
+
+fn controls(
+    count: usize,
+    mut rng: StdRng,
+    cx: &mut BenchAppContext,
+    scenario: &str,
+    mut update: impl FnMut(&Entity<RandomizedElementTree>, usize, &mut Window, &mut gpui::App),
+) {
+    let config = RandomizedElementTreeConfig::controls(rng.random(), count).with_cached_views(true);
+    let (mut window, root, before) = warm_tree(config, Cycle::Input, cx);
+    let mut step = 0;
+    window.bench_window(|window| {
+        window.update(|window, cx| update(&root, step, window, cx));
+        step += 1;
+    });
+    window.update(|window, _| {
+        let draws = draw_count(window) - before;
+        assert_eq!(draws, step as u64, "draws for {scenario}/{count}");
+        window
+            .rendered_scene()
+            .report_scene_stats(format_args!("Controls/{scenario}/{count}"));
+        window.remove_window();
+    });
+}
+
+const CONTROL_COUNTS: [usize; 3] = [1_000, 3_000, 10_000];
+
+#[derive(Clone, Copy, Debug)]
+enum Cycle {
+    Input,
+    Workspace,
+}
+
+impl Cycle {
+    fn steps(self) -> u64 {
+        match self {
+            Self::Input => 12,
+            Self::Workspace => 8,
+        }
+    }
+}
+
+struct CycleRun<'a, 'm> {
+    window: gpui::BenchWindowContext<'a, 'm>,
+    tree: Entity<RandomizedElementTree>,
+    before: u64,
+    stop: Arc<AtomicBool>,
+    cycle: Cycle,
+}
+
+impl Drop for CycleRun<'_, '_> {
+    fn drop(&mut self) {
+        self.window.update(|window, _| {
+            if !std::thread::panicking() {
+                let draws = draw_count(window) - self.before;
+                assert_eq!(
+                    draws,
+                    self.cycle.steps(),
+                    "draws for {:?} cycle",
+                    self.cycle
+                );
+                window
+                    .rendered_scene()
+                    .report_scene_stats(format_args!("{:?} cycle", self.cycle));
+            }
+            window.remove_window();
+        });
+    }
+}
+
+// Criterion can choose different iteration counts on different revisions.
+// Each iteration must see a whole sequence, not a variable-length prefix.
+fn measure_cycle(config: RandomizedElementTreeConfig, cycle: Cycle, cx: &mut BenchAppContext) {
+    cx.bench_renderer_session(
+        Duration::from_secs(30),
+        |cx| {
+            let (window, tree, before) = warm_tree(config, cycle, cx);
+            let handle = window.window_handle();
+            let stop = Arc::new(AtomicBool::new(false));
+            (
+                CycleRun {
+                    window,
+                    tree,
+                    before,
+                    stop: stop.clone(),
+                    cycle,
+                },
+                handle,
+                stop,
+            )
+        },
+        |run, step, window, cx| {
+            match cycle {
+                Cycle::Input => {
+                    RandomizedElementTree::control_update(&run.tree, step as usize, window, cx)
+                }
+                Cycle::Workspace => {
+                    RandomizedElementTree::workspace_update(&run.tree, step as usize, window, cx)
+                }
+            }
+            if step + 1 == cycle.steps() {
+                run.stop.store(true, Ordering::Release);
+            }
+        },
+    );
+}
+
+#[gpui::bench(inputs = CONTROL_COUNTS, input_name = "elements", iterations = 2, group = "Controls/input cycle", fps = 120)]
+fn controls_input(count: &usize, mut rng: StdRng, cx: &mut BenchAppContext) {
+    measure_cycle(
+        RandomizedElementTreeConfig::controls(rng.random(), *count).with_cached_views(true),
+        Cycle::Input,
+        cx,
+    );
+}
+
+#[gpui::bench(inputs = CONTROL_COUNTS, input_name = "elements", iterations = 2, group = "Controls/deep color", fps = 120)]
+fn controls_color(count: &usize, rng: StdRng, cx: &mut BenchAppContext) {
+    controls(*count, rng, cx, "deep color", |root, _, _, cx| {
+        root.update(cx, |tree, cx| tree.alternate_element_color(1, cx));
+    });
+}
+
+#[gpui::bench(inputs = CONTROL_COUNTS, input_name = "elements", iterations = 2, group = "Controls/deep size", fps = 120)]
+fn controls_size(count: &usize, rng: StdRng, cx: &mut BenchAppContext) {
+    controls(*count, rng, cx, "deep size", |root, _, _, cx| {
+        root.update(cx, |tree, cx| tree.resize_control(cx));
+    });
+}
+
+#[gpui::bench(inputs = CONTROL_COUNTS, input_name = "elements", iterations = 2, group = "Controls/shared", fps = 120)]
+fn controls_shared(count: &usize, rng: StdRng, cx: &mut BenchAppContext) {
+    controls(*count, rng, cx, "shared", |root, _, _, cx| {
+        root.update(cx, |tree, cx| tree.toggle_shared_style(cx));
+    });
+}
+
+#[gpui::bench(inputs = CONTROL_COUNTS, input_name = "elements", iterations = 2, group = "Controls/refresh", fps = 120)]
+fn controls_refresh(count: &usize, rng: StdRng, cx: &mut BenchAppContext) {
+    controls(*count, rng, cx, "refresh", |_, _, window, _| {
+        window.refresh()
+    });
+}
+
+struct SpinnerPane {
+    controls: Entity<RandomizedElementTree>,
+    count: usize,
+}
+
+impl Render for SpinnerPane {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        const SPINNER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M8 2a6 6 0 1 1-6 6" stroke="black" stroke-width="2" fill="none"/></svg>"#;
+        gpui::div()
+            .flex()
+            .flex_col()
+            .child(gpui::div().flex().children((0..self.count).map(|_| {
+                gpui::svg()
+                    .data(SPINNER)
+                    .size(gpui::px(16.))
+                    .text_color(gpui::rgb(0xffffff))
+                    .with_timed_transformation(gpui::TimedTransformation::rotation(
+                        Duration::from_secs(1),
+                        gpui::Transformation::default(),
+                    ))
+            })))
+            .child(self.controls.clone())
+    }
+}
+
+fn spinner_frames(count: usize, redraw: bool, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    window.update(|window, cx| {
+        window.replace_root(cx, |_, cx| {
+            let controls = cx.new(|cx| {
+                RandomizedElementTree::new_with_config(
+                    RandomizedElementTreeConfig::controls(0, 1000),
+                    cx,
+                )
+            });
+            SpinnerPane { controls, count }
+        })
+    });
+    window.run_until_idle();
+    let before = window.update(|window, _| {
+        assert_eq!(
+            window
+                .rendered_scene()
+                .monochrome_sprites
+                .iter()
+                .filter(|sprite| sprite.animation != gpui::SpriteAnimationId::NONE)
+                .count(),
+            count
+        );
+        (draw_count(window), spinner_pose(window))
+    });
+    window.bench_window(|window| {
+        if redraw {
+            window.update(|window, _| window.refresh());
+        }
+    });
+    window.update(|window, _| {
+        assert_eq!(
+            draw_count(window) > before.0,
+            redraw,
+            "unexpected draw activity"
+        );
+        assert_ne!(before.1, spinner_pose(window), "spinner did not advance");
+        window.remove_window();
+    });
+}
+
+fn spinner_pose(window: &Window) -> gpui::TransformationMatrix {
+    window
+        .rendered_scene()
+        .monochrome_sprites
+        .iter()
+        .find(|sprite| sprite.animation != gpui::SpriteAnimationId::NONE)
+        .expect("spinner must be visible")
+        .transformation
+}
+
+#[gpui::bench(inputs = [1usize, 8, 32], input_name = "spinners", group = "Controls/present", fps = 120)]
+fn spinner_present(count: &usize, cx: &mut BenchAppContext) {
+    spinner_frames(*count, false, cx);
+}
+
+#[gpui::bench(inputs = [1usize, 8, 32], input_name = "spinners", group = "Controls/redraw", fps = 120)]
+fn spinner_redraw(count: &usize, cx: &mut BenchAppContext) {
+    spinner_frames(*count, true, cx);
+}
+
+/// A warm, text-heavy workspace under a stream of edits, popup changes and
+/// pointer moves. Unlike the path stress groups, scale the number of controls
+/// while keeping the viewport fixed. One iteration is eight changes.
+#[gpui::bench(inputs = [64usize, 256, 1024], input_name = "controls", iterations = 2, group = "WorkspaceTree/update cycle", fps = 120)]
+fn workspace_updates(count: &usize, mut rng: StdRng, cx: &mut BenchAppContext) {
+    measure_cycle(
+        RandomizedElementTreeConfig::workspace(rng.random(), *count),
+        Cycle::Workspace,
+        cx,
+    );
 }
 
 /// The same tree with every entity boundary wrapped in a definite-size `.cached()` view,
@@ -1610,6 +1909,14 @@ gpui::bench_group!(
         .measurement_time(Duration::from_secs(1))
         .sample_size(20);
     targets = full_refresh,
+    controls_input,
+    controls_color,
+    controls_size,
+    controls_shared,
+    controls_refresh,
+    spinner_present,
+    spinner_redraw,
+    workspace_updates,
     cached_full_refresh,
     cached_element_style,
     cached_leaf_bounds,

@@ -1761,11 +1761,13 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
 
     let (glyphs, quads, shadows, paths, viewport) = window.update(|window, _| {
         let scene = window.rendered_scene();
+        scene.report_scene_stats(format_args!("realistic-ui/{scenario}"));
+        let counts = scene.primitive_counts();
         (
-            scene.monochrome_sprites.len() + scene.subpixel_sprites.len(),
-            scene.quads.len(),
-            scene.shadows.len(),
-            scene.paths.len(),
+            counts.monochrome_sprites + counts.subpixel_sprites,
+            counts.quads,
+            counts.shadows,
+            counts.paths,
             window.viewport_size(),
         )
     });
@@ -1780,11 +1782,6 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
     assert!(paths < 10, "vector paths should be rare, got {paths}");
     if matches!(scenario, Scenario::Typing) {
         assert!(shadows > 0, "the completion menu should cast a shadow");
-    }
-    if std::env::var("GPUI_BENCH_SCENE_STATS").as_deref() == Ok("1") {
-        eprintln!(
-            "scene stats realistic-ui/{scenario}: sprites={glyphs} quads={quads} shadows={shadows} paths={paths}"
-        );
     }
 
     let mut step = 0usize;

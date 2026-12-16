@@ -991,6 +991,7 @@ impl PrimitiveBatch {
 }
 
 #[derive(Default, Debug, Copy, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Quad {
@@ -1011,6 +1012,7 @@ impl From<Quad> for Primitive {
 }
 
 #[derive(Debug, Copy, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Underline {
@@ -1033,6 +1035,7 @@ impl From<Underline> for Primitive {
 }
 
 #[derive(Debug, Copy, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Shadow {
@@ -1250,6 +1253,7 @@ impl From<PaintNativeView> for Primitive {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct PathPaint {
@@ -1262,6 +1266,7 @@ pub struct PathPaint {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 #[expect(missing_docs)]
 pub struct PaintedPath {
     order: DrawOrder,
@@ -1355,6 +1360,23 @@ mod tests {
             thickness: ScaledPixels(1.),
             wavy: false.into(),
         }
+    }
+
+    #[test]
+    fn counts_finished_instances_not_layer_commands_or_batches() {
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(quad(100.));
+        scene.insert_primitive(underline(200.));
+        scene.pop_layer();
+        scene.finish();
+        let counts = scene.primitive_counts();
+        assert_eq!(counts.quads, 2);
+        assert_eq!(counts.underlines, 1);
+        assert_eq!(counts.total(), 3);
+        scene.clear();
+        assert_eq!(scene.primitive_counts().total(), 0);
     }
 
     fn batch_labels(scene: &mut Scene) -> Vec<String> {

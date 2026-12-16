@@ -254,7 +254,9 @@ fn table(scenario: &Scenario, cx: &mut BenchAppContext) {
 
     let glyphs = window.update(|window, _| {
         let scene = window.rendered_scene();
-        scene.monochrome_sprites.len() + scene.subpixel_sprites.len()
+        scene.report_scene_stats(format_args!("dashboard-table/{scenario}"));
+        let counts = scene.primitive_counts();
+        counts.monochrome_sprites + counts.subpixel_sprites
     });
     assert!(
         glyphs > 100,

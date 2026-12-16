@@ -147,14 +147,11 @@ fn measure_closed_inspector<V: Render + 'static>(
         update_view(view);
         cx.notify();
     });
-    if std::env::var("GPUI_BENCH_SCENE_STATS").as_deref() == Ok("1") {
-        window.update(|window, _| {
-            eprintln!(
-                "scene stats inspector/{input}: batches={}",
-                window.rendered_scene().batches().count(),
-            );
-        });
-    }
+    window.update(|window, _| {
+        window
+            .rendered_scene()
+            .report_scene_stats(format_args!("inspector/{input}"));
+    });
 }
 
 struct BareGrid {

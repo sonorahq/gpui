@@ -136,7 +136,68 @@ pub(crate) struct DispatchActionListener {
     pub(crate) listener: Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Window, &mut App)>,
 }
 
+/// Structural identity for cross-window comparisons. Raw focus and view IDs
+/// belong to a particular window, not to the generated UI.
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+pub(crate) struct DispatchSnapshot {
+    parent: Option<usize>,
+    view: bool,
+    focusable: bool,
+    context: Option<KeyContext>,
+    keys: usize,
+    modifiers: usize,
+    actions: SmallVec<[TypeId; 1]>,
+}
+
 impl DispatchTree {
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> Vec<DispatchSnapshot> {
+        for (&id, &node) in &self.focusable_node_ids {
+            assert_eq!(self.node(node).focus_id, Some(id), "stale focus lookup");
+        }
+        for (&id, &node) in &self.view_node_ids {
+            assert_eq!(self.node(node).view_id, Some(id), "stale view lookup");
+        }
+        self.nodes
+            .iter()
+            .enumerate()
+            .map(|(ix, node)| {
+                if let Some(id) = node.focus_id {
+                    assert!(
+                        self.focusable_node_ids.contains_key(&id),
+                        "missing focus at {ix}"
+                    );
+                }
+                if let Some(id) = node.view_id {
+                    assert!(self.view_node_ids.contains_key(&id), "missing view at {ix}");
+                }
+                assert!(
+                    node.parent.is_none_or(|parent| parent.0 < ix),
+                    "invalid dispatch parent at {ix}"
+                );
+                DispatchSnapshot {
+                    parent: node.parent.map(|parent| parent.0),
+                    view: node.view_id.is_some(),
+                    focusable: node.focus_id.is_some(),
+                    context: node.context.clone(),
+                    keys: node.key_listeners.len(),
+                    modifiers: node.modifiers_changed_listeners.len(),
+                    actions: node
+                        .action_listeners
+                        .iter()
+                        .map(|listener| listener.action_type)
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focus_index(&self, id: FocusId) -> Option<usize> {
+        self.focusable_node_id(id).map(|node| node.0)
+    }
+
     pub(crate) fn new(keymap: Rc<RefCell<Keymap>>, action_registry: Rc<ActionRegistry>) -> Self {
         Self {
             node_stack: Vec::new(),
