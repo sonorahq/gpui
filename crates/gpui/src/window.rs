@@ -112,11 +112,11 @@ pub const DEFAULT_ADDITIONAL_WINDOW_SIZE: Size<Pixels> = Size {
     height: Pixels(750.),
 };
 
-/// How long a window may go without presenting before its renderer frees the GPU memory it
-/// keeps only while drawing.
 /// The smallest zoom a window takes, so a bad value can never shrink its content to nothing.
 const MIN_ZOOM: f32 = 0.25;
 
+/// How long a window may go without presenting before its renderer frees the GPU memory it
+/// keeps only while drawing.
 const IDLE_GPU_RELEASE: Duration = Duration::from_secs(3);
 
 /// Represents the two different phases when dispatching events.
@@ -1941,6 +1941,9 @@ pub struct Window {
     scale_factor: f32,
     /// How many times larger than the display's own scale the window draws its content.
     zoom: f32,
+    /// The zoom asked for while drawing, which the next frame applies. Only the last request
+    /// counts, so a later one overrides an earlier one still waiting.
+    pending_zoom: Option<f32>,
     pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
@@ -3042,7 +3045,7 @@ impl Window {
                 // updated, in which case the event stays with GPUI.
                 handle
                     .update(&mut cx, |_, window, _| {
-                        window.hit_test_native_view(position)
+                        window.hit_test_native_view(position / window.zoom)
                     })
                     .ok()
                     .flatten()
@@ -3212,6 +3215,7 @@ impl Window {
             capslock,
             scale_factor,
             zoom: 1.,
+            pending_zoom: None,
             bounds_observers: SingleSubscriberSet::new(),
             appearance,
             appearance_observers: SingleSubscriberSet::new(),
@@ -4383,14 +4387,27 @@ impl Window {
     /// Draws the window's content `zoom` times larger than the display's own scale, the way a
     /// larger display scale would. Icons, borders, images and every size in pixels grow with
     /// the text, and the viewport shrinks to match. Set while drawing, it takes effect on the
-    /// next frame.
+    /// next frame, where the last value set wins. A zoom that is not finite is ignored.
     pub fn set_zoom(&mut self, zoom: f32, cx: &mut App) {
-        let zoom = zoom.max(MIN_ZOOM);
-        if self.zoom == zoom {
+        if !zoom.is_finite() {
             return;
         }
+        let zoom = zoom.max(MIN_ZOOM);
         if !self.invalidator.not_drawing() {
-            self.on_next_frame(move |window, cx| window.set_zoom(zoom, cx));
+            if self.pending_zoom.is_none() && self.zoom == zoom {
+                return;
+            }
+            if self.pending_zoom.replace(zoom).is_none() {
+                self.on_next_frame(|window, cx| {
+                    if let Some(zoom) = window.pending_zoom.take() {
+                        window.set_zoom(zoom, cx);
+                    }
+                });
+            }
+            return;
+        }
+        self.pending_zoom = None;
+        if self.zoom == zoom {
             return;
         }
         self.zoom = zoom;
