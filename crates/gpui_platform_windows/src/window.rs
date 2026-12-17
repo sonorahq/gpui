@@ -2327,6 +2327,8 @@ fn is_cloaked(hwnd: HWND) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod input;
+
     use super::{
         CaptionButton, ClickState, WindowBorderOffset, drop_files_global, system_backdrop,
     };

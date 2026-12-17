@@ -31,7 +31,7 @@ pub(crate) fn skip_without_display() -> bool {
 }
 
 pub(crate) fn application(mode: QuitMode) -> Application {
-    let app = gpui_platform::application().with_quit_mode(mode);
+    let app = crate::application().with_quit_mode(mode);
     // On macOS this hides the Dock icon without disabling native windows.
     #[cfg(target_os = "macos")]
     let app = app.with_windowing(gpui::WindowingRequest::Headless);

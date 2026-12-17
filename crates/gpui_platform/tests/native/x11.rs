@@ -1,4 +1,8 @@
-use crate::{desktop::window_options, test, transition::change_bounds, window::open_with_options};
+use crate::{
+    desktop::window_options,
+    test,
+    transition::{change_bounds, open_with_options},
+};
 use gpui::{AsyncApp, WindowKind, WindowOptions, px, size};
 use libtest_mimic::Completion;
 

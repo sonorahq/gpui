@@ -421,17 +421,68 @@ impl Drop for LockedGlobal {
     }
 }
 
-#[cfg(feature = "test-support")]
-pub fn read_raw_clipboard_text() -> Option<String> {
-    let _clip = ClipboardGuard::open()?;
-    get_clipboard_string(CF_UNICODETEXT.0 as u32)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::util::ComApartment;
     use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+
+    #[test]
+    #[ignore = "writes to the disposable GitHub-hosted desktop clipboard"]
+    fn isolated_clipboard_round_trips() {
+        assert_eq!(
+            std::env::var("GPUI_TEST_RUNNER").as_deref(),
+            Ok("github-hosted")
+        );
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        let _desktop = crate::WindowsPlatform::lock_desktop_for_test();
+        let _com = ComApartment::new(COINIT_APARTMENTTHREADED).unwrap();
+        for (text, native, expected) in [
+            ("before\0after", "before after", "before after"),
+            ("a\nb\nc", "a\r\nb\r\nc", "a\nb\nc"),
+            ("a\r\nb\nc\rd", "a\r\nb\r\nc\rd", "a\nb\nc\rd"),
+        ] {
+            let item =
+                |value: &str| ClipboardItem::new_string_with_json_metadata(value.into(), vec![5]);
+            write_to_clipboard(item(text));
+            assert_eq!(
+                {
+                    let _clip = ClipboardGuard::open().unwrap();
+                    get_clipboard_string(CF_UNICODETEXT.0 as u32)
+                }
+                .as_deref(),
+                Some(native)
+            );
+            assert_eq!(read_from_clipboard(None), Some(item(expected)));
+        }
+        let text = "héllo\n世界 🦀";
+        for item in [
+            ClipboardItem::new_string_with_json_metadata(text.into(), vec![3, 4]),
+            // Same text, so a stale metadata hash would still match.
+            ClipboardItem::new_string(text.into()),
+            ClipboardItem::new_string(String::new()),
+            ClipboardItem::new_string("replacement".into()),
+        ] {
+            write_to_clipboard(item.clone());
+            assert_eq!(read_from_clipboard(None), Some(item));
+        }
+        let image = Image::from_bytes(
+            ImageFormat::PNG,
+            include_bytes!("../../gpui/examples/image/app-icon.png").to_vec(),
+        );
+        write_to_clipboard(ClipboardItem::new_string("before".into()));
+        write_to_clipboard(ClipboardItem::new_image(&image));
+        let result = read_from_clipboard(None).expect("missing clipboard image");
+        let [gpui::ClipboardEntry::Image(actual)] = result.entries() else {
+            panic!("expected only an image");
+        };
+        assert_eq!(actual.format, image.format);
+        // Win32 global allocations can contain padding after the payload.
+        assert!(actual.bytes().starts_with(image.bytes()));
+        let after = ClipboardItem::new_string("after".into());
+        write_to_clipboard(after.clone());
+        assert_eq!(read_from_clipboard(None), Some(after));
+    }
 
     const GIF: &[u8] = b"GIF89a\x02\0\x02\0\x80\0\0\xff\0\0\0\0\0\
         \x2c\x01\0\x01\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b";

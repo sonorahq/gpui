@@ -294,44 +294,93 @@ fn pasteboard_type_for_image(format: &ImageFormat) -> Retained<NSString> {
     NSString::from_str(&identifier)
 }
 
-/// An isolated AppKit pasteboard. Never falls back to the general pasteboard.
-#[cfg(any(test, feature = "test-support"))]
-pub struct TestPasteboard(Pasteboard);
-
-#[cfg(any(test, feature = "test-support"))]
-impl TestPasteboard {
-    pub fn unique() -> Self {
-        // SAFETY: This class method takes no arguments and returns an autoreleased pasteboard.
-        let board: Option<Retained<NSPasteboard>> =
-            unsafe { msg_send![class!(NSPasteboard), pasteboardWithUniqueName] };
-        Self(Pasteboard::new(
-            board.expect("private pasteboard unavailable"),
-        ))
-    }
-
-    pub fn read(&self) -> Option<ClipboardItem> {
-        self.0.read(&ClipboardImagePreferences::default())
-    }
-
-    pub fn write(&self, item: ClipboardItem) {
-        self.0.write(item);
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl Drop for TestPasteboard {
-    fn drop(&mut self) {
-        // SAFETY: Only this fixture owns the unique pasteboard and won't use it again.
-        let _: () = unsafe { msg_send![&*self.0.inner, releaseGlobally] };
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use objc2::rc::autoreleasepool;
     use objc2_app_kit::NSPasteboardTypePNG;
 
     use super::*;
+
+    /// An isolated AppKit pasteboard. Never falls back to the general pasteboard.
+    struct TestPasteboard(Pasteboard);
+
+    impl TestPasteboard {
+        fn unique() -> Self {
+            // SAFETY: This class method takes no arguments and returns an autoreleased pasteboard.
+            let board: Option<Retained<NSPasteboard>> =
+                unsafe { msg_send![class!(NSPasteboard), pasteboardWithUniqueName] };
+            Self(Pasteboard::new(
+                board.expect("private pasteboard unavailable"),
+            ))
+        }
+
+        fn read(&self) -> Option<ClipboardItem> {
+            self.0.read(&ClipboardImagePreferences::default())
+        }
+
+        fn write(&self, item: ClipboardItem) {
+            self.0.write(item);
+        }
+    }
+
+    impl Drop for TestPasteboard {
+        fn drop(&mut self) {
+            // SAFETY: Only this fixture owns the unique pasteboard and won't use it again.
+            let _: () = unsafe { msg_send![&*self.0.inner, releaseGlobally] };
+        }
+    }
+
+    #[test]
+    fn text_and_metadata_are_replaced_together() {
+        let clipboard = TestPasteboard::unique();
+        let text = "héllo\n世界 🦀";
+        for item in [
+            ClipboardItem::new_string_with_json_metadata(text.into(), vec![3, 4]),
+            // Same text, so a stale metadata hash would still match.
+            ClipboardItem::new_string(text.into()),
+            ClipboardItem::new_string(String::new()),
+            ClipboardItem::new_string("replacement".into()),
+        ] {
+            clipboard.write(item.clone());
+            assert_eq!(clipboard.read(), Some(item));
+        }
+    }
+
+    #[test]
+    fn image_and_text_replace_each_other() {
+        let clipboard = TestPasteboard::unique();
+        let image = Image::from_bytes(
+            ImageFormat::PNG,
+            include_bytes!("../../gpui/examples/image/app-icon.png").to_vec(),
+        );
+        clipboard.write(ClipboardItem::new_string("before".into()));
+        clipboard.write(ClipboardItem::new_image(&image));
+        let result = clipboard.read().expect("missing clipboard image");
+        let [gpui::ClipboardEntry::Image(actual)] = result.entries() else {
+            panic!("expected only an image");
+        };
+        assert_eq!(actual.format, image.format);
+        assert_eq!(actual.bytes(), image.bytes());
+        let after = ClipboardItem::new_string("after".into());
+        clipboard.write(after.clone());
+        assert_eq!(clipboard.read(), Some(after));
+    }
+
+    #[test]
+    fn paths_keep_order_and_text_representation() {
+        let clipboard = TestPasteboard::unique();
+        let paths = ["/one file.txt", "/資料/two.txt"];
+        let item = ClipboardItem {
+            entries: vec![
+                gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                    paths.iter().map(std::path::PathBuf::from).collect(),
+                )),
+                paths.join("\n").into(),
+            ],
+        };
+        clipboard.write(item.clone());
+        assert_eq!(clipboard.read(), Some(item));
+    }
 
     #[test]
     fn test_string() {

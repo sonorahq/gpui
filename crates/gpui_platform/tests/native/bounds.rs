@@ -1,8 +1,7 @@
 use crate::{
     desktop::window_options,
     test,
-    transition::{change_bounds, open_managed_window},
-    window::{open_window, open_with_options},
+    transition::{change_bounds, open_managed_window, open_window, open_with_options},
 };
 use futures::channel::oneshot;
 use gpui::{

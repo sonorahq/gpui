@@ -18,6 +18,11 @@ workspace = true
 path = "src/gpui_platform_macos.rs"
 doctest = false
 
+[[test]]
+name = "native"
+path = "tests/native/main.rs"
+harness = false
+
 [features]
 default = ["gpui/default"]
 bench-support = ["gpui/bench-support", "headless-renderer", "gpui_renderer_metal/bench-support"]
@@ -66,6 +71,12 @@ uuid.workspace = true
 # GPUI and the extracted renderer. A dependency does not inherit this crate's
 # `cfg(test)`, so dev-dependencies enable those APIs only for test builds.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui_macros.workspace = true
+inventory.workspace = true
+libtest-mimic = "0.8.2"
+objc2-app-kit = { workspace = true, features = ["NSGraphicsContext", "objc2-core-graphics"] }
+objc2-core-graphics = { workspace = true, features = ["CGEvent", "CGEventTypes"] }
+objc2-foundation = { workspace = true, features = ["NSNotification", "NSOperation", "block2"] }
 gpui = { workspace = true, features = ["test-support"] }
 gpui_renderer_metal = { workspace = true, features = ["test-support"] }
 

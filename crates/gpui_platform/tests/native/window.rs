@@ -1,73 +1,11 @@
 use std::{cell::Cell, rc::Rc};
 
-use crate::test;
+use crate::{desktop::window_options, test, transition::open_window};
 use futures::channel::oneshot;
 use gpui::{
-    AnyWindowHandle, AppContext, AsyncApp, Context, Empty, EmptyView, IntoElement, Render, Window,
-    WindowHandle, WindowOptions, px, size,
+    AnyWindowHandle, AppContext, AsyncApp, Context, Empty, IntoElement, Render, Window,
+    WindowOptions, px, size,
 };
-
-use crate::desktop::window_options;
-
-pub(crate) async fn open_window(cx: &mut AsyncApp) -> WindowHandle<EmptyView> {
-    open_with_options(window_options(), cx).await
-}
-
-pub(crate) async fn open_with_options(
-    options: WindowOptions,
-    cx: &mut AsyncApp,
-) -> WindowHandle<EmptyView> {
-    let handle = cx
-        .open_window(options, |_, cx| cx.new(|_| EmptyView))
-        .await
-        .unwrap();
-    // Wayland's first configure can overwrite an early resize.
-    wait_for_wayland_presentation(handle, cx).await;
-    handle
-}
-
-/// The first callback precedes presentation; the next follows the buffer commit.
-pub(crate) async fn wait_for_wayland_presentation<V: Render + 'static>(
-    handle: WindowHandle<V>,
-    cx: &mut AsyncApp,
-) {
-    if cx.update(|cx| cx.compositor_name() == "Wayland") {
-        let (send, mapped) = oneshot::channel();
-        handle
-            .update(cx, |_, window, _| {
-                window.on_next_frame(move |window, _| {
-                    window.on_next_frame(move |_, _| {
-                        let _ = send.send(());
-                    });
-                });
-            })
-            .unwrap();
-        mapped.await.unwrap();
-    }
-}
-
-#[test]
-async fn live_windows_have_distinct_native_handles(cx: &mut AsyncApp) {
-    use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
-
-    let first = open_window(cx).await;
-    let second = open_window(cx).await;
-    let handles = |handle: WindowHandle<EmptyView>, cx: &mut AsyncApp| {
-        handle
-            .update(cx, |_, window, _| {
-                Ok::<_, raw_window_handle::HandleError>((
-                    HasWindowHandle::window_handle(window)?.as_raw(),
-                    window.display_handle()?.as_raw(),
-                ))
-            })
-            .unwrap()
-            .unwrap()
-    };
-    let (first_window, first_display) = handles(first, cx);
-    let (second_window, second_display) = handles(second, cx);
-    assert_ne!(first_window, second_window);
-    assert_eq!(first_display, second_display);
-}
 
 #[test]
 async fn closing_during_resize_does_not_target_a_replacement(cx: &mut AsyncApp) {

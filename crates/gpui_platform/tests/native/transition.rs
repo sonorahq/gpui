@@ -1,6 +1,43 @@
-use crate::{desktop::window_options, window::open_with_options};
+use crate::desktop::window_options;
 use futures::channel::oneshot;
-use gpui::{AsyncApp, EmptyView, Window, WindowHandle, WindowOptions};
+use gpui::{AppContext, AsyncApp, EmptyView, Render, Window, WindowHandle, WindowOptions};
+
+pub(crate) async fn open_window(cx: &mut AsyncApp) -> WindowHandle<EmptyView> {
+    open_with_options(window_options(), cx).await
+}
+
+pub(crate) async fn open_with_options(
+    options: WindowOptions,
+    cx: &mut AsyncApp,
+) -> WindowHandle<EmptyView> {
+    let handle = cx
+        .open_window(options, |_, cx| cx.new(|_| EmptyView))
+        .await
+        .unwrap();
+    // Wayland's first configure can overwrite an early resize.
+    wait_for_wayland_presentation(handle, cx).await;
+    handle
+}
+
+/// The first callback precedes presentation; the next follows the buffer commit.
+pub(crate) async fn wait_for_wayland_presentation<V: Render + 'static>(
+    handle: WindowHandle<V>,
+    cx: &mut AsyncApp,
+) {
+    if cx.update(|cx| cx.compositor_name() == "Wayland") {
+        let (send, mapped) = oneshot::channel();
+        handle
+            .update(cx, |_, window, _| {
+                window.on_next_frame(move |window, _| {
+                    window.on_next_frame(move |_, _| {
+                        let _ = send.send(());
+                    });
+                });
+            })
+            .unwrap();
+        mapped.await.unwrap();
+    }
+}
 
 /// Subscribe before making the request. A move, resize and state change can
 /// arrive in separate callbacks or be coalesced into a single notification.

@@ -1,0 +1,358 @@
+//! Only run by linux-window-tests.sh on a private Xvfb or Sway display.
+use super::{LinuxPlatform, display_mode_tests::run_app};
+use async_process::Command;
+use futures::{
+    FutureExt, StreamExt,
+    channel::{mpsc, oneshot},
+};
+use gpui::{
+    AsyncApp, ClipboardItem, FocusHandle, MouseButton, Pixels, Point, ScrollDelta, ScrollSource,
+    Window, WindowHandle, WindowOptions, WindowingModes, div, point, prelude::*, px,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{rc::Rc, time::Duration};
+
+mod compose;
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_input_and_clipboard() {
+    run_app(Rc::new(LinuxPlatform::new(WindowingModes::all())), |cx| {
+        Box::pin(async move {
+            let timeout = cx.background_executor().timer(Duration::from_secs(30));
+            futures::select! {
+                _ = exercise_display(cx).fuse() => {},
+                _ = timeout.fuse() => panic!("timed out waiting for display events"),
+            }
+        })
+    });
+}
+
+async fn exercise_display(cx: &mut AsyncApp) {
+    // Neither --ignored nor the window manager opt-in authorizes global input.
+    let compositor = cx.update(|cx| cx.compositor_name());
+    let display = match compositor {
+        "X11" => "DISPLAY",
+        "Wayland" => "WAYLAND_DISPLAY",
+        other => panic!("unexpected compositor {other}"),
+    };
+    assert_eq!(std::env::var("GPUI_TEST_COMPOSITOR").unwrap(), compositor);
+    assert_eq!(
+        std::env::var("GPUI_TEST_ISOLATED_DISPLAY").unwrap(),
+        std::env::var(display).unwrap()
+    );
+
+    let (events, mut received) = mpsc::unbounded();
+    let handle = open_window(cx, move |focus| Probe { focus, events }).await;
+    press_keys(handle, &["F8"], cx).await;
+    assert_eq!(received.next().await, Some(Event::Down("f8".into(), false)));
+    assert_eq!(received.next().await, Some(Event::Up("f8".into())));
+
+    // Ask a second client for the bytes, not GPUI's cached selection.
+    let output = if compositor == "Wayland" {
+        Command::new("wl-paste").arg("--no-newline").output().await
+    } else {
+        Command::new("xclip")
+            .args(["-selection", "clipboard", "-out", "-target", "UTF8_STRING"])
+            .output()
+            .await
+    }
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, TEXT.as_bytes());
+    if compositor == "X11" {
+        check_selection(cx);
+        check_pointer(handle, &mut received, cx).await;
+    }
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    compose::check(cx).await;
+}
+
+const TEXT: &str = "GPUI\n世界 🦀";
+
+#[derive(Debug, PartialEq)]
+enum Event {
+    Down(String, bool),
+    Up(String),
+    Press(Point<i32>),
+    Drag(Point<i32>, bool),
+    Release(Point<i32>, bool),
+    Scroll(Point<i32>, ScrollSource, Point<f32>),
+    PreciseScroll,
+}
+
+// XInput reports fractional coordinates for xdotool's integer device pixels.
+fn device_point(position: Point<Pixels>, scale: f32) -> Point<i32> {
+    position.map(|v| (v.as_f32() * scale).round() as i32)
+}
+
+struct Probe {
+    focus: FocusHandle,
+    events: mpsc::UnboundedSender<Event>,
+}
+
+impl Render for Probe {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                // Wayland needs a selection serial from a real input event.
+                cx.write_to_clipboard(ClipboardItem::new_string(TEXT.into()));
+                let _ = this
+                    .events
+                    .unbounded_send(Event::Down(event.keystroke.key.clone(), event.is_held));
+                cx.stop_propagation();
+            }))
+            .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, _| {
+                let _ = this
+                    .events
+                    .unbounded_send(Event::Up(event.keystroke.key.clone()));
+            }))
+            .child(drag_target(self.events.clone()))
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, _| {
+                let at = device_point(event.position, window.scale_factor());
+                let _ = this.events.unbounded_send(match event.delta {
+                    ScrollDelta::Lines(lines) => Event::Scroll(at, event.source, lines),
+                    ScrollDelta::Pixels(_) => Event::PreciseScroll,
+                });
+            }))
+    }
+}
+
+fn drag_target(events: mpsc::UnboundedSender<Event>) -> impl IntoElement {
+    gpui::canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+        move |bounds, hitbox, window, _| {
+            let presses = events.clone();
+            window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, window, _| {
+                if phase.bubble() && event.button == MouseButton::Left && hitbox.is_hovered(window)
+                {
+                    window.capture_pointer(hitbox.id);
+                    let at = device_point(event.position, window.scale_factor());
+                    let _ = presses.unbounded_send(Event::Press(at));
+                }
+            });
+            let moves = events.clone();
+            window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, _| {
+                if phase.bubble()
+                    && event.pressed_button == Some(MouseButton::Left)
+                    && !bounds.contains(&event.position)
+                {
+                    let _ = moves.unbounded_send(Event::Drag(
+                        device_point(event.position, window.scale_factor()),
+                        window.captured_hitbox().is_some(),
+                    ));
+                }
+            });
+            window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, _| {
+                if phase.bubble() && event.button == MouseButton::Left {
+                    let _ = events.unbounded_send(Event::Release(
+                        device_point(event.position, window.scale_factor()),
+                        window.captured_hitbox().is_some(),
+                    ));
+                }
+            });
+        },
+    )
+    .size(px(96.))
+}
+
+async fn open_window<V: Render + 'static>(
+    cx: &mut AsyncApp,
+    build: impl FnOnce(FocusHandle) -> V + 'static,
+) -> WindowHandle<V> {
+    let (send, ready) = oneshot::channel();
+    let options = WindowOptions {
+        app_id: Some("gpui-native-test".into()),
+        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+            point(px(40.), px(40.)),
+            gpui::size(px(360.), px(240.)),
+        ))),
+        show: true,
+        focus: true,
+        ..Default::default()
+    };
+    let handle = cx
+        .open_window(options, move |window, cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            // Wait until the compositor has received the first buffer.
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |_, _| {
+                    let _ = send.send(());
+                });
+            });
+            cx.new(|_| build(focus))
+        })
+        .await
+        .unwrap();
+    ready.await.unwrap();
+    handle
+}
+
+async fn check_pointer(
+    handle: WindowHandle<Probe>,
+    events: &mut mpsc::UnboundedReceiver<Event>,
+    cx: &mut AsyncApp,
+) {
+    let scale = handle
+        .update(cx, |_, window, _| window.scale_factor())
+        .unwrap();
+    let position = device_point(point(px(64.), px(80.)), scale);
+    let end = device_point(point(px(160.), px(120.)), scale);
+    let id = x11_window(handle, cx);
+    let status = Command::new("xdotool")
+        .args([
+            "mousemove",
+            "--window",
+            &id,
+            &position.x.to_string(),
+            &position.y.to_string(),
+        ])
+        .args(["mousedown", "1"])
+        .args([
+            "mousemove",
+            "--window",
+            &id,
+            &end.x.to_string(),
+            &end.y.to_string(),
+        ])
+        .args(["mouseup", "1"])
+        .args(["click", "4", "click", "5", "click", "6", "click", "7"])
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(events.next().await, Some(Event::Press(position)));
+    assert_eq!(events.next().await, Some(Event::Drag(end, true)));
+    assert_eq!(events.next().await, Some(Event::Release(end, true)));
+    assert!(
+        handle
+            .update(cx, |_, window, _| window.captured_hitbox().is_none())
+            .unwrap()
+    );
+    let lines = super::SCROLL_LINES;
+    for delta in [
+        point(0., lines),
+        point(0., -lines),
+        point(lines, 0.),
+        point(-lines, 0.),
+    ] {
+        assert_eq!(
+            events.next().await,
+            Some(Event::Scroll(end, ScrollSource::Pointer, delta))
+        );
+    }
+}
+
+fn x11_window<V: gpui::Render + 'static>(handle: WindowHandle<V>, cx: &mut AsyncApp) -> String {
+    handle
+        .update(cx, |_, window, _| {
+            let RawWindowHandle::Xcb(raw) =
+                HasWindowHandle::window_handle(window).unwrap().as_raw()
+            else {
+                panic!("expected an XCB window");
+            };
+            raw.window.to_string()
+        })
+        .unwrap()
+}
+
+async fn press_keys<V: gpui::Render + 'static>(
+    handle: WindowHandle<V>,
+    keys: &[&str],
+    cx: &mut AsyncApp,
+) {
+    let status = if cx.update(|cx| cx.compositor_name() == "Wayland") {
+        // A headless seat can have no keyboard until wtype creates one. Its
+        // stdin command blocks after uploading the keymap. Close the pipe to
+        // send keys only once the compositor has focused our window.
+        let mut keyboard = Command::new("wtype")
+            .arg("-")
+            .args(keys.iter().flat_map(|key| ["-k", *key]))
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (send, focused) = futures::channel::oneshot::channel();
+        let subscription = handle
+            .update(cx, |_, window, cx| {
+                if window.is_window_active() {
+                    return None;
+                }
+                let mut send = Some(send);
+                Some(cx.observe_window_activation(window, move |_, window, _| {
+                    if window.is_window_active()
+                        && let Some(send) = send.take()
+                    {
+                        let _ = send.send(());
+                    }
+                }))
+            })
+            .unwrap();
+        if let Some(_subscription) = subscription {
+            focused.await.unwrap();
+        }
+        drop(keyboard.stdin.take());
+        keyboard.status().await
+    } else {
+        Command::new("xdotool")
+            .args(["windowfocus", &x11_window(handle, cx), "key"])
+            .args(keys)
+            .status()
+            .await
+    };
+    assert!(status.unwrap().success());
+}
+
+fn check_selection(cx: &AsyncApp) {
+    use gpui::{Image, ImageFormat};
+    cx.update(|cx| {
+        let text = "héllo\n世界 🦀";
+        for item in [
+            ClipboardItem::new_string_with_json_metadata(text.into(), vec![3, 4]),
+            // Same text, so a stale metadata hash would still match.
+            ClipboardItem::new_string(text.into()),
+            ClipboardItem::new_string(String::new()),
+            ClipboardItem::new_string("replacement".into()),
+        ] {
+            cx.write_to_clipboard(item.clone());
+            assert_eq!(cx.read_from_clipboard(), Some(item));
+        }
+
+        let image = Image::from_bytes(
+            ImageFormat::PNG,
+            include_bytes!("../../../../gpui/examples/image/app-icon.png").to_vec(),
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+        cx.write_to_clipboard(ClipboardItem::new_image(&image));
+        let result = cx.read_from_clipboard().expect("missing clipboard image");
+        let [gpui::ClipboardEntry::Image(actual)] = result.entries() else {
+            panic!("expected only an image");
+        };
+        assert_eq!(actual.format, image.format);
+        assert!(actual.bytes().starts_with(image.bytes()));
+        let after = ClipboardItem::new_string("after".into());
+        cx.write_to_clipboard(after.clone());
+        assert_eq!(cx.read_from_clipboard(), Some(after));
+
+        let paths = ["/one file.txt", "/資料/two.txt"];
+        let item = ClipboardItem {
+            entries: vec![
+                gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                    paths.iter().map(std::path::PathBuf::from).collect(),
+                )),
+                paths.join("\n").into(),
+            ],
+        };
+        cx.write_to_clipboard(item.clone());
+        assert_eq!(cx.read_from_clipboard(), Some(item));
+    });
+}
