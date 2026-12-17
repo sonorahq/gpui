@@ -4127,8 +4127,10 @@ impl Window {
             }
             crate::DrawOutcome::Deferred => {
                 #[cfg(feature = "profiler")]
-                self.window_profiler
-                    .record_presentation_deferred(self.window_profiler.now());
+                profiler::journal::record_presentation_deferred(
+                    self.handle.id,
+                    self.window_profiler.now(),
+                );
                 self.needs_present.set(true);
             }
         }

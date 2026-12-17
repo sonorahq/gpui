@@ -287,6 +287,21 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_builder_executor_uses_configured_name_and_priority() {
+        let background =
+            BackgroundExecutor::new(Arc::new(PlatformScheduler::new(Arc::new(SmokeDispatcher))));
+        let dedicated = background
+            .dedicated()
+            .name("named-executor")
+            .priority(Priority::High)
+            .executor();
+        let name = futures::executor::block_on(
+            dedicated.spawn(async { std::thread::current().name().map(str::to_owned) }),
+        );
+        assert_eq!(name.as_deref(), Some("named-executor"));
+    }
+
+    #[test]
     fn spawn_dedicated_returns_not_send_future_output() {
         // The whole point of `spawn_dedicated` is that the future can be
         // `!Send`. Constructing one with `Rc<RefCell<_>>` ensures the

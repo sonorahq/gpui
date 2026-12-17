@@ -189,6 +189,11 @@ pub struct DedicatedOptions {
     /// The name of the thread the work runs on. Without one, the thread is
     /// named after its session.
     pub name: Option<String>,
+    /// The scheduling priority of the dedicated thread.
+    ///
+    /// On Apple platforms, this sets the thread's QoS class. On other
+    /// platforms and under `TestScheduler`, this is currently a no-op.
+    pub priority: Priority,
 }
 
 /// Spawn work on a fresh OS thread that's exclusive to the returned task and
@@ -241,7 +246,9 @@ where
     Fut::Output: Send + 'static,
 {
     let (task, delivery) = Task::rendezvous();
+    let priority = options.priority;
     let thread_body = move || {
+        apply_dedicated_thread_priority(priority);
         let (runnable_sender, runnable_receiver) = flume::unbounded::<Runnable<RunnableMeta>>();
         let dispatch = move |runnable: Runnable<RunnableMeta>| {
             let _ = runnable_sender.send(runnable);
@@ -265,6 +272,29 @@ where
         .unwrap_or_else(|| format!("spawn_dedicated session {session_id:?}"));
     spawn_dedicated_os_thread(thread_name, thread_body);
     task
+}
+
+fn apply_dedicated_thread_priority(priority: Priority) {
+    cfg_select! {
+        all(target_vendor = "apple", not(miri)) => {
+            let qos = match priority {
+                Priority::High | Priority::RealtimeAudio => {
+                    Some(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE)
+                }
+                Priority::Medium => None,
+                Priority::Low => Some(libc::qos_class_t::QOS_CLASS_UTILITY),
+            };
+            if let Some(qos) = qos {
+                // SAFETY: Sets only the current dedicated thread's own QoS class.
+                unsafe {
+                    libc::pthread_set_qos_class_self_np(qos, 0);
+                }
+            }
+        }
+        _ => {
+            let _ = priority;
+        }
+    }
 }
 
 fn spawn_dedicated_os_thread(thread_name: String, thread_body: impl FnOnce() + Send + 'static) {
@@ -322,5 +352,28 @@ impl Future for Timer {
             return Poll::Ready(());
         };
         Pin::new(receiver).poll(cx).map(|_| ())
+    }
+}
+
+#[cfg(all(test, target_vendor = "apple", not(miri)))]
+mod apple_priority_tests {
+    use super::*;
+
+    #[test]
+    fn high_priority_sets_user_interactive_qos() {
+        let qos = std::thread::spawn(|| {
+            apply_dedicated_thread_priority(Priority::High);
+            let mut qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+            let mut relative = 0;
+            // SAFETY: Queries the current thread's own QoS class into valid locals.
+            let status = unsafe {
+                libc::pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut relative)
+            };
+            assert_eq!(status, 0);
+            qos
+        })
+        .join()
+        .unwrap();
+        assert!(matches!(qos, libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE));
     }
 }

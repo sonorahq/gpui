@@ -42,3 +42,6 @@ web-time.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 wasm_thread = { workspace = true, optional = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+libc.workspace = true

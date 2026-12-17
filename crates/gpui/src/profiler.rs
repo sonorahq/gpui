@@ -1525,10 +1525,6 @@ impl WindowProfiler {
         );
     }
 
-    pub(crate) fn record_presentation_deferred(&self, at: Instant) {
-        journal::record_presentation_deferred(self.window_id, at);
-    }
-
     /// Returns a snapshot of the current input-latency histograms.
     pub fn input_latency_snapshot(&self) -> InputLatencySnapshot {
         InputLatencySnapshot {

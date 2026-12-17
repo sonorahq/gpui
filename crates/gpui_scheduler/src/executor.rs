@@ -255,6 +255,26 @@ impl DedicatedBuilder {
         self
     }
 
+    /// Sets the scheduling priority of the dedicated thread.
+    ///
+    /// On Apple platforms, this sets the thread's QoS class (`High` maps to
+    /// `QOS_CLASS_USER_INTERACTIVE` and `Low` maps to `QOS_CLASS_UTILITY`).
+    /// This is currently a no-op on non-Apple platforms and under
+    /// `TestScheduler`.
+    pub fn priority(mut self, priority: Priority) -> Self {
+        self.options.priority = priority;
+        self
+    }
+
+    /// Starts a long-lived [`DedicatedExecutor`] with these options.
+    ///
+    /// Under `TestScheduler` the session runs on the deterministic test loop
+    /// and thread options such as name and priority are ignored.
+    #[track_caller]
+    pub fn executor(self) -> DedicatedExecutor {
+        DedicatedExecutor::from_builder(self)
+    }
+
     /// Spawns `f` on a fresh session pinned to its own [`LocalExecutor`]. See
     /// [`BackgroundExecutor::spawn_dedicated`].
     #[track_caller]
@@ -443,8 +463,13 @@ impl DedicatedExecutor {
     /// deterministic test loop; no real thread is created.
     #[track_caller]
     pub fn new(executor: &BackgroundExecutor) -> Self {
+        executor.dedicated().executor()
+    }
+
+    #[track_caller]
+    fn from_builder(builder: DedicatedBuilder) -> Self {
         let (sender, receiver) = flume::unbounded::<Runnable<RunnableMeta>>();
-        let session = executor.spawn_dedicated(move |_executor| async move {
+        let session = builder.spawn(move |_executor| async move {
             while let Ok(runnable) = receiver.recv_async().await {
                 runnable.run();
             }
