@@ -68,10 +68,12 @@ impl<'a, T: 'static> Context<'a, T> {
         T: 'static,
         W: 'static,
     {
+        let observed = entity.downgrade();
         let observer = self.weak_entity();
-        self.app.observe_internal(entity, move |entity, cx| {
-            invoke_observer(&observer, entity, cx, &mut on_notify)
-        })
+        self.new_observer(
+            entity.entity_id(),
+            Box::new(move |cx| invoke_observer(&observer, &observed, cx, &mut on_notify)),
+        )
     }
 
     /// Observe changes to ourselves
@@ -99,11 +101,18 @@ impl<'a, T: 'static> Context<'a, T> {
         T2: 'static + EventEmitter<Evt>,
         Evt: 'static,
     {
+        let emitter = entity.downgrade();
         let subscriber = self.weak_entity();
-        self.app
-            .subscribe_internal(entity, move |entity, event, cx| {
-                invoke_subscriber(&subscriber, entity, event, cx, &mut on_event)
-            })
+        self.new_subscription(
+            entity.entity_id(),
+            (
+                TypeId::of::<Evt>(),
+                Box::new(move |event, cx| {
+                    let event: &Evt = event.downcast_ref().expect("invalid event type");
+                    invoke_subscriber(&subscriber, &emitter, event, cx, &mut on_event)
+                }),
+            ),
+        )
     }
 
     /// Subscribe to an event type from ourself
@@ -228,7 +237,10 @@ impl<'a, T: 'static> Context<'a, T> {
         R: 'static,
     {
         let this = self.weak_entity();
-        self.app.spawn(async move |cx| f(this, cx).await)
+        let mut cx = self.app.prepare_spawn();
+        self.app
+            .foreground_executor
+            .spawn_boxed(async move { f(this, &mut cx).await }.boxed_local())
     }
 
     /// Convenience method for accessing view state in an event callback.
@@ -241,7 +253,7 @@ impl<'a, T: 'static> Context<'a, T> {
         &self,
         listener: impl Fn(&mut T, &E, &mut Window, &mut Context<T>) + 'static,
     ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
-        let view = self.entity().downgrade();
+        let view = self.weak_entity();
         move |event: &E, window: &mut Window, cx: &mut App| {
             invoke_listener(&view, window, cx, &|view, window, cx| {
                 listener(view, event, window, cx);
@@ -844,34 +856,38 @@ impl<T> BorrowMut<App> for Context<'_, T> {
 #[inline(never)]
 fn invoke_observer<T: 'static, W: 'static>(
     observer: &WeakEntity<T>,
-    observed: Entity<W>,
+    observed: &WeakEntity<W>,
     cx: &mut App,
     on_notify: &mut dyn FnMut(&mut T, Entity<W>, &mut Context<T>),
 ) -> bool {
-    if let Some(observer) = observer.upgrade() {
-        observer.update(cx, |observer, cx| on_notify(observer, observed, cx));
-        true
-    } else {
-        false
-    }
+    let Some(observed) = observed.upgrade() else {
+        return false;
+    };
+    let Some(observer) = observer.upgrade() else {
+        return false;
+    };
+    observer.update(cx, |observer, cx| on_notify(observer, observed, cx));
+    true
 }
 
 #[inline(never)]
 fn invoke_subscriber<T: 'static, Emitter: 'static, Event: 'static>(
     subscriber: &WeakEntity<T>,
-    emitter: Entity<Emitter>,
+    emitter: &WeakEntity<Emitter>,
     event: &Event,
     cx: &mut App,
     on_event: &mut dyn FnMut(&mut T, Entity<Emitter>, &Event, &mut Context<T>),
 ) -> bool {
-    if let Some(subscriber) = subscriber.upgrade() {
-        subscriber.update(cx, |subscriber, cx| {
-            on_event(subscriber, emitter, event, cx)
-        });
-        true
-    } else {
-        false
-    }
+    let Some(emitter) = emitter.upgrade() else {
+        return false;
+    };
+    let Some(subscriber) = subscriber.upgrade() else {
+        return false;
+    };
+    subscriber.update(cx, |subscriber, cx| {
+        on_event(subscriber, emitter, event, cx)
+    });
+    true
 }
 
 #[inline(never)]

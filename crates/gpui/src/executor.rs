@@ -1,5 +1,5 @@
 use crate::{ActivityGuard, App, PlatformDispatcher, platform_scheduler::PlatformScheduler};
-use futures::FutureExt as _;
+use futures::{FutureExt as _, future::LocalBoxFuture};
 use gpui_scheduler::{Scheduler, SystemTime};
 use gpui_util::{TryFutureExt, TryFutureExtBacktrace};
 use std::{future::Future, sync::Arc, time::Duration};
@@ -346,7 +346,13 @@ impl ForegroundExecutor {
     where
         R: 'static,
     {
-        self.inner.spawn(future.boxed_local())
+        self.spawn_boxed(future.boxed_local())
+    }
+
+    // Keep the scheduler generic over the output, not over each caller's future.
+    #[track_caller]
+    pub(crate) fn spawn_boxed<R: 'static>(&self, future: LocalBoxFuture<'static, R>) -> Task<R> {
+        self.inner.spawn(future)
     }
 
     /// Enqueues the given Task to run on the main thread with the given priority.

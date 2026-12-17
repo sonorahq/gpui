@@ -1599,10 +1599,17 @@ impl App {
     where
         W: 'static,
     {
-        self.observe_internal(entity, move |e, cx| {
-            on_notify(e, cx);
-            true
-        })
+        let observed = entity.downgrade();
+        self.new_observer(
+            entity.entity_id(),
+            Box::new(move |cx| {
+                let Some(entity) = observed.upgrade() else {
+                    return false;
+                };
+                on_notify(entity, cx);
+                true
+            }),
+        )
     }
 
     pub(crate) fn detect_accessed_entities<R>(
@@ -1658,28 +1665,6 @@ impl App {
         subscription
     }
 
-    pub(crate) fn observe_internal<W>(
-        &mut self,
-        entity: &Entity<W>,
-        mut on_notify: impl FnMut(Entity<W>, &mut App) -> bool + 'static,
-    ) -> Subscription
-    where
-        W: 'static,
-    {
-        let entity_id = entity.entity_id();
-        let handle = entity.downgrade();
-        self.new_observer(
-            entity_id,
-            Box::new(move |cx| {
-                if let Some(entity) = handle.upgrade() {
-                    on_notify(entity, cx)
-                } else {
-                    false
-                }
-            }),
-        )
-    }
-
     /// Arrange for the given callback to be invoked whenever the given entity emits an event of a given type.
     /// The callback is provided a handle to the emitting entity and a reference to the emitted event.
     pub fn subscribe<T, Event>(
@@ -1691,10 +1676,21 @@ impl App {
         T: 'static + EventEmitter<Event>,
         Event: 'static,
     {
-        self.subscribe_internal(entity, move |entity, event, cx| {
-            on_event(entity, event, cx);
-            true
-        })
+        let emitter = entity.downgrade();
+        self.new_subscription(
+            entity.entity_id(),
+            (
+                TypeId::of::<Event>(),
+                Box::new(move |event, cx| {
+                    let event = event.downcast_ref().expect("invalid event type");
+                    let Some(entity) = emitter.upgrade() else {
+                        return false;
+                    };
+                    on_event(entity, event, cx);
+                    true
+                }),
+            ),
+        )
     }
 
     pub(crate) fn new_subscription(
@@ -1705,32 +1701,6 @@ impl App {
         let (subscription, activate) = self.event_listeners.insert_pending(key, value);
         self.defer(move |_| activate());
         subscription
-    }
-    pub(crate) fn subscribe_internal<T, Evt>(
-        &mut self,
-        entity: &Entity<T>,
-        mut on_event: impl FnMut(Entity<T>, &Evt, &mut App) -> bool + 'static,
-    ) -> Subscription
-    where
-        T: 'static + EventEmitter<Evt>,
-        Evt: 'static,
-    {
-        let entity_id = entity.entity_id();
-        let handle = entity.downgrade();
-        self.new_subscription(
-            entity_id,
-            (
-                TypeId::of::<Evt>(),
-                Box::new(move |event, cx| {
-                    let event: &Evt = event.downcast_ref().expect("invalid event type");
-                    if let Some(entity) = handle.upgrade() {
-                        on_event(entity, event, cx)
-                    } else {
-                        false
-                    }
-                }),
-            ),
-        )
     }
 
     /// Returns handles to all open windows in the application.
@@ -2747,7 +2717,7 @@ impl App {
         let mut cx = self.prepare_spawn();
 
         self.foreground_executor
-            .spawn(async move { f(&mut cx).await }.boxed_local())
+            .spawn_boxed(async move { f(&mut cx).await }.boxed_local())
     }
 
     /// Spawns the future returned by the given function on the main thread with
@@ -4163,6 +4133,39 @@ mod test {
         });
         cx.run_until_parked();
         assert_eq!(second_observed.borrow().len(), 2);
+    }
+
+    #[gpui::test]
+    async fn callbacks_and_tasks_do_not_retain_their_owner(cx: &mut TestAppContext) {
+        struct Source;
+        impl crate::EventEmitter<u32> for Source {}
+
+        let source = cx.new(|_| Source);
+        let owner = cx.new(|_| 0u32);
+        let (observation, subscription, task) = owner.update(cx, |_, cx| {
+            let observation = cx.observe(&source, |count, _, _| *count += 1);
+            let subscription = cx.subscribe(&source, |count, _, event, _| *count += *event);
+            let listener = cx.listener(|_, _: &(), _, _| {});
+            let task = cx.spawn(async move |owner, _| {
+                assert!(owner.upgrade().is_none());
+                drop(listener);
+            });
+            (observation, subscription, task)
+        });
+
+        source.update(cx, |_, cx| {
+            cx.notify();
+            cx.emit(10u32);
+        });
+        assert_eq!(owner.read_with(cx, |count, _| *count), 11);
+
+        drop(owner);
+        task.await;
+        source.update(cx, |_, cx| {
+            cx.notify();
+            cx.emit(10u32);
+        });
+        drop((observation, subscription));
     }
 
     #[test]
