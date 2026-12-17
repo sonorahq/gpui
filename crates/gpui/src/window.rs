@@ -12376,6 +12376,80 @@ mod tests {
         assert_eq!(resized.2, size(px(400.), px(300.)));
     }
 
+    /// Sets the window's zoom from `zoom` on every render, as an app that keeps it in step with a
+    /// setting does.
+    struct ZoomsOnRender {
+        zoom: Rc<Cell<f32>>,
+    }
+
+    impl Render for ZoomsOnRender {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            window.set_zoom(self.zoom.get(), cx);
+            div()
+        }
+    }
+
+    #[test]
+    fn test_zoom_set_while_drawing_waits_for_next_frame_and_never_loops() {
+        let mut cx = TestAppContext::single();
+        let zoom = Rc::new(Cell::new(1.));
+        let window = cx.add_window({
+            let zoom = zoom.clone();
+            |_, _| ZoomsOnRender { zoom }
+        });
+        let handle: AnyWindowHandle = window.into();
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                (window.zoom(), window.next_frame_callbacks.borrow().len())
+            })
+            .unwrap()
+        };
+        let next_frame = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                for callback in window.next_frame_callbacks.take() {
+                    callback(window, cx);
+                }
+                window.zoom()
+            })
+            .unwrap()
+        };
+
+        assert_eq!(
+            draw(&mut cx),
+            (1., 0),
+            "an unchanged zoom asks for no frame"
+        );
+
+        zoom.set(2.);
+        assert_eq!(draw(&mut cx), (1., 1), "a change waits for the next frame");
+        zoom.set(3.);
+        assert_eq!(
+            draw(&mut cx),
+            (1., 1),
+            "a second change reuses the waiting frame"
+        );
+        assert_eq!(next_frame(&mut cx), 3., "the last value set wins");
+        assert_eq!(
+            draw(&mut cx),
+            (3., 0),
+            "the applied zoom asks for no more frames"
+        );
+
+        zoom.set(1.);
+        assert_eq!(draw(&mut cx), (3., 1));
+        cx.update_window(handle, |_, window, cx| window.set_zoom(f32::NAN, cx))
+            .unwrap();
+        cx.update_window(handle, |_, window, cx| window.set_zoom(3., cx))
+            .unwrap();
+        assert_eq!(
+            next_frame(&mut cx),
+            3.,
+            "a set outside drawing cancels the waiting one"
+        );
+    }
+
     #[gpui::test]
     fn test_fullscreen_toggle_reports_current_bounds(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);
