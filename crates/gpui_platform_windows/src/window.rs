@@ -1293,12 +1293,13 @@ impl PlatformWindow for WindowsWindow {
             .set(Some(callback));
     }
 
-    fn draw(&self, scene: &Scene) {
+    fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         self.state
             .renderer
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
             .log_err();
+        gpui::DrawOutcome::Presented
     }
 
     #[cfg(feature = "test-support")]

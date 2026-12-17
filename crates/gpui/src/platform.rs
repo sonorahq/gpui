@@ -1266,6 +1266,18 @@ pub enum TextInputStateChange {
     ContentChanged,
 }
 
+/// The result of [`PlatformWindow::draw`].
+#[non_exhaustive]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub enum DrawOutcome {
+    /// The scene was submitted for presentation.
+    Presented,
+    /// Presentation could not proceed yet (for example, no swapchain drawable
+    /// was ready). GPUI keeps the built scene pending and retries on a later
+    /// frame request.
+    Deferred,
+}
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Returns the window's bounds; see [`crate::Window::bounds`] for what they
@@ -1430,7 +1442,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
-    fn draw(&self, scene: &Scene);
+    fn draw(&self, scene: &Scene) -> DrawOutcome;
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;

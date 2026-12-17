@@ -307,6 +307,13 @@ pub enum ForegroundJournalEntry {
         /// When the nested frame request was deferred.
         at: Instant,
     },
+    /// A built scene's presentation was deferred by the platform until a later tick.
+    PresentationDeferred {
+        /// The window whose presentation was deferred.
+        window_id: WindowId,
+        /// When presentation was deferred.
+        at: Instant,
+    },
     /// One or more logical entries were unavailable at this point in the
     /// stream. Consumers must not infer interval boundaries across this gap.
     Discontinuity {
@@ -1096,6 +1103,12 @@ pub(crate) fn record_reentrant_frame_skipped(window_id: WindowId, at: Instant) {
     });
 }
 
+pub(crate) fn record_presentation_deferred(window_id: WindowId, at: Instant) {
+    with_journal(|journal| {
+        journal.record_marker(ForegroundJournalEntry::PresentationDeferred { window_id, at });
+    });
+}
+
 pub(crate) fn record_frame_skipped(window_id: WindowId, at: Instant, reason: FrameSkipReason) {
     with_journal(|journal| {
         journal.record_frame_skipped(FrameSkipped {
@@ -1498,7 +1511,8 @@ impl IntervalSealer {
                 // dirty timing, but the sealer has no use for them.
                 ForegroundJournalEntry::FrameState(_)
                 | ForegroundJournalEntry::PlatformSignal(_)
-                | ForegroundJournalEntry::ReentrantFrameSkipped { .. } => {}
+                | ForegroundJournalEntry::ReentrantFrameSkipped { .. }
+                | ForegroundJournalEntry::PresentationDeferred { .. } => {}
                 ForegroundJournalEntry::Discontinuity { lost } => self.note_lost(lost),
             }
         }
@@ -2901,7 +2915,8 @@ mod tests {
                 }
                 ForegroundJournalEntry::FrameState(_)
                 | ForegroundJournalEntry::PlatformSignal(_)
-                | ForegroundJournalEntry::ReentrantFrameSkipped { .. } => {}
+                | ForegroundJournalEntry::ReentrantFrameSkipped { .. }
+                | ForegroundJournalEntry::PresentationDeferred { .. } => {}
                 ForegroundJournalEntry::Discontinuity { lost } => {
                     dropped_events += lost;
                     journal_discontinuous = true;

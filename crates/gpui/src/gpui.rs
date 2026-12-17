@@ -237,7 +237,7 @@ pub use platform::{
     A11yCallbacks, ActivationPolicy, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasEntry,
     AtlasKey, Autocapitalize, Capslock, ClipboardEntry, ClipboardItem, ClipboardReadError,
     ClipboardString, CursorStyle, CursorStyleIter, Decorations, DisplayChanges, DisplayEvent,
-    DisplayId, DummyKeyboardMapper, FontData, FrameRequestSource, GenericFontFamily,
+    DisplayId, DrawOutcome, DummyKeyboardMapper, FontData, FrameRequestSource, GenericFontFamily,
     GraphicalEnvironment, HeadlessAtlas, InputHandler, InvalidKeystrokeError,
     KEYSTROKE_PARSE_EXPECTED_MESSAGE, KeybindingKeystroke, Keystroke, KeystrokeDisplay,
     MAX_BUTTONS_PER_SIDE, Menu, MenuItem, Modifiers, NoopTextSystem, OperatingSystem, OsAction,

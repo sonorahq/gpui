@@ -2036,7 +2036,11 @@ impl Window {
                 let has_frame_demand =
                     has_demand_besides_animation || scene_animation_interval.get().is_some();
 
-                let should_throttle = !request_frame_options.require_presentation;
+                // A scene already built but not yet presented (for example,
+                // deferred while waiting for a drawable) bypasses throttling so
+                // it reaches the screen as soon as the platform can present it.
+                let should_throttle =
+                    !request_frame_options.require_presentation && !needs_present.get();
                 let inactive_without_high_rate_input =
                     should_throttle && !active.get() && !high_rate_input;
                 let (thermal_state, power_mode) =
@@ -2125,10 +2129,11 @@ impl Window {
                 }
 
                 let should_draw = invalidator.is_dirty() || force_render;
-                let needs_present = request_frame_options.require_presentation
+                let should_present = request_frame_options.require_presentation
                     || needs_present.get()
                     || scene_animation_interval.get().is_some()
                     || high_rate_input;
+                let mut draw_outcome = None;
                 if should_draw {
                     measure("frame duration", || {
                         handle
@@ -2144,7 +2149,7 @@ impl Window {
                                 }
                                 let arena_clear_needed = window.draw(cx);
                                 window.advance_scene_animations(cx);
-                                window.present();
+                                draw_outcome = Some(window.present());
                                 arena_clear_needed.clear(cx);
                             })
                             .with_context(|| {
@@ -2155,11 +2160,11 @@ impl Window {
                             })
                             .log_err();
                     })
-                } else if needs_present {
+                } else if should_present {
                     handle
                         .update(&mut cx, |_, window, cx| {
                             window.advance_scene_animations(cx);
-                            window.present();
+                            draw_outcome = Some(window.present());
                         })
                         .with_context(|| {
                             format!("presenting frame for window {:?}", handle.window_id())
@@ -2172,6 +2177,7 @@ impl Window {
                         if window.invalidator.is_dirty()
                             || !window.next_frame_callbacks.borrow().is_empty()
                             || window.scene_animation_interval.get().is_some()
+                            || window.needs_present.get()
                         {
                             window.platform_window.schedule_frame();
                         }
@@ -2186,23 +2192,26 @@ impl Window {
 
                 // Platforms that stop requesting frames for idle windows only
                 // deliver another request after a wakeup. If demand remains
-                // after this frame (the window was re-invalidated mid-draw, or
-                // animations scheduled next-frame callbacks), re-arm the frame
-                // source explicitly.
+                // after this frame (the window was re-invalidated mid-draw,
+                // presentation was deferred, or animations scheduled next-frame
+                // callbacks), re-arm the frame source explicitly.
                 if invalidator.is_dirty()
                     || !next_frame_callbacks.borrow().is_empty()
                     || scene_animation_interval.get().is_some()
+                    || needs_present.get()
                 {
                     invalidator.wake_platform();
                 }
                 #[cfg(feature = "profiler")]
-                if !should_draw {
+                if !should_draw && !matches!(draw_outcome, Some(crate::DrawOutcome::Deferred)) {
                     profiler::journal::record_frame_skipped(
                         window_id,
                         clock.now(),
                         profiler::journal::FrameSkipReason::NoRenderNeeded,
                     );
                 }
+                #[cfg(not(feature = "profiler"))]
+                let _ = draw_outcome;
             }
         }));
         invalidator.set_platform_waker(platform_window.frame_waker());
@@ -4096,23 +4105,34 @@ impl Window {
     }
 
     #[profiling::function]
-    fn present(&mut self) {
+    fn present(&mut self) -> crate::DrawOutcome {
         #[cfg(feature = "profiler")]
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = self.window_profiler.now();
-        self.platform_window.draw(&self.rendered_frame.scene);
-        #[cfg(feature = "profiler")]
-        self.window_profiler.record_present(
-            present_start,
-            self.window_profiler.now(),
-            self.active.get(),
-            !self.next_frame_callbacks.borrow().is_empty()
-                || self.scene_animation_interval.get().is_some(),
-            self.scene_animation_interval.get().is_some(),
-        );
-        self.needs_present.set(false);
-        profiling::finish_frame!();
+        let outcome = self.platform_window.draw(&self.rendered_frame.scene);
+        match outcome {
+            crate::DrawOutcome::Presented => {
+                #[cfg(feature = "profiler")]
+                self.window_profiler.record_present(
+                    present_start,
+                    self.window_profiler.now(),
+                    self.active.get(),
+                    !self.next_frame_callbacks.borrow().is_empty()
+                        || self.scene_animation_interval.get().is_some(),
+                    self.scene_animation_interval.get().is_some(),
+                );
+                self.needs_present.set(false);
+                profiling::finish_frame!();
+            }
+            crate::DrawOutcome::Deferred => {
+                #[cfg(feature = "profiler")]
+                self.window_profiler
+                    .record_presentation_deferred(self.window_profiler.now());
+                self.needs_present.set(true);
+            }
+        }
+        outcome
     }
 
     /// Presents the most recently drawn frame if it hasn't been presented yet.
@@ -8621,6 +8641,7 @@ mod tests {
         cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
         let window = cx.add_window(|_, _| EmptyView);
         let platform_window = cx.test_window(window.into());
+        platform_window.simulate_active_status_change(true);
         platform_window.simulate_frame_request(RequestFrameOptions::default());
         let (journal, _guard) =
             journal::install_test_foreground_journal(64, 4, cx.executor().into());
@@ -8774,6 +8795,96 @@ mod tests {
                 .expect("inspect presented frame");
             assert_eq!(callback_ran.get(), schedule_callback);
         }
+    }
+
+    #[cfg(feature = "profiler")]
+    #[gpui::test]
+    fn test_deferred_presentation_retries_without_redraw_and_journals_once(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::DrawOutcome;
+        use crate::profiler::journal::{
+            self, ForegroundJournalEntry as Entry, FrameSkipReason, IntervalBoundary as Boundary,
+        };
+        use gpui_scheduler::Instant;
+
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let (journal, _guard) =
+            journal::install_test_foreground_journal(256, 4, cx.executor().into());
+        let mut collector = journal.collector();
+
+        // Use an inactive window with a long throttle interval so retrying a
+        // deferred presentation also proves it bypasses throttling.
+        let options = WindowOptions {
+            inactive_frame_interval: Some(Duration::from_secs(3600)),
+            ..Default::default()
+        };
+        let window = cx
+            .app
+            .borrow_mut()
+            .open_window_sync(options, |_, cx| cx.new(|_| EmptyView))
+            .expect("open inactive test window");
+        let platform_window = cx.test_window(window.into());
+        let window_id = window.window_id();
+        let request_frame = |require_presentation| {
+            platform_window.simulate_frame_request(RequestFrameOptions {
+                signal_at: Some(Instant::now()),
+                require_presentation,
+                ..Default::default()
+            });
+        };
+        platform_window.simulate_active_status_change(false);
+        request_frame(true);
+
+        let sample_counts = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, w, _| {
+                    let s = w.frame_duration_snapshot();
+                    (
+                        s.draw_duration_histogram.len(),
+                        s.dirty_to_present_histogram.len(),
+                    )
+                })
+                .expect("read frame duration snapshot")
+        };
+        let is_presented = |e: &Entry| matches!(e, Entry::Boundary(Boundary::Presented(p)) if p.frame.window_id == window_id);
+        let is_no_render = |e: &Entry| matches!(e, Entry::Boundary(Boundary::FrameSkipped(s)) if s.reason == FrameSkipReason::NoRenderNeeded);
+
+        let (draws_before, presents_before) = sample_counts(cx);
+        window.update(cx, |_, w, _| w.refresh()).unwrap();
+        collector.collect_unseen();
+
+        // Tick 1 builds the scene, then defers presentation in the backend.
+        platform_window.set_next_draw_outcome(DrawOutcome::Deferred);
+        let draw_calls = platform_window.draw_count();
+        let wakes_before = platform_window.frame_wake_count();
+        request_frame(true);
+
+        assert_eq!(platform_window.draw_count(), draw_calls + 1);
+        assert!(platform_window.frame_wake_count() > wakes_before);
+        assert_eq!(sample_counts(cx), (draws_before + 1, presents_before));
+        let deferred = collector.collect_unseen().entries;
+        assert!(deferred.iter().any(|e| matches!(
+            e,
+            Entry::PresentationDeferred { window_id: id, .. } if *id == window_id
+        )));
+        assert!(!deferred.iter().any(|e| is_presented(e) || is_no_render(e)));
+
+        // Tick 2 arrives immediately while inactive with no invalidation or
+        // `require_presentation`: it must bypass throttling and present without redrawing.
+        let wakes_before_retry = platform_window.frame_wake_count();
+        request_frame(false);
+
+        assert_eq!(platform_window.draw_count(), draw_calls + 2);
+        assert_eq!(platform_window.frame_wake_count(), wakes_before_retry);
+        assert_eq!(sample_counts(cx), (draws_before + 1, presents_before + 1));
+        let presented = collector.collect_unseen().entries;
+        assert_eq!(presented.iter().filter(|e| is_presented(e)).count(), 1);
+        assert!(!presented.iter().any(is_no_render));
+
+        // Tick 3 without invalidation stays idle.
+        request_frame(false);
+        assert_eq!(platform_window.draw_count(), draw_calls + 2);
     }
 
     #[cfg(feature = "profiler")]

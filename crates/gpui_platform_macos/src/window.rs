@@ -2357,7 +2357,7 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().toggle_tab_bar_callback = Some(callback);
     }
 
-    fn draw(&self, scene: &gpui::Scene) {
+    fn draw(&self, scene: &gpui::Scene) -> gpui::DrawOutcome {
         if let Some(view_link) = &self.2 {
             view_link.did_present();
         }
@@ -2368,6 +2368,7 @@ impl PlatformWindow for MacWindow {
         this.renderer.draw(scene);
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
+        gpui::DrawOutcome::Presented
     }
 
     unsafe fn attach_native_view(
