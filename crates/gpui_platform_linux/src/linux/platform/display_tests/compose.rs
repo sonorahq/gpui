@@ -4,7 +4,7 @@ use super::{open_window, press_keys};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
     App, AsyncApp, Bounds, FocusHandle, InputHandler, Pixels, Point, UTF16Selection, Window,
-    canvas, div, prelude::*,
+    canvas, div, point, prelude::*, px,
 };
 
 use std::{cell::RefCell, ops::Range, rc::Rc};
@@ -131,7 +131,7 @@ async fn field(
     cx: &mut AsyncApp,
 ) -> (gpui::WindowHandle<TextField>, mpsc::UnboundedReceiver<Edit>) {
     let (edits, received) = mpsc::unbounded();
-    let handle = open_window(cx, move |focus| TextField {
+    let handle = open_window(cx, point(px(40.), px(40.)), move |focus| TextField {
         focus,
         client: Client {
             edits,

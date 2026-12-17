@@ -7,11 +7,11 @@ use futures::{
 };
 use gpui::{
     AsyncApp, ClipboardItem, FocusHandle, Image, ImageFormat, MouseButton, Pixels, Point,
-    ScrollDelta, ScrollSource, Window, WindowHandle, WindowOptions, WindowingModes, div, point,
-    prelude::*, px,
+    ScrollDelta, ScrollSource, Window, WindowHandle, WindowOptions, WindowVisibility,
+    WindowingModes, div, point, prelude::*, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::{rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 mod compose;
 
@@ -44,7 +44,7 @@ async fn exercise_display(cx: &mut AsyncApp) {
     );
 
     let (events, mut received) = mpsc::unbounded();
-    let handle = open_window(cx, move |focus| Probe {
+    let handle = open_window(cx, point(px(40.), px(40.)), move |focus| Probe {
         focus,
         events,
         copy: None,
@@ -74,6 +74,7 @@ async fn exercise_display(cx: &mut AsyncApp) {
     if compositor == "X11" {
         check_selection(cx);
         check_pointer(handle, &mut received, cx).await;
+        check_minimize_without_unmapping(cx).await;
     }
     handle
         .update(cx, |_, window, _| window.remove_window())
@@ -199,13 +200,14 @@ fn drag_target(events: mpsc::UnboundedSender<Event>) -> impl IntoElement {
 
 async fn open_window<V: Render + 'static>(
     cx: &mut AsyncApp,
+    origin: Point<Pixels>,
     build: impl FnOnce(FocusHandle) -> V + 'static,
 ) -> WindowHandle<V> {
     let (send, ready) = oneshot::channel();
     let options = WindowOptions {
         app_id: Some("gpui-native-test".into()),
         window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
-            point(px(40.), px(40.)),
+            origin,
             gpui::size(px(360.), px(240.)),
         ))),
         show: true,
@@ -282,6 +284,86 @@ async fn check_pointer(
             events.next().await,
             Some(Event::Scroll(end, ScrollSource::Pointer, delta))
         );
+    }
+}
+
+struct CountRenders(Rc<Cell<usize>>);
+
+impl Render for CountRenders {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.0.set(self.0.get() + 1);
+        div().size_full()
+    }
+}
+
+// Simulate a compositing window manager that keeps minimized windows mapped.
+async fn check_minimize_without_unmapping(cx: &mut AsyncApp) {
+    use WindowVisibility::{Hidden, Visible};
+
+    let renders = Rc::new(Cell::new(0));
+    let handle = open_window(cx, point(px(440.), px(40.)), {
+        let renders = renders.clone();
+        move |_| CountRenders(renders)
+    })
+    .await;
+    let id = x11_window(handle, cx);
+    let (send, mut changes) = mpsc::unbounded();
+    let _subscription = handle
+        .update(cx, |_, window, _| {
+            window.observe_window_visibility(move |state, _, _| {
+                let _ = send.unbounded_send(state);
+            })
+        })
+        .unwrap();
+
+    let set_state = async |args: &[&str]| {
+        let status = Command::new("xprop")
+            .args(["-id", &id, "-f", "_NET_WM_STATE", "32a"])
+            .args(args)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+    };
+    set_state(&["-set", "_NET_WM_STATE", "_NET_WM_STATE_HIDDEN"]).await;
+    assert_eq!(changes.next().await, Some(Hidden));
+
+    let (send, next_frame) = oneshot::channel();
+    handle
+        .update(cx, |_, window, _| {
+            window.on_next_frame(move |window, _| {
+                let visibility = window.visibility();
+                let before = renders.get();
+                window.on_next_frame(move |_, _| {
+                    let _ = send.send((visibility, before, renders.get()));
+                });
+            });
+        })
+        .unwrap();
+
+    // Remapping sends Expose before the window manager clears the hidden state.
+    let status = Command::new("xdotool")
+        .args(["windowunmap", "--sync", &id, "windowmap", "--sync", &id])
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+
+    // Wait for a later MapNotify on the same connection so GPUI processes
+    // the Expose while still hidden. Keep the windows apart so neither is
+    // obscured.
+    let other = open_window(cx, point(px(440.), px(320.)), |_| gpui::EmptyView).await;
+    assert!(changes.try_recv().is_err(), "remapping ended minimization");
+
+    set_state(&["-remove", "_NET_WM_STATE"]).await;
+    assert_eq!(changes.next().await, Some(Visible));
+    let (visibility, before, after) = next_frame.await.unwrap();
+    assert_eq!(visibility, Visible, "received a frame while minimized");
+    assert!(after > before, "did not repaint after a hidden Expose");
+    for window in [gpui::AnyWindowHandle::from(handle), other.into()] {
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
     }
 }
 

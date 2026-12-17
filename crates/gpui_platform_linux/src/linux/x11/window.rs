@@ -65,6 +65,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE,
         _NET_WM_STATE_MAXIMIZED_VERT,
         _NET_WM_STATE_MAXIMIZED_HORZ,
+        _NET_WM_STATE_HIDDEN,
         _NET_WM_STATE_FULLSCREEN,
         _NET_WM_STATE_FOCUSED,
         _NET_ACTIVE_WINDOW,
@@ -266,6 +267,7 @@ pub(crate) struct Callbacks {
 struct WmState {
     active: bool,
     fullscreen: bool,
+    hidden: bool,
     maximized_vertical: bool,
     maximized_horizontal: bool,
 }
@@ -278,6 +280,8 @@ impl WmState {
                 state.active = true;
             } else if atom == atoms._NET_WM_STATE_FULLSCREEN {
                 state.fullscreen = true;
+            } else if atom == atoms._NET_WM_STATE_HIDDEN {
+                state.hidden = true;
             } else if atom == atoms._NET_WM_STATE_MAXIMIZED_VERT {
                 state.maximized_vertical = true;
             } else if atom == atoms._NET_WM_STATE_MAXIMIZED_HORZ {
@@ -315,8 +319,7 @@ pub(crate) struct X11WindowState {
     appearance: WindowAppearance,
     background_appearance: WindowBackgroundAppearance,
     wm_state: WmState,
-    /// Owned by the client's `WindowRef`, which combines the mapped state with
-    /// `VisibilityNotify`; this is the last value it reported.
+    /// Last visibility reported by the client's `WindowRef`.
     visibility: WindowVisibility,
     /// Mirrors `WindowRef::is_mapped` so `set_bounds` only sends EWMH
     /// `_NET_MOVERESIZE_WINDOW` messages while the window manager manages it.
@@ -1213,6 +1216,11 @@ impl X11WindowStatePtr {
     }
 
     pub(crate) fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
+        // An Expose can arrive before the window manager clears _NET_WM_STATE_HIDDEN.
+        if !self.state.borrow().visibility.is_visible() {
+            self.request_redraw();
+            return;
+        }
         let callback = self.callbacks.borrow_mut().request_frame.take();
         if let Some(mut fun) = callback {
             // Expose events can present a frame before the refresh timer runs, so every frame
@@ -1427,6 +1435,10 @@ impl X11WindowStatePtr {
 
     pub(crate) fn set_mapped(&self, is_mapped: bool) {
         self.state.borrow_mut().is_mapped = is_mapped;
+    }
+
+    pub(super) fn is_hidden_by_wm(&self) -> bool {
+        self.state.borrow().wm_state.hidden
     }
 
     pub(crate) fn set_visibility(&self, visibility: WindowVisibility) {
@@ -2229,6 +2241,7 @@ mod tests {
         let atoms = XcbAtoms {
             _NET_WM_STATE_MAXIMIZED_VERT: 1,
             _NET_WM_STATE_MAXIMIZED_HORZ: 2,
+            _NET_WM_STATE_HIDDEN: HIDDEN,
             ..Default::default()
         };
         let vertical = atoms._NET_WM_STATE_MAXIMIZED_VERT;
