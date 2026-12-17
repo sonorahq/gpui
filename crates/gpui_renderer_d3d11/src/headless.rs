@@ -307,6 +307,8 @@ mod profiler {
 mod tests {
     use super::*;
     use gpui::PlatformHeadlessRenderer;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    use windows::core::{GUID, IUnknown, Interface};
 
     fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
         Size {
@@ -339,6 +341,65 @@ mod tests {
             corner_radii: Corners::default(),
             border_widths: Edges::default(),
         }
+    }
+
+    #[test]
+    fn renderer_restores_rasterizer_after_another_renderer_drops() -> Result<()> {
+        let devices = DirectXDevices::new()?;
+        let mut renderer =
+            D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())?;
+        let mut other = D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())?;
+        let scene = Scene::default();
+        renderer.render(&scene, CLEAR_COLOR)?;
+        // SAFETY: both renderers share this live immediate context on the test thread.
+        let rasterizer = || unsafe { devices.device_context.RSGetState() };
+        let expected = rasterizer().expect("first frame should bind a rasterizer");
+
+        other.render(&scene, CLEAR_COLOR)?;
+        drop(other);
+        assert!(rasterizer().is_err(), "expected the default rasterizer");
+
+        renderer.render(&scene, CLEAR_COLOR)?;
+        assert_eq!(
+            rasterizer().expect("next frame should rebind the rasterizer"),
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_a_renderer_destroys_its_target_view_without_another_frame() -> Result<()> {
+        const MARKER: GUID = GUID::from_u128(0x6d0f4b0e_39d5_4a53_9d0c_0b7f0f6a3920);
+
+        let devices = DirectXDevices::new()?;
+        let mut renderer =
+            D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())?;
+        renderer.render(&Scene::default(), CLEAR_COLOR)?;
+
+        // The view holds a reference to its private data until D3D11 destroys it.
+        // SAFETY: the call has no preconditions.
+        let marker: IUnknown = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }?.cast()?;
+        let reference_count = || {
+            let reference = std::mem::ManuallyDrop::new(marker.clone());
+            // SAFETY: this releases the reference that `clone` just added.
+            unsafe { (Interface::vtable(&*reference).Release)(Interface::as_raw(&*reference)) }
+        };
+        let unmarked = reference_count();
+        // SAFETY: the slice provides one output slot and the view retains the marker.
+        unsafe {
+            let mut targets = [None];
+            devices
+                .device_context
+                .OMGetRenderTargets(Some(&mut targets), None);
+            let [target] = targets;
+            let target = target.expect("render should bind a target view");
+            target.SetPrivateDataInterface(&MARKER, &marker)?;
+        }
+        assert!(reference_count() > unmarked);
+
+        drop(renderer);
+        assert_eq!(reference_count(), unmarked);
+        Ok(())
     }
 
     #[test]
