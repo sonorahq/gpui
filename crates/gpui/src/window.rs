@@ -20,13 +20,14 @@ use crate::{
     PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority, PromptButton,
     PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams,
     Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
-    ScaledPixels, Scene, Shader, ShaderInstance, ShaderQuad, Shadow, SharedString, Size, SpanId,
-    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
-    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
-    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
-    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
-    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    ScaledPixels, Scene, ScrollDelta, Shader, ShaderInstance, ShaderQuad, Shadow, SharedString,
+    Size, SpanId, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite,
+    Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
+    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, point,
+    prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, ScrollCoast, TouchGestureRecognizer};
@@ -113,6 +114,9 @@ pub const DEFAULT_ADDITIONAL_WINDOW_SIZE: Size<Pixels> = Size {
 
 /// How long a window may go without presenting before its renderer frees the GPU memory it
 /// keeps only while drawing.
+/// The smallest zoom a window takes, so a bad value can never shrink its content to nothing.
+const MIN_ZOOM: f32 = 0.25;
+
 const IDLE_GPU_RELEASE: Duration = Duration::from_secs(3);
 
 /// Represents the two different phases when dispatching events.
@@ -1935,6 +1939,8 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    /// How many times larger than the display's own scale the window draws its content.
+    zoom: f32,
     pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
@@ -2996,7 +3002,10 @@ impl Window {
             let mut cx = cx.to_async();
             Box::new(move |event| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .update(&mut cx, |_, window, cx| {
+                        let event = window.unzoomed_input(event);
+                        window.dispatch_event(event, cx)
+                    })
                     .with_context(|| {
                         format!("dispatching input for window {:?}", handle.window_id())
                     })
@@ -3202,6 +3211,7 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            zoom: 1.,
             bounds_observers: SingleSubscriberSet::new(),
             appearance,
             appearance_observers: SingleSubscriberSet::new(),
@@ -3634,6 +3644,11 @@ impl Window {
     /// surface be moved out of others' exclusive zones, and -1 ignores reserved
     /// space and may extend under other surfaces. (Wayland layer-shell windows only)
     pub fn set_exclusive_zone(&self, zone: Pixels) {
+        // A negative zone is layer-shell's sign for ignoring other surfaces' zones, not a size.
+        let zone = match zone > Pixels::ZERO {
+            true => zone * self.zoom,
+            false => zone,
+        };
         self.platform_window.set_exclusive_zone(zone);
     }
 
@@ -3660,7 +3675,16 @@ impl Window {
     /// - `Some(&[])` is an empty region, so the window receives no pointer or touch input.
     /// - `None` resets the region to the default, so the whole window receives input again.
     pub fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
-        self.platform_window.set_input_region(region);
+        match region {
+            Some(rects) if self.zoom != 1. => {
+                let rects = rects
+                    .iter()
+                    .map(|rect| self.zoomed_bounds(*rect))
+                    .collect::<Vec<_>>();
+                self.platform_window.set_input_region(Some(&rects));
+            }
+            region => self.platform_window.set_input_region(region),
+        }
     }
 
     /// Return the `WindowBounds` to indicate that how a window should be opened
@@ -3940,16 +3964,16 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
-        let scale_factor = self.platform_window.scale_factor();
+        let scale_factor = self.platform_window.scale_factor() * self.zoom;
         if self.scale_factor != scale_factor {
             self.scale_factor = scale_factor;
             if let Some(layout_engine) = self.layout_engine.as_mut() {
                 layout_engine.clear_layout_cache();
             }
         }
-        self.viewport_size = self.platform_window.content_size();
+        self.viewport_size = self.platform_window.content_size() / self.zoom;
         cx.sync_window_update_display(self);
-        self.mouse_position = self.platform_window.mouse_position();
+        self.mouse_position = self.platform_window.mouse_position() / self.zoom;
 
         self.refresh();
 
@@ -4031,7 +4055,13 @@ impl Window {
 
     /// Returns the regions of this window obscured by system UI and the keyboard.
     pub fn insets(&self) -> WindowInsets {
-        self.platform_window.insets()
+        let insets = self.platform_window.insets();
+        let zoom = self.zoom;
+        WindowInsets {
+            safe_area: insets.safe_area.map(|edge| *edge / zoom),
+            ime: insets.ime.map(|edge| *edge / zoom),
+            corner_radii: insets.corner_radii.map(|corner| *corner / zoom),
+        }
     }
 
     /// Renders the current frame's scene to a texture and returns the pixel data as an RGBA image.
@@ -4067,7 +4097,8 @@ impl Window {
 
     /// Set the content size of the window.
     pub fn resize(&mut self, size: Size<Pixels>) {
-        self.platform_window.resize(size);
+        let zoom = self.zoom;
+        self.platform_window.resize(size.map(|side| side * zoom));
     }
 
     /// Returns whether or not the window is currently fullscreen
@@ -4112,7 +4143,8 @@ impl Window {
     /// During drawing this is a consistent frame snapshot. Outside drawing it
     /// reflects the latest platform sample, not a synchronous geometry query.
     pub fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
-        self.platform_window.visual_viewport_bounds()
+        let bounds = self.platform_window.visual_viewport_bounds();
+        Bounds::new(bounds.origin / self.zoom, bounds.size / self.zoom)
     }
 
     /// Returns a conservative rectangle avoiding platform-known obscured content.
@@ -4120,7 +4152,7 @@ impl Window {
     /// Intersects the visual viewport with the full layout area inset by system
     /// safe areas and keyboard occlusion. Unknown overlays cannot be excluded.
     pub fn fully_visible_bounds(&self) -> Bounds<Pixels> {
-        let insets = self.platform_window.insets().effective();
+        let insets = self.insets().effective();
         let viewport = self.viewport_size();
         let left = insets.left.max(Pixels::ZERO).min(viewport.width);
         let top = insets.top.max(Pixels::ZERO).min(viewport.height);
@@ -4173,7 +4205,7 @@ impl Window {
 
     /// Opens the native title bar context menu, useful when implementing client side decorations (Wayland and X11)
     pub fn show_window_menu(&self, position: Point<Pixels>) {
-        self.platform_window.show_window_menu(position)
+        self.platform_window.show_window_menu(position * self.zoom)
     }
 
     /// Handle window movement for Linux and macOS.
@@ -4187,12 +4219,14 @@ impl Window {
     /// When using client side decorations, set this to the width of the invisible decorations (Wayland and X11)
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
-        self.platform_window.set_client_inset(inset);
+        self.platform_window.set_client_inset(inset * self.zoom);
     }
 
     /// Sets the client-drawn corner radii so platform effects can match the window's shape.
     pub fn set_client_corner_radii(&mut self, radii: Corners<Pixels>) {
-        self.platform_window.set_client_corner_radii(radii);
+        let zoom = self.zoom;
+        self.platform_window
+            .set_client_corner_radii(radii.map(|radius| *radius * zoom));
     }
 
     /// Returns the client_inset value by [`Self::set_client_inset`].
@@ -4229,7 +4263,8 @@ impl Window {
     /// Sets the position of the macOS traffic light buttons.
     #[cfg(target_os = "macos")]
     pub fn set_traffic_light_position(&self, position: Point<Pixels>) {
-        self.platform_window.set_traffic_light_position(position);
+        self.platform_window
+            .set_traffic_light_position(position * self.zoom);
     }
 
     /// Shows or hides the native macOS titlebar, including the traffic light buttons.
@@ -4338,6 +4373,113 @@ impl Window {
     /// UI to scale, just like zooming a web page.
     pub fn set_rem_size(&mut self, rem_size: impl Into<Pixels>) {
         self.rem_size = rem_size.into();
+    }
+
+    /// How many times larger than the display's own scale the window draws its content.
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Draws the window's content `zoom` times larger than the display's own scale, the way a
+    /// larger display scale would. Icons, borders, images and every size in pixels grow with
+    /// the text, and the viewport shrinks to match. Set while drawing, it takes effect on the
+    /// next frame.
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut App) {
+        let zoom = zoom.max(MIN_ZOOM);
+        if self.zoom == zoom {
+            return;
+        }
+        if !self.invalidator.not_drawing() {
+            self.on_next_frame(move |window, cx| window.set_zoom(zoom, cx));
+            return;
+        }
+        self.zoom = zoom;
+        if let Some(inset) = self.client_inset {
+            self.platform_window.set_client_inset(inset * zoom);
+        }
+        self.bounds_changed(cx);
+    }
+
+    /// Where window-local `bounds` lie in the platform's coordinates, which the zoom scales.
+    pub(crate) fn zoomed_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        let zoom = self.zoom;
+        Bounds::new(bounds.origin * zoom, bounds.size.map(|side| side * zoom))
+    }
+
+    /// Takes an event from the platform's coordinates into the window's, dividing every
+    /// position and pixel distance by the zoom.
+    fn unzoomed_input(&self, event: PlatformInput) -> PlatformInput {
+        if self.zoom == 1. {
+            return event;
+        }
+        let zoom = self.zoom;
+        let at = |point: Point<Pixels>| point / zoom;
+        match event {
+            PlatformInput::MouseDown(mut event) => {
+                event.position = at(event.position);
+                PlatformInput::MouseDown(event)
+            }
+            PlatformInput::MouseUp(mut event) => {
+                event.position = at(event.position);
+                PlatformInput::MouseUp(event)
+            }
+            PlatformInput::MousePressure(mut event) => {
+                event.position = at(event.position);
+                PlatformInput::MousePressure(event)
+            }
+            PlatformInput::MouseMove(mut event) => {
+                event.position = at(event.position);
+                PlatformInput::MouseMove(event)
+            }
+            PlatformInput::MouseExited(mut event) => {
+                event.position = at(event.position);
+                PlatformInput::MouseExited(event)
+            }
+            PlatformInput::Scroll(mut event) => {
+                event.position = at(event.position);
+                if let ScrollDelta::Pixels(delta) = event.delta {
+                    event.delta = ScrollDelta::Pixels(at(delta));
+                }
+                PlatformInput::Scroll(event)
+            }
+            PlatformInput::Pinch(mut event) => {
+                event.position = at(event.position);
+                PlatformInput::Pinch(event)
+            }
+            PlatformInput::LongPress(mut event) => {
+                event.start_position = at(event.start_position);
+                event.position = at(event.position);
+                PlatformInput::LongPress(event)
+            }
+            PlatformInput::TouchDrag(mut event) => {
+                event.start_position = at(event.start_position);
+                event.position = at(event.position);
+                PlatformInput::TouchDrag(event)
+            }
+            PlatformInput::BackGesture(mut event) => {
+                event.start_position = at(event.start_position);
+                PlatformInput::BackGesture(event)
+            }
+            PlatformInput::Touch(mut event) => {
+                event.position = at(event.position);
+                event.predicted_position = event.predicted_position.map(at);
+                PlatformInput::Touch(event)
+            }
+            PlatformInput::FileDrop(event) => PlatformInput::FileDrop(match event {
+                FileDropEvent::Entered { position, paths } => FileDropEvent::Entered {
+                    position: at(position),
+                    paths,
+                },
+                FileDropEvent::Pending { position } => FileDropEvent::Pending {
+                    position: at(position),
+                },
+                FileDropEvent::Submit { position } => FileDropEvent::Submit {
+                    position: at(position),
+                },
+                other => other,
+            }),
+            other => other,
+        }
     }
 
     /// Acquire a globally unique identifier for the given ElementId.
@@ -9737,6 +9879,7 @@ impl Window {
         self.on_next_frame(|window, cx| {
             if let Some(mut input_handler) = window.platform_window.take_input_handler() {
                 if let Some(bounds) = input_handler.selected_bounds(window, cx) {
+                    let bounds = window.zoomed_bounds(bounds);
                     window.platform_window.update_ime_position(bounds);
                 }
                 window.platform_window.set_input_handler(input_handler);
@@ -12175,6 +12318,45 @@ mod tests {
                 (scale_factor, expected_bounds, resized_size)
             );
         }
+    }
+
+    #[test]
+    fn test_zoom_scales_drawing_and_maps_input_back() {
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| EmptyView);
+        let handle: AnyWindowHandle = window.into();
+        let window_state = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, _| {
+                (
+                    window.scale_factor(),
+                    window.bounds(),
+                    window.viewport_size(),
+                    window.mouse_position(),
+                )
+            })
+            .unwrap()
+        };
+
+        let (scale_factor, bounds, viewport, _) = window_state(&mut cx);
+        cx.update_window(handle, |_, window, cx| window.set_zoom(2., cx))
+            .unwrap();
+        let zoomed = window_state(&mut cx);
+        assert_eq!(zoomed.0, scale_factor * 2.);
+        assert_eq!(zoomed.1, bounds);
+        assert_eq!(zoomed.2, size(viewport.width / 2., viewport.height / 2.));
+
+        cx.test_window(handle)
+            .simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(100.), px(60.)),
+                pressed_button: None,
+                modifiers: Default::default(),
+            }));
+        assert_eq!(window_state(&mut cx).3, point(px(50.), px(30.)));
+
+        cx.simulate_window_resize(handle, size(px(800.), px(600.)));
+        let resized = window_state(&mut cx);
+        assert_eq!(resized.0, scale_factor * 2.);
+        assert_eq!(resized.2, size(px(400.), px(300.)));
     }
 
     #[gpui::test]
