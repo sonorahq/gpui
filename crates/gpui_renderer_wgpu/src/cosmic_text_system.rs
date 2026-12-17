@@ -691,7 +691,6 @@ impl CosmicTextSystemState {
         let loaded_font = &self.loaded_fonts[params.font_id.0];
         let font_ref = loaded_font.font.as_swash();
         let pixel_size = f32::from(params.font_size);
-
         // The glyph is scaled to device pixels, so its offset is measured in them too. Swash
         // renders from the bottom left with y pointing up, so a glyph that sits lower on screen
         // takes a negative offset.
@@ -699,6 +698,19 @@ impl CosmicTextSystemState {
             params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32,
             -(params.subpixel_variant.y as f32) / SUBPIXEL_VARIANTS_Y as f32,
         );
+
+        let glyph_id: u16 = params.glyph_id.0.try_into()?;
+        if params.is_emoji
+            && let Some(image) = crate::colr::render(
+                font_ref,
+                &loaded_font.wght_coords,
+                glyph_id,
+                pixel_size * params.scale_factor,
+                subpixel_offset,
+            )
+        {
+            return Ok(Some(image));
+        }
 
         // clears stale coords
         let mut scaler = self
@@ -729,7 +741,6 @@ impl CosmicTextSystemState {
             renderer.format(Format::Alpha).offset(subpixel_offset);
         }
 
-        let glyph_id: u16 = params.glyph_id.0.try_into()?;
         Ok(renderer.render(&mut scaler, glyph_id))
     }
 
@@ -1508,6 +1519,66 @@ mod tests {
         assert!(!bounds(1)?.is_zero());
         assert!(bounds(3)?.is_zero());
 
+        Ok(())
+    }
+
+    #[test]
+    fn colrv1_glyph_is_painted_upright_in_its_clip_box() -> Result<()> {
+        let platform_text_system =
+            Arc::new(CosmicTextSystem::new_without_system_fonts("GpuiTestColrV1"));
+        let text_system = gpui::TextSystem::new(platform_text_system.clone());
+        text_system.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../gpui/test_fonts/GpuiTestColrV1.ttf"
+        ))])?;
+        let font_id = platform_text_system.font_id(&gpui::font("GpuiTestColrV1"))?;
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id: GlyphId(1),
+            font_size: gpui::px(10.0),
+            subpixel_variant: Default::default(),
+            scale_factor: 1.0,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+            hinted: true,
+        };
+
+        // The clip box spans 0..1000 by -200..800 units at 100 units per pixel.
+        let bounds = platform_text_system.glyph_raster_bounds(&params)?;
+        assert_eq!(
+            bounds,
+            Bounds {
+                origin: point(DevicePixels(0), DevicePixels(-8)),
+                size: size(DevicePixels(10), DevicePixels(10)),
+            }
+        );
+
+        let (_, bgra) = platform_text_system.rasterize_glyph(&params, bounds)?;
+        let pixel = |x: usize, y: usize| <[u8; 4]>::try_from(&bgra[(y * 10 + x) * 4..][..4]);
+        let [blue, _, red, alpha] = pixel(0, 0)?;
+        assert!(red > 200 && blue < 80 && alpha == 255, "top left is red");
+        let [blue, _, red, alpha] = pixel(9, 0)?;
+        assert!(blue > 200 && red < 80 && alpha == 255, "top right is blue");
+        // Encoded sRGB would mix to about 140 red and 115 blue here, linear light to 194 and 178.
+        let [blue, _, red, _] = pixel(4, 0)?;
+        assert!(red > 180 && blue > 165, "stops mix in linear light");
+        assert_eq!(pixel(5, 9)?[3], 0, "the lower half stays empty");
+
+        // The sweep runs counter-clockwise from red on the left through the lower half to blue
+        // on the right, and the upper half pads with red.
+        let sweep = RenderGlyphParams {
+            glyph_id: GlyphId(3),
+            ..params
+        };
+        let (_, bgra) = platform_text_system.rasterize_glyph(&sweep, bounds)?;
+        let pixel = |x: usize, y: usize| <[u8; 4]>::try_from(&bgra[(y * 10 + x) * 4..][..4]);
+        let [blue, _, red, _] = pixel(5, 1)?;
+        assert!(red > 200 && blue < 50, "above the centre pads with red");
+        let [blue, _, red, _] = pixel(5, 9)?;
+        assert!(
+            (150..230).contains(&red) && (150..230).contains(&blue),
+            "below the centre is halfway through the sweep"
+        );
         Ok(())
     }
 
