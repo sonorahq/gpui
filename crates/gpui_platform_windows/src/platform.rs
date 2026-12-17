@@ -4,10 +4,7 @@ use std::{
     os::windows::ffi::{OsStrExt as _, OsStringExt as _},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -54,6 +51,7 @@ use crate::util::{
     windows_credentials_target_name,
 };
 use crate::vsync::VSyncProvider;
+use crate::vsync_worker::VsyncWorker;
 use crate::window::{WindowRegistry, WindowResources, WindowsWindowInner};
 use crate::wrapper::SafeHwnd;
 use gpui::*;
@@ -64,8 +62,6 @@ pub struct WindowsPlatform {
     window_resources: Option<Rc<WindowResources>>,
     /// The windowing mode to start in, applied when `run` starts. Windowed when unset.
     initial_windowing: RefCell<Option<WindowingRequest>>,
-    /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
-    vsync_stop: RefCell<Option<Arc<AtomicBool>>>,
     // The below members will never change throughout the entire lifecycle of the app.
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
@@ -95,6 +91,7 @@ struct WindowsPlatformState {
     current_cursor: Cell<(CursorStyle, HCURSOR)>,
     cursor_visible: Cell<bool>,
     graphics: RefCell<Option<WindowGraphics>>,
+    vsync: RefCell<Option<Arc<VsyncWorker>>>,
     low_power_mode_enabled: Cell<bool>,
 }
 
@@ -120,6 +117,7 @@ impl WindowsPlatformState {
             current_cursor: Cell::new((CursorStyle::Arrow, load_cursor(CursorStyle::Arrow)?)),
             cursor_visible: Cell::new(true),
             graphics: RefCell::new(None),
+            vsync: RefCell::new(None),
             low_power_mode_enabled: Cell::new(false),
         })
     }
@@ -286,7 +284,6 @@ impl WindowsPlatform {
             handle,
             window_resources,
             initial_windowing: RefCell::new(None),
-            vsync_stop: RefCell::new(None),
             foreground_executor,
             text_system,
             suspend_resume_notification: RefCell::new(None),
@@ -301,6 +298,13 @@ impl WindowsPlatform {
     #[cfg(test)]
     pub(crate) fn window_for_test(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
         self.inner.windows.get(hwnd)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_vsync_for_test(&self) -> Arc<VsyncWorker> {
+        let worker = Arc::new(VsyncWorker::default());
+        self.inner.replace_vsync(Some(worker.clone()));
+        worker
     }
 
     fn request_cursor_refresh(&self) {
@@ -393,17 +397,13 @@ impl WindowsPlatform {
 
     /// Stops vsync and releases the graphics session. No window may be open.
     fn detach_gpu(&self) {
-        if let Some(stop) = self.vsync_stop.borrow_mut().take() {
-            // Not joined: the thread can be sending this thread a message. It exits after its
-            // next vsync, and drops its reference to the devices then.
-            stop.store(true, Ordering::Release);
-        }
+        self.inner.replace_vsync(None);
         self.inner.state.graphics.borrow_mut().take();
     }
 
-    fn begin_vsync_thread(&self, mut device_monitor: impl FnMut() -> Result<()> + Send + 'static) {
-        let stop = Arc::new(AtomicBool::new(false));
-        *self.vsync_stop.borrow_mut() = Some(stop.clone());
+    fn begin_vsync_thread(&self, device_monitor: impl FnMut() -> Result<()> + Send + 'static) {
+        let worker = Arc::new(VsyncWorker::default());
+        self.inner.replace_vsync(Some(worker.clone()));
         let all_windows = self.inner.windows.vsync_windows();
 
         self.foreground_executor
@@ -412,20 +412,11 @@ impl WindowsPlatform {
             .name("VSyncProvider")
             .spawn(move |_| async move {
                 let vsync_provider = VSyncProvider::new();
-                loop {
-                    let signal_source = vsync_provider.wait_for_vsync();
-                    let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if let Err(err) = device_monitor() {
-                        panic!("Device lost: {err}");
-                    }
-                    let Some(all_windows) = all_windows.upgrade() else {
-                        break;
-                    };
-                    all_windows.request_frames(signal_at, signal_source);
-                }
+                worker.run(
+                    || vsync_provider.wait_for_vsync(),
+                    device_monitor,
+                    |at, source| Some(all_windows.upgrade()?.request_frames(&worker, at, source)),
+                );
             })
             .detach();
     }
@@ -1021,6 +1012,19 @@ impl Platform for WindowsPlatform {
 }
 
 impl WindowsPlatformInner {
+    fn replace_vsync(&self, next: Option<Arc<VsyncWorker>>) {
+        if let Some(previous) = self.state.vsync.replace(next) {
+            // Never join here. Recovery may be sending a synchronous UI message.
+            previous.stop();
+        }
+    }
+
+    pub(crate) fn wake_vsync(&self) {
+        if let Some(worker) = self.state.vsync.borrow().as_ref() {
+            worker.wake();
+        }
+    }
+
     pub(crate) fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         let preferences = self.clipboard_image_preferences.borrow().clone();
         read_from_clipboard(preferences.as_ref())
@@ -1153,6 +1157,7 @@ impl WindowsPlatformInner {
     }
 
     fn handle_display_change(self: &Rc<Self>) -> Option<isize> {
+        self.wake_vsync();
         // Broadcasts can be delivered while the app is mid-update, e.g. inside a
         // COM call, so run the callback from a foreground task instead.
         let this = self.clone();
@@ -1278,6 +1283,9 @@ impl WindowsPlatformInner {
 
     fn handle_power_broadcast(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         let event = wparam.0 as u32;
+        if matches!(event, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
+            self.wake_vsync();
+        }
         let project: fn(&PlatformCallbacks) -> &Cell<Option<Box<dyn FnMut()>>> = match event {
             PBT_APMSUSPEND => |callbacks| &callbacks.system_sleep,
             PBT_APMRESUMEAUTOMATIC => |callbacks| &callbacks.system_wake,
@@ -1354,9 +1362,7 @@ unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
 
 impl Drop for WindowsPlatform {
     fn drop(&mut self) {
-        if let Some(stop) = self.vsync_stop.borrow_mut().take() {
-            stop.store(true, Ordering::Release);
-        }
+        self.inner.replace_vsync(None);
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
                 // SAFETY: notification was returned by RegisterSuspendResumeNotification.

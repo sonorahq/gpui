@@ -507,6 +507,15 @@ impl WindowsWindowInner {
         true
     }
 
+    fn wake_vsync_if_shown(&self) {
+        if !self.destroyed.get()
+            && is_shown_and_not_minimized(self.hwnd)
+            && let Some(platform) = self.resources.platform.upgrade()
+        {
+            platform.wake_vsync();
+        }
+    }
+
     fn unregister(&self) {
         self.resources.registry.remove(self.hwnd);
     }
@@ -894,6 +903,7 @@ impl WindowResources {
             after_placement(hwnd);
         }
         self.registry.register(&this)?;
+        this.wake_vsync_if_shown();
 
         // Both show the window in the state it was created in, while
         // `SW_SHOWNOACTIVATE` would restore a maximized window.
@@ -2058,11 +2068,17 @@ unsafe extern "system" fn window_procedure(
         if msg == WM_NCDESTROY {
             inner.dialog_owner.close();
         }
-        match inner.handle_msg(hwnd, msg, wparam, lparam) {
+        let result = match inner.handle_msg(hwnd, msg, wparam, lparam) {
             Some(result) => LRESULT(result),
             // SAFETY: Forward the original, unhandled message while the window is live.
             None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        };
+        // WM_SHOWWINDOW can precede the visibility change. Let DefWindowProc
+        // deliver nested size messages and restore the frame callback first.
+        if matches!(msg, WM_WINDOWPOSCHANGED | WM_STYLECHANGED | WM_SIZE) {
+            inner.wake_vsync_if_shown();
         }
+        result
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     };
@@ -2309,7 +2325,12 @@ fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
 /// minimized, and not cloaked by DWM, which hides windows on other virtual
 /// desktops without changing their visible state.
 fn is_window_presentable(hwnd: HWND) -> bool {
-    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && !is_cloaked(hwnd) }
+    is_shown_and_not_minimized(hwnd) && !is_cloaked(hwnd)
+}
+
+fn is_shown_and_not_minimized(hwnd: HWND) -> bool {
+    // SAFETY: These queries take a window handle and no pointers.
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
 }
 
 fn is_cloaked(hwnd: HWND) -> bool {
@@ -2337,6 +2358,67 @@ mod tests {
     use std::{cell::Cell, path::PathBuf, time::Duration};
     use windows::Win32::UI::Shell::HDROP;
     use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON};
+
+    #[test]
+    fn a_hidden_window_does_not_require_vsync() -> anyhow::Result<()> {
+        use crate::vsync_worker::VsyncWorker;
+        use gpui::{FrameRequestSource, WindowBounds};
+        use std::rc::Rc;
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let window = platform.window_for_test(hwnd).unwrap();
+                let vsync = window.resources.registry.vsync_windows().upgrade().unwrap();
+                let worker = VsyncWorker::default();
+                anyhow::ensure!(vsync.contains(hwnd));
+                let needs_vsync =
+                    vsync.request_frames(&worker, None, FrameRequestSource::LocalSchedule);
+                anyhow::ensure!(!needs_vsync);
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn showing_and_restoring_a_window_wake_idle_vsync() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNOACTIVATE, ShowWindow,
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform,
+            WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let show = |command| {
+                    // SAFETY: The test owns this live HWND on the calling thread.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, command);
+                    }
+                };
+                anyhow::ensure!(!super::is_shown_and_not_minimized(hwnd));
+                let shown = worker.woken_by(|| show(SW_SHOWNA));
+                anyhow::ensure!(super::is_shown_and_not_minimized(hwnd));
+                show(SW_SHOWMINNOACTIVE);
+                anyhow::ensure!(!super::is_shown_and_not_minimized(hwnd));
+                let restored = worker.woken_by(|| show(SW_SHOWNOACTIVATE));
+                anyhow::ensure!(super::is_shown_and_not_minimized(hwnd));
+                anyhow::ensure!(
+                    shown && restored,
+                    "vsync wakes: show={shown}, restore={restored}"
+                );
+                Ok(())
+            },
+        )?
+    }
 
     #[test]
     fn registry_skips_a_window_destroyed_during_dispatch() -> anyhow::Result<()> {

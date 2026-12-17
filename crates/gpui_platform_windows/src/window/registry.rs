@@ -18,7 +18,8 @@ use windows::Win32::{
 };
 
 use crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
-use crate::window::{WindowsWindowInner, is_window_presentable};
+use crate::vsync_worker::VsyncWorker;
+use crate::window::{WindowsWindowInner, is_cloaked, is_shown_and_not_minimized};
 use crate::wrapper::SafeHwnd;
 
 /// Keeps UI and vsync entries in registration order. Only the UI thread
@@ -120,14 +121,25 @@ impl VsyncWindows {
             .any(|window| window.handle.as_raw() == hwnd)
     }
 
+    /// Return whether any window needs the compositor clock. A visible,
+    /// cloaked window can uncloak without a window message.
     pub(crate) fn request_frames(
         &self,
+        worker: &VsyncWorker,
         signal_at: Option<gpui_scheduler::Instant>,
         signal_source: FrameRequestSource,
-    ) {
-        for window in self.windows.read().iter() {
+    ) -> bool {
+        let windows = self.windows.read();
+        // A new graphics session may have registered windows while we waited.
+        if worker.is_stopped() {
+            return false;
+        }
+        let mut needs_vsync = false;
+        for window in windows.iter() {
             let hwnd = window.handle.as_raw();
-            let presentable = is_window_presentable(hwnd);
+            let shown = is_shown_and_not_minimized(hwnd);
+            needs_vsync |= shown;
+            let presentable = shown && !is_cloaked(hwnd);
             if window.presentable.swap(presentable, Ordering::Relaxed) != presentable {
                 // SAFETY: The read lock keeps the HWND registered. The message carries no pointers.
                 unsafe {
@@ -152,5 +164,6 @@ impl VsyncWindows {
                 .ok()
                 .log_err();
         }
+        needs_vsync
     }
 }
