@@ -1926,10 +1926,10 @@ fn font_style_to_dwrite(style: FontStyle) -> DWRITE_FONT_STYLE {
 }
 
 fn font_style_from_dwrite(value: DWRITE_FONT_STYLE) -> FontStyle {
-    match value.0 {
-        0 => FontStyle::Normal,
-        1 => FontStyle::Italic,
-        2 => FontStyle::Oblique,
+    match value {
+        DWRITE_FONT_STYLE_NORMAL => FontStyle::Normal,
+        DWRITE_FONT_STYLE_ITALIC => FontStyle::Italic,
+        DWRITE_FONT_STYLE_OBLIQUE => FontStyle::Oblique,
         _ => unreachable!(),
     }
 }
@@ -2434,6 +2434,51 @@ mod tests {
             assert_eq!(line.x_for_index(2), px(0.));
             assert_eq!(line.closest_index_for_x(px(1.)), text.len());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn italic_fallback_glyphs_belong_to_the_font_of_their_run() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        system.add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Italic.ttf"
+            )),
+        ])?;
+        let font_id = system.font_id(&Font {
+            family: "Consolas".into(),
+            style: gpui::FontStyle::Italic,
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Lilex".into()])),
+            ..Default::default()
+        })?;
+        // Powerline symbols, which Consolas doesn't have. Lilex's regular and italic files have
+        // them at different glyph ids.
+        let text = "\u{e0b0}\u{e0b2}";
+        let layout = system.layout_line(
+            text,
+            px(16.),
+            &[FontRun {
+                len: text.len(),
+                font_id,
+            }],
+        );
+        let mut compared = 0;
+        for run in &layout.runs {
+            assert_ne!(run.font_id, font_id);
+            for glyph in &run.glyphs {
+                let character = text[glyph.index..].chars().next().context("no character")?;
+                assert_eq!(
+                    system.glyph_for_char(run.font_id, character),
+                    Some(glyph.id),
+                    "the run's font has another glyph for {character:?}"
+                );
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 2);
         Ok(())
     }
 
