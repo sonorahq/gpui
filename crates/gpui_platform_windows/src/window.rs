@@ -3101,6 +3101,31 @@ mod tests {
     }
 
     #[test]
+    fn bounds_that_overlap_a_display_are_accepted_when_their_center_is_outside()
+    -> anyhow::Result<()> {
+        use super::WindowsDisplay;
+        use gpui::PlatformDisplay;
+
+        if WindowsDisplay::displays().len() != 1 {
+            return Ok(());
+        }
+        let Some(display) = WindowsDisplay::primary_monitor() else {
+            return Ok(());
+        };
+        let display_bounds = display.bounds();
+        // The center is outside the display, but the right 50 logical pixels overlap it.
+        let bounds = Bounds::new(
+            point(
+                display_bounds.origin.x - px(150.0),
+                display_bounds.origin.y + px(10.0),
+            ),
+            size(px(200.0), px(50.0)),
+        );
+        assert!(display.check_given_bounds(bounds));
+        Ok(())
+    }
+
+    #[test]
     fn settings_change_in_fullscreen_preserves_native_restore_frame() -> anyhow::Result<()> {
         use gpui::{TitlebarOptions, WindowBounds};
         use windows::Win32::UI::WindowsAndMessaging::{

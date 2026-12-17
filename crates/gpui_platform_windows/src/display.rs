@@ -104,22 +104,20 @@ impl WindowsDisplay {
         (self.scale_factor * USER_DEFAULT_SCREEN_DPI as f32).round() as u32
     }
 
-    /// Check if the center point of given bounds is inside this monitor
+    /// Check whether Windows would assign the given bounds to this monitor.
+    ///
+    /// `MonitorFromRect` uses the same largest-intersection rule as
+    /// `MonitorFromWindow`, which determines the display of a live window.
     pub(crate) fn check_given_bounds(&self, bounds: Bounds<Pixels>) -> bool {
-        let center = bounds.center();
-        let center = POINT {
-            x: (center.x.as_f32() * self.scale_factor) as i32,
-            y: (center.y.as_f32() * self.scale_factor) as i32,
+        let bounds = bounds.to_device_pixels(self.scale_factor);
+        let rect = RECT {
+            left: bounds.left().0,
+            top: bounds.top().0,
+            right: bounds.right().0,
+            bottom: bounds.bottom().0,
         };
-        let monitor = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONULL) };
-        if monitor.is_invalid() {
-            false
-        } else {
-            let Some(display) = WindowsDisplay::new(Self::display_id_for_monitor(monitor)) else {
-                return false;
-            };
-            display.uuid == self.uuid
-        }
+        let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) };
+        !monitor.is_invalid() && Self::display_id_for_monitor(monitor) == self.display_id
     }
 
     pub(crate) fn displays() -> Vec<Rc<dyn PlatformDisplay>> {
