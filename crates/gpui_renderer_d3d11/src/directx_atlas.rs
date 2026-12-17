@@ -1,5 +1,5 @@
 use etagere::AtlasAllocator;
-use parking_lot::Mutex;
+use std::cell::RefCell;
 use windows::Win32::Graphics::{
     Direct3D11::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
@@ -34,7 +34,7 @@ fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
 }
 
 pub(crate) struct DirectXAtlas {
-    state: Mutex<AtlasState<DirectXAtlasTextures>>,
+    state: RefCell<AtlasState<DirectXAtlasTextures>>,
     glyphs_invalidated: AtlasInvalidationFlag,
 }
 
@@ -69,7 +69,7 @@ impl DirectXAtlas {
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         DirectXAtlas {
-            state: Mutex::new(state),
+            state: RefCell::new(state),
             glyphs_invalidated,
         }
     }
@@ -82,8 +82,8 @@ impl DirectXAtlas {
         &self,
         id: AtlasTextureId,
     ) -> Option<[Option<ID3D11ShaderResourceView>; 1]> {
-        let lock = self.state.lock();
-        let texture = lock.backend.texture(id)?;
+        let state = self.state.borrow();
+        let texture = state.backend.texture(id)?;
         Some(texture.view.clone())
     }
 
@@ -92,7 +92,7 @@ impl DirectXAtlas {
         device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
     ) {
-        self.state.lock().clear(|textures| {
+        self.state.borrow_mut().clear(|textures| {
             textures.device = device.clone();
             textures.device_context = device_context.clone();
             textures.monochrome_textures = AtlasTextureList::default();
@@ -108,7 +108,7 @@ impl PlatformAtlas for DirectXAtlas {
         key: gpui::RenderSvgParams,
         build: &mut dyn FnMut() -> anyhow::Result<Option<gpui::SvgAlphaMask>>,
     ) -> anyhow::Result<Option<gpui::AtlasEntry>> {
-        self.state.lock().get_or_insert_svg_with(key, build)
+        self.state.borrow_mut().get_or_insert_svg_with(key, build)
     }
 
     fn max_texture_dimension(&self) -> DevicePixels {
@@ -122,19 +122,19 @@ impl PlatformAtlas for DirectXAtlas {
             Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
         >,
     ) -> anyhow::Result<Option<AtlasTile>> {
-        self.state.lock().get_or_insert_with(key, build)
+        self.state.borrow_mut().get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.state.lock().remove(key);
+        self.state.borrow_mut().remove(key);
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.state.lock().remove_where(predicate);
+        self.state.borrow_mut().remove_where(predicate);
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.state.lock().texture_bytes(texture_id)
+        self.state.borrow().texture_bytes(texture_id)
     }
 
     fn take_glyphs_invalidated(&self) -> bool {

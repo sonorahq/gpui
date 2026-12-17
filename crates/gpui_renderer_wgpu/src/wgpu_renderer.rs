@@ -213,7 +213,7 @@ struct CachedTextureBindGroup {
 
 struct WgpuRendererCore {
     resources: WgpuResources,
-    atlas: Arc<WgpuAtlas>,
+    atlas: Rc<WgpuAtlas>,
     gamma_offset: u64,
     instance_data_capacity: u64,
     max_instance_data_size: u64,
@@ -256,7 +256,7 @@ pub struct WgpuRenderer {
     compositor_gpu: Option<CompositorGpuHint>,
     state: RendererState,
     surface_config: wgpu::SurfaceConfiguration,
-    atlas: Arc<WgpuAtlas>,
+    atlas: Rc<WgpuAtlas>,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
     max_texture_size: u32,
@@ -404,7 +404,7 @@ impl WgpuRenderer {
             }
         };
 
-        let atlas = Arc::new(WgpuAtlas::from_context(context));
+        let atlas = Rc::new(WgpuAtlas::from_context(context));
 
         Self::new_internal(
             Some(Rc::clone(&gpu_context)),
@@ -431,13 +431,12 @@ impl WgpuRenderer {
     }
 
     #[cfg(target_family = "wasm")]
-    #[allow(clippy::arc_with_non_send_sync)]
     pub fn new_from_surface(
         context: &WgpuContext,
         surface: wgpu::Surface<'static>,
         config: WgpuSurfaceConfig,
     ) -> anyhow::Result<Self> {
-        let atlas = Arc::new(WgpuAtlas::from_context(context));
+        let atlas = Rc::new(WgpuAtlas::from_context(context));
         Self::new_internal(None, context, surface, config, false, None, atlas)
     }
 
@@ -543,7 +542,7 @@ impl WgpuRenderer {
         config: WgpuSurfaceConfig,
         surface_configured: bool,
         compositor_gpu: Option<CompositorGpuHint>,
-        atlas: Arc<WgpuAtlas>,
+        atlas: Rc<WgpuAtlas>,
     ) -> anyhow::Result<Self> {
         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
             Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
@@ -1114,7 +1113,7 @@ impl WgpuRenderer {
         }
     }
 
-    pub fn sprite_atlas(&self) -> &Arc<WgpuAtlas> {
+    pub fn sprite_atlas(&self) -> &Rc<WgpuAtlas> {
         &self.atlas
     }
 
@@ -1231,7 +1230,7 @@ impl WgpuRenderer {
 impl WgpuRendererCore {
     fn new(
         context: &WgpuContext,
-        atlas: Arc<WgpuAtlas>,
+        atlas: Rc<WgpuAtlas>,
         target_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) -> Self {
@@ -2563,7 +2562,7 @@ impl WgpuHeadlessRenderer {
         let observed_error_generation = context.errors().current_generation();
         #[cfg(feature = "bench-support")]
         let gpu_frame_profiler = GpuFrameProfiler::new(&context.device, &context.queue);
-        let atlas = Arc::new(WgpuAtlas::from_context(&context));
+        let atlas = Rc::new(WgpuAtlas::from_context(&context));
         let core = WgpuRendererCore::new(
             &context,
             atlas,
@@ -2809,7 +2808,7 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         self.render(scene, size, true)
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn gpui::PlatformAtlas> {
         self.core.atlas.clone()
     }
 

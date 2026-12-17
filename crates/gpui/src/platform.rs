@@ -44,6 +44,7 @@ use seahash::SeaHasher;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
 use std::ops;
@@ -54,10 +55,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
 use strum::EnumIter;
 use uuid::Uuid;
@@ -1444,7 +1442,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene) -> DrawOutcome;
     fn schedule_frame(&self) {}
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
 
     // macOS specific methods
@@ -1601,7 +1599,7 @@ pub trait PlatformHeadlessRenderer {
     fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()>;
 
     /// Returns the sprite atlas used by this renderer.
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
 
     /// Waits for frames submitted by [`Self::render_scene`] since the last call to
     /// finish, then returns their GPU statistics. Fails with [`GpuStatsUnsupported`]
@@ -2006,7 +2004,7 @@ pub trait PlatformAtlas {
         DevicePixels(i32::MAX)
     }
 
-    /// The builder runs with the atlas locked and must not re-enter the same atlas.
+    /// The builder runs with the atlas mutably borrowed and must not re-enter the same atlas.
     fn get_or_insert_with<'a>(
         &self,
         key: AtlasKey,
@@ -2064,15 +2062,15 @@ pub trait AtlasBackend {
 
 #[doc(hidden)]
 #[derive(Clone, Default)]
-pub struct AtlasInvalidationFlag(Arc<AtomicBool>);
+pub struct AtlasInvalidationFlag(Rc<Cell<bool>>);
 
 impl AtlasInvalidationFlag {
     pub fn mark(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.set(true);
     }
 
     pub fn take(&self) -> bool {
-        self.0.load(Ordering::Acquire) && self.0.swap(false, Ordering::AcqRel)
+        self.0.take()
     }
 }
 
@@ -2193,7 +2191,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
 /// tiles without uploading any pixels, so glyph, SVG, and image painting can
 /// run to completion in tests and headless platforms.
 pub struct HeadlessAtlas {
-    state: parking_lot::Mutex<AtlasState<HeadlessAtlasBackend>>,
+    state: RefCell<AtlasState<HeadlessAtlasBackend>>,
     glyphs_invalidated: AtlasInvalidationFlag,
 }
 
@@ -2202,7 +2200,7 @@ impl Default for HeadlessAtlas {
         let state = AtlasState::default();
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         Self {
-            state: parking_lot::Mutex::new(state),
+            state: RefCell::new(state),
             glyphs_invalidated,
         }
     }
@@ -2264,7 +2262,7 @@ impl PlatformAtlas for HeadlessAtlas {
         key: RenderSvgParams,
         build: &mut dyn FnMut() -> Result<Option<crate::SvgAlphaMask>>,
     ) -> Result<Option<AtlasEntry>> {
-        self.state.lock().get_or_insert_svg_with(key, build)
+        self.state.borrow_mut().get_or_insert_svg_with(key, build)
     }
 
     fn get_or_insert_with<'a>(
@@ -2272,19 +2270,19 @@ impl PlatformAtlas for HeadlessAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        self.state.lock().get_or_insert_with(key, build)
+        self.state.borrow_mut().get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.state.lock().remove(key);
+        self.state.borrow_mut().remove(key);
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.state.lock().remove_where(predicate);
+        self.state.borrow_mut().remove_where(predicate);
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.state.lock().texture_bytes(texture_id)
+        self.state.borrow().texture_bytes(texture_id)
     }
 
     fn take_glyphs_invalidated(&self) -> bool {
@@ -2293,7 +2291,7 @@ impl PlatformAtlas for HeadlessAtlas {
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, key: &AtlasKey) -> bool {
-        self.state.lock().contains(key)
+        self.state.borrow().contains(key)
     }
 }
 

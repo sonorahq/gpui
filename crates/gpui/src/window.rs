@@ -1226,7 +1226,7 @@ impl WindowGlyphCache {
         origin: Point<ScaledPixels>,
         mask: Bounds<ScaledPixels>,
         text_system: &WindowTextSystem,
-        sprite_atlas: &Arc<dyn PlatformAtlas>,
+        sprite_atlas: &dyn PlatformAtlas,
     ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
         let entry = match self.entries.get_mut(&params) {
             Some(entry) => entry,
@@ -1281,7 +1281,7 @@ pub struct Window {
     pub(crate) display_observers: SingleSubscriberSet<AnyObserver>,
     is_resizable: bool,
     is_minimizable: bool,
-    sprite_atlas: Arc<dyn PlatformAtlas>,
+    sprite_atlas: Rc<dyn PlatformAtlas>,
     image_atlas_cache: WindowImageAtlasCache,
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
@@ -5524,7 +5524,7 @@ impl Window {
             integer_origin,
             state.content_mask.bounds,
             &self.text_system,
-            &self.sprite_atlas,
+            self.sprite_atlas.as_ref(),
         )? {
             if state.subpixel_rendering {
                 self.next_frame.scene.insert_primitive(SubpixelSprite {
@@ -5599,7 +5599,7 @@ impl Window {
             integer_origin,
             state.content_mask.bounds,
             &self.text_system,
-            &self.sprite_atlas,
+            self.sprite_atlas.as_ref(),
         )? {
             self.next_frame.scene.insert_primitive(PolychromeSprite {
                 order: 0,
@@ -9552,15 +9552,13 @@ mod tests {
         };
         use std::{
             borrow::Cow,
-            sync::{
-                Arc,
-                atomic::{AtomicUsize, Ordering},
-            },
+            cell::Cell,
+            sync::{Arc, atomic::Ordering},
         };
 
         struct CountingAtlas {
             inner: HeadlessAtlas,
-            lookup_calls: AtomicUsize,
+            lookup_calls: Cell<usize>,
         }
 
         impl CountingAtlas {
@@ -9575,7 +9573,7 @@ mod tests {
                 key: AtlasKey,
                 build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
             ) -> Result<Option<AtlasTile>> {
-                self.lookup_calls.fetch_add(1, Ordering::SeqCst);
+                self.lookup_calls.set(self.lookup_calls.get() + 1);
                 self.inner.get_or_insert_with(key, build)
             }
 
@@ -9598,11 +9596,10 @@ mod tests {
 
         let platform = Arc::new(CountingTextSystem::new(1));
         let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())));
-        let counting_atlas = Arc::new(CountingAtlas {
+        let atlas = CountingAtlas {
             inner: HeadlessAtlas::default(),
-            lookup_calls: AtomicUsize::new(0),
-        });
-        let atlas: Arc<dyn PlatformAtlas> = counting_atlas.clone();
+            lookup_calls: Cell::new(0),
+        };
         let mut cache = super::WindowGlyphCache::new();
 
         let visible_glyph = RenderGlyphParams {
@@ -9628,7 +9625,7 @@ mod tests {
         };
         let outside = point(ScaledPixels(20.), ScaledPixels(0.));
         assert!(resolve(&mut cache, visible_glyph.clone(), outside).is_none());
-        assert_eq!(counting_atlas.lookup_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(atlas.lookup_calls.get(), 0);
         assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 0);
         let origin = Point::default();
         let (bounds, tile) = resolve(&mut cache, visible_glyph.clone(), origin).unwrap();
@@ -9641,16 +9638,16 @@ mod tests {
         }
         assert_eq!(platform.raster_bounds_calls.load(Ordering::SeqCst), 1);
         assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(counting_atlas.lookup_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(atlas.lookup_calls.get(), 1);
         assert!(!atlas.take_glyphs_invalidated());
 
         for _ in 0..3 {
             assert!(resolve(&mut cache, empty_glyph.clone(), origin).is_none());
         }
         assert_eq!(platform.raster_bounds_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(counting_atlas.lookup_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(atlas.lookup_calls.get(), 1);
 
-        counting_atlas.clear();
+        atlas.clear();
         assert!(atlas.take_glyphs_invalidated());
         assert!(!atlas.take_glyphs_invalidated());
         cache.clear();
@@ -9658,7 +9655,7 @@ mod tests {
         assert_eq!(rechecked_bounds, bounds);
         assert_eq!(platform.raster_bounds_calls.load(Ordering::SeqCst), 2);
         assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(counting_atlas.lookup_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(atlas.lookup_calls.get(), 2);
 
         for glyph_index in 1..=(super::MAX_GLYPH_CACHE_ENTRIES as u32 + 16) {
             let params = RenderGlyphParams {

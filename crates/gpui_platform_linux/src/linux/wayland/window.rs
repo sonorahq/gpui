@@ -4,7 +4,6 @@ use std::{
     ops::Range,
     ptr::NonNull,
     rc::Rc,
-    sync::Arc,
     time::Instant,
 };
 
@@ -2097,7 +2096,7 @@ impl PlatformWindow for WaylandWindow {
         self.0.schedule_frame();
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.borrow()
             .renderer
             .as_ref()

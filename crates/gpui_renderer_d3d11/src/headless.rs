@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use gpui::{DevicePixels, PlatformAtlas, Scene, Size};
@@ -85,7 +85,7 @@ impl gpui::PlatformHeadlessRenderer for D3D11HeadlessRenderer {
         Ok(())
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.renderer.sprite_atlas()
     }
 

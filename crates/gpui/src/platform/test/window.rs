@@ -14,7 +14,6 @@ use std::{
     cell::Cell,
     path::PathBuf,
     rc::{Rc, Weak},
-    sync::{self, Arc},
 };
 
 pub(crate) struct TestWindowState {
@@ -27,8 +26,7 @@ pub(crate) struct TestWindowState {
     pub(crate) document_path: Option<std::path::PathBuf>,
     pub(crate) previewed_file: Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)>,
     platform: Weak<TestPlatform>,
-    // TODO: Replace with `Rc`
-    sprite_atlas: Arc<dyn PlatformAtlas>,
+    sprite_atlas: Rc<dyn PlatformAtlas>,
     renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     pub(crate) should_close_handler: Option<Box<dyn FnMut() -> bool>>,
     close_callback: Option<Box<dyn FnOnce()>>,
@@ -116,9 +114,9 @@ impl TestWindow {
         display: Rc<dyn PlatformDisplay>,
         renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     ) -> Self {
-        let sprite_atlas: Arc<dyn PlatformAtlas> = match &renderer {
+        let sprite_atlas: Rc<dyn PlatformAtlas> = match &renderer {
             Some(r) => r.sprite_atlas(),
-            None => Arc::new(HeadlessAtlas::default()),
+            None => Rc::new(HeadlessAtlas::default()),
         };
         Self(Rc::new(Mutex::new(TestWindowState {
             a11y_callbacks: None,
@@ -823,7 +821,7 @@ impl PlatformWindow for TestWindow {
         DrawOutcome::Presented
     }
 
-    fn sprite_atlas(&self) -> sync::Arc<dyn crate::PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.0.lock().sprite_atlas.clone()
     }
 

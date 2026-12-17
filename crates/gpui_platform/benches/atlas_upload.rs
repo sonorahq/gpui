@@ -1,4 +1,4 @@
-use std::{borrow::Cow, hint::black_box, sync::Arc, time::Duration};
+use std::{borrow::Cow, hint::black_box, rc::Rc, time::Duration};
 
 use anyhow::{Context as _, Result};
 use bench_metrics::MetricReport;
@@ -17,7 +17,7 @@ struct Entry {
 
 struct Fixture {
     renderer: Box<dyn PlatformHeadlessRenderer>,
-    atlas: Arc<dyn PlatformAtlas>,
+    atlas: Rc<dyn PlatformAtlas>,
     dimensions: Size<DevicePixels>,
     seed: Entry,
     entries: Vec<Entry>,

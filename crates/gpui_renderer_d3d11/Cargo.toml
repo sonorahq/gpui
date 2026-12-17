@@ -31,7 +31,6 @@ gpui.workspace = true
 gpui_util.workspace = true
 itertools.workspace = true
 log.workspace = true
-parking_lot.workspace = true
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",

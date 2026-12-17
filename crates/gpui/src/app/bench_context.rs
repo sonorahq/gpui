@@ -1753,7 +1753,7 @@ mod tests {
     }
 
     struct RecordingRenderer {
-        atlas: Arc<dyn crate::PlatformAtlas>,
+        atlas: Rc<dyn crate::PlatformAtlas>,
         next_frame_ms: u64,
         frame_times: Vec<Duration>,
         vertex_invocations: Vec<u64>,
@@ -1763,7 +1763,7 @@ mod tests {
     impl RecordingRenderer {
         fn new(first_frame_ms: u64) -> Self {
             Self {
-                atlas: Arc::new(crate::HeadlessAtlas::default()),
+                atlas: Rc::new(crate::HeadlessAtlas::default()),
                 next_frame_ms: first_frame_ms,
                 frame_times: Vec::new(),
                 vertex_invocations: Vec::new(),
@@ -1794,7 +1794,7 @@ mod tests {
             Ok(())
         }
 
-        fn sprite_atlas(&self) -> Arc<dyn crate::PlatformAtlas> {
+        fn sprite_atlas(&self) -> Rc<dyn crate::PlatformAtlas> {
             self.atlas.clone()
         }
 
@@ -1936,7 +1936,7 @@ mod tests {
     #[ignore = "runs a full Criterion benchmark; run by hand"]
     fn bench_renderer_skips_unsupported_gpu_stats_without_failing() {
         struct UnsupportedRenderer {
-            atlas: Arc<dyn crate::PlatformAtlas>,
+            atlas: Rc<dyn crate::PlatformAtlas>,
         }
 
         impl PlatformHeadlessRenderer for UnsupportedRenderer {
@@ -1956,7 +1956,7 @@ mod tests {
                 Ok(())
             }
 
-            fn sprite_atlas(&self) -> Arc<dyn crate::PlatformAtlas> {
+            fn sprite_atlas(&self) -> Rc<dyn crate::PlatformAtlas> {
                 self.atlas.clone()
             }
         }
@@ -1964,7 +1964,7 @@ mod tests {
         let platform = bench_platform(
             Some(Box::new(|| {
                 Ok(Some(Box::new(UnsupportedRenderer {
-                    atlas: Arc::new(crate::HeadlessAtlas::default()),
+                    atlas: Rc::new(crate::HeadlessAtlas::default()),
                 })))
             })),
             Arc::new(crate::NoopTextSystem::new()),

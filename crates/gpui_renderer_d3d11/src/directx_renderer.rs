@@ -1,5 +1,6 @@
 use std::{
     ops::Range,
+    rc::Rc,
     slice,
     sync::{
         Arc,
@@ -101,7 +102,7 @@ impl RenderTargetKind {
 /// Renders GPUI scenes into a window using Direct3D 11.
 pub struct D3D11Renderer {
     target: RenderTargetKind,
-    atlas: Arc<DirectXAtlas>,
+    atlas: Rc<DirectXAtlas>,
     resources: Option<DirectXResources>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
@@ -278,7 +279,7 @@ impl D3D11Renderer {
         let devices =
             DirectXRendererDevices::new(directx_devices, !target.uses_direct_composition())
                 .context("Creating DirectX devices")?;
-        let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
+        let atlas = Rc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
 
         let resources =
             DirectXResources::new(&devices, 1, 1, target).context("Creating DirectX resources")?;
@@ -305,7 +306,7 @@ impl D3D11Renderer {
     }
 
     /// Returns the atlas used to store sprites for this renderer.
-    pub fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    pub fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.atlas.clone()
     }
 
