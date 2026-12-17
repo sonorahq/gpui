@@ -6,8 +6,9 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AsyncApp, ClipboardItem, FocusHandle, MouseButton, Pixels, Point, ScrollDelta, ScrollSource,
-    Window, WindowHandle, WindowOptions, WindowingModes, div, point, prelude::*, px,
+    AsyncApp, ClipboardItem, FocusHandle, Image, ImageFormat, MouseButton, Pixels, Point,
+    ScrollDelta, ScrollSource, Window, WindowHandle, WindowOptions, WindowingModes, div, point,
+    prelude::*, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{rc::Rc, time::Duration};
@@ -43,27 +44,33 @@ async fn exercise_display(cx: &mut AsyncApp) {
     );
 
     let (events, mut received) = mpsc::unbounded();
-    let handle = open_window(cx, move |focus| Probe { focus, events }).await;
-    press_keys(handle, &["F8"], cx).await;
-    assert_eq!(received.next().await, Some(Event::Down("f8".into(), false)));
-    assert_eq!(received.next().await, Some(Event::Up("f8".into())));
-
-    // Ask a second client for the bytes, not GPUI's cached selection.
-    let output = if compositor == "Wayland" {
-        Command::new("wl-paste").arg("--no-newline").output().await
-    } else {
-        Command::new("xclip")
-            .args(["-selection", "clipboard", "-out", "-target", "UTF8_STRING"])
-            .output()
-            .await
+    let handle = open_window(cx, move |focus| Probe {
+        focus,
+        events,
+        copy: None,
+    })
+    .await;
+    let image = Image::from_bytes(ImageFormat::PNG, PNG.to_vec());
+    let mixed = ClipboardItem {
+        entries: vec![image.clone().into(), TEXT.to_owned().into()],
+    };
+    let text_target = ("UTF8_STRING", TEXT.as_bytes());
+    let image_target = ("image/png", PNG);
+    for (item, targets) in [
+        (ClipboardItem::new_string(TEXT.into()), &[text_target][..]),
+        (ClipboardItem::new_image(&image), &[image_target][..]),
+        (mixed, &[image_target, text_target][..]),
+    ] {
+        handle
+            .update(cx, |probe, _, _| probe.copy = Some(item))
+            .unwrap();
+        press_keys(handle, &["F8"], cx).await;
+        assert_eq!(received.next().await, Some(Event::Down("f8".into(), false)));
+        assert_eq!(received.next().await, Some(Event::Up("f8".into())));
+        for &(target, expected) in targets {
+            assert_eq!(paste(compositor, target).await, expected);
+        }
     }
-    .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout, TEXT.as_bytes());
     if compositor == "X11" {
         check_selection(cx);
         check_pointer(handle, &mut received, cx).await;
@@ -75,6 +82,29 @@ async fn exercise_display(cx: &mut AsyncApp) {
 }
 
 const TEXT: &str = "GPUI\n世界 🦀";
+const PNG: &[u8] = include_bytes!("../../../../gpui/examples/image/app-icon.png");
+
+// Ask a second client for the bytes, not GPUI's cached selection.
+async fn paste(compositor: &str, target: &str) -> Vec<u8> {
+    let output = if compositor == "Wayland" {
+        Command::new("wl-paste")
+            .args(["--no-newline", "--type", target])
+            .output()
+            .await
+    } else {
+        Command::new("xclip")
+            .args(["-selection", "clipboard", "-out", "-target", target])
+            .output()
+            .await
+    }
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{target}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
 
 #[derive(Debug, PartialEq)]
 enum Event {
@@ -95,6 +125,7 @@ fn device_point(position: Point<Pixels>, scale: f32) -> Point<i32> {
 struct Probe {
     focus: FocusHandle,
     events: mpsc::UnboundedSender<Event>,
+    copy: Option<ClipboardItem>,
 }
 
 impl Render for Probe {
@@ -104,7 +135,9 @@ impl Render for Probe {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 // Wayland needs a selection serial from a real input event.
-                cx.write_to_clipboard(ClipboardItem::new_string(TEXT.into()));
+                if let Some(item) = this.copy.take() {
+                    cx.write_to_clipboard(item);
+                }
                 let _ = this
                     .events
                     .unbounded_send(Event::Down(event.keystroke.key.clone(), event.is_held));
@@ -313,7 +346,6 @@ async fn press_keys<V: gpui::Render + 'static>(
 }
 
 fn check_selection(cx: &AsyncApp) {
-    use gpui::{Image, ImageFormat};
     cx.update(|cx| {
         let text = "héllo\n世界 🦀";
         for item in [
@@ -327,10 +359,7 @@ fn check_selection(cx: &AsyncApp) {
             assert_eq!(cx.read_from_clipboard(), Some(item));
         }
 
-        let image = Image::from_bytes(
-            ImageFormat::PNG,
-            include_bytes!("../../../../gpui/examples/image/app-icon.png").to_vec(),
-        );
+        let image = Image::from_bytes(ImageFormat::PNG, PNG.to_vec());
         cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
         cx.write_to_clipboard(ClipboardItem::new_image(&image));
         let result = cx.read_from_clipboard().expect("missing clipboard image");
