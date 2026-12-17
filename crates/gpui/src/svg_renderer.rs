@@ -295,7 +295,9 @@ impl SvgRenderer {
 }
 
 impl ParsedSvg {
-    pub(crate) fn intrinsic_size(&self) -> Size<f32> {
+    /// The width and height that the document declares, in SVG user units and
+    /// before any scaling. Use it to lay out an SVG before rasterizing it.
+    pub fn intrinsic_size(&self) -> Size<f32> {
         let dimensions = self.tree.size();
         size(dimensions.width(), dimensions.height())
     }
