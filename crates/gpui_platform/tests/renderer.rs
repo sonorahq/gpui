@@ -7,10 +7,11 @@ use std::borrow::Cow;
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    AtlasKey, AtlasTile, BorderStyle, Bounds, ColorSpace, ContentMask, Corners, DevicePixels,
-    Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas, PlatformHeadlessRenderer, Point,
-    PolychromeSprite, Quad, RenderImageParams, RenderSvgParams, ScaledPixels, Scene, SharedString,
-    Size, TransformationMatrix, linear_color_stop, linear_gradient,
+    AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, ColorSpace, ContentMask,
+    Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas,
+    PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, RenderImageParams, RenderSvgParams,
+    ScaledPixels, Scene, SharedString, Size, TransformationMatrix, linear_color_stop,
+    linear_gradient,
 };
 
 /// Channels may differ by this much from the expected value, so the assertions hold across
@@ -27,6 +28,20 @@ fn headless_renderer() -> Result<Box<dyn PlatformHeadlessRenderer>> {
     gpui_platform::current_headless_renderer()?.context("this platform has no headless renderer")
 }
 
+fn render_gradient(
+    renderer: &mut dyn PlatformHeadlessRenderer,
+    width: i32,
+    height: i32,
+    background: Background,
+) -> Result<BgraImage> {
+    let mut quad = solid_quad(0., 0., width as f32, height as f32, gpui::black());
+    quad.background = background;
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad);
+    scene.finish();
+    renderer.render_scene_to_image(&scene, device_size(width, height))
+}
+
 /// Draws a horizontal gradient from `from` to `to` and returns the pixel halfway along it.
 fn gradient_midpoint(
     renderer: &mut dyn PlatformHeadlessRenderer,
@@ -36,31 +51,9 @@ fn gradient_midpoint(
 ) -> Result<[u8; 4]> {
     // An odd width puts the middle pixel's center exactly halfway along the gradient.
     let (width, height) = (65, 4);
-    let bounds = Bounds {
-        origin: Point::default(),
-        size: Size {
-            width: (width as f32).into(),
-            height: (height as f32).into(),
-        },
-    };
-    let mut scene = Scene::default();
-    scene.insert_primitive(Quad {
-        order: 0,
-        border_style: BorderStyle::Solid,
-        bounds,
-        content_mask: ContentMask { bounds },
-        background: linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.))
-            .color_space(color_space),
-        border_color: from,
-        corner_radii: Corners::default(),
-        border_widths: Edges::default(),
-    });
-    scene.finish();
-    let size = Size {
-        width: DevicePixels(width),
-        height: DevicePixels(height),
-    };
-    let image = renderer.render_scene_to_image(&scene, size)?;
+    let background = linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.))
+        .color_space(color_space);
+    let image = render_gradient(renderer, width, height, background)?;
     Ok(rgba_pixel(&image, width as usize / 2, height as usize / 2))
 }
 
@@ -100,6 +93,59 @@ fn gradients_interpolate_in_their_color_space() -> Result<()> {
     assert_color(midpoint, [128, 128, 128, 255]);
     let midpoint = gradient_midpoint(renderer, dark, light, ColorSpace::Oklab)?;
     assert_color(midpoint, [125, 125, 125, 255]);
+    Ok(())
+}
+
+#[test]
+fn gradient_angle_is_independent_of_aspect_ratio() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let background = linear_gradient(
+        45.,
+        linear_color_stop(gpui::red(), 0.),
+        linear_color_stop(gpui::blue(), 1.),
+    );
+    for (width, height, dx, dy) in [(81, 23, 21, 5), (23, 81, 5, 21)] {
+        let image = render_gradient(renderer.as_mut(), width, height, background)?;
+        let (x, y) = (width as usize / 2, height as usize / 2);
+        assert_pixel(&image, x + 5, y + 5, [128, 0, 128, 255]);
+        assert_pixel(&image, x + dx, y - dy, [64, 0, 191, 255]);
+        assert_pixel(&image, 0, height as usize - 1, [253, 0, 2, 255]);
+        assert_pixel(&image, width as usize - 1, 0, [2, 0, 253, 255]);
+    }
+    Ok(())
+}
+
+#[test]
+fn gradient_interpolates_between_stop_positions() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let background = linear_gradient(
+        90.,
+        linear_color_stop(gpui::red(), 0.125),
+        linear_color_stop(gpui::blue(), 0.625),
+    );
+    let image = render_gradient(renderer.as_mut(), 68, 5, background)?;
+    assert_pixel(&image, 0, 2, RED);
+    assert_pixel(&image, 8, 2, RED);
+    assert_pixel(&image, 25, 2, [128, 0, 128, 255]);
+    assert_pixel(&image, 42, 2, BLUE);
+    assert_pixel(&image, 67, 2, BLUE);
+    Ok(())
+}
+
+#[test]
+fn gradient_preserves_hard_stop_order() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    for to in [0.625, 0.25] {
+        let background = linear_gradient(
+            90.,
+            linear_color_stop(gpui::red(), 0.625),
+            linear_color_stop(gpui::blue(), to),
+        );
+        let image = render_gradient(renderer.as_mut(), 68, 5, background)?;
+        assert_pixel(&image, 41, 2, RED);
+        assert_pixel(&image, 42, 2, BLUE);
+        assert_pixel(&image, 43, 2, BLUE);
+    }
     Ok(())
 }
 
