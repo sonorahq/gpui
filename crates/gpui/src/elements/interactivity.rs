@@ -485,7 +485,7 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&A, &mut Window, &mut App) + 'static,
     ) {
-        self.action_listeners.push((
+        self.keyboard_mut().action_listeners.push((
             TypeId::of::<A>(),
             Box::new(move |action, phase, window, cx| {
                 let action = action.downcast_ref().unwrap();
@@ -505,7 +505,7 @@ impl Interactivity {
     #[track_caller]
     #[inline(always)]
     pub fn on_action<A: Action>(&mut self, listener: impl Fn(&A, &mut Window, &mut App) + 'static) {
-        self.action_listeners.push((
+        self.keyboard_mut().action_listeners.push((
             TypeId::of::<A>(),
             Box::new(move |action, phase, window, cx| {
                 let action = action.downcast_ref().unwrap();
@@ -528,7 +528,7 @@ impl Interactivity {
         listener: impl Fn(&dyn Action, &mut Window, &mut App) + 'static,
     ) {
         let action = action.boxed_clone();
-        self.action_listeners.push((
+        self.keyboard_mut().action_listeners.push((
             (*action).type_id(),
             Box::new(move |_, phase, window, cx| {
                 if phase == DispatchPhase::Bubble {
@@ -546,7 +546,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.key_down_listeners
+        self.keyboard_mut()
+            .key_down_listeners
             .push(Box::new(move |event, phase, window, cx| {
                 if phase == DispatchPhase::Bubble {
                     (listener)(event, window, cx)
@@ -562,7 +563,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.key_down_listeners
+        self.keyboard_mut()
+            .key_down_listeners
             .push(Box::new(move |event, phase, window, cx| {
                 if phase == DispatchPhase::Capture {
                     listener(event, window, cx)
@@ -575,7 +577,8 @@ impl Interactivity {
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
     pub fn on_key_up(&mut self, listener: impl Fn(&KeyUpEvent, &mut Window, &mut App) + 'static) {
-        self.key_up_listeners
+        self.keyboard_mut()
+            .key_up_listeners
             .push(Box::new(move |event, phase, window, cx| {
                 if phase == DispatchPhase::Bubble {
                     listener(event, window, cx)
@@ -591,7 +594,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&KeyUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.key_up_listeners
+        self.keyboard_mut()
+            .key_up_listeners
             .push(Box::new(move |event, phase, window, cx| {
                 if phase == DispatchPhase::Capture {
                     listener(event, window, cx)
@@ -607,7 +611,9 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&ModifiersChangedEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.modifiers_changed_listeners.push(Box::new(listener));
+        self.keyboard_mut()
+            .modifiers_changed_listeners
+            .push(Box::new(listener));
     }
 
     /// Bind the given callback to drop events of the given type, whether or not the drag started on this element.
@@ -615,7 +621,7 @@ impl Interactivity {
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
     pub fn on_drop<T: 'static>(&mut self, listener: impl Fn(&T, &mut Window, &mut App) + 'static) {
-        self.drop_listeners.push((
+        self.drag_drop_mut().drop_listeners.push((
             TypeId::of::<T>(),
             Box::new(move |dragged_value, window, cx| {
                 listener(dragged_value.downcast_ref().unwrap(), window, cx);
@@ -629,7 +635,7 @@ impl Interactivity {
         &mut self,
         predicate: impl Fn(&dyn Any, &mut Window, &mut App) -> bool + 'static,
     ) {
-        self.can_drop_predicate = Some(Box::new(predicate));
+        self.drag_drop_mut().can_drop_predicate = Some(Box::new(predicate));
     }
 
     /// Bind the given callback to click events of this element.
@@ -670,11 +676,12 @@ impl Interactivity {
         T: 'static,
         W: 'static + Render,
     {
+        let drag_drop = self.drag_drop_mut();
         debug_assert!(
-            self.drag_listener.is_none(),
+            drag_drop.drag_listener.is_none(),
             "calling on_drag more than once on the same element is not supported"
         );
-        self.drag_listener = Some(DragListener {
+        drag_drop.drag_listener = Some(DragListener {
             value: Arc::new(value),
             render: Box::new(move |value, offset, window, cx| {
                 constructor(value.downcast_ref().unwrap(), offset, window, cx).into()
@@ -694,7 +701,11 @@ impl Interactivity {
         Self: Sized,
         T: 'static,
     {
-        let Some(drag_listener) = self.drag_listener.as_mut() else {
+        let Some(drag_listener) = self
+            .drag_drop
+            .as_mut()
+            .and_then(|drag| drag.drag_listener.as_mut())
+        else {
             debug_assert!(false, "external_drag_payload must be called after on_drag");
             return;
         };
@@ -882,7 +893,7 @@ pub trait InteractiveElement: Sized {
         E: std::fmt::Display,
     {
         if let Some(key_context) = key_context.try_into().log_err() {
-            self.interactivity().key_context = Some(key_context);
+            self.interactivity().keyboard_mut().key_context = Some(key_context);
         }
         self
     }
@@ -1264,7 +1275,7 @@ pub trait InteractiveElement: Sized {
         mut self,
         f: impl 'static + Fn(StyleRefinement, &S, &mut Window, &mut App) -> StyleRefinement,
     ) -> Self {
-        self.interactivity().drag_over_styles.push((
+        self.interactivity().drag_drop_mut().drag_over_styles.push((
             TypeId::of::<S>(),
             Box::new(move |currently_dragged: &dyn Any, window, cx| {
                 f(
@@ -1284,13 +1295,16 @@ pub trait InteractiveElement: Sized {
         group_name: impl Into<SharedString>,
         f: impl FnOnce(StyleRefinement) -> StyleRefinement,
     ) -> Self {
-        self.interactivity().group_drag_over_styles.push((
-            TypeId::of::<S>(),
-            GroupStyle {
-                group: group_name.into(),
-                style: conditional_style(f),
-            },
-        ));
+        self.interactivity()
+            .drag_drop_mut()
+            .group_drag_over_styles
+            .push((
+                TypeId::of::<S>(),
+                GroupStyle {
+                    group: group_name.into(),
+                    style: conditional_style(f),
+                },
+            ));
         self
     }
 
@@ -1396,13 +1410,13 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// UIA `AutomationId` on Windows, `AXIdentifier` on macOS, and AT-SPI
     /// `AccessibleId` on Linux stacks whose deployed adapter exposes it.
     fn accessibility_id(mut self, id: impl Into<SharedString>) -> Self {
-        self.interactivity().aria.author_id = Some(id.into());
+        self.interactivity().aria_mut().author_id = Some(id.into());
         self
     }
 
     /// Set the accessible label for this element.
     fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.interactivity().aria.label = Some(label.into());
+        self.interactivity().aria_mut().label = Some(label.into());
         self
     }
 
@@ -1411,7 +1425,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// that assistive technology announces after the name, role, and value -
     /// for example a settings subtitle or a hint.
     fn aria_description(mut self, description: impl Into<SharedString>) -> Self {
-        self.interactivity().aria.description = Some(description.into());
+        self.interactivity().aria_mut().description = Some(description.into());
         self
     }
 
@@ -1421,7 +1435,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// Note that this does not create a keymap. It simply instructs assistive
     /// technology what the keymap is.
     fn aria_keyshortcuts(mut self, keyshortcuts: impl Into<SharedString>) -> Self {
-        self.interactivity().aria.keyshortcuts = Some(keyshortcuts.into());
+        self.interactivity().aria_mut().keyshortcuts = Some(keyshortcuts.into());
         self
     }
 
@@ -1464,7 +1478,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
 
     /// Set the selected state for this element.
     fn aria_selected(mut self, selected: bool) -> Self {
-        self.interactivity().aria.selected = Some(selected);
+        self.interactivity().aria_mut().selected = Some(selected);
         self
     }
 
@@ -1473,70 +1487,70 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// Note that this does not block input events or focus on its own; it only
     /// reports the disabled state in the accessibility tree.
     fn aria_disabled(mut self, disabled: bool) -> Self {
-        self.interactivity().aria.disabled = disabled;
+        self.interactivity().aria_mut().disabled = disabled;
         self
     }
 
     /// Set the expanded state for this element.
     fn aria_expanded(mut self, expanded: bool) -> Self {
-        self.interactivity().aria.expanded = Some(expanded);
+        self.interactivity().aria_mut().expanded = Some(expanded);
         self
     }
 
     /// Set the toggled state for this element.
     fn aria_toggled(mut self, toggled: accesskit::Toggled) -> Self {
-        self.interactivity().aria.toggled = Some(toggled);
+        self.interactivity().aria_mut().toggled = Some(toggled);
         self
     }
 
     /// Set the numeric value for this element.
     fn aria_numeric_value(mut self, value: f64) -> Self {
-        self.interactivity().aria.numeric_value = Some(value);
+        self.interactivity().aria_mut().numeric_value = Some(value);
         self
     }
 
     /// Set the step by which assistive technology should expect the numeric
     /// value of this element to change (e.g. when incrementing a spin button).
     fn aria_numeric_value_step(mut self, step: f64) -> Self {
-        self.interactivity().aria.numeric_value_step = Some(step);
+        self.interactivity().aria_mut().numeric_value_step = Some(step);
         self
     }
 
     /// Set the string value of this element, e.g. the text content of a simple
     /// text input.
     fn aria_value(mut self, value: impl Into<SharedString>) -> Self {
-        self.interactivity().aria.value = Some(value.into());
+        self.interactivity().aria_mut().value = Some(value.into());
         self
     }
 
     /// Set the placeholder text reported to assistive technology for this
     /// element, shown when a text input is empty.
     fn aria_placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
-        self.interactivity().aria.placeholder = Some(placeholder.into());
+        self.interactivity().aria_mut().placeholder = Some(placeholder.into());
         self
     }
 
     /// Set the minimum numeric value for this element.
     fn aria_min_numeric_value(mut self, value: f64) -> Self {
-        self.interactivity().aria.min_numeric_value = Some(value);
+        self.interactivity().aria_mut().min_numeric_value = Some(value);
         self
     }
 
     /// Set the maximum numeric value for this element.
     fn aria_max_numeric_value(mut self, value: f64) -> Self {
-        self.interactivity().aria.max_numeric_value = Some(value);
+        self.interactivity().aria_mut().max_numeric_value = Some(value);
         self
     }
 
     /// Set the orientation of this element.
     fn aria_orientation(mut self, orientation: accesskit::Orientation) -> Self {
-        self.interactivity().aria.orientation = Some(orientation);
+        self.interactivity().aria_mut().orientation = Some(orientation);
         self
     }
 
     /// Set the heading level of this element.
     fn aria_level(mut self, level: usize) -> Self {
-        self.interactivity().aria.level = Some(level);
+        self.interactivity().aria_mut().level = Some(level);
         self
     }
 
@@ -1544,38 +1558,38 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// `1` is the first item; `0` is ignored), converted to AccessKit's 0-based
     /// `position_in_set`.
     fn aria_position_in_set(mut self, position: usize) -> Self {
-        self.interactivity().aria.position_in_set = Some(position);
+        self.interactivity().aria_mut().position_in_set = Some(position);
         self
     }
 
     /// Set the total number of items in the set held by this container element
     /// (maps to AccessKit's container-scoped `size_of_set`).
     fn aria_size_of_set(mut self, size: usize) -> Self {
-        self.interactivity().aria.size_of_set = Some(size);
+        self.interactivity().aria_mut().size_of_set = Some(size);
         self
     }
 
     /// Set the row index for this element.
     fn aria_row_index(mut self, index: usize) -> Self {
-        self.interactivity().aria.row_index = Some(index);
+        self.interactivity().aria_mut().row_index = Some(index);
         self
     }
 
     /// Set the column index for this element.
     fn aria_column_index(mut self, index: usize) -> Self {
-        self.interactivity().aria.column_index = Some(index);
+        self.interactivity().aria_mut().column_index = Some(index);
         self
     }
 
     /// Set the row count for this element.
     fn aria_row_count(mut self, count: usize) -> Self {
-        self.interactivity().aria.row_count = Some(count);
+        self.interactivity().aria_mut().row_count = Some(count);
         self
     }
 
     /// Set the column count for this element.
     fn aria_column_count(mut self, count: usize) -> Self {
-        self.interactivity().aria.column_count = Some(count);
+        self.interactivity().aria_mut().column_count = Some(count);
         self
     }
 
@@ -1893,6 +1907,27 @@ pub(crate) struct AriaProperties {
     pub(crate) column_count: Option<usize>,
 }
 
+#[derive(Default)]
+struct KeyboardInteractivity {
+    key_context: Option<KeyContext>,
+    key_down_listeners: Vec<KeyDownListener>,
+    key_up_listeners: Vec<KeyUpListener>,
+    modifiers_changed_listeners: Vec<ModifiersChangedListener>,
+    action_listeners: Vec<(TypeId, ActionListener)>,
+}
+
+#[derive(Default)]
+struct DragDropInteractivity {
+    drag_over_styles: Vec<(
+        TypeId,
+        Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> StyleRefinement>,
+    )>,
+    group_drag_over_styles: Vec<(TypeId, GroupStyle)>,
+    drop_listeners: Vec<(TypeId, DropListener)>,
+    can_drop_predicate: Option<CanDropPredicate>,
+    drag_listener: Option<DragListener>,
+}
+
 /// General-purpose interaction and styling shared by elements.
 #[derive(Default)]
 pub struct Interactivity {
@@ -1905,7 +1940,8 @@ pub struct Interactivity {
     pub hovered: Option<bool>,
     pub(crate) tooltip_id: Option<TooltipId>,
     pub(super) uniform_scroll_max_y: Option<PrecisePixels>,
-    pub(crate) key_context: Option<KeyContext>,
+    keyboard: Option<ElementBox<KeyboardInteractivity>>,
+    drag_drop: Option<ElementBox<DragDropInteractivity>>,
     pub(crate) focusable: bool,
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
@@ -1925,21 +1961,9 @@ pub struct Interactivity {
     pub(crate) group_hover_style: Option<GroupStyle>,
     pub(crate) active_style: Option<ConditionalStyle>,
     pub(crate) group_active_style: Option<GroupStyle>,
-    pub(crate) drag_over_styles: Vec<(
-        TypeId,
-        Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> StyleRefinement>,
-    )>,
-    pub(crate) group_drag_over_styles: Vec<(TypeId, GroupStyle)>,
     pub(crate) mouse_listeners: SmallVec<[Box<ElementMouseListener>; 1]>,
-    pub(crate) key_down_listeners: Vec<KeyDownListener>,
-    pub(crate) key_up_listeners: Vec<KeyUpListener>,
-    pub(crate) modifiers_changed_listeners: Vec<ModifiersChangedListener>,
-    pub(crate) action_listeners: Vec<(TypeId, ActionListener)>,
-    pub(crate) drop_listeners: Vec<(TypeId, DropListener)>,
-    pub(crate) can_drop_predicate: Option<CanDropPredicate>,
     pub(crate) click_listeners: Vec<ClickListener>,
     pub(crate) aux_click_listeners: Vec<ClickListener>,
-    pub(crate) drag_listener: Option<DragListener>,
     pub(crate) hover_listener: Option<Box<dyn Fn(&bool, &mut Window, &mut App)>>,
     pub(crate) hover_listener_mode: HoverListenerMode,
     pub(crate) tooltip_builder: Option<TooltipBuilder>,
@@ -1955,7 +1979,7 @@ pub struct Interactivity {
     pub(crate) a11y_synthetic_children: Option<Box<dyn FnOnce(&mut crate::A11ySubtreeBuilder)>>,
     pub(crate) report_active_descendant_focus: bool,
     pub(crate) override_role: Option<accesskit::Role>,
-    pub(crate) aria: AriaProperties,
+    aria: Option<ElementBox<AriaProperties>>,
 
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) source_location: Option<&'static core::panic::Location<'static>>,
@@ -1965,6 +1989,21 @@ pub struct Interactivity {
 }
 
 impl Interactivity {
+    fn aria_mut(&mut self) -> &mut AriaProperties {
+        self.aria
+            .get_or_insert_with(|| ElementBox::new_with(AriaProperties::default))
+    }
+
+    fn keyboard_mut(&mut self) -> &mut KeyboardInteractivity {
+        self.keyboard
+            .get_or_insert_with(|| ElementBox::new_with(KeyboardInteractivity::default))
+    }
+
+    fn drag_drop_mut(&mut self) -> &mut DragDropInteractivity {
+        self.drag_drop
+            .get_or_insert_with(|| ElementBox::new_with(DragDropInteractivity::default))
+    }
+
     /// Layout this element according to this interactivity state's configured styles
     pub fn request_layout(
         &mut self,
@@ -2211,9 +2250,11 @@ impl Interactivity {
             || !self.mouse_listeners.is_empty()
             || !self.click_listeners.is_empty()
             || !self.aux_click_listeners.is_empty()
-            || self.drag_listener.is_some()
-            || !self.drop_listeners.is_empty()
-            || !self.drag_over_styles.is_empty()
+            || self.drag_drop.as_ref().is_some_and(|drag| {
+                drag.drag_listener.is_some()
+                    || !drag.drop_listeners.is_empty()
+                    || !drag.drag_over_styles.is_empty()
+            })
             || self.tooltip_builder.is_some()
             || window.is_inspector_picking(cx)
     }
@@ -2592,7 +2633,11 @@ impl Interactivity {
 
         if self.hover_style.is_some()
             || self.base_style.mouse_cursor.is_some()
-            || cx.has_active_drag() && !self.drag_over_styles.is_empty()
+            || cx.has_active_drag()
+                && self
+                    .drag_drop
+                    .as_ref()
+                    .is_some_and(|drag| !drag.drag_over_styles.is_empty())
         {
             let hitbox = hitbox.clone();
             let hover_state = self.hover_style.as_ref().and_then(|_| {
@@ -2642,11 +2687,19 @@ impl Interactivity {
 
         let drag_cursor_style = self.base_style.mouse_cursor;
 
-        let mut drag_listener = mem::take(&mut self.drag_listener);
-        let drop_listeners = mem::take(&mut self.drop_listeners);
+        let (mut drag_listener, drop_listeners, can_drop_predicate) = self
+            .drag_drop
+            .as_mut()
+            .map(|drag| {
+                (
+                    drag.drag_listener.take(),
+                    mem::take(&mut drag.drop_listeners),
+                    drag.can_drop_predicate.take(),
+                )
+            })
+            .unwrap_or_default();
         let click_listeners = mem::take(&mut self.click_listeners);
         let aux_click_listeners = mem::take(&mut self.aux_click_listeners);
-        let can_drop_predicate = mem::take(&mut self.can_drop_predicate);
 
         if !drop_listeners.is_empty() {
             let hitbox = hitbox.clone();
@@ -3024,33 +3077,32 @@ impl Interactivity {
     }
 
     fn paint_keyboard_listeners(&mut self, window: &mut Window, _cx: &mut App) {
-        let key_down_listeners = mem::take(&mut self.key_down_listeners);
-        let key_up_listeners = mem::take(&mut self.key_up_listeners);
-        let modifiers_changed_listeners = mem::take(&mut self.modifiers_changed_listeners);
-        let action_listeners = mem::take(&mut self.action_listeners);
-        if let Some(context) = self.key_context.clone() {
+        let Some(keyboard) = self.keyboard.as_mut() else {
+            return;
+        };
+        if let Some(context) = keyboard.key_context.clone() {
             window.set_key_context(context);
         }
 
-        for listener in key_down_listeners {
+        for listener in keyboard.key_down_listeners.drain(..) {
             window.on_key_event(move |event: &KeyDownEvent, phase, window, cx| {
                 listener(event, phase, window, cx);
             })
         }
 
-        for listener in key_up_listeners {
+        for listener in keyboard.key_up_listeners.drain(..) {
             window.on_key_event(move |event: &KeyUpEvent, phase, window, cx| {
                 listener(event, phase, window, cx);
             })
         }
 
-        for listener in modifiers_changed_listeners {
+        for listener in keyboard.modifiers_changed_listeners.drain(..) {
             window.on_modifiers_changed(move |event: &ModifiersChangedEvent, window, cx| {
                 listener(event, window, cx);
             })
         }
 
-        for (action_type, listener) in action_listeners {
+        for (action_type, listener) in keyboard.action_listeners.drain(..) {
             window.on_action(action_type, listener)
         }
     }
@@ -3244,12 +3296,15 @@ impl Interactivity {
 
         if let Some(hitbox) = hitbox
             && let Some(cursor_style) = cx.style_drag_over(|value, cx| {
-                if let Some(predicate) = &self.can_drop_predicate
+                let Some(drag) = &self.drag_drop else {
+                    return;
+                };
+                if let Some(predicate) = &drag.can_drop_predicate
                     && !predicate(value, window, cx)
                 {
                     return;
                 }
-                for (state_type, group_drag_style) in &self.group_drag_over_styles {
+                for (state_type, group_drag_style) in &drag.group_drag_over_styles {
                     if let Some(group_hitbox_id) =
                         GroupHitboxes::get(&group_drag_style.group, window, cx)
                         && *state_type == value.type_id()
@@ -3258,7 +3313,7 @@ impl Interactivity {
                         style.refine(&group_drag_style.style);
                     }
                 }
-                for (state_type, build_drag_over_style) in &self.drag_over_styles {
+                for (state_type, build_drag_over_style) in &drag.drag_over_styles {
                     if *state_type == value.type_id() && hitbox.is_hovered(window) {
                         style.refine(&build_drag_over_style(value, window, cx));
                     }
@@ -3290,71 +3345,8 @@ impl Interactivity {
     }
 
     pub(crate) fn write_a11y_info(&self, node: &mut accesskit::Node) {
-        if let Some(id) = &self.aria.author_id {
-            node.set_author_id(id.to_string());
-        }
-        if let Some(label) = &self.aria.label {
-            node.set_label(label.to_string());
-        }
-        if let Some(description) = &self.aria.description {
-            node.set_description(description.to_string());
-        }
-        if let Some(keyshortcuts) = &self.aria.keyshortcuts {
-            node.set_keyboard_shortcut(keyshortcuts.to_string());
-        }
-        if let Some(selected) = self.aria.selected {
-            node.set_selected(selected);
-        }
-        if self.aria.disabled {
-            node.set_disabled();
-        }
-        if let Some(expanded) = self.aria.expanded {
-            node.set_expanded(expanded);
-        }
-        if let Some(toggled) = self.aria.toggled {
-            node.set_toggled(toggled);
-        }
-        if let Some(value) = self.aria.numeric_value {
-            node.set_numeric_value(value);
-        }
-        if let Some(value) = self.aria.min_numeric_value {
-            node.set_min_numeric_value(value);
-        }
-        if let Some(value) = self.aria.max_numeric_value {
-            node.set_max_numeric_value(value);
-        }
-        if let Some(step) = self.aria.numeric_value_step {
-            node.set_numeric_value_step(step);
-        }
-        if let Some(value) = &self.aria.value {
-            node.set_value(value.to_string());
-        }
-        if let Some(placeholder) = &self.aria.placeholder {
-            node.set_placeholder(placeholder.to_string());
-        }
-        if let Some(orientation) = self.aria.orientation {
-            node.set_orientation(orientation);
-        }
-        if let Some(level) = self.aria.level {
-            node.set_level(level);
-        }
-        if let Some(position) = self.aria.position_in_set.and_then(|p| p.checked_sub(1)) {
-            node.set_position_in_set(position);
-        }
-        if let Some(size) = self.aria.size_of_set {
-            node.set_size_of_set(size);
-        }
-        if let Some(index) = self.aria.row_index {
-            node.set_row_index(index);
-        }
-        if let Some(index) = self.aria.column_index {
-            node.set_column_index(index);
-        }
-        if let Some(count) = self.aria.row_count {
-            node.set_row_count(count);
-        }
-        if let Some(count) = self.aria.column_count {
-            node.set_column_count(count);
+        if let Some(aria) = &self.aria {
+            aria.write_to(node);
         }
         if !self.click_listeners.is_empty() {
             node.add_action(accesskit::Action::Click);
@@ -3364,6 +3356,77 @@ impl Interactivity {
         }
         for (action, _) in &self.a11y_action_listeners {
             node.add_action(*action);
+        }
+    }
+}
+
+impl AriaProperties {
+    fn write_to(&self, node: &mut accesskit::Node) {
+        if let Some(id) = &self.author_id {
+            node.set_author_id(id.to_string());
+        }
+        if let Some(label) = &self.label {
+            node.set_label(label.to_string());
+        }
+        if let Some(description) = &self.description {
+            node.set_description(description.to_string());
+        }
+        if let Some(keyshortcuts) = &self.keyshortcuts {
+            node.set_keyboard_shortcut(keyshortcuts.to_string());
+        }
+        if let Some(selected) = self.selected {
+            node.set_selected(selected);
+        }
+        if self.disabled {
+            node.set_disabled();
+        }
+        if let Some(expanded) = self.expanded {
+            node.set_expanded(expanded);
+        }
+        if let Some(toggled) = self.toggled {
+            node.set_toggled(toggled);
+        }
+        if let Some(value) = self.numeric_value {
+            node.set_numeric_value(value);
+        }
+        if let Some(value) = self.min_numeric_value {
+            node.set_min_numeric_value(value);
+        }
+        if let Some(value) = self.max_numeric_value {
+            node.set_max_numeric_value(value);
+        }
+        if let Some(step) = self.numeric_value_step {
+            node.set_numeric_value_step(step);
+        }
+        if let Some(value) = &self.value {
+            node.set_value(value.to_string());
+        }
+        if let Some(placeholder) = &self.placeholder {
+            node.set_placeholder(placeholder.to_string());
+        }
+        if let Some(orientation) = self.orientation {
+            node.set_orientation(orientation);
+        }
+        if let Some(level) = self.level {
+            node.set_level(level);
+        }
+        if let Some(position) = self.position_in_set.and_then(|p| p.checked_sub(1)) {
+            node.set_position_in_set(position);
+        }
+        if let Some(size) = self.size_of_set {
+            node.set_size_of_set(size);
+        }
+        if let Some(index) = self.row_index {
+            node.set_row_index(index);
+        }
+        if let Some(index) = self.column_index {
+            node.set_column_index(index);
+        }
+        if let Some(count) = self.row_count {
+            node.set_row_count(count);
+        }
+        if let Some(count) = self.column_count {
+            node.set_column_count(count);
         }
     }
 }
@@ -3990,6 +4053,33 @@ mod tests {
     use std::{cell::Cell, rc::Weak};
 
     #[gpui::test]
+    fn cold_fields_allocate_lazily_in_the_current_scope(cx: &mut App) {
+        let mut outside = div().id("outside").aria_label("persistent");
+        assert!(matches!(
+            outside.interactivity().aria,
+            Some(ElementBox::Heap(_))
+        ));
+        let mut row = div().id("row");
+        let scope = crate::window::ElementArenaScope::enter(&cx.element_arena);
+        let plain = row.interactivity();
+        assert!(plain.aria.is_none() && plain.keyboard.is_none() && plain.drag_drop.is_none());
+
+        let mut row = row
+            .aria_label("row")
+            .key_context("Row")
+            .on_drop::<()>(|_, _, _| {});
+        let configured = row.interactivity();
+        assert!(matches!(configured.aria, Some(ElementBox::Arena(_))));
+        assert!(matches!(configured.keyboard, Some(ElementBox::Arena(_))));
+        assert!(matches!(configured.drag_drop, Some(ElementBox::Arena(_))));
+
+        scope.exit(&cx.element_arena).clear(cx);
+        let mut node = accesskit::Node::new(accesskit::Role::Button);
+        outside.write_a11y_info(&mut node);
+        assert_eq!(node.label(), Some("persistent"));
+    }
+
+    #[gpui::test]
     fn conditional_styles_use_the_element_arena(cx: &mut App) {
         let mut outside = div().hover(|style| style);
         let scope = crate::window::ElementArenaScope::enter(&cx.element_arena);
@@ -4015,7 +4105,9 @@ mod tests {
             row.active_style.as_ref().unwrap(),
             &row.group_hover_style.as_ref().unwrap().style,
             &row.group_active_style.as_ref().unwrap().style,
-            &row.group_drag_over_styles[0].1.style,
+            &row.drag_drop.as_ref().unwrap().group_drag_over_styles[0]
+                .1
+                .style,
         ] {
             assert!(matches!(style, ElementBox::Arena(_)));
         }
@@ -5434,18 +5526,19 @@ mod tests {
 
     #[test]
     fn test_write_a11y_info_string_and_numeric_properties() {
-        let mut interactivity = Interactivity::default();
-        interactivity.aria.author_id = Some("settings.buffer-font-size".into());
-        interactivity.aria.label = Some("Buffer Font Size".into());
-        interactivity.aria.value = Some("15".into());
-        interactivity.aria.placeholder = Some("Search".into());
-        interactivity.aria.numeric_value = Some(15.0);
-        interactivity.aria.min_numeric_value = Some(6.0);
-        interactivity.aria.max_numeric_value = Some(72.0);
-        interactivity.aria.numeric_value_step = Some(1.0);
+        let element = div()
+            .id("spin")
+            .accessibility_id("settings.buffer-font-size")
+            .aria_label("Buffer Font Size")
+            .aria_value("15")
+            .aria_placeholder("Search")
+            .aria_numeric_value(15.0)
+            .aria_min_numeric_value(6.0)
+            .aria_max_numeric_value(72.0)
+            .aria_numeric_value_step(1.0);
 
         let mut node = accesskit::Node::new(accesskit::Role::SpinButton);
-        interactivity.write_a11y_info(&mut node);
+        element.write_a11y_info(&mut node);
 
         assert_eq!(node.author_id(), Some("settings.buffer-font-size"));
         assert_eq!(node.label(), Some("Buffer Font Size"));
