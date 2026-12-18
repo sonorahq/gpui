@@ -10,6 +10,8 @@ use crate::{DisplayId, NoopTextSystem, PathPromptOptions};
 use anyhow::Result;
 use futures::channel::oneshot;
 use parking_lot::Mutex;
+#[cfg(target_os = "windows")]
+use smallvec::SmallVec;
 #[cfg(any(test, feature = "test-support"))]
 use std::collections::VecDeque;
 use std::{
@@ -475,8 +477,30 @@ impl Platform for TestPlatform {
         //
     }
 
+    #[cfg(target_os = "macos")]
+    fn set_activation_policy(&self, _policy: crate::ActivationPolicy) {}
+
+    #[cfg(target_os = "macos")]
     fn hide(&self) {
         unimplemented!()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn hide_other_apps(&self) {}
+
+    #[cfg(target_os = "macos")]
+    fn unhide_other_apps(&self) {}
+
+    #[cfg(target_os = "windows")]
+    fn perform_dock_menu_action(&self, _action: usize) {}
+
+    #[cfg(target_os = "windows")]
+    fn update_jump_list(
+        &self,
+        _menus: Vec<crate::MenuItem>,
+        _entries: Vec<SmallVec<[PathBuf; 2]>>,
+    ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
+        Task::ready(Vec::new())
     }
 
     fn displays(&self) -> Vec<std::rc::Rc<dyn crate::PlatformDisplay>> {

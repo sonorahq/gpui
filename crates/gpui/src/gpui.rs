@@ -122,16 +122,20 @@ pub use action::{MacroActionBuilder, MacroActionData};
 pub use anyhow::Result;
 #[cfg(any(test, feature = "test-support", gpui_leak_detection))]
 pub use app::LeakDetectorSnapshot;
+#[doc(hidden)]
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
+pub use app::SystemWindowTab;
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
+pub use app::SystemWindowTabController;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
 pub use app::VisualTestAppContext;
 pub use app::{
     AnyDrag, AnyEntity, AnyTooltip, AnyWeakEntity, App, Application, ApplicationHandle, AsyncApp,
     AsyncWindowContext, Context, CursorHideMode, Entity, EntityId, ExternalDragPayloadSource,
-    GpuiBorrow, InputPreference, KeystrokeEvent, QuitMode, SHUTDOWN_TIMEOUT,
-    SystemWindowTabController, WeakEntity,
+    GpuiBorrow, InputPreference, KeystrokeEvent, QuitMode, SHUTDOWN_TIMEOUT, WeakEntity,
 };
 #[doc(hidden)]
-pub use app::{AppCell, AppRef, AppRefMut, SystemWindowTab};
+pub use app::{AppCell, AppRef, AppRefMut};
 #[cfg(feature = "bench-support")]
 pub use app::{
     BenchAppContext, BenchMeasurement, BenchReport, BenchWindowContext, CountingAllocator,
@@ -221,6 +225,8 @@ pub use path::{
     FillOptions, FillRule, LineCap, LineJoin, Path, PathBuilder, PathCurve, PathStyle, PathTile,
     StrokeOptions, Transform,
 };
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
+pub use platform::ActivationPolicy;
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use platform::PlatformHeadlessRenderer;
 #[cfg(any(test, feature = "test-support"))]
@@ -234,10 +240,10 @@ pub use platform::WindowingModes;
 #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
 pub use platform::layer_shell;
 pub use platform::{
-    A11yCallbacks, ActivationPolicy, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasEntry,
-    AtlasKey, Autocapitalize, Capslock, ClipboardEntry, ClipboardItem, ClipboardReadError,
-    ClipboardString, CursorStyle, CursorStyleIter, Decorations, DisplayChanges, DisplayEvent,
-    DisplayId, DrawOutcome, DummyKeyboardMapper, FontData, FrameRequestSource, GenericFontFamily,
+    A11yCallbacks, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasEntry, AtlasKey,
+    Autocapitalize, Capslock, ClipboardEntry, ClipboardItem, ClipboardReadError, ClipboardString,
+    CursorStyle, CursorStyleIter, Decorations, DisplayChanges, DisplayEvent, DisplayId,
+    DrawOutcome, DummyKeyboardMapper, FontData, FrameRequestSource, GenericFontFamily,
     GraphicalEnvironment, HeadlessAtlas, InputHandler, InvalidKeystrokeError,
     KEYSTROKE_PARSE_EXPECTED_MESSAGE, KeybindingKeystroke, Keystroke, KeystrokeDisplay,
     MAX_BUTTONS_PER_SIDE, Menu, MenuItem, Modifiers, NoopTextSystem, OperatingSystem, OsAction,

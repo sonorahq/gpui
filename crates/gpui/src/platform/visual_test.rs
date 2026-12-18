@@ -80,7 +80,13 @@ impl Platform for VisualTestPlatform {
 
     fn activate(&self, _ignoring_other_apps: bool) {}
 
+    fn set_activation_policy(&self, _policy: crate::ActivationPolicy) {}
+
     fn hide(&self) {}
+
+    fn hide_other_apps(&self) {}
+
+    fn unhide_other_apps(&self) {}
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         self.platform.displays()

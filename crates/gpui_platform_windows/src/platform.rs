@@ -605,8 +605,6 @@ impl Platform for WindowsPlatform {
 
     fn activate(&self, _ignoring_other_apps: bool) {}
 
-    fn hide(&self) {}
-
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         WindowsDisplay::displays()
     }

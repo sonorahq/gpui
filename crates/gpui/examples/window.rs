@@ -98,7 +98,7 @@ impl Render for WindowDemo {
         let window_bounds =
             WindowBounds::Windowed(Bounds::centered(None, size(px(300.0), px(300.0)), cx));
 
-        div()
+        let buttons = div()
             .p_4()
             .flex()
             .flex_wrap()
@@ -250,22 +250,24 @@ impl Render for WindowDemo {
                     },
                 )
                 .detach_and_log_err(cx);
-            }))
-            .child(button("Hide Application", |window, cx| {
-                cx.hide();
+            }));
+        #[cfg(target_os = "macos")]
+        let buttons = buttons.child(button("Hide Application", |window, cx| {
+            cx.hide();
 
-                // Restore the application after 3 seconds
-                window
-                    .spawn(cx, async move |cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_secs(3))
-                            .await;
-                        cx.update(|_, cx| {
-                            cx.activate(false);
-                        })
+            // Restore the application after 3 seconds
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(3))
+                        .await;
+                    cx.update(|_, cx| {
+                        cx.activate(false);
                     })
-                    .detach();
-            }))
+                })
+                .detach();
+        }));
+        buttons
             .child(button("Resize", |window, _| {
                 let content_size = window.viewport_size();
                 window.resize(size(content_size.height, content_size.width));

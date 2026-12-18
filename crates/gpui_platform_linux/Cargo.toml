@@ -41,6 +41,7 @@ wayland = [
     "uuid/v5",
 ]
 x11 = [
+    "gpui/x11",
     "dep:accesskit_unix",
     "gpui_renderer_wgpu",
     "ashpd",

@@ -13,7 +13,7 @@ use gpui::{
     Bounds, Capslock, DispatchEventResult, GpuSpecs, HeadlessAtlas, Modifiers, Pixels,
     PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
     PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams, WindowVisibility,
+    WindowBackgroundAppearance, WindowBounds, WindowParams, WindowVisibility,
 };
 
 struct HeadlessWindowState {
@@ -57,6 +57,22 @@ impl HeadlessWindow {
 }
 
 impl PlatformWindow for HeadlessWindow {
+    fn request_decorations(&self, _decorations: gpui::WindowDecorations) {}
+
+    gpui::if_x11! {
+        fn map_window(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    gpui::if_wayland! {
+        fn set_exclusive_zone(&self, _zone: Pixels) {}
+
+        fn set_exclusive_edge(&self, _edge: gpui::layer_shell::Anchor) {}
+
+        fn set_client_corner_radii(&self, _radii: gpui::Corners<Pixels>) {}
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.0.borrow().bounds
     }
@@ -183,9 +199,6 @@ impl PlatformWindow for HeadlessWindow {
     fn on_should_close(&self, _callback: Box<dyn FnMut() -> bool>) {}
 
     fn on_close(&self, _callback: Box<dyn FnOnce()>) {}
-
-    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-    }
 
     fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
 

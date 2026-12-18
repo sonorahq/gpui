@@ -737,10 +737,6 @@ impl Platform for LinuxPlatform {
         log::info!("activate is not implemented on Linux, ignoring the call")
     }
 
-    fn hide(&self) {
-        log::info!("hide is not implemented on Linux, ignoring the call")
-    }
-
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         self.connection.borrow().primary_display()
     }

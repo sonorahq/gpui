@@ -53,8 +53,8 @@ use crate::asset_cache::CachedLoad;
 use crate::inspector::InspectorElementRegistry;
 use crate::subscription::{SingleSubscriberSet, SubscriberSet};
 use crate::{
-    Action, ActionBuildError, ActivationPolicy, ActivityGuard, AnyView, AnyWindowHandle,
-    AppContext, AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
+    Action, ActionBuildError, ActivityGuard, AnyView, AnyWindowHandle, AppContext,
+    AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
     ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId, EventEmitter,
     FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke,
     LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform, PlatformDisplay,
@@ -328,7 +328,7 @@ impl Application {
     ///
     /// Defaults to windowed. On Linux, the default environment is the process's own, and the app
     /// starts headless if that names no allowed display server. On macOS, headless means the app
-    /// starts without a Dock icon or menu bar ([`ActivationPolicy::Accessory`]). Has no effect on
+    /// starts without a Dock icon or menu bar ([`crate::ActivationPolicy::Accessory`]). Has no effect on
     /// other platforms.
     pub fn with_windowing(self, request: WindowingRequest) -> Self {
         self.0.borrow().platform.set_initial_windowing(request);
@@ -582,6 +582,10 @@ pub enum CursorHideMode {
 
 #[doc(hidden)]
 #[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    deprecated(since = "0.4.0", note = "use native window tabs only on macOS instead")
+)]
 pub struct SystemWindowTab {
     pub id: WindowId,
     pub title: SharedString,
@@ -589,6 +593,7 @@ pub struct SystemWindowTab {
     pub last_active_at: Instant,
 }
 
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 impl SystemWindowTab {
     /// Create a new instance of the window tab.
     pub fn new(title: SharedString, handle: AnyWindowHandle) -> Self {
@@ -602,14 +607,21 @@ impl SystemWindowTab {
 }
 
 /// A controller for managing window tabs.
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 #[derive(Default)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    deprecated(since = "0.4.0", note = "use native window tabs only on macOS instead")
+)]
 pub struct SystemWindowTabController {
     visible: Option<bool>,
     tab_groups: FxHashMap<usize, Vec<SystemWindowTab>>,
 }
 
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 impl Global for SystemWindowTabController {}
 
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 impl SystemWindowTabController {
     /// Create a new instance of the window tab controller.
     pub fn new() -> Self {
@@ -1209,6 +1221,7 @@ impl App {
         });
 
         init_app_menus(platform.as_ref(), &app.borrow());
+        #[cfg_attr(not(target_os = "macos"), expect(deprecated))]
         SystemWindowTabController::init(&mut app.borrow_mut());
         #[cfg(feature = "profiler")]
         crate::profiler::journal::observe_power(&app.borrow());
@@ -1478,7 +1491,7 @@ impl App {
     ///
     /// On Linux, headless means no display server: windows opened afterwards lay out and handle
     /// input but draw nothing. Windowed, the platform connects to the display server the
-    /// environment names. On macOS, the modes set the [`ActivationPolicy`]: headless is
+    /// environment names. On macOS, the modes set the [`crate::ActivationPolicy`]: headless is
     /// `Accessory` (no Dock icon or menu bar) and windowed is `Regular`. Switching to windowed
     /// doesn't activate the app: call [`App::activate`] for that.
     ///
@@ -1827,16 +1840,19 @@ impl App {
     }
 
     /// Hide the application at the platform level.
+    #[cfg(target_os = "macos")]
     pub fn hide(&self) {
         self.platform.hide();
     }
 
     /// Hide other applications at the platform level.
+    #[cfg(target_os = "macos")]
     pub fn hide_other_apps(&self) {
         self.platform.hide_other_apps();
     }
 
     /// Unhide other applications at the platform level.
+    #[cfg(target_os = "macos")]
     pub fn unhide_other_apps(&self) {
         self.platform.unhide_other_apps();
     }
@@ -2017,7 +2033,7 @@ impl App {
         }))
     }
 
-    /// Observes mobile application lifecycle changes. Desktop platforms do not
+    /// Observes OS-managed application lifecycle changes. Desktop platforms do not
     /// emit these events. On iOS these currently describe the single connected
     /// scene, not individual windows.
     ///
@@ -2035,7 +2051,7 @@ impl App {
             }))
     }
 
-    /// Observes mobile memory-pressure warnings so applications can release
+    /// Observes system memory-pressure warnings so applications can release
     /// expendable caches. Dropping the subscription removes the observer.
     pub fn on_memory_warning(&self, mut callback: impl FnMut(&mut App) + 'static) -> Subscription {
         self.memory_warning_observers.insert(Box::new(move |cx| {
@@ -2162,8 +2178,8 @@ impl App {
     ///
     /// # Errors
     ///
-    /// Returns an error if Keychain access fails or the platform lacks support.
-    #[cfg(target_os = "macos")]
+    /// Returns an error if the credential store fails or the platform does not
+    /// support atomic creation. Currently supported on macOS and iOS.
     pub fn write_credentials_if_not_exists(
         &self,
         url: &str,
@@ -2371,10 +2387,11 @@ impl App {
     /// Only has an effect on macOS, where [`Self::request_windowing`] normally sets it. Use this
     /// for an accessory app that shows windows, such as a menu bar utility. It overrides the
     /// policy until the next [`Self::request_windowing`], and the app counts as headless while
-    /// `Accessory`. After switching to [`ActivationPolicy::Regular`], activate the app yourself
+    /// `Accessory`. After switching to [`crate::ActivationPolicy::Regular`], activate the app yourself
     /// with [`Self::activate`]; otherwise its menu bar may not appear until the app is
     /// reactivated.
-    pub fn set_activation_policy(&mut self, policy: ActivationPolicy) {
+    #[cfg(target_os = "macos")]
+    pub fn set_activation_policy(&mut self, policy: crate::ActivationPolicy) {
         self.platform.set_activation_policy(policy);
     }
 
@@ -3192,20 +3209,20 @@ impl App {
     }
 
     /// Performs the action associated with the given dock menu item, only used on Windows for now.
+    #[cfg(target_os = "windows")]
     pub fn perform_dock_menu_action(&self, action: usize) {
         self.platform.perform_dock_menu_action(action);
     }
 
-    /// Adds given path to the bottom of the list of recent paths for the application.
-    /// The list is usually shown on the application icon's context menu in the dock,
-    /// and allows to open the recent files via that context menu.
-    /// If the path is already in the list, it will be moved to the bottom of the list.
+    /// Adds a path to the application's recent documents where supported.
+    /// The operating system controls how the list is ordered and displayed.
     pub fn add_recent_document(&self, path: &Path) {
         self.platform.add_recent_document(path);
     }
 
     /// Updates the jump list with the updated list of recent paths for the application, only used on Windows for now.
     /// Note that this also sets the dock menu on Windows.
+    #[cfg(target_os = "windows")]
     pub fn update_jump_list(
         &self,
         menus: Vec<MenuItem>,
@@ -3814,10 +3831,12 @@ mod test {
 
     use crate::{
         AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph, Render,
-        SystemWindowTab, SystemWindowTabController, TestAppContext, Window, WindowId,
-        WindowOptions,
+        TestAppContext, Window, WindowOptions,
     };
+    #[cfg(target_os = "macos")]
+    use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn test_sync_tab_group_follows_platform_grouping(cx: &mut TestAppContext) {
         let first_window = cx.add_window(|_, _| Empty);
@@ -3866,6 +3885,7 @@ mod test {
         });
     }
 
+    #[cfg(target_os = "macos")]
     fn tab_ids(controller: &SystemWindowTabController, id: WindowId) -> Vec<WindowId> {
         controller
             .tabs(id)
@@ -3875,6 +3895,7 @@ mod test {
             .collect()
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn test_sync_tab_group_keeps_dragged_order(cx: &mut TestAppContext) {
         let first_window = cx.add_window(|_, _| Empty);
@@ -3924,6 +3945,7 @@ mod test {
         });
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn test_add_tab_after_sync_keeps_existing_groups(cx: &mut TestAppContext) {
         let windows: Vec<_> = (0..4).map(|_| cx.add_window(|_, _| Empty)).collect();
