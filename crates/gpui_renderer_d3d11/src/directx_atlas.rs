@@ -44,6 +44,7 @@ struct DirectXAtlasTextures {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    next_texture_generation: u64,
 }
 
 struct DirectXAtlasTexture {
@@ -56,6 +57,7 @@ struct DirectXAtlasTexture {
     texture: ID3D11Texture2D,
     view: [Option<ID3D11ShaderResourceView>; 1],
     live_atlas_keys: u32,
+    generation: u64,
 }
 
 impl DirectXAtlas {
@@ -66,6 +68,7 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
+            next_texture_generation: 0,
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         DirectXAtlas {
@@ -85,6 +88,11 @@ impl DirectXAtlas {
         let lock = self.state.lock();
         let texture = lock.backend.texture(id)?;
         Some(texture.view.clone())
+    }
+
+    pub(crate) fn texture_generation(&self, id: AtlasTextureId) -> Option<u64> {
+        let lock = self.state.lock();
+        lock.backend.texture(id).map(|texture| texture.generation)
     }
 
     pub(crate) fn handle_device_lost(
@@ -277,6 +285,8 @@ impl DirectXAtlasTextures {
             AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
         };
         let index = texture_list.free_list.pop();
+        let generation = self.next_texture_generation;
+        self.next_texture_generation = self.next_texture_generation.wrapping_add(1);
         let view = unsafe {
             let mut view = None;
             self.device
@@ -300,6 +310,7 @@ impl DirectXAtlasTextures {
             texture,
             view,
             live_atlas_keys: 0,
+            generation,
         };
         if let Some(ix) = index {
             texture_list.textures[ix] = Some(atlas_texture);
@@ -536,5 +547,29 @@ mod tests {
         if replacement.texture_id == keeper_tile.texture_id {
             assert_ne!(replacement.bounds.origin, keeper_tile.bounds.origin);
         }
+    }
+
+    #[test]
+    fn test_reused_texture_id_has_new_generation() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+
+        let wide = Size {
+            width: DevicePixels(1400),
+            height: DevicePixels(300),
+        };
+        let wide_key = make_image_key(1);
+        let first = insert_tile(&atlas, wide_key.clone(), wide);
+        let first_gen = atlas
+            .texture_generation(first.texture_id)
+            .expect("first texture has generation");
+        atlas.remove(&wide_key);
+
+        let second = insert_tile(&atlas, make_image_key(2), wide);
+        let second_gen = atlas
+            .texture_generation(second.texture_id)
+            .expect("second texture has generation");
+        assert_ne!(first_gen, second_gen);
     }
 }

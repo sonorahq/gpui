@@ -1631,6 +1631,8 @@ struct FilterParams {
     float corner_smoothing;
     // The texel of the texture a blur pass reads where the part it may read starts.
     float2 start;
+    float2 texture_origin;
+    float2 texture_size;
 };
 
 struct FilterVertexOutput {
@@ -1789,45 +1791,51 @@ float2 mask_destination(FilterParams params, float2 source_point) {
 // The most taps a side `mask_sample` takes across one pixel of a shrunk layer.
 static const float MASK_TAPS = 8.0;
 
+float2 mask_uv(FilterParams params, float2 frame_point) {
+    float2 tex_size = params.texture_size.x > 0.0 ? params.texture_size : global_viewport_size;
+    return (frame_point - params.texture_origin) / tex_size;
+}
+
+float2 mask_texel(FilterParams params, float2 source_point) {
+    float2 low = max(floor(params.source_bounds.origin), float2(0.0, 0.0)) + 0.5;
+    float2 high = min(
+        ceil(params.source_bounds.origin + params.source_bounds.size),
+        global_viewport_size
+    ) - 0.5;
+    return clamp(source_point, low, max(low, high));
+}
+
 // A layer's source averaged over what one destination pixel covers of it, each tap held between
 // `low` and `high`. A layer drawn at less than half its size covers more than the two by two
 // texels one bilinear tap reads, so it takes a grid of taps at most two texels apart, as a mipmap
 // level would, rather than skip most of the picture and shimmer as it shrinks. Past `MASK_TAPS`
 // a side the taps spread further apart.
-float4 mask_sample(float2 source_point, float scale, float2 low, float2 high) {
-    float footprint = 1.0 / scale;
+float4 mask_sample(FilterParams params, float2 source_point, float2 low, float2 high) {
+    float footprint = 1.0 / params.scale;
     float taps = clamp(ceil(footprint * 0.5), 1.0, MASK_TAPS);
     if (taps <= 1.0) {
-        return t_sprite.SampleLevel(s_sprite, clamp(source_point, low, high) / global_viewport_size, 0.0);
+        return t_sprite.SampleLevel(s_sprite, mask_uv(params, clamp(source_point, low, high)), 0.0);
     }
     float spacing = footprint / taps;
     float4 total = float4(0.0, 0.0, 0.0, 0.0);
     for (float row = 0.0; row < taps; row += 1.0) {
         for (float column = 0.0; column < taps; column += 1.0) {
             float2 offset = (float2(column, row) + 0.5 - taps * 0.5) * spacing;
-            total += t_sprite.SampleLevel(s_sprite, clamp(source_point + offset, low, high) / global_viewport_size, 0.0);
+            total += t_sprite.SampleLevel(s_sprite, mask_uv(params, clamp(source_point + offset, low, high)), 0.0);
         }
     }
     return total / (taps * taps);
 }
 
-float4 mask_fragment(FilterFragmentInput input): SV_Target {
-    FilterParams params = filter_params[batch_start_index];
-    float2 destination_point = input.position.xy;
-    float2 source_point = params.transform_origin
-        + (destination_point - params.translation - params.transform_origin) / params.scale;
-    // Only the part of the source inside the frame was drawn, so only that part covers pixels.
+float mask_coverage_and_fade(FilterParams params, float2 destination_point, float2 source_point) {
     float2 source_start = max(params.source_bounds.origin, float2(0.0, 0.0));
     float2 source_end = min(params.source_bounds.origin + params.source_bounds.size,
         global_viewport_size);
 
-    // An untransformed layer keeps the frame's pixel grid, so a pixel is in or out. A
-    // transformed one covers each pixel as far as its transformed bounds overlap it, which
-    // smooths the edge the clamped sample below leaves hard.
     float coverage = 1.0;
     if (params.scale == 1.0 && all(params.translation == float2(0.0, 0.0))) {
         if (any(source_point < source_start) || any(source_point >= source_end)) {
-            return float4(0.0, 0.0, 0.0, 0.0);
+            return 0.0;
         }
     } else {
         float2 start = mask_destination(params, source_start);
@@ -1835,7 +1843,7 @@ float4 mask_fragment(FilterFragmentInput input): SV_Target {
         float2 overlap = saturate(min(destination_point + 0.5, end) - max(destination_point - 0.5, start));
         coverage = overlap.x * overlap.y;
         if (coverage <= 0.0) {
-            return float4(0.0, 0.0, 0.0, 0.0);
+            return 0.0;
         }
     }
 
@@ -1857,8 +1865,6 @@ float4 mask_fragment(FilterFragmentInput input): SV_Target {
         float right = params.fade_bounds.origin.x + params.fade_bounds.size.x - source_point.x;
         fade = min(fade, smoothstep(0.0, params.fade_right, right));
     }
-    // A layer clipped to rounded corners covers each pixel as far as it lies inside them,
-    // measured in frame pixels so the curve antialiases over one pixel at any scale.
     Corners corners = params.corners;
     if (corners.top_left > 0.0 || corners.top_right > 0.0 || corners.bottom_right > 0.0 ||
         corners.bottom_left > 0.0) {
@@ -1866,10 +1872,63 @@ float4 mask_fragment(FilterFragmentInput input): SV_Target {
         fade *= saturate(0.5 - outside * params.scale);
     }
 
-    // The sample stays half a texel inside the texels the layer covers and inside the frame, so
-    // a stretched edge repeats the layer's last texels rather than blending them with whatever
-    // lies past it. A pixel centre of an untransformed layer is already inside and does not move.
+    return coverage * fade;
+}
+
+float4 mask_fragment(FilterFragmentInput input): SV_Target {
+    FilterParams params = filter_params[batch_start_index];
+    float2 destination_point = input.position.xy;
+    float2 source_point = params.transform_origin
+        + (destination_point - params.translation - params.transform_origin) / params.scale;
+
+    float mask = mask_coverage_and_fade(params, destination_point, source_point);
+    if (mask <= 0.0) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+
+    float2 source_start = max(params.source_bounds.origin, float2(0.0, 0.0));
+    float2 source_end = min(params.source_bounds.origin + params.source_bounds.size,
+        global_viewport_size);
     float2 low = max(floor(source_start), float2(0.0, 0.0)) + 0.5;
     float2 high = min(ceil(source_end), global_viewport_size) - 0.5;
-    return mask_sample(source_point, params.scale, low, max(low, high)) * coverage * fade;
+    return mask_sample(params, source_point, low, max(low, high)) * mask;
+}
+
+// `mask_fragment` for a narrow gaussian whose horizontal pass ran into `Scratch` and whose
+// vertical pass runs here into the parent target, saving an intermediate full-frame pass.
+float4 mask_gaussian_fragment(FilterFragmentInput input): SV_Target {
+    FilterParams params = filter_params[batch_start_index];
+    float2 destination_point = input.position.xy;
+    float2 source_point = params.transform_origin
+        + (destination_point - params.translation - params.transform_origin) / params.scale;
+
+    float mask = mask_coverage_and_fade(params, destination_point, source_point);
+    if (mask <= 0.0) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+
+    float width;
+    float height;
+    t_sprite.GetDimensions(width, height);
+    float2 tex_size = float2(width, height);
+    float2 centre = mask_texel(params, source_point);
+    float2 uv = mask_uv(params, centre);
+    float2 texel = float2(0.0, 1.0) / tex_size;
+    float sigma = max(params.radius, 0.0001);
+    float reach = min(ceil(sigma * 3.0), 24.0);
+    float spread = 2.0 * sigma * sigma;
+
+    float limit = global_viewport_size.y;
+    float own = blur_along(centre.y, 0.0, limit);
+    float4 total = own * t_sprite.Sample(s_sprite, uv);
+    float weight = own;
+    for (float tap = 1.0; tap <= reach; tap += 1.0) {
+        float tap_weight = exp(-tap * tap / spread);
+        float below = tap_weight * blur_along(centre.y + tap, 0.0, limit);
+        float above = tap_weight * blur_along(centre.y - tap, 0.0, limit);
+        total += below * t_sprite.Sample(s_sprite, uv + texel * tap);
+        total += above * t_sprite.Sample(s_sprite, uv - texel * tap);
+        weight += below + above;
+    }
+    return total / max(weight, 0.0001) * mask;
 }

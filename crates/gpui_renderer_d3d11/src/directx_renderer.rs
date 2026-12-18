@@ -1,4 +1,5 @@
 use std::{
+    mem,
     ops::Range,
     slice,
     sync::{
@@ -12,6 +13,7 @@ use anyhow::{Context, Result};
 use gpui::*;
 use gpui_util::ResultExt;
 use gpui_util::collections::FxHashMap;
+use smallvec::SmallVec;
 #[cfg(feature = "test-support")]
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
@@ -35,6 +37,7 @@ use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+use crate::layer_cache::{self, Group, LayerCache, Plan};
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 /// How deeply filtered layers can nest before the innermost ones stop being filtered. Each depth
@@ -69,6 +72,15 @@ pub struct D3D11Renderer {
 
     /// When the frame being drawn started, which stamps every offscreen target it touches.
     frame_time: Instant,
+
+    /// Cached rendered/blurred layer outputs reused across static and rising frames.
+    layer_cache: LayerCache,
+    /// Scratch buffers reused across frames when planning layer groups and keys.
+    layer_batches: Vec<PrimitiveBatch>,
+    layer_groups: Vec<Group>,
+    layer_plans: Vec<Plan>,
+    layer_clear_rects: Vec<Option<[u32; 4]>>,
+    layer_key: Vec<u8>,
 }
 
 /// Direct3D objects
@@ -101,7 +113,7 @@ struct DirectXResources {
 /// A texture the renderer can both draw into and sample from.
 #[derive(Clone)]
 struct RenderTexture {
-    _texture: ID3D11Texture2D,
+    texture: ID3D11Texture2D,
     view: Option<ID3D11RenderTargetView>,
     source: Option<ID3D11ShaderResourceView>,
 }
@@ -273,10 +285,14 @@ struct FilterParams {
     /// The texel of the texture a blur pass reads where the part it may read starts, as `end`
     /// ends it.
     start: [f32; 2],
+    /// Where a sampled cached layer texture starts in frame pixels.
+    texture_origin: [f32; 2],
+    /// Dimensions in texels of the cached layer texture, or `[0., 0.]` for full-frame targets.
+    texture_size: [f32; 2],
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<FilterParams>() == 33 * std::mem::size_of::<f32>());
+    assert!(std::mem::size_of::<FilterParams>() == 37 * std::mem::size_of::<f32>());
     assert!(std::mem::offset_of!(FilterParams, source_bounds) == 0);
     assert!(std::mem::offset_of!(FilterParams, fade_bounds) == 16);
     assert!(std::mem::offset_of!(FilterParams, direction) == 32);
@@ -293,6 +309,8 @@ const _: () = {
     assert!(std::mem::offset_of!(FilterParams, corners) == 104);
     assert!(std::mem::offset_of!(FilterParams, corner_smoothing) == 120);
     assert!(std::mem::offset_of!(FilterParams, start) == 124);
+    assert!(std::mem::offset_of!(FilterParams, texture_origin) == 132);
+    assert!(std::mem::offset_of!(FilterParams, texture_size) == 140);
 };
 
 #[derive(Clone, Copy)]
@@ -310,6 +328,7 @@ struct DirectXRenderPipelines {
     blit_pipeline: PipelineState<FilterParams>,
     composite_pipeline: PipelineState<FilterParams>,
     mask_pipeline: PipelineState<FilterParams>,
+    mask_gaussian_pipeline: PipelineState<FilterParams>,
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
     opaque_quad_pipeline: OpaqueQuadPipeline,
@@ -434,6 +453,12 @@ impl D3D11Renderer {
             height: 1,
             skip_draws: false,
             frame_time: Instant::now(),
+            layer_cache: LayerCache::default(),
+            layer_batches: Vec::new(),
+            layer_groups: Vec::new(),
+            layer_plans: Vec::new(),
+            layer_clear_rects: Vec::new(),
+            layer_key: Vec::new(),
         })
     }
 
@@ -572,22 +597,71 @@ impl D3D11Renderer {
         }
     }
 
-    /// Clears one of the offscreen layer targets, creating it if it was released, and points the
-    /// pipeline at it.
-    fn open_layer(&mut self, depth: usize) -> Result<()> {
+    /// Clears the used area of one offscreen layer target (falling back to a full clear when
+    /// `ID3D11DeviceContext1` is absent) and points the pipeline at it.
+    fn open_layer(&mut self, depth: usize, clear_rect: Option<[u32; 4]>) -> Result<()> {
         let target = self.filter_target(FilterTarget::Layer(depth))?;
         let devices = self.devices.as_ref().context("devices missing")?;
         let view = target.view.as_ref().context("missing layer target")?;
-        unsafe {
-            devices
-                .device_context
-                .ClearRenderTargetView(view, &[0.0f32; 4]);
+        match (&devices.device_context1, clear_rect) {
+            (Some(context1), Some([left, top, width, height])) => {
+                let rect = RECT {
+                    left: left as i32,
+                    top: top as i32,
+                    right: (left + width) as i32,
+                    bottom: (top + height) as i32,
+                };
+                unsafe { context1.ClearView(view, &[0.0f32; 4], Some(&[rect])) };
+            }
+            (Some(_), None) => {}
+            (None, _) => unsafe {
+                devices
+                    .device_context
+                    .ClearRenderTargetView(view, &[0.0f32; 4]);
+            },
         }
 
         self.open_target(Some(depth))
     }
 
-    /// Draws a filtered layer back into its parent, clipped to the layer's bounds.
+    /// Closes one open layer entry, either compositing from the layer cache on reuse or blurring,
+    /// optionally recording into cache, and compositing into its parent target.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_open_layer(
+        &mut self,
+        stack: &[usize],
+        layer: LayerEffect,
+        clip: Bounds<ScaledPixels>,
+        reach: Bounds<ScaledPixels>,
+        mirrored: bool,
+        group: Option<usize>,
+        reused: &mut Option<usize>,
+    ) -> Result<()> {
+        let depth = stack.len();
+        if reused.is_some_and(|open| depth > open) {
+            return Ok(());
+        }
+        if *reused == Some(depth) {
+            *reused = None;
+            if let Some(Plan::Reuse { hash, origin }) =
+                group.and_then(|group| self.layer_plans.get(group))
+            {
+                let (hash, origin) = (*hash, *origin);
+                match depth.checked_sub(1) {
+                    Some(onto) => self.open_target(Some(onto))?,
+                    None => self.restore_frame(mirrored)?,
+                }
+                return self.composite_kept(hash, origin, layer, clip, reach);
+            }
+        }
+        let plan = group
+            .and_then(|group| self.layer_plans.get_mut(group))
+            .map_or(Plan::Draw, |plan| mem::replace(plan, Plan::Draw));
+        self.close_layer(stack, layer, clip, reach, mirrored, plan)
+    }
+
+    /// Draws a filtered layer back into its parent, clipped to the layer's bounds, folding narrow
+    /// full-frame gaussians into the composite pass and optionally storing a cache copy.
     fn close_layer(
         &mut self,
         stack: &[usize],
@@ -595,6 +669,7 @@ impl D3D11Renderer {
         clip: Bounds<ScaledPixels>,
         reach: Bounds<ScaledPixels>,
         mirrored: bool,
+        plan: Plan,
     ) -> Result<()> {
         let depth = stack.len();
         let source = {
@@ -605,41 +680,94 @@ impl D3D11Renderer {
                 .source
                 .clone()
         };
-        let blurred = match layer.filter.blurs() {
-            true => self.blur_source(
-                source,
-                Some(depth),
-                layer.filter.blur,
-                Some(layer.blur_bounds(clip)),
-                Some(reach),
-            )?,
-            false => source,
+        let whole = self.whole_frame();
+        let folded = folded_sigma(layer, reach, whole);
+        let (blurred, source_target) = match layer.filter.blurs() {
+            true => {
+                if let Some(sigma) = folded {
+                    let across = self.gaussian_across(
+                        source,
+                        sigma,
+                        Some(layer.blur_bounds(clip)),
+                        Some(reach),
+                    )?;
+                    (across, FilterTarget::Scratch)
+                } else {
+                    let result = self.blur_source(
+                        source,
+                        Some(depth),
+                        layer.filter.blur,
+                        Some(layer.blur_bounds(clip)),
+                        Some(reach),
+                    )?;
+                    (result, FilterTarget::Layer(depth))
+                }
+            }
+            false => (source, FilterTarget::Layer(depth)),
         };
+
+        if let Plan::Record { hash, key, region } = plan {
+            self.keep_layer(source_target, hash, key, region);
+        }
 
         match depth.checked_sub(1) {
             Some(onto) => self.open_target(Some(onto))?,
             None => self.restore_frame(mirrored)?,
         }
+        self.composite_from_source(blurred, layer, clip, folded, [0., 0.], [0., 0.])
+    }
+
+    fn composite_kept(
+        &mut self,
+        hash: u64,
+        origin: [u32; 2],
+        layer: LayerEffect,
+        clip: Bounds<ScaledPixels>,
+        reach: Bounds<ScaledPixels>,
+    ) -> Result<()> {
+        let (source, [width, height]) = self
+            .layer_cache
+            .entry(hash)
+            .context("a reused layer is in the cache")?;
+        let whole = self.whole_frame();
+        let folded = folded_sigma(layer, reach, whole);
+        self.composite_from_source(
+            source,
+            layer,
+            clip,
+            folded,
+            [origin[0] as f32, origin[1] as f32],
+            [width as f32, height as f32],
+        )
+    }
+
+    fn composite_from_source(
+        &mut self,
+        source: Option<ID3D11ShaderResourceView>,
+        layer: LayerEffect,
+        clip: Bounds<ScaledPixels>,
+        folded: Option<f32>,
+        texture_origin: [f32; 2],
+        texture_size: [f32; 2],
+    ) -> Result<()> {
         let Some(within) = self.scissor(layer.destination_scissor_bounds(clip), 1)? else {
             return Ok(());
         };
 
         let (device, device_context, sampler, batch_params) = self.pipeline_handles()?;
         let params = [FilterParams {
-            // An untransformed layer masks every pixel it crosses, as its scissor does.
             source_bounds: if layer.filter.transforms() {
                 layer.source_bounds
             } else {
                 clip.covered_pixels()
             },
-            // Preserve the existing DirectX fade clip for unscaled layers. A scaled layer applies
-            // the fade in source coordinates before the final transform.
             fade_bounds: if layer.filter.transforms() {
                 layer.source_bounds
             } else {
                 clip
             },
             transform_origin: [layer.transform_origin.x.0, layer.transform_origin.y.0],
+            radius: folded.unwrap_or(0.),
             translation: [layer.filter.translate.x.0, layer.filter.translate.y.0],
             scale: layer.filter.scale,
             fade_top: layer.filter.fade_top,
@@ -649,19 +777,24 @@ impl D3D11Renderer {
             clip: layer.filter.clip,
             corners: layer.filter.corners,
             corner_smoothing: layer.filter.corner_smoothing,
+            texture_origin,
+            texture_size,
             ..Default::default()
         }];
 
         self.set_scissor(within);
-        let pipeline = match layer.filter.masks() {
-            true => &mut self.pipelines.mask_pipeline,
-            false => &mut self.pipelines.composite_pipeline,
+        let pipeline = if folded.is_some() {
+            &mut self.pipelines.mask_gaussian_pipeline
+        } else if layer.filter.masks() {
+            &mut self.pipelines.mask_pipeline
+        } else {
+            &mut self.pipelines.composite_pipeline
         };
         pipeline.update_buffer(&device, &device_context, &params)?;
         pipeline.draw_range_with_texture(
             &device_context,
             None,
-            slice::from_ref(&blurred),
+            slice::from_ref(&source),
             &batch_params,
             slice::from_ref(&Some(sampler)),
             0,
@@ -718,6 +851,37 @@ impl D3D11Renderer {
             (end[1] / shrink).ceil().max(low[1] + 1.),
         ];
         (low, high)
+    }
+
+    /// Runs the horizontal gaussian pass into `Scratch` for a folded narrow gaussian blur.
+    fn gaussian_across(
+        &mut self,
+        source: Option<ID3D11ShaderResourceView>,
+        sigma: f32,
+        clip: Option<Bounds<ScaledPixels>>,
+        reach: Option<Bounds<ScaledPixels>>,
+    ) -> Result<Option<ID3D11ShaderResourceView>> {
+        let (start, end) = self.blur_span(reach)?;
+        let (start, end) = Self::blur_texels(start, end, 1.);
+        let across = FilterParams {
+            direction: [1., 0.],
+            radius: sigma,
+            start,
+            end,
+            ..Default::default()
+        };
+        let reach_px = (sigma * GAUSSIAN_REACH).ceil() + 3.;
+        let within = match clip {
+            Some(clip) => self.scissor(clip.dilate(ScaledPixels(reach_px)), 1)?,
+            None => None,
+        };
+        self.filter_pass(
+            Pass::Gaussian,
+            source,
+            FilterTarget::Scratch,
+            Some(across),
+            within,
+        )
     }
 
     /// Blurs a source across into the scratch target and down into level zero, or back into the
@@ -937,12 +1101,34 @@ impl D3D11Renderer {
             scale: 1.,
             ..Default::default()
         }];
+        let device_context1 = self
+            .devices
+            .as_ref()
+            .and_then(|devices| devices.device_context1.clone());
         unsafe {
             context.OMSetRenderTargets(Some(slice::from_ref(&target.view)), None);
-            context.ClearRenderTargetView(
-                target.view.as_ref().context("missing backdrop target")?,
-                &[0.; 4],
-            );
+            if let (Some(context1), Some(clip)) = (&device_context1, clip) {
+                if let Some([left, top, width, height]) =
+                    self.scissor(clip.dilate(ScaledPixels(2.)), 1)?
+                {
+                    let rect = RECT {
+                        left: left as i32,
+                        top: top as i32,
+                        right: (left + width) as i32,
+                        bottom: (top + height) as i32,
+                    };
+                    context1.ClearView(
+                        target.view.as_ref().context("missing backdrop target")?,
+                        &[0.; 4],
+                        Some(&[rect]),
+                    );
+                }
+            } else {
+                context.ClearRenderTargetView(
+                    target.view.as_ref().context("missing backdrop target")?,
+                    &[0.; 4],
+                );
+            }
             context.RSSetViewports(Some(slice::from_ref(&viewport)));
         }
         match clip
@@ -1175,6 +1361,10 @@ impl D3D11Renderer {
                 resources.depth_stencil_view.as_ref(),
             );
         }
+        self.layer_cache.clear();
+        self.layer_groups.clear();
+        self.layer_plans.clear();
+        self.layer_clear_rects.clear();
         self.devices = Some(devices);
         self.resources = Some(resources);
         self.globals = globals;
@@ -1222,6 +1412,11 @@ impl D3D11Renderer {
         )?;
         self.upload_scene_buffers(scene)?;
 
+        self.layer_cache.begin();
+        self.layer_batches.clear();
+        self.layer_batches.extend(scene.batches());
+        self.plan_layers(scene);
+
         // Backdrops read what the frame has drawn so far, which the swap chain cannot be sampled
         // from, so a frame carrying them is drawn offscreen and blitted back at the end.
         let mirrored = !scene.backdrops.is_empty();
@@ -1239,9 +1434,13 @@ impl D3D11Renderer {
         }
 
         let mut stack: Vec<usize> = Vec::new();
-        // What each open layer will be composited through: neighbours that ask for the same filter
-        // share one target, so a list of separately blurred rows costs one pass, not one per row.
+        // What each open layer will be composited through: neighbours that ask for the same
+        // filter share one target, so a list of separately blurred rows costs one pass, not one
+        // per row.
         let mut spans: Vec<Span> = Vec::new();
+        let mut opened: Vec<usize> = Vec::new();
+        let mut next_group = 0usize;
+        let mut reused: Option<usize> = None;
         let extent = {
             let resources = self.resources.as_ref().context("resources missing")?;
             size(
@@ -1268,153 +1467,395 @@ impl D3D11Renderer {
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
-        for batch in scene.batches() {
-            let _annotation = annotation
-                .as_ref()
-                .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
+        let mut wanted: SmallVec<[usize; 8]> = SmallVec::new();
+        let batches = mem::take(&mut self.layer_batches);
+        let render_result = (|| -> Result<()> {
+            for batch in batches.iter().cloned() {
+                let _annotation = annotation
+                    .as_ref()
+                    .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
 
-            let wanted = scene
-                .filtered(scene.batch_order(&batch))
-                .map(|index| scene.filter_chain(index))
-                .unwrap_or_default();
-            let shared = stack
-                .iter()
-                .zip(wanted.iter())
-                .take_while(|(open, next)| open == next)
-                .count();
+                wanted.clear();
+                if let Some(index) = scene.filtered(scene.batch_order(&batch)) {
+                    layer_cache::filter_chain(scene, index, &mut wanted);
+                }
+                let shared = stack
+                    .iter()
+                    .zip(wanted.iter())
+                    .take_while(|(open, next)| open == next)
+                    .count();
 
-            let mut merged = false;
-            while stack.len() > shared {
-                if stack.len() == shared + 1
-                    && wanted.len() == stack.len()
-                    && let Some(open) = stack.last_mut()
-                    && let Some(span) = spans.last_mut()
-                {
-                    let next = scene.effects[wanted[shared]];
-                    let layer = scene.effects[*open];
-                    // A neighbour shares the target only when its blur reads as far as the open
-                    // layer's, since one blur runs for both.
-                    if layer.can_merge_with(&next) && span.reach == next.blur_reach(extent) {
-                        *open = wanted[shared];
-                        *span = Span {
-                            clip: span.clip.union(&next.destination_clip()),
-                            ..*span
-                        };
-                        merged = true;
+                let mut merged = false;
+                while stack.len() > shared {
+                    if stack.len() == shared + 1
+                        && wanted.len() == stack.len()
+                        && let Some(open) = stack.last_mut()
+                        && let Some(span) = spans.last_mut()
+                    {
+                        let next = scene.effects[wanted[shared]];
+                        let layer = scene.effects[*open];
+                        // A neighbour shares the target only when its blur reads as far as the
+                        // open layer's, since one blur runs for both.
+                        if layer.can_merge_with(&next) && span.reach == next.blur_reach(extent) {
+                            *open = wanted[shared];
+                            *span = Span {
+                                clip: span.clip.union(&next.destination_clip()),
+                                ..*span
+                            };
+                            merged = true;
+                            break;
+                        }
+                    }
+
+                    let index = stack.pop().expect("the stack is not empty");
+                    let group = opened.pop();
+                    let layer = scene.effects[index];
+                    let Span { clip, reach } = spans.pop().unwrap_or_else(|| Span {
+                        clip: layer.destination_clip(),
+                        reach: layer.blur_reach(extent),
+                    });
+                    self.finish_open_layer(
+                        &stack,
+                        layer,
+                        clip,
+                        reach,
+                        mirrored,
+                        group,
+                        &mut reused,
+                    )?;
+                }
+
+                for index in wanted.iter().skip(shared + usize::from(merged)) {
+                    if stack.len() >= LAYER_DEPTH {
                         break;
+                    }
+                    let layer = scene.effects[*index];
+                    let depth = stack.len();
+                    let group = next_group;
+                    next_group += 1;
+                    stack.push(*index);
+                    spans.push(Span {
+                        clip: layer.destination_clip(),
+                        reach: layer.blur_reach(extent),
+                    });
+                    opened.push(group);
+                    if reused.is_some() {
+                        continue;
+                    }
+                    if matches!(self.layer_plans.get(group), Some(Plan::Reuse { .. })) {
+                        reused = Some(depth);
+                        continue;
+                    }
+                    let clear_rect = self.layer_clear_rects.get(group).copied().flatten();
+                    self.open_layer(depth, clear_rect)?;
+                }
+
+                if reused.is_some() {
+                    match batch {
+                        PrimitiveBatch::Quads(range) => quad_cursor += range.len() as u32,
+                        PrimitiveBatch::Paths(range) => {
+                            path_tile_cursor += scene.paths[range]
+                                .iter()
+                                .map(PaintedPath::tile_count)
+                                .sum::<usize>();
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
+                // Quad shaders assign each quad its own depth.
+                // In every other batch type, the depth is fixed to the position of the quad cursor.
+                if DEPTH_PREPASS {
+                    if matches!(&batch, PrimitiveBatch::Quads(_)) {
+                        self.set_viewport_depth_range(0.0, 1.0)?;
+                    } else {
+                        let depth = quad_depth(quad_cursor, depth_scale);
+                        self.set_viewport_depth_range(depth, depth)?;
                     }
                 }
 
-                let index = stack.pop().expect("the stack is not empty");
+                match batch {
+                    PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
+                    PrimitiveBatch::Quads(range) => {
+                        quad_cursor += range.len() as u32;
+                        self.draw_quads(range.start, range.len())
+                    }
+                    PrimitiveBatch::Shaders { shader, range } => {
+                        self.draw_custom_shaders(shader, range.start, range.len())
+                    }
+                    PrimitiveBatch::Paths(range) => {
+                        let tiles_start = path_tile_cursor;
+                        path_tile_cursor += scene.paths[range]
+                            .iter()
+                            .map(PaintedPath::tile_count)
+                            .sum::<usize>();
+                        self.draw_paths(tiles_start..path_tile_cursor)
+                    }
+                    PrimitiveBatch::Underlines(range) => {
+                        self.draw_underlines(range.start, range.len())
+                    }
+                    PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                        self.draw_monochrome_sprites(texture_id, range.start, range.len())
+                    }
+                    PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                        let into_layer = !stack.is_empty();
+                        self.draw_subpixel_sprites(texture_id, range.start, range.len(), into_layer)
+                    }
+                    PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                        self.draw_polychrome_sprites(texture_id, range.start, range.len())
+                    }
+                    PrimitiveBatch::Backdrops(range) => {
+                        let backdrops = &scene.backdrops[range.clone()];
+                        let sigma = backdrops
+                            .iter()
+                            .fold(0., |widest: f32, backdrop| widest.max(backdrop.blur));
+                        if let Some(clip) = backdrops
+                            .iter()
+                            .map(|backdrop| backdrop.bounds.intersect(&backdrop.content_mask.bounds))
+                            .reduce(|union, bounds| union.union(&bounds))
+                        {
+                            self.draw_backdrops(
+                                range.start,
+                                range.len(),
+                                sigma,
+                                clip,
+                                mirrored,
+                                &stack,
+                            )?;
+                        }
+                        Ok(())
+                    }
+                    PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                    // Native views are only composited on macOS.
+                    PrimitiveBatch::NativeViews(_) => Ok(()),
+                }
+                .with_context(|| {
+                    format!(
+                        "scene too large:\
+                        {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
+                        scene.paths.len(),
+                        scene.shadows.len(),
+                        scene.quads.len(),
+                        scene.underlines.len(),
+                        scene.monochrome_sprites.len(),
+                        scene.subpixel_sprites.len(),
+                        scene.polychrome_sprites.len(),
+                        scene.surfaces.len(),
+                    )
+                })?;
+            }
+
+            while let Some(index) = stack.pop() {
+                let group = opened.pop();
                 let layer = scene.effects[index];
                 let Span { clip, reach } = spans.pop().unwrap_or_else(|| Span {
                     clip: layer.destination_clip(),
                     reach: layer.blur_reach(extent),
                 });
-                self.close_layer(&stack, layer, clip, reach, mirrored)?;
+                self.finish_open_layer(&stack, layer, clip, reach, mirrored, group, &mut reused)?;
             }
 
-            for index in wanted.iter().skip(shared + usize::from(merged)) {
-                if stack.len() >= LAYER_DEPTH {
-                    break;
-                }
-                let layer = scene.effects[*index];
-                self.open_layer(stack.len())?;
-                stack.push(*index);
-                spans.push(Span {
-                    clip: layer.destination_clip(),
-                    reach: layer.blur_reach(extent),
-                });
+            if mirrored {
+                self.blit_frame()?;
             }
 
-            // Quad shaders assign each quad its own depth.
-            // In every other batch type, the depth is fixed to the position of the quad cursor.
-            if DEPTH_PREPASS {
-                if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                    self.set_viewport_depth_range(0.0, 1.0)?;
-                } else {
-                    let depth = quad_depth(quad_cursor, depth_scale);
-                    self.set_viewport_depth_range(depth, depth)?;
-                }
-            }
+            self.discard_depth_buffer();
+            Ok(())
+        })();
+        self.layer_batches = batches;
+        self.layer_cache.finish();
+        render_result
+    }
 
-            match batch {
-                PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
-                PrimitiveBatch::Quads(range) => {
-                    quad_cursor += range.len() as u32;
-                    self.draw_quads(range.start, range.len())
-                }
-                PrimitiveBatch::Shaders { shader, range } => {
-                    self.draw_custom_shaders(shader, range.start, range.len())
-                }
-                PrimitiveBatch::Paths(range) => {
-                    let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
-                        .iter()
-                        .map(PaintedPath::tile_count)
-                        .sum::<usize>();
-                    self.draw_paths(tiles_start..path_tile_cursor)
-                }
-                PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    self.draw_monochrome_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    let into_layer = !stack.is_empty();
-                    self.draw_subpixel_sprites(texture_id, range.start, range.len(), into_layer)
-                }
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::Backdrops(range) => {
-                    let backdrops = &scene.backdrops[range.clone()];
-                    let sigma = backdrops
-                        .iter()
-                        .fold(0., |widest: f32, backdrop| widest.max(backdrop.blur));
-                    if let Some(clip) = backdrops
-                        .iter()
-                        .map(|backdrop| backdrop.bounds.intersect(&backdrop.content_mask.bounds))
-                        .reduce(|union, bounds| union.union(&bounds))
-                    {
-                        self.draw_backdrops(range.start, range.len(), sigma, clip, mirrored, &stack)?;
+    /// Copies `region` of `source_target` into a compact texture and stores it in `layer_cache`.
+    fn keep_layer(
+        &mut self,
+        source_target: FilterTarget,
+        hash: u64,
+        key: Vec<u8>,
+        region: [u32; 4],
+    ) {
+        let [left, top, width, height] = region;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let Ok((device, context, source_tex)) = (|| -> Result<_> {
+            let devices = self.devices.as_ref().context("devices missing")?;
+            let resources = self.resources.as_ref().context("resources missing")?;
+            let tex = resources.filters.get(source_target)?.texture.clone();
+            Ok((devices.device.clone(), devices.device_context.clone(), tex))
+        })() else {
+            return;
+        };
+        let Ok((texture, view)) = create_cache_texture(&device, width, height) else {
+            return;
+        };
+        unsafe {
+            context.CopySubresourceRegion(
+                &texture,
+                0,
+                0,
+                0,
+                0,
+                &source_tex,
+                0,
+                Some(&D3D11_BOX {
+                    left,
+                    top,
+                    front: 0,
+                    right: left + width,
+                    bottom: top + height,
+                    back: 1,
+                }),
+            );
+        }
+        self.layer_cache.insert(hash, key, view, region);
+    }
+
+    fn whole_frame(&self) -> Bounds<ScaledPixels> {
+        let Some(resources) = self.resources.as_ref() else {
+            return Bounds::default();
+        };
+        Bounds::new(
+            point(ScaledPixels(0.), ScaledPixels(0.)),
+            size(
+                ScaledPixels(resources.viewport.Width),
+                ScaledPixels(resources.viewport.Height),
+            ),
+        )
+    }
+
+    /// Computes clear rectangles and cache plans for every layer group opened in this scene.
+    fn plan_layers(&mut self, scene: &Scene) {
+        let extent = self.whole_frame().size;
+        let mut groups = mem::take(&mut self.layer_groups);
+        let mut plans = mem::take(&mut self.layer_plans);
+        let mut clear_rects = mem::take(&mut self.layer_clear_rects);
+        plans.clear();
+        clear_rects.clear();
+        layer_cache::plan_groups(scene, &self.layer_batches, LAYER_DEPTH, extent, &mut groups);
+        let budget = 2 * self.width as u64 * self.height as u64;
+        let whole = self.whole_frame();
+        let mut key = mem::take(&mut self.layer_key);
+        let mut textures = SmallVec::new();
+        for group in groups.iter() {
+            let (Some(&first), Some(&last)) = (group.first(), group.last()) else {
+                plans.push(Plan::Draw);
+                clear_rects.push(None);
+                continue;
+            };
+            let first_layer = scene.effects[first];
+            let layer = scene.effects[last];
+            let clip = layer_cache::group_clip(scene, group);
+            let blurred = layer.blur_bounds(clip);
+            let reach = first_layer.blur_reach(extent);
+
+            let clear_bounds = group
+                .iter()
+                .map(|index| {
+                    let item = scene.effects[*index];
+                    match item.filter.blurs() {
+                        true => item
+                            .blur_bounds(item.destination_clip())
+                            .dilate(ScaledPixels(
+                                BlurPasses::for_sigma(item.filter.blur).source_margin().0 * 2. + 4.,
+                            )),
+                        false => item.source_bounds.dilate(ScaledPixels(2.)),
                     }
-                    Ok(())
-                }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                // Native views are only composited on macOS.
-                PrimitiveBatch::NativeViews(_) => Ok(()),
+                })
+                .reduce(|acc, bounds| acc.union(&bounds))
+                .unwrap_or_default();
+            clear_rects.push(self.scissor(clear_bounds, 1).ok().flatten());
+
+            let region = self.cache_region(layer, blurred, reach).unwrap_or([0; 4]);
+            let grid = self
+                .rise_grid(layer, blurred, reach)
+                .filter(|_| layer_cache::rises(scene, group));
+            let rises = grid.is_some();
+            let rise = grid.map_or(0., |grid| (region[1] - region[1] % grid) as f32);
+            let lingers = grid.is_some_and(|grid| grid > 1);
+            if !layer_cache::write_key(scene, group, blurred, rise, &mut textures, &mut key) {
+                plans.push(Plan::Draw);
+                continue;
             }
-            .with_context(|| {
-                format!(
-                    "scene too large:\
-                    {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
-                    scene.paths.len(),
-                    scene.shadows.len(),
-                    scene.quads.len(),
-                    scene.underlines.len(),
-                    scene.monochrome_sprites.len(),
-                    scene.subpixel_sprites.len(),
-                    scene.polychrome_sprites.len(),
-                    scene.surfaces.len(),
-                )
-            })?;
+            layer_cache::push(&mut key, &u32::from(rises));
+            let sides = [reach.left().0, reach.right().0];
+            let reach_bounds = [
+                reach.left().0,
+                reach.top().0,
+                reach.right().0,
+                reach.bottom().0,
+            ];
+            match lingers {
+                true => layer_cache::push(&mut key, &sides),
+                false => layer_cache::push(&mut key, &reach_bounds),
+            }
+            let generations = textures
+                .iter()
+                .map(|id| self.atlas.texture_generation(*id))
+                .collect::<Option<SmallVec<[u64; 4]>>>();
+            let Some(generations) = generations else {
+                plans.push(Plan::Draw);
+                continue;
+            };
+            for generation in &generations {
+                layer_cache::push(&mut key, generation);
+            }
+            let index = plans.len();
+            let _ = whole;
+            plans.push(
+                self.layer_cache
+                    .plan(index, &key, region, rises, lingers, budget),
+            );
         }
+        self.layer_key = key;
+        self.layer_groups = groups;
+        self.layer_plans = plans;
+        self.layer_clear_rects = clear_rects;
+    }
 
-        while let Some(index) = stack.pop() {
-            let layer = scene.effects[index];
-            let Span { clip, reach } = spans.pop().unwrap_or_else(|| Span {
-                clip: layer.destination_clip(),
-                reach: layer.blur_reach(extent),
-            });
-            self.close_layer(&stack, layer, clip, reach, mirrored)?;
+    fn cache_region(
+        &self,
+        layer: LayerEffect,
+        blurred: Bounds<ScaledPixels>,
+        reach: Bounds<ScaledPixels>,
+    ) -> Option<[u32; 4]> {
+        let down = folded_sigma(layer, reach, self.whole_frame())
+            .map_or(0., |sigma| (sigma * GAUSSIAN_REACH).ceil());
+        self.scissor(blurred.dilate(ScaledPixels(down + 2.)), 1)
+            .ok()
+            .flatten()
+    }
+
+    fn rise_grid(
+        &self,
+        layer: LayerEffect,
+        blurred: Bounds<ScaledPixels>,
+        reach: Bounds<ScaledPixels>,
+    ) -> Option<u32> {
+        let whole = self.whole_frame();
+        if !layer.filter.blurs() && !layer.filter.transforms() {
+            let reads = blurred.dilate(ScaledPixels(2.));
+            let inside = reads.top() >= reach.top() && reads.bottom() <= reach.bottom();
+            return inside.then_some(1);
         }
-
-        if mirrored {
-            self.blit_frame()?;
+        if let Some(sigma) = folded_sigma(layer, reach, whole) {
+            let reads = blurred.dilate(ScaledPixels((sigma * GAUSSIAN_REACH).ceil() + 3.));
+            let inside = reads.top() >= reach.top() && reads.bottom() <= reach.bottom();
+            return inside.then_some(1);
         }
-
-        self.discard_depth_buffer();
-        Ok(())
+        let BlurPasses::Pyramid(pyramid) = BlurPasses::for_sigma(layer.filter.blur) else {
+            return None;
+        };
+        if !layer.filter.blurs() {
+            return None;
+        }
+        let reads = blurred.dilate(ScaledPixels(
+            pyramid.source_margin() + 2. + 2. * ((1u32 << pyramid.levels) as f32),
+        ));
+        let inside = reads.top() >= reach.top() && reads.bottom() <= reach.bottom();
+        inside.then_some(1 << pyramid.levels)
     }
 
     /// Frees offscreen targets that no frame has drawn through for `IDLE_RELEASE`. Every frame
@@ -1431,6 +1872,10 @@ impl D3D11Renderer {
             return;
         };
         resources.filters.release_idle(now);
+        // Drop cached layer copies if the renderer was explicitly idled (frame_time stale).
+        if now.duration_since(self.frame_time) >= IDLE_RELEASE {
+            self.layer_cache.clear();
+        }
     }
 
     /// One filter target, created if no frame has drawn through it since it was last released.
@@ -1569,6 +2014,7 @@ impl D3D11Renderer {
         }
         self.width = width;
         self.height = height;
+        self.layer_cache.clear();
 
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -2049,6 +2495,13 @@ impl DirectXRenderPipelines {
             1,
             create_blend_state_premultiplied(device)?,
         )?;
+        let mask_gaussian_pipeline = PipelineState::new(
+            device,
+            "mask_gaussian_pipeline",
+            ShaderModule::MaskGaussian,
+            1,
+            create_blend_state_premultiplied(device)?,
+        )?;
         let shadow_pipeline = PipelineState::new(
             device,
             "shadow_pipeline",
@@ -2117,6 +2570,7 @@ impl DirectXRenderPipelines {
             blit_pipeline,
             composite_pipeline,
             mask_pipeline,
+            mask_gaussian_pipeline,
             shadow_pipeline,
             quad_pipeline,
             opaque_quad_pipeline,
@@ -2963,10 +3417,55 @@ fn create_render_texture(device: &ID3D11Device, width: u32, height: u32) -> Resu
     }
 
     Ok(RenderTexture {
-        _texture: texture,
+        texture,
         view,
         source,
     })
+}
+
+#[inline]
+fn folded_sigma(
+    layer: LayerEffect,
+    reach: Bounds<ScaledPixels>,
+    whole: Bounds<ScaledPixels>,
+) -> Option<f32> {
+    match BlurPasses::for_sigma(layer.filter.blur) {
+        BlurPasses::Gaussian(sigma) if layer.filter.blurs() && reach == whole => Some(sigma),
+        _ => None,
+    }
+}
+
+#[inline]
+fn create_cache_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<(ID3D11Texture2D, Option<ID3D11ShaderResourceView>)> {
+    let texture = unsafe {
+        let mut output = None;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width.max(1),
+            Height: height.max(1),
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: RENDER_TARGET_FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        device.CreateTexture2D(&desc, None, Some(&mut output))?;
+        output.unwrap()
+    };
+    let mut source = None;
+    unsafe {
+        device.CreateShaderResourceView(&texture, None, Some(&mut source))?;
+    }
+    Ok((texture, source))
 }
 
 #[inline]
@@ -3215,6 +3714,8 @@ pub(crate) mod shader_resources {
         PyramidUp,
         Blit,
         Mask,
+        /// Fragment only. `vertex_source` sends it to `Mask` for a vertex stage.
+        MaskGaussian,
         Quad,
         OpaqueQuad,
         Shadow,
@@ -3239,6 +3740,7 @@ pub(crate) mod shader_resources {
         fn vertex_source(self) -> ShaderModule {
             match self {
                 ShaderModule::PyramidUp => ShaderModule::PyramidDown,
+                ShaderModule::MaskGaussian => ShaderModule::Mask,
                 ShaderModule::SubpixelSpriteLayered => ShaderModule::SubpixelSprite,
                 module => module,
             }
@@ -3270,6 +3772,9 @@ pub(crate) mod shader_resources {
             (ShaderModule::Blit, ShaderStage::Fragment) => compiled_shader!("blit_ps"),
             (ShaderModule::Mask, ShaderStage::Vertex) => compiled_shader!("mask_vs"),
             (ShaderModule::Mask, ShaderStage::Fragment) => compiled_shader!("mask_ps"),
+            (ShaderModule::MaskGaussian, ShaderStage::Fragment) => {
+                compiled_shader!("mask_gaussian_ps")
+            }
             (ShaderModule::Quad, ShaderStage::Vertex) => compiled_shader!("quad_vs"),
             (ShaderModule::Quad, ShaderStage::Fragment) => compiled_shader!("quad_ps"),
             (ShaderModule::OpaqueQuad, ShaderStage::Vertex) => compiled_shader!("opaque_quad_vs"),
@@ -3302,7 +3807,9 @@ pub(crate) mod shader_resources {
                 compiled_shader!("polychrome_sprite_ps")
             }
             (
-                ShaderModule::PyramidUp | ShaderModule::SubpixelSpriteLayered,
+                ShaderModule::PyramidUp
+                | ShaderModule::MaskGaussian
+                | ShaderModule::SubpixelSpriteLayered,
                 ShaderStage::Vertex,
             ) => unreachable!("vertex_source sends a fragment-only module to its vertex stage"),
         };
@@ -3400,9 +3907,9 @@ fn render_fixture_cases() -> anyhow::Result<()> {
     with_test_renderer(|renderer| {
         // The DirectX renderer ignores `Scene::overscan`, so a backdrop at the right or bottom
         // edge blurs only what lies inside the window. Microsoft's own adapters (WARP and the
-        // Basic Render Driver, vendor 0x1414) blend into an 8-bit target one rounded product at
-        // a time, so even a single dual-source mix leaves a veil over a flat page a level off in
-        // places there.
+        // Basic Render Driver, vendor 0x1414) and Intel integrated GPUs (vendor 0x8086) blend into
+        // an 8-bit target one rounded product at a time, so even a single dual-source mix leaves
+        // a veil over a flat page a level off in places there.
         let devices = renderer.devices.as_ref().context("devices missing")?;
         let adapter = unsafe { devices.adapter.GetDesc1() }?;
         eprintln!(
@@ -3410,7 +3917,7 @@ fn render_fixture_cases() -> anyhow::Result<()> {
             adapter.VendorId,
             String::from_utf16_lossy(&adapter.Description).trim_end_matches('\0')
         );
-        let known_failures: &[&str] = match adapter.VendorId == 0x1414
+        let known_failures: &[&str] = match matches!(adapter.VendorId, 0x1414 | 0x8086)
             || adapter.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
         {
             true => &["overscan", "flat_veil_light", "flat_veil_clear"],
@@ -3689,6 +4196,59 @@ mod backdrop_mix {
             apart > 50,
             "only {apart} of 100 overlapping pixels differed from the top backdrop alone"
         );
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn cached_blurred_layers_match_fresh_draw() -> Result<()> {
+        let frame = size(DevicePixels(128), DevicePixels(128));
+        let full = rect(0., 0., 128., 128.);
+        let build = |blur: f32, y_offset: f32| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(full, rgb(0x101010).into()));
+            let row = rect(16., 24. + y_offset, 96., 32.);
+            scene.push_filter(
+                row,
+                row.center(),
+                row,
+                Filter {
+                    blur,
+                    ..Filter::default()
+                },
+            );
+            scene.insert_primitive(quad(
+                rect(24., 30. + y_offset, 80., 20.),
+                rgb(0x40b0ff).into(),
+            ));
+            scene.pop_filter();
+            scene.finish();
+            scene
+        };
+
+        for blur in [2.5, 8.0] {
+            let images = with_test_renderer(|renderer| {
+                renderer.resize(frame);
+                let mut draw =
+                    |scene| renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque);
+                let frame1 = draw(build(blur, 0.))?;
+                let frame2 = draw(build(blur, 0.))?;
+                let frame3 = draw(build(blur, 0.))?;
+                let shifted = draw(build(blur, 4.))?;
+                let reference = with_test_renderer(|fresh| {
+                    fresh.resize(frame);
+                    fresh.render_to_image(&build(blur, 4.), WindowBackgroundAppearance::Opaque)
+                })?;
+                Ok((frame1, frame2, frame3, shifted, reference))
+            })?;
+            anyhow::ensure!(
+                images.0 == images.1 && images.0 == images.2,
+                "cached blurred frame (blur={blur}) differed from fresh draw"
+            );
+            anyhow::ensure!(
+                images.3 == images.4,
+                "rising cached blurred frame (blur={blur}) differed from fresh shifted draw"
+            );
+        }
         Ok(())
     }
 }
