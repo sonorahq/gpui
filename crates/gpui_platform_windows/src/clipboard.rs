@@ -1,19 +1,19 @@
-use std::sync::LazyLock;
+use std::{os::windows::ffi::OsStrExt as _, path::Path, sync::LazyLock};
 
 use anyhow::Result;
 use itertools::Itertools;
 use windows::Win32::{
-    Foundation::{HANDLE, HGLOBAL},
+    Foundation::{HANDLE, HGLOBAL, HWND, POINT},
     System::{
         DataExchange::{
             CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
-            GetClipboardData, GetClipboardFormatNameW, OpenClipboard, RegisterClipboardFormatW,
-            SetClipboardData,
+            GetClipboardData, GetClipboardFormatNameW, GetClipboardOwner, OpenClipboard,
+            RegisterClipboardFormatW, SetClipboardData,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
         Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},
     },
-    UI::Shell::{DragQueryFileW, HDROP},
+    UI::Shell::{DROPFILES, DragQueryFileW, HDROP},
 };
 use windows::core::{Owned, PCWSTR};
 
@@ -120,27 +120,28 @@ fn png_fallback(item: &ClipboardItem) -> Option<Vec<u8>> {
     })
 }
 
-pub(crate) fn write_to_clipboard(item: ClipboardItem) {
-    let png = png_fallback(&item);
-    let Some(_clip) = ClipboardGuard::open() else {
-        return;
-    };
-
+pub(crate) fn write_to_clipboard(owner: HWND, item: ClipboardItem) {
     let result: Result<()> = (|| {
+        let formats = prepare_formats(&item)?;
+        if formats.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(!owner.is_invalid(), "missing clipboard owner");
+        let Some(_clip) = ClipboardGuard::open(Some(owner)) else {
+            return Ok(());
+        };
+        // SAFETY: The guard keeps the clipboard open for the live platform HWND.
         unsafe { EmptyClipboard()? };
-        for entry in item.entries() {
-            match entry {
-                ClipboardEntry::String(string) => write_string(string)?,
-                ClipboardEntry::Image(image) => {
-                    set_clipboard_bytes(image.bytes(), image_format_id(&image.format)?)?;
-                }
-                ClipboardEntry::ExternalPaths(_) => {}
-            }
-        }
-        if let Some(png) = png {
-            set_clipboard_bytes(&png, *CLIPBOARD_PNG_FORMAT)?;
-        }
-        Ok(())
+        // SAFETY: This only queries the owner assigned by EmptyClipboard.
+        anyhow::ensure!(
+            unsafe { GetClipboardOwner()? } == owner,
+            "lost clipboard ownership"
+        );
+        publish_formats(formats, |format, global| {
+            // SAFETY: The unlocked allocation belongs to us until the call succeeds.
+            unsafe { SetClipboardData(format, Some(HANDLE(global.0)))? };
+            Ok(())
+        })
     })();
 
     if let Err(e) = result {
@@ -148,10 +149,57 @@ pub(crate) fn write_to_clipboard(item: ClipboardItem) {
     }
 }
 
+fn publish_formats<T>(
+    formats: Vec<(u32, T)>,
+    mut set: impl FnMut(u32, &T) -> Result<()>,
+) -> Result<()> {
+    for (format, data) in formats {
+        set(format, &data)?;
+        // Only a successful SetClipboardData transfers ownership to Windows.
+        std::mem::forget(data);
+    }
+    Ok(())
+}
+
+fn prepare_formats(item: &ClipboardItem) -> Result<Vec<(u32, Owned<HGLOBAL>)>> {
+    let mut formats = Vec::new();
+    let mut paths = DropFiles::default();
+    let mut file_index = None;
+    for entry in item.entries() {
+        match entry {
+            ClipboardEntry::String(string) => prepare_string(string, &mut formats)?,
+            ClipboardEntry::Image(image) => {
+                formats.push((
+                    image_format_id(&image.format)?,
+                    global_bytes(image.bytes())?,
+                ));
+            }
+            ClipboardEntry::ExternalPaths(files) => {
+                for path in files.paths() {
+                    file_index.get_or_insert(formats.len());
+                    anyhow::ensure!(path.to_str().is_some(), "invalid UTF-16 clipboard path");
+                    if path.is_absolute() {
+                        paths.push(path)?;
+                    } else {
+                        paths.push(&std::path::absolute(path)?)?;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(index) = file_index {
+        formats.insert(index, (CF_HDROP.0 as u32, paths.into_global()?));
+    }
+    if let Some(png) = png_fallback(item) {
+        formats.push((*CLIPBOARD_PNG_FORMAT, global_bytes(&png)?));
+    }
+    Ok(formats)
+}
+
 pub(crate) fn read_from_clipboard(
     preferences: Option<&ClipboardImagePreferences>,
 ) -> Option<ClipboardItem> {
-    let _clip = ClipboardGuard::open()?;
+    let _clip = ClipboardGuard::open(None)?;
 
     let mut entries = Vec::new();
     let mut have_text = false;
@@ -230,18 +278,66 @@ where
     }
 }
 
-fn set_clipboard_bytes<T>(data: &[T], format: u32) -> Result<()> {
+/// The CF_HDROP file list used by both the clipboard and OLE drag-and-drop.
+#[derive(Default)]
+pub(crate) struct DropFiles {
+    wide: Vec<u16>,
+}
+
+impl DropFiles {
+    pub(crate) fn push(&mut self, path: &Path) -> Result<()> {
+        let start = self.wide.len();
+        self.wide.extend(path.as_os_str().encode_wide());
+        if self.wide[start..].contains(&0) {
+            self.wide.truncate(start);
+            anyhow::bail!("file path contains a nul character");
+        }
+        self.wide.push(0);
+        Ok(())
+    }
+
+    pub(crate) fn into_global(self) -> Result<Owned<HGLOBAL>> {
+        let Self { mut wide } = self;
+        anyhow::ensure!(!wide.is_empty(), "empty file list");
+        wide.push(0);
+
+        let header_size = std::mem::size_of::<DROPFILES>();
+        // SAFETY: The allocation holds the DROPFILES header followed by `wide`. GlobalLock
+        // returns aligned memory and the header size keeps the path list u16-aligned.
+        unsafe {
+            let global = Owned::new(GlobalAlloc(
+                GMEM_MOVEABLE,
+                header_size + std::mem::size_of_val(wide.as_slice()),
+            )?);
+            let ptr = GlobalLock(*global);
+            anyhow::ensure!(!ptr.is_null(), "GlobalLock returned null");
+            ptr.cast::<DROPFILES>().write(DROPFILES {
+                pFiles: header_size as u32,
+                pt: POINT::default(),
+                fNC: false.into(),
+                fWide: true.into(),
+            });
+            std::ptr::copy_nonoverlapping(
+                wide.as_ptr(),
+                ptr.cast::<u8>().add(header_size).cast::<u16>(),
+                wide.len(),
+            );
+            GlobalUnlock(*global).ok();
+            Ok(global)
+        }
+    }
+}
+
+fn global_bytes<T: Copy>(data: &[T]) -> Result<Owned<HGLOBAL>> {
+    // SAFETY: The locked allocation has room for the entire slice and does not overlap it.
     unsafe {
         let global = Owned::new(GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(data))?);
         let ptr = GlobalLock(*global);
         anyhow::ensure!(!ptr.is_null(), "GlobalLock returned null");
         std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as _, data.len());
         GlobalUnlock(*global).ok();
-        SetClipboardData(format, Some(HANDLE(global.0)))?;
-        // SetClipboardData succeeded — the system now owns the memory.
-        std::mem::forget(global);
+        Ok(global)
     }
-    Ok(())
 }
 
 fn get_clipboard_string(format: u32) -> Option<String> {
@@ -256,7 +352,7 @@ fn get_clipboard_string(format: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&slice[..actual_len]))
 }
 
-fn write_string(item: &ClipboardString) -> Result<()> {
+fn prepare_string(item: &ClipboardString, formats: &mut Vec<(u32, Owned<HGLOBAL>)>) -> Result<()> {
     // CF_UNICODETEXT is null-terminated, so replace embedded NUL characters with spaces.
     let text = item.text.replace('\0', " ").replace("\r\n", "\n");
     // Windows applications expect CRLF line endings in CF_UNICODETEXT.
@@ -265,14 +361,14 @@ fn write_string(item: &ClipboardString) -> Result<()> {
         .encode_utf16()
         .chain(Some(0))
         .collect_vec();
-    set_clipboard_bytes(&wide, CF_UNICODETEXT.0 as u32)?;
+    formats.push((CF_UNICODETEXT.0 as u32, global_bytes(&wide)?));
 
     if let Some(metadata) = item.metadata.as_ref() {
         let hash_bytes = ClipboardString::text_hash(&text).to_ne_bytes();
-        set_clipboard_bytes(&hash_bytes, *CLIPBOARD_HASH_FORMAT)?;
+        formats.push((*CLIPBOARD_HASH_FORMAT, global_bytes(&hash_bytes)?));
 
         let wide: Vec<u16> = metadata.encode_utf16().chain(Some(0)).collect_vec();
-        set_clipboard_bytes(&wide, *CLIPBOARD_METADATA_FORMAT)?;
+        formats.push((*CLIPBOARD_METADATA_FORMAT, global_bytes(&wide)?));
     }
     Ok(())
 }
@@ -308,8 +404,8 @@ fn read_image(id: u32, format: ImageFormat) -> Option<ClipboardEntry> {
 }
 
 fn read_files() -> Option<ClipboardEntry> {
-    let locked = get_clipboard_data(CF_HDROP.0 as u32)?;
-    let hdrop = HDROP(locked.ptr as *mut _);
+    // SAFETY: The clipboard stays open while DragQueryFileW borrows the HDROP handle.
+    let hdrop = HDROP(unsafe { GetClipboardData(CF_HDROP.0 as u32) }.ok()?.0);
     let mut filenames = Vec::new();
     with_file_names(hdrop, |name| filenames.push(std::path::PathBuf::from(name)));
     Some(ClipboardEntry::ExternalPaths(ExternalPaths(
@@ -371,8 +467,9 @@ fn log_unsupported_clipboard_formats() {
 struct ClipboardGuard;
 
 impl ClipboardGuard {
-    fn open() -> Option<Self> {
-        match unsafe { OpenClipboard(None) } {
+    fn open(owner: Option<HWND>) -> Option<Self> {
+        // SAFETY: Writers supply the live platform HWND; readers need no owner.
+        match unsafe { OpenClipboard(owner) } {
             Ok(()) => Some(Self),
             Err(e) => {
                 log::error!("Failed to open clipboard: {e}");
@@ -427,6 +524,108 @@ mod tests {
     use crate::util::ComApartment;
     use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
 
+    fn files(paths: &[&str]) -> ClipboardEntry {
+        ClipboardEntry::ExternalPaths(ExternalPaths(
+            paths.iter().copied().map(Into::into).collect(),
+        ))
+    }
+
+    #[test]
+    fn clipboard_prepares_one_file_list_alongside_text_and_images() {
+        let mut item = ClipboardItem::new_string_with_json_metadata("copy".into(), vec![5]);
+        item.entries.extend([
+            files(&[r"C:\Temp\雪.txt"]),
+            Image::from_bytes(ImageFormat::PNG, vec![1, 2, 3]).into(),
+            files(&[r"C:\Temp\🦀 folder"]),
+        ]);
+        let formats = prepare_formats(&item).unwrap();
+        assert_eq!(
+            formats.iter().map(|(id, _)| *id).collect_vec(),
+            [
+                CF_UNICODETEXT.0 as u32,
+                *CLIPBOARD_HASH_FORMAT,
+                *CLIPBOARD_METADATA_FORMAT,
+                CF_HDROP.0 as u32,
+                *CLIPBOARD_PNG_FORMAT,
+            ]
+        );
+        let mut names = Vec::new();
+        with_file_names(HDROP(formats[3].1.0), |name| names.push(name));
+        assert_eq!(names, [r"C:\Temp\雪.txt", r"C:\Temp\🦀 folder"]);
+    }
+
+    #[test]
+    fn clipboard_rejects_the_entire_item_if_any_path_is_invalid() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt as _, path::PathBuf};
+
+        for invalid in [
+            PathBuf::new(),
+            PathBuf::from("C:\\bad\0name"),
+            PathBuf::from(OsString::from_wide(&[0xd800])),
+        ] {
+            let mut item = ClipboardItem::new_string("copy".into());
+            item.entries.extend([
+                files(&[r"C:\Temp\valid.txt"]),
+                ClipboardEntry::ExternalPaths(ExternalPaths([invalid].into_iter().collect())),
+            ]);
+            assert!(prepare_formats(&item).is_err());
+        }
+    }
+
+    #[test]
+    fn clipboard_omits_empty_file_lists_without_losing_other_formats() {
+        let mut item = ClipboardItem {
+            entries: vec![files(&[])],
+        };
+        assert!(prepare_formats(&item).unwrap().is_empty());
+        item.entries
+            .extend(ClipboardItem::new_string("copy".into()).entries);
+        let formats = prepare_formats(&item).unwrap();
+        assert_eq!(formats.len(), 1);
+        assert_eq!(formats[0].0, CF_UNICODETEXT.0 as u32);
+    }
+
+    #[test]
+    fn clipboard_resolves_relative_paths_for_the_receiving_process() {
+        let item = ClipboardItem {
+            entries: vec![files(&["relative.txt"])],
+        };
+        let formats = prepare_formats(&item).unwrap();
+        let mut names = Vec::new();
+        with_file_names(HDROP(formats[0].1.0), |name| {
+            names.push(std::path::PathBuf::from(name))
+        });
+        assert_eq!(names, [std::path::absolute("relative.txt").unwrap()]);
+    }
+
+    #[test]
+    fn clipboard_releases_failed_and_pending_formats_only() {
+        use std::cell::Cell;
+
+        struct Allocation<'a>(&'a Cell<bool>);
+        impl Drop for Allocation<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let freed = [const { Cell::new(false) }; 3];
+        let formats = vec![
+            (CF_UNICODETEXT.0 as u32, Allocation(&freed[0])),
+            (CF_HDROP.0 as u32, Allocation(&freed[1])),
+            (*CLIPBOARD_PNG_FORMAT, Allocation(&freed[2])),
+        ];
+        let mut attempted = Vec::new();
+        let result = publish_formats(formats, |format, _| {
+            attempted.push(format);
+            anyhow::ensure!(format != CF_HDROP.0 as u32, "simulated failure");
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(attempted, [CF_UNICODETEXT.0 as u32, CF_HDROP.0 as u32]);
+        assert_eq!(freed.map(Cell::into_inner), [false, true, true]);
+    }
+
     #[test]
     #[ignore = "writes to the disposable GitHub-hosted desktop clipboard"]
     fn isolated_clipboard_round_trips() {
@@ -436,7 +635,9 @@ mod tests {
         );
         assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
         let _desktop = crate::WindowsPlatform::lock_desktop_for_test();
-        let _com = ComApartment::new(COINIT_APARTMENTTHREADED).unwrap();
+        use gpui::Platform as _;
+        let platform = crate::WindowsPlatform::new(true).unwrap();
+        let write_to_clipboard = |item| platform.write_to_clipboard(item);
         for (text, native, expected) in [
             ("before\0after", "before after", "before after"),
             ("a\nb\nc", "a\r\nb\r\nc", "a\nb\nc"),
@@ -447,7 +648,7 @@ mod tests {
             write_to_clipboard(item(text));
             assert_eq!(
                 {
-                    let _clip = ClipboardGuard::open().unwrap();
+                    let _clip = ClipboardGuard::open(None).unwrap();
                     get_clipboard_string(CF_UNICODETEXT.0 as u32)
                 }
                 .as_deref(),
@@ -478,6 +679,26 @@ mod tests {
         };
         assert_eq!(actual.format, image.format);
         // Win32 global allocations can contain padding after the payload.
+        assert!(actual.bytes().starts_with(image.bytes()));
+        let paths = files(&[r"C:\Temp\雪.txt", r"C:\Temp\🦀 folder"]);
+        let files_only = ClipboardItem {
+            entries: vec![paths.clone()],
+        };
+        write_to_clipboard(files_only.clone());
+        assert_eq!(read_from_clipboard(None), Some(files_only.clone()));
+        let mut invalid = ClipboardItem::new_string("do not publish".into());
+        invalid.entries.push(files(&[r"C:\valid", "C:\\bad\0path"]));
+        write_to_clipboard(invalid);
+        assert_eq!(read_from_clipboard(None), Some(files_only));
+        let mut mixed = ClipboardItem::new_string_with_json_metadata(text.into(), vec![5]);
+        mixed.entries.extend([paths, image.clone().into()]);
+        write_to_clipboard(mixed.clone());
+        let result = read_from_clipboard(None).unwrap();
+        assert_eq!(result.entries()[..2], mixed.entries()[..2]);
+        let [ClipboardEntry::Image(actual)] = &result.entries()[2..] else {
+            panic!("missing image alongside files");
+        };
+        assert_eq!(actual.format, image.format);
         assert!(actual.bytes().starts_with(image.bytes()));
         let after = ClipboardItem::new_string("after".into());
         write_to_clipboard(after.clone());

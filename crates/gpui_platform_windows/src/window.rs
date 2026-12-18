@@ -28,15 +28,14 @@ use windows::{
         Graphics::Dwm::*,
         Graphics::Gdi::*,
         System::{
-            Com::*, Diagnostics::Debug::MessageBeep, LibraryLoader::*, Memory::*, Ole::*,
-            SystemServices::*,
+            Com::*, Diagnostics::Debug::MessageBeep, LibraryLoader::*, Ole::*, SystemServices::*,
         },
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
     core::*,
 };
 
-use crate::clipboard::with_file_names;
+use crate::clipboard::{DropFiles, with_file_names};
 use crate::display::{
     WindowsDisplay, available_monitors, get_monitor_info, get_scale_factor_for_monitor,
 };
@@ -1820,47 +1819,13 @@ fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
 }
 
 fn drop_files_global(paths: &FileDragPaths) -> Result<Owned<HGLOBAL>> {
-    use std::os::windows::ffi::OsStrExt as _;
-
-    let mut wide = Vec::<u16>::new();
+    let mut files = DropFiles::default();
     for (path, _) in paths.entries() {
-        let start = wide.len();
-        wide.extend(path.as_os_str().encode_wide());
-        if wide[start..].contains(&0) {
-            log::warn!("start_external_drag skipped path containing a nul character");
-            wide.truncate(start);
-            continue;
+        if let Err(error) = files.push(path) {
+            log::warn!("start_external_drag skipped path: {error}");
         }
-        wide.push(0);
     }
-    anyhow::ensure!(!wide.is_empty(), "no paths to drag");
-    wide.push(0);
-
-    let header_size = std::mem::size_of::<DROPFILES>();
-    // SAFETY: The allocation holds the `DROPFILES` header followed by `wide`, and both writes
-    // stay within it. `GlobalLock` returns memory aligned for any type, and the header size
-    // keeps the path list `u16`-aligned. `global` frees the memory on the error path.
-    unsafe {
-        let global = Owned::new(GlobalAlloc(
-            GMEM_MOVEABLE,
-            header_size + std::mem::size_of_val(wide.as_slice()),
-        )?);
-        let ptr = GlobalLock(*global);
-        anyhow::ensure!(!ptr.is_null(), "GlobalLock returned null");
-        ptr.cast::<DROPFILES>().write(DROPFILES {
-            pFiles: header_size as u32,
-            pt: POINT::default(),
-            fNC: false.into(),
-            fWide: true.into(),
-        });
-        std::ptr::copy_nonoverlapping(
-            wide.as_ptr(),
-            ptr.cast::<u8>().add(header_size).cast::<u16>(),
-            wide.len(),
-        );
-        GlobalUnlock(*global).ok();
-        Ok(global)
-    }
+    files.into_global()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4446,7 +4411,7 @@ mod tests {
             (PathBuf::from(r"C:\Users\Public\Documents"), true),
             (PathBuf::from(r"C:\Temp\naïve file.txt"), false),
             (PathBuf::from("C:\\Temp\\bad\0name"), false),
-            (PathBuf::from(r"C:\Temp\after skipped.txt"), false),
+            (PathBuf::from(r"C:\Temp\after skipped 🦀.txt"), false),
         ]);
         let global = drop_files_global(&paths).unwrap();
         let mut names = Vec::new();
@@ -4456,12 +4421,13 @@ mod tests {
             [
                 r"C:\Users\Public\Documents",
                 r"C:\Temp\naïve file.txt",
-                r"C:\Temp\after skipped.txt",
+                r"C:\Temp\after skipped 🦀.txt",
             ]
         );
 
         let only_invalid = FileDragPaths::new([(PathBuf::from("C:\\bad\0name"), false)]);
         assert!(drop_files_global(&only_invalid).is_err());
+        assert!(drop_files_global(&FileDragPaths::default()).is_err());
     }
 
     #[test]
