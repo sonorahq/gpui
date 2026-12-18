@@ -70,6 +70,7 @@ async-tungstenite = "0.33"
 backtrace = "0.3"
 bitflags = "2.6.0"
 block2 = "0.6"
+blocking = "1.6.2"
 bytemuck = "1"
 bytes = "1.0"
 cbindgen = { version = "0.29.4", default-features = false }

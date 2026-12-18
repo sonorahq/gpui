@@ -1636,6 +1636,12 @@ pub struct GpuStatsUnsupported;
 #[doc(hidden)]
 pub type RunnableVariant = Runnable<RunnableMeta>;
 
+#[cfg(not(target_family = "wasm"))]
+fn run_blocking(runnable: RunnableVariant) {
+    let _timing = crate::profiler::profile_blocking_task(runnable.metadata());
+    runnable.run();
+}
+
 #[doc(hidden)]
 pub type TimerResolutionGuard = gpui_util::Deferred<Box<dyn FnOnce() + Send>>;
 
@@ -1651,6 +1657,15 @@ pub enum TasksIncluded {
 pub trait PlatformDispatcher: Send + Sync {
     fn is_main_thread(&self) -> bool;
     fn dispatch(&self, runnable: RunnableVariant, priority: Priority);
+
+    /// Runs synchronous work separately from cooperative workers on native platforms.
+    fn dispatch_blocking(&self, runnable: RunnableVariant) {
+        cfg_select! {
+            target_family = "wasm" => self.dispatch(runnable, Priority::default()),
+            _ => blocking::unblock(move || run_blocking(runnable)).detach(),
+        }
+    }
+
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority);
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant);
 

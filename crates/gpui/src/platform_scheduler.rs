@@ -114,6 +114,10 @@ impl Scheduler for PlatformScheduler {
         self.dispatcher.dispatch(runnable, priority);
     }
 
+    fn schedule_blocking(&self, runnable: Runnable<RunnableMeta>) {
+        self.dispatcher.dispatch_blocking(runnable);
+    }
+
     fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
         self.dispatcher.spawn_realtime(f);
     }
@@ -223,6 +227,16 @@ mod tests {
         fn spawn_realtime(&self, _f: Box<dyn FnOnce() + Send>) {
             panic!("SmokeDispatcher does not implement realtime");
         }
+    }
+
+    #[test]
+    fn spawn_blocking_uses_a_separate_pool() {
+        let foreground = crate::ForegroundExecutor::new(Arc::new(SmokeDispatcher));
+        let background = foreground.background_executor();
+        let task = background.spawn_blocking(|| (std::thread::current().id(), 42));
+        let (worker, result) = futures::executor::block_on(task);
+        assert_ne!(worker, std::thread::current().id());
+        assert_eq!(result, 42);
     }
 
     #[test]

@@ -119,9 +119,17 @@ impl std::fmt::Debug for TaskTiming {
     }
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum TaskKind {
+    Cooperative,
+    #[cfg(any(test, not(target_family = "wasm")))]
+    Blocking,
+}
+
 #[doc(hidden)]
 #[derive(Debug, Copy, Clone)]
 pub struct ActiveTiming {
+    kind: TaskKind,
     pub location: &'static core::panic::Location<'static>,
     pub spawned: SpawnTime,
     pub start: Instant,
@@ -223,6 +231,7 @@ impl ThreadTaskStatistics {
                 let mut stats = std::mem::take(&mut timings.stats);
                 if let TasksIncluded::CompletedAndRunning = include_running
                     && let Some(ActiveTiming {
+                        kind,
                         location,
                         spawned,
                         start,
@@ -235,8 +244,7 @@ impl ThreadTaskStatistics {
                         start,
                         end,
                     };
-                    stats.add_runtime(timing);
-                    stats.add_yield_timing(timing);
+                    stats.record(timing, kind);
                 }
 
                 Self {
@@ -492,6 +500,15 @@ impl Default for TaskStatistics {
 }
 
 impl TaskStatistics {
+    fn record(&mut self, timing: TaskTiming, kind: TaskKind) {
+        self.add_runtime(timing);
+        match kind {
+            TaskKind::Cooperative => self.add_yield_timing(timing),
+            #[cfg(any(test, not(target_family = "wasm")))]
+            TaskKind::Blocking => (),
+        }
+    }
+
     #[inline(always)]
     fn add_yield_timing(&mut self, task: TaskTiming) {
         let yielded_after = task.poll_duration();
@@ -605,33 +622,34 @@ impl ThreadTimings {
         }
     }
 
-    #[cfg(feature = "profiler")]
+    /// Records the start of a cooperative poll.
     pub fn update_running_task(
         &mut self,
         spawned: SpawnTime,
         location: &'static std::panic::Location<'_>,
         start: Instant,
     ) {
-        if let Some(outer) = self.running.replace(ActiveTiming {
+        self.start_task(ActiveTiming {
             spawned,
             location,
+            kind: TaskKind::Cooperative,
             start,
-        }) {
+        });
+    }
+
+    #[cfg(feature = "profiler")]
+    fn start_task(&mut self, timing: ActiveTiming) {
+        if let Some(outer) = self.running.replace(timing) {
             self.suspended.push(outer);
         }
     }
     #[cfg(not(feature = "profiler"))]
-    pub fn update_running_task(
-        &mut self,
-        _: SpawnTime,
-        _: &'static std::panic::Location<'_>,
-        _: Instant,
-    ) {
-    }
+    fn start_task(&mut self, _: ActiveTiming) {}
 
     #[cfg(feature = "profiler")]
     pub fn save_task_timing(&mut self, ended: YieldTime) -> TaskTiming {
         let ActiveTiming {
+            kind,
             location,
             start,
             spawned,
@@ -647,8 +665,7 @@ impl ThreadTimings {
             start,
             end: ended,
         };
-        self.stats.add_yield_timing(timing);
-        self.stats.add_runtime(timing);
+        self.stats.record(timing, kind);
 
         if trace_enabled() {
             std::hint::cold_path(); // optimize for when the profiling is off
@@ -724,6 +741,23 @@ pub(crate) fn update_running_task_at(
     THREAD_TIMINGS.with(|timings| {
         timings.lock().update_running_task(spawned, location, start);
     });
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn profile_blocking_task(metadata: &crate::RunnableMeta) -> impl Drop + use<> {
+    THREAD_TIMINGS.with(|timings| {
+        timings.lock().start_task(ActiveTiming {
+            spawned: metadata.spawned,
+            location: metadata.location,
+            kind: TaskKind::Blocking,
+            start: Instant::now(),
+        });
+    });
+    gpui_util::defer(|| {
+        THREAD_TIMINGS.with(|timings| {
+            timings.lock().save_task_timing(YieldTime(Instant::now()));
+        });
+    })
 }
 
 #[doc(hidden)]
@@ -1761,6 +1795,65 @@ impl FrameTimingCollector {
 mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard};
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn spawn_blocking_preserves_kind_and_caller() {
+        let foreground = crate::ForegroundExecutor::new(Arc::new(crate::ThreadedDispatcher::new()));
+        let background = foreground.background_executor();
+        let line = line!() + 2;
+        let task = background
+            .spawn_blocking(|| THREAD_TIMINGS.with(|timings| timings.lock().running.unwrap()));
+        let running = futures::executor::block_on(task);
+        assert_eq!(running.kind, TaskKind::Blocking);
+        assert_eq!(running.location.file(), file!());
+        assert_eq!(running.location.line(), line);
+    }
+
+    #[test]
+    fn spawn_blocking_retains_traces_and_runtime_but_not_slow_polls() {
+        let _guard = TraceTestGuard::new();
+        let _trace = trace_scope();
+        for kind in [TaskKind::Blocking, TaskKind::Cooperative] {
+            let id = std::thread::current().id();
+            let timings = Arc::new(spin::Mutex::new(ThreadTimings::new(None, id)));
+            let start = Instant::now() - Duration::from_secs(1);
+            let timing = ActiveTiming {
+                location: std::panic::Location::caller(),
+                spawned: SpawnTime(start),
+                start,
+                kind,
+            };
+            timings.lock().start_task(timing);
+            for included in [
+                TasksIncluded::CompletedAndRunning,
+                TasksIncluded::OnlyCompleted,
+            ] {
+                if let TasksIncluded::OnlyCompleted = included {
+                    timings
+                        .lock()
+                        .save_task_timing(YieldTime(start + Duration::from_secs(1)));
+                }
+                let snapshots =
+                    ThreadTaskStatistics::collect_and_reset(vec![(id, timings.clone())], included);
+                let stats = &snapshots[0].stats;
+                assert!(
+                    stats
+                        .longest_runtimes
+                        .iter()
+                        .any(|task| task.location == timing.location)
+                );
+                assert_eq!(
+                    stats
+                        .longest_poll_times
+                        .iter()
+                        .any(|task| task.location == timing.location),
+                    kind == TaskKind::Cooperative
+                );
+            }
+            assert_eq!(timings.lock().timings.len(), 1);
+        }
+    }
 
     #[test]
     fn nested_foreground_dispatch_restores_the_outer_poll() {

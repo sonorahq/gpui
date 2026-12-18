@@ -7,6 +7,8 @@ use std::{
 
 use parking_lot::{Condvar, Mutex};
 
+#[cfg(not(target_family = "wasm"))]
+use crate::platform::run_blocking;
 use crate::{
     PlatformDispatcher, Priority, RunnableVariant, profiler,
     queue::{PriorityQueueReceiver, PriorityQueueSender},
@@ -449,6 +451,18 @@ impl PlatformDispatcher for ThreadedDispatcher {
             .unwrap_or_else(|_| panic!("threaded dispatcher workers are no longer running"));
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn dispatch_blocking(&self, runnable: RunnableVariant) {
+        let idle = self.idle.clone();
+        idle.increment();
+        let decrement = gpui_util::defer(move || idle.decrement());
+        blocking::unblock(move || {
+            let _decrement = decrement;
+            run_blocking(runnable);
+        })
+        .detach();
+    }
+
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority) {
         if let Err(error) = self.main_sender.send(priority, runnable) {
             // The main receiver lives as long as this dispatcher, so a failed
@@ -495,6 +509,32 @@ mod tests {
 
     use super::*;
     use crate::ForegroundExecutor;
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn spawn_blocking_tracks_work_until_completion_even_after_cancellation() {
+        let dispatcher = Arc::new(ThreadedDispatcher::new());
+        let foreground = ForegroundExecutor::new(dispatcher.clone());
+        let background = foreground.background_executor();
+        let (started, wait_started) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let (done, wait_done) = std::sync::mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let task = background.spawn_blocking(move || {
+            started.send(()).unwrap();
+            wait_release.recv_timeout(timeout).unwrap();
+            done.send(42).unwrap();
+        });
+        wait_started.recv_timeout(timeout).unwrap();
+        drop(task);
+        assert!(!dispatcher.is_idle());
+        background
+            .spawn(async move { release.send(()).unwrap() })
+            .detach();
+        dispatcher.run_until_idle();
+        assert_eq!(wait_done.try_recv().unwrap(), 42);
+        assert!(dispatcher.is_idle());
+    }
 
     #[test]
     fn is_idle_tracks_queued_work_but_ignores_undue_timers() {

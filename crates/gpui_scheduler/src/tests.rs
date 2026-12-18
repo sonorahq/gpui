@@ -133,6 +133,30 @@ fn test_background_executor_spawn() {
 }
 
 #[test]
+fn test_background_executor_spawn_blocking() {
+    TestScheduler::many(20, async |scheduler| {
+        let caller = std::thread::current().id();
+        let (send, receive) = std::sync::mpsc::channel();
+        let task = scheduler.background().spawn_blocking(move || {
+            assert_eq!(std::thread::current().id(), caller);
+            receive.try_recv().unwrap()
+        });
+        send.send(42).unwrap();
+        assert_eq!(task.await, 42);
+    });
+}
+
+#[test]
+fn spawn_blocking_cancelled_before_start() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let task = scheduler.background().spawn_blocking(|| {
+        panic!("cancelled work must not start");
+    });
+    drop(task);
+    scheduler.run();
+}
+
+#[test]
 fn test_dedicated_executor_spawn() {
     TestScheduler::once(async |scheduler| {
         let dedicated = DedicatedExecutor::new(&scheduler.background());

@@ -569,6 +569,17 @@ impl TestAppContext {
         self.foreground_executor.spawn(f(self.to_async()))
     }
 
+    /// Runs synchronous work on the test thread by default. If the closure must
+    /// wait for another scheduled task, call `cx.executor().allow_blocking_threads()`
+    /// first (native tests only). Enabling parking alone does not move the closure.
+    #[track_caller]
+    pub fn spawn_blocking<R: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> R + Send + 'static,
+    ) -> Task<R> {
+        self.background_executor.spawn_blocking(work)
+    }
+
     /// true if the given global is defined
     pub fn has_global<G: Global>(&self) -> bool {
         let app = self.app.borrow();
@@ -1327,6 +1338,43 @@ mod tests {
                 );
             })
         });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    async fn spawn_blocking_can_wait_for_test_thread(cx: &mut TestAppContext) {
+        let executor = cx.executor();
+        let caller = std::thread::current().id();
+        executor.allow_blocking_threads();
+        assert_eq!(
+            executor.spawn(async { std::thread::current().id() }).await,
+            caller
+        );
+        let (started, ready) = futures::channel::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker_executor = executor.clone();
+        let task = cx.spawn_blocking(move || {
+            let worker = std::thread::current().id();
+            assert!(!worker_executor.is_main_thread());
+            started.send(worker).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        });
+        executor.forbid_blocking_threads();
+        assert_ne!(ready.await.unwrap(), caller);
+        assert_eq!(
+            cx.spawn_blocking(|| std::thread::current().id()).await,
+            caller
+        );
+        release.send(42).unwrap();
+        assert_eq!(task.await, 42);
+
+        executor.allow_parking();
+        assert_eq!(
+            cx.spawn_blocking(|| std::thread::current().id()).await,
+            caller
+        );
+        executor.forbid_parking();
     }
 
     #[gpui::test]

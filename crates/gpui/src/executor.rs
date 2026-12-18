@@ -2,7 +2,7 @@ use crate::{ActivityGuard, App, PlatformDispatcher, platform_scheduler::Platform
 use futures::{FutureExt as _, future::LocalBoxFuture};
 use gpui_scheduler::{Scheduler, SystemTime};
 use gpui_util::{TryFutureExt, TryFutureExtBacktrace};
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{fmt, future::Future, sync::Arc, time::Duration};
 
 pub use gpui_scheduler::{
     DedicatedBuilder, DedicatedExecutor, FallibleTask, Instant,
@@ -15,6 +15,12 @@ pub use gpui_scheduler::{
 pub struct BackgroundExecutor {
     inner: gpui_scheduler::BackgroundExecutor,
     dispatcher: Arc<dyn PlatformDispatcher>,
+}
+
+impl fmt::Debug for BackgroundExecutor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackgroundExecutor").finish_non_exhaustive()
+    }
 }
 
 /// A pointer to the executor that is currently running,
@@ -139,6 +145,26 @@ impl BackgroundExecutor {
         self.inner.spawn(future.boxed())
     }
 
+    /// Runs synchronous work on a process-wide native pool separate from async workers.
+    /// Use this for blocking I/O, not to bound the parallelism of CPU-intensive work.
+    /// Dropping the task cannot interrupt a closure that has started.
+    ///
+    /// On the web this uses the regular background queue. Without web workers,
+    /// the closure blocks the UI while it runs.
+    ///
+    /// In deterministic tests the closure runs on the test scheduler's thread by default.
+    /// A blocking receive from a task on that scheduler can deadlock because the
+    /// sender cannot run until the closure returns. Await the input before calling
+    /// `spawn_blocking`, or call `allow_blocking_threads()` in native tests that
+    /// require concurrency.
+    #[track_caller]
+    pub fn spawn_blocking<R>(&self, work: impl FnOnce() -> R + Send + 'static) -> Task<R>
+    where
+        R: Send + 'static,
+    {
+        self.inner.spawn_blocking(work)
+    }
+
     /// Enqueues the given future to be run to completion on a background thread with the given priority.
     ///
     /// When `Priority::RealtimeAudio` is used, the task runs on a dedicated thread with
@@ -210,7 +236,26 @@ impl BackgroundExecutor {
         self.test_scheduler().run();
     }
 
-    /// In tests, prevents `run_until_parked` from panicking if there are outstanding tasks.
+    /// Runs subsequent [`Self::spawn_blocking`] closures on the native blocking pool
+    /// for all executors sharing this test scheduler. Other tasks stay on the test thread.
+    ///
+    /// Worker completion order is not deterministic. Await the returned tasks;
+    /// [`Self::run_until_parked`] does not wait for external work. No separate
+    /// call to [`Self::allow_parking`] is needed.
+    #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
+    pub fn allow_blocking_threads(&self) {
+        self.test_scheduler().allow_blocking_threads();
+    }
+
+    /// Restores test-thread execution for new blocking work without cancelling
+    /// closures already submitted by [`Self::spawn_blocking`].
+    #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
+    pub fn forbid_blocking_threads(&self) {
+        self.test_scheduler().forbid_blocking_threads();
+    }
+
+    /// Allows the test scheduler to wait for external wakeups. This does not
+    /// move [`Self::spawn_blocking`] work off the test thread.
     #[cfg(any(test, feature = "test-support"))]
     pub fn allow_parking(&self) {
         self.test_scheduler().allow_parking();

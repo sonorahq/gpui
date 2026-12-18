@@ -120,6 +120,11 @@ pub trait Scheduler: Send + Sync {
         priority: Priority,
     );
 
+    /// Enqueues synchronous work that may occupy a worker until it returns.
+    /// Use a separate blocking pool where available. Single-threaded schedulers
+    /// can explicitly delegate to [`Self::schedule_background`].
+    fn schedule_blocking(&self, runnable: Runnable<RunnableMeta>);
+
     /// Spawn a closure on a dedicated realtime thread for audio processing.
     fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>);
 

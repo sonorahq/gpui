@@ -339,13 +339,46 @@ impl BackgroundExecutor {
         if priority == Priority::RealtimeAudio {
             return self.spawn_realtime(future);
         }
-        let schedule = self.schedule_with_priority(priority);
-        let location = Location::caller();
+        self.spawn_with_dispatch(future, move |scheduler, runnable| {
+            scheduler.schedule_background_with_priority(runnable, priority);
+        })
+    }
+
+    /// Runs synchronous work through [`Scheduler::schedule_blocking`].
+    /// Dropping the task cannot interrupt a closure that has started.
+    ///
+    /// [`TestScheduler`](crate::TestScheduler) queues the closure on its own thread by default.
+    /// A synchronous wait for another task or timer on that scheduler can deadlock.
+    /// Await dependencies first, or opt into `TestScheduler::allow_blocking_threads`
+    /// in native tests that require concurrency.
+    #[track_caller]
+    pub fn spawn_blocking<R: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> R + Send + 'static,
+    ) -> Task<R> {
+        self.spawn_with_dispatch(async move { work() }, |scheduler, runnable| {
+            scheduler.schedule_blocking(runnable);
+        })
+    }
+
+    #[track_caller]
+    fn spawn_with_dispatch<F>(
+        &self,
+        future: F,
+        dispatch: impl Fn(&dyn Scheduler, Runnable<RunnableMeta>) + Send + Sync + 'static,
+    ) -> Task<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let scheduler = Arc::downgrade(&self.scheduler);
+        let schedule = move |runnable| {
+            if let Some(scheduler) = scheduler.upgrade() {
+                dispatch(scheduler.as_ref(), runnable);
+            }
+        };
         let (runnable, task) = async_task::Builder::new()
-            .metadata(RunnableMeta {
-                location,
-                spawned: crate::SpawnTime(Instant::now()),
-            })
+            .metadata(RunnableMeta::new_with_callers_location())
             .spawn(move |_| future, schedule);
         runnable.schedule();
         Task(TaskState::Spawned(task))
@@ -427,18 +460,6 @@ impl BackgroundExecutor {
     /// Returns a builder for dedicated work, which can name the thread it runs on.
     pub fn dedicated(&self) -> DedicatedBuilder {
         DedicatedBuilder::new(self.scheduler.clone())
-    }
-
-    fn schedule_with_priority(
-        &self,
-        priority: Priority,
-    ) -> impl Fn(Runnable<RunnableMeta>) + Send + Sync + 'static {
-        let scheduler = Arc::downgrade(&self.scheduler);
-        move |runnable| {
-            if let Some(scheduler) = scheduler.upgrade() {
-                scheduler.schedule_background_with_priority(runnable, priority);
-            }
-        }
     }
 }
 
