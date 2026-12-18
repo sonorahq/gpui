@@ -523,8 +523,59 @@ pub struct DismissEvent;
 
 type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
 
-pub(crate) type AnyMouseListener =
-    Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
+pub(crate) enum AnyMouseListener {
+    Window(Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App)>),
+    Element(Box<ElementMouseListener>),
+}
+
+/// Keep the hitbox in the callback's allocation. It becomes available at paint,
+/// when the listener moves from the element into the rendered frame.
+pub(crate) struct ElementMouseListener<
+    F: ?Sized = dyn Fn(&dyn Any, DispatchPhase, &Hitbox, &mut Window, &mut App),
+> {
+    hitbox: Option<Hitbox>,
+    callback: F,
+}
+
+impl ElementMouseListener {
+    pub(crate) fn new<E: MouseEvent>(
+        listener: impl Fn(&E, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static,
+    ) -> Box<Self> {
+        Box::new(ElementMouseListener {
+            hitbox: None,
+            callback: move |event: &dyn Any,
+                            phase,
+                            hitbox: &Hitbox,
+                            window: &mut Window,
+                            cx: &mut App| {
+                if let Some(event) = event.downcast_ref() {
+                    listener(event, phase, hitbox, window, cx);
+                }
+            },
+        })
+    }
+}
+
+impl AnyMouseListener {
+    fn dispatch(
+        &mut self,
+        event: &dyn Any,
+        phase: DispatchPhase,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match self {
+            Self::Window(listener) => listener(event, phase, window, cx),
+            Self::Element(listener) => {
+                let hitbox = listener
+                    .hitbox
+                    .as_ref()
+                    .expect("listener registered without a hitbox");
+                (listener.callback)(event, phase, hitbox, window, cx);
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct CursorStyleRequest {
@@ -6286,13 +6337,27 @@ impl Window {
             .records
             .current()
             .mouse_listeners
-            .push(Box::new(
+            .push(AnyMouseListener::Window(Box::new(
                 move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
                     if let Some(event) = event.downcast_ref() {
                         listener(event, phase, window, cx)
                     }
                 },
-            ));
+            )));
+    }
+
+    pub(crate) fn on_element_mouse_event(
+        &mut self,
+        hitbox: &Hitbox,
+        mut listener: Box<ElementMouseListener>,
+    ) {
+        self.invalidator.debug_assert_paint();
+        listener.hitbox = Some(hitbox.clone());
+        self.rendered_frame
+            .records
+            .current()
+            .mouse_listeners
+            .push(AnyMouseListener::Element(listener));
     }
 
     /// Register a key event listener on this node for the next frame. The type of event
@@ -6819,7 +6884,7 @@ impl Window {
                 };
                 let end = (child.offset as usize).min(listeners.len());
                 for listener in &mut listeners[start..end] {
-                    listener(event, DispatchPhase::Capture, self, cx);
+                    listener.dispatch(event, DispatchPhase::Capture, self, cx);
                     if !cx.is_propagating() {
                         break 'dispatch;
                     }
@@ -6831,7 +6896,7 @@ impl Window {
                 }
             }
             for listener in &mut listeners[start..] {
-                listener(event, DispatchPhase::Capture, self, cx);
+                listener.dispatch(event, DispatchPhase::Capture, self, cx);
                 if !cx.is_propagating() {
                     break;
                 }
@@ -6862,7 +6927,7 @@ impl Window {
                 };
                 let start = (child.offset as usize).min(end);
                 for listener in listeners[start..end].iter_mut().rev() {
-                    listener(event, DispatchPhase::Bubble, self, cx);
+                    listener.dispatch(event, DispatchPhase::Bubble, self, cx);
                     if !cx.is_propagating() {
                         break 'dispatch;
                     }
@@ -6874,7 +6939,7 @@ impl Window {
                 }
             }
             for listener in listeners[..end].iter_mut().rev() {
-                listener(event, DispatchPhase::Bubble, self, cx);
+                listener.dispatch(event, DispatchPhase::Bubble, self, cx);
                 if !cx.is_propagating() {
                     break;
                 }

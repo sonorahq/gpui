@@ -18,7 +18,9 @@
 use crate::{
     AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, Hitbox,
     ImageCacheProvider, InspectorElementId, InteractiveElement, Interactivity, LayoutId,
-    ParentElement, Pixels, Point, StyleRefinement, Styled, Window, point,
+    ParentElement, Pixels, Point, StyleRefinement, Styled, Window,
+    element::{ElementBox, element_box},
+    point,
 };
 use smallvec::SmallVec;
 
@@ -30,14 +32,8 @@ type StackSafe<T> = T;
 /// Construct a new [`Div`] element
 #[track_caller]
 pub fn div() -> Div {
-    #[allow(unused_mut)]
-    let mut interactivity = InteractivityBox::new();
-    #[cfg(any(feature = "inspector", debug_assertions))]
-    {
-        interactivity.source_location = Some(core::panic::Location::caller());
-    }
     Div {
-        interactivity,
+        interactivity: Interactivity::boxed(),
         children: SmallVec::default(),
         prepaint_listener: None,
         image_cache: None,
@@ -45,59 +41,18 @@ pub fn div() -> Div {
     }
 }
 
-/// Where a [`Div`]'s [`Interactivity`] lives. Divs built while a frame is drawn, which is
-/// nearly all of them, use the element arena so they don't each cost a heap allocation;
-/// the arena outlives every element built during the frame.
-enum InteractivityBox {
-    Arena(crate::arena::ArenaBox<Interactivity>),
-    Heap(Box<Interactivity>),
-}
-
-impl InteractivityBox {
-    /// Builds the `Interactivity` in place, since moving one in would copy over a kilobyte.
-    #[inline]
-    fn new() -> Self {
-        if crate::window::draw_in_progress() {
-            Self::Arena(crate::window::with_element_arena(|arena| {
-                arena.alloc(Interactivity::default)
-            }))
-        } else {
-            Self::Heap(Box::default())
-        }
-    }
-}
-
-impl std::ops::Deref for InteractivityBox {
-    type Target = Interactivity;
-
-    #[inline]
-    fn deref(&self) -> &Interactivity {
-        match self {
-            Self::Arena(interactivity) => interactivity,
-            Self::Heap(interactivity) => interactivity,
-        }
-    }
-}
-
-impl std::ops::DerefMut for InteractivityBox {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Interactivity {
-        match self {
-            Self::Arena(interactivity) => interactivity,
-            Self::Heap(interactivity) => interactivity,
-        }
-    }
-}
+type PrepaintListener = dyn Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App);
+type PrepaintOrder = dyn Fn(&mut Window, &mut App) -> SmallVec<[usize; 8]>;
 
 /// A [`Div`] element, the all-in-one element for building complex UIs in GPUI
 pub struct Div {
     // Kept out of line because builder methods move the `Div` by value on every call,
     // and `Interactivity` is over a kilobyte.
-    interactivity: InteractivityBox,
+    interactivity: ElementBox<Interactivity>,
     children: SmallVec<[StackSafe<AnyElement>; 2]>,
-    prepaint_listener: Option<Box<dyn Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static>>,
-    image_cache: Option<Box<dyn ImageCacheProvider>>,
-    prepaint_order_fn: Option<Box<dyn Fn(&mut Window, &mut App) -> SmallVec<[usize; 8]>>>,
+    prepaint_listener: Option<ElementBox<PrepaintListener>>,
+    image_cache: Option<ElementBox<dyn ImageCacheProvider>>,
+    prepaint_order_fn: Option<ElementBox<PrepaintOrder>>,
 }
 
 impl Div {
@@ -107,13 +62,13 @@ impl Div {
         mut self,
         listener: impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.prepaint_listener = Some(Box::new(listener));
+        self.prepaint_listener = Some(element_box!(listener, PrepaintListener));
         self
     }
 
     /// Add an image cache at the location of this div in the element tree.
     pub fn image_cache(mut self, cache: impl ImageCacheProvider) -> Self {
-        self.image_cache = Some(Box::new(cache));
+        self.image_cache = Some(element_box!(cache, dyn ImageCacheProvider));
         self
     }
 
@@ -129,7 +84,7 @@ impl Div {
         mut self,
         order_fn: impl Fn(&mut Window, &mut App) -> SmallVec<[usize; 8]> + 'static,
     ) -> Self {
-        self.prepaint_order_fn = Some(Box::new(order_fn));
+        self.prepaint_order_fn = Some(element_box!(order_fn, PrepaintOrder));
         self
     }
 }

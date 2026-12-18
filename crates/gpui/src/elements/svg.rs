@@ -7,13 +7,14 @@ use std::{
 use crate::{
     App, Asset, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement,
     Interactivity, LayoutId, ParsedSvg, Pixels, SharedString, StyleRefinement, Styled,
-    TimedTransformation, Transformation, Window, scene::SpriteAnimation, svg_renderer::SvgContent,
+    TimedTransformation, Transformation, Window, element::ElementBox, scene::SpriteAnimation,
+    svg_renderer::SvgContent,
 };
 use gpui_util::ResultExt;
 
 /// An SVG element.
 pub struct Svg {
-    interactivity: Interactivity,
+    interactivity: ElementBox<Interactivity>,
     transformation: Option<TimedTransformation>,
     path: Option<SharedString>,
     external_path: Option<SharedString>,
@@ -25,7 +26,7 @@ pub struct Svg {
 #[track_caller]
 pub fn svg() -> Svg {
     Svg {
-        interactivity: Interactivity::new(),
+        interactivity: Interactivity::boxed(),
         transformation: None,
         path: None,
         external_path: None,

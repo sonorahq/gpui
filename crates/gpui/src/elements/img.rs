@@ -2,7 +2,7 @@ use crate::{
     AnyElement, AnyImageCache, App, Bounds, DefiniteLength, Element, ElementId, Entity,
     GlobalElementId, Hitbox, ImageCache, ImageSource, InspectorElementId, InteractiveElement,
     Interactivity, LayoutId, Length, ObjectFit, Pixels, Stateful, StatefulInteractiveElement,
-    StyleRefinement, Styled, Task, Window, px,
+    StyleRefinement, Styled, Task, Window, element::ElementBox, px,
 };
 use gpui_scheduler::Instant;
 use gpui_util::ResultExt;
@@ -79,7 +79,7 @@ impl StyledImage for Stateful<Img> {
 
 /// An image element.
 pub struct Img {
-    interactivity: Interactivity,
+    interactivity: ElementBox<Interactivity>,
     source: ImageSource,
     style: ImageStyle,
     image_cache: Option<AnyImageCache>,
@@ -89,7 +89,7 @@ pub struct Img {
 #[track_caller]
 pub fn img(source: impl Into<ImageSource>) -> Img {
     Img {
-        interactivity: Interactivity::new(),
+        interactivity: Interactivity::boxed(),
         source: source.into(),
         style: ImageStyle::default(),
         image_cache: None,

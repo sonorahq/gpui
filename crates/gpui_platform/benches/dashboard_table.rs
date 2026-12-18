@@ -380,6 +380,79 @@ fn table(scenario: &Scenario, cx: &mut BenchAppContext) {
     let _ = renders;
 }
 
+struct InteractiveRows {
+    count: usize,
+    painted: std::rc::Rc<std::cell::Cell<usize>>,
+    hovered: Option<usize>,
+}
+
+impl Render for InteractiveRows {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.painted.set(0);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .image_cache(gpui::retain_all("rows"))
+            .children((0..self.count).map(|index| {
+                let painted = self.painted.clone();
+                div()
+                    .flex_none()
+                    .w_full()
+                    .h(px(20.))
+                    .on_mouse_move(cx.listener(move |rows, _, _, _| rows.hovered = Some(index)))
+                    .on_children_prepainted(move |bounds, _, _| {
+                        assert_eq!(bounds.len(), 1, "row {index}");
+                    })
+                    .with_dynamic_prepaint_order(move |_, _| {
+                        std::hint::black_box(index);
+                        [0].into_iter().collect()
+                    })
+                    .child(
+                        gpui::canvas(
+                            move |_, _, _| index,
+                            move |bounds, row, window, _| {
+                                assert_eq!(painted.get(), row);
+                                painted.set(row + 1);
+                                window.paint_quad(gpui::fill(bounds, rgb(0x446688)));
+                            },
+                        )
+                        .size_full(),
+                    )
+            }))
+    }
+}
+
+#[gpui::bench(inputs = [30usize, 300, 3000], input_name = "rows", group = "InteractiveRows")]
+fn interactive_rows(count: &usize, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    window.simulate_resize(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)));
+    let rows = window.update(|window, cx| {
+        window.replace_root(cx, |_, _| InteractiveRows {
+            count: *count,
+            painted: Default::default(),
+            hovered: None,
+        })
+    });
+    cx.run_until_idle();
+    cx.bench_renderer(rows.clone(), |_, window, cx| {
+        window.refresh();
+        cx.notify();
+    });
+    window.update(|window, cx| {
+        assert_eq!(rows.read(cx).painted.get(), *count);
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(10.), px(50.)),
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+        assert_eq!(rows.read(cx).hovered, Some(2));
+    });
+}
+
 gpui::bench_group! {
     name = benches;
     config = criterion::Criterion::default()
@@ -387,6 +460,6 @@ gpui::bench_group! {
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(2))
         .without_plots();
-    targets = table
+    targets = table, interactive_rows
 }
 gpui::bench_main!(benches);

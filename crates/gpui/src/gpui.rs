@@ -171,14 +171,14 @@ pub use elements::{
     Anchored, AnchoredFitMode, AnchoredPositionMode, AnchoredState, Animation, AnimationElement,
     AnimationExt, Canvas, ContainerQuery, Deferred, DeferredScrollToItem, Div, DivFrameState,
     DivInspectorState, DragMoveEvent, ElementClickedState, ElementHoverState, FollowMode,
-    GroupStyle, HoverListenerMode, ImageCacheElement, ImageStyle, Img, ImgLayoutState,
-    InteractiveElement, InteractiveElementState, InteractiveText, Interactivity, ItemSize,
-    LOADING_DELAY, List, ListAlignment, ListHorizontalSizingBehavior, ListMeasuringBehavior,
-    ListOffset, ListPrepaintState, ListScrollEvent, ListSizingBehavior, ListState, ScrollAnchor,
-    ScrollHandle, ScrollStrategy, SpringAnimationElement, Stateful, StatefulInteractiveElement,
-    StyledImage, StyledText, Surface, SurfaceSource, Svg, Text, TextLayout, UniformList,
-    UniformListDecoration, UniformListFrameState, UniformListScrollHandle, UniformListScrollState,
-    anchored, canvas, container_query, deferred, div, image_cache, img, list, svg, uniform_list,
+    HoverListenerMode, ImageCacheElement, ImageStyle, Img, ImgLayoutState, InteractiveElement,
+    InteractiveElementState, InteractiveText, Interactivity, ItemSize, LOADING_DELAY, List,
+    ListAlignment, ListHorizontalSizingBehavior, ListMeasuringBehavior, ListOffset,
+    ListPrepaintState, ListScrollEvent, ListSizingBehavior, ListState, ScrollAnchor, ScrollHandle,
+    ScrollStrategy, SpringAnimationElement, Stateful, StatefulInteractiveElement, StyledImage,
+    StyledText, Surface, SurfaceSource, Svg, Text, TextLayout, UniformList, UniformListDecoration,
+    UniformListFrameState, UniformListScrollHandle, UniformListScrollState, anchored, canvas,
+    container_query, deferred, div, image_cache, img, list, svg, uniform_list,
 };
 pub use executor::{
     BackgroundExecutor, DedicatedBuilder, DedicatedExecutor, FallibleTask, ForegroundExecutor,
@@ -208,6 +208,19 @@ pub use inspector::InspectorElementId;
 pub use inspector::{Inspector, InspectorElementPath, InspectorRenderer, inspector_reflection};
 #[expect(deprecated)]
 pub use interactive::ScrollWheelEvent;
+
+/// A group identifier and its style refinement.
+#[deprecated(
+    since = "0.4.0",
+    note = "use the group styling methods on elements instead"
+)]
+pub struct GroupStyle {
+    /// The identifier for this group.
+    pub group: SharedString,
+    /// The style applied to the group's children.
+    pub style: Box<StyleRefinement>,
+}
+
 pub use interactive::{
     BackGestureEvent, BackGesturePhase, ClickEvent, ExternalDragPayload, ExternalPaths,
     FileDragPaths, FileDropEvent, GestureEvent, InputEvent, KeyDownEvent, KeyEvent, KeyUpEvent,
