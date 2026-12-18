@@ -585,6 +585,15 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Uniformly fades this element and its subtree as one composited layer (`0.0..=1.0`) rather
+    /// than fading each primitive individually, so overlapping shapes and joined glyphs never
+    /// double-blend against one another.
+    fn layer_opacity(mut self, opacity: f32) -> Self {
+        assert!(opacity.is_finite(), "layer opacity must be finite");
+        self.style().filter.get_or_insert_default().opacity = Some(opacity.clamp(0.0, 1.0));
+        self
+    }
+
     /// Translates this element and its subtree as one composited image without changing layout or
     /// hitboxes. Fractional values are preserved by the compositor, making this suitable for the
     /// presentation position of a spring animation.

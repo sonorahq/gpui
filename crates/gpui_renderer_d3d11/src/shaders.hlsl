@@ -1631,6 +1631,7 @@ struct FilterParams {
     float corner_smoothing;
     // The texel of the texture a blur pass reads where the part it may read starts.
     float2 start;
+    float opacity;
 };
 
 struct FilterVertexOutput {
@@ -1871,5 +1872,5 @@ float4 mask_fragment(FilterFragmentInput input): SV_Target {
     // lies past it. A pixel centre of an untransformed layer is already inside and does not move.
     float2 low = max(floor(source_start), float2(0.0, 0.0)) + 0.5;
     float2 high = min(ceil(source_end), global_viewport_size) - 0.5;
-    return mask_sample(source_point, params.scale, low, max(low, high)) * coverage * fade;
+    return mask_sample(source_point, params.scale, low, max(low, high)) * coverage * fade * params.opacity;
 }

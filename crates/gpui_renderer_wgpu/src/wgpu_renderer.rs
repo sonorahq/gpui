@@ -329,8 +329,9 @@ struct MaskParams {
     corners: [f32; 4],
     /// How far the corners of `clip` are smoothed towards a squircle.
     corner_smoothing: f32,
-    /// Puts `texture_origin` on the eight byte boundary the shader reads it at.
-    pad_texture: f32,
+    /// Uniform opacity applied when compositing the layer (`0.0..=1.0`), occupying the padding
+    /// slot before `texture_origin`.
+    opacity: f32,
     /// Where the sampled texture starts in the frame, in device pixels.
     texture_origin: [f32; 2],
     /// The size of the sampled texture in texels: the frame's for a layer's own target, the
@@ -2038,6 +2039,7 @@ impl WgpuRendererCore {
                 source_bounds: bounds,
                 fade_bounds: bounds,
                 scale: 1.,
+                opacity: 1.,
                 texture_size: [bounds[2], bounds[3]],
                 ..Default::default()
             },
@@ -6351,7 +6353,7 @@ fn mask_params(
             layer.filter.corners.bottom_left.0,
         ],
         corner_smoothing: layer.filter.corner_smoothing,
-        pad_texture: 0.,
+        opacity: layer.filter.opacity,
         texture_origin: [0., 0.],
         texture_size: [frame_size.0 as f32, frame_size.1 as f32],
     }
@@ -7463,6 +7465,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(MaskParams, clip), 72);
         assert_eq!(std::mem::offset_of!(MaskParams, corners), 88);
         assert_eq!(std::mem::offset_of!(MaskParams, corner_smoothing), 104);
+        assert_eq!(std::mem::offset_of!(MaskParams, opacity), 108);
         assert_eq!(std::mem::offset_of!(MaskParams, texture_origin), 112);
         assert_eq!(std::mem::offset_of!(MaskParams, texture_size), 120);
     }

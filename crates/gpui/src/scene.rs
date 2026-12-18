@@ -2291,7 +2291,7 @@ impl LayerEffect {
     pub fn can_merge_with(&self, next: &Self) -> bool {
         self.filter == next.filter
             && self.parent == next.parent
-            && !next.filter.masks()
+            && !next.filter.masks_edges()
             && !self.filter.transforms()
     }
 }
@@ -2320,6 +2320,8 @@ pub struct Filter {
     pub corners: Corners<ScaledPixels>,
     /// How far the corners of `clip` are smoothed towards a squircle, from 0 to 1, as on a quad.
     pub corner_smoothing: f32,
+    /// Uniform opacity applied when compositing the layer (`0.0..=1.0`).
+    pub opacity: f32,
 }
 
 /// The widest blur, as a standard deviation in scaled pixels, that runs as a gaussian at full
@@ -2471,6 +2473,7 @@ impl Default for Filter {
             clip: Bounds::default(),
             corners: Corners::default(),
             corner_smoothing: 0.0,
+            opacity: 1.0,
         }
     }
 }
@@ -2489,9 +2492,16 @@ impl Filter {
             || self.corners.bottom_left.0 > 0.
     }
 
-    /// Whether the layer goes back through a mask, for an edge fade or rounded corners.
-    pub fn masks(&self) -> bool {
+    /// Whether the layer fades or clips its edges against each element's own bounds, which keeps
+    /// neighbouring layers from merging into one composite.
+    pub fn masks_edges(&self) -> bool {
         self.fades() || self.rounds()
+    }
+
+    /// Whether the layer goes back through a mask shader, for an edge fade, rounded corners or
+    /// uniform layer opacity.
+    pub fn masks(&self) -> bool {
+        self.masks_edges() || self.opacity < 1.0
     }
 
     /// Whether the layer has to go through the blur passes.
@@ -2586,6 +2596,30 @@ mod layer_filter_tests {
         };
         assert!(!translated.is_noop());
         assert!(translated.transforms());
+    }
+
+    #[test]
+    fn filter_opacity_uses_mask_without_blocking_sibling_merge() {
+        let opaque = Filter::default();
+        assert!(opaque.is_noop());
+        assert!(!opaque.masks());
+
+        let translucent = Filter {
+            opacity: 0.56,
+            ..Default::default()
+        };
+        assert!(!translucent.is_noop());
+        assert!(translucent.masks());
+        assert!(!translucent.masks_edges());
+
+        let mut scene = Scene::default();
+        let bounds = rect(0.0, 0.0, 200.0, 40.0);
+        let mask = rect(0.0, 0.0, 400.0, 400.0);
+        scene.push_filter(bounds, origin(100.0, 20.0), mask, translucent);
+        scene.pop_filter();
+        scene.push_filter(bounds, origin(100.0, 20.0), mask, translucent);
+        scene.pop_filter();
+        assert!(scene.effects[0].can_merge_with(&scene.effects[1]));
     }
 
     #[test]

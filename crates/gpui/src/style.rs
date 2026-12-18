@@ -527,6 +527,8 @@ pub struct LayerFilter {
     /// `(0, 0)` is its top left corner, `(1, 1)` its bottom right. Defaults to
     /// the centre.
     pub scale_origin: Option<Point<f32>>,
+    /// Uniformly fades the composited layer (`0.0..=1.0`). Defaults to `1.0`.
+    pub opacity: Option<f32>,
     /// Clip the layer to the element's bounds and its rounded corners. An element without
     /// rounded corners paints as it would without the layer.
     pub clip_corners: bool,
@@ -542,6 +544,7 @@ impl LayerFilter {
             && self.fade_right.is_none()
             && !self.clip_corners
             && self.scale.is_none_or(|scale| scale == 1.0)
+            && self.opacity.is_none_or(|opacity| opacity >= 1.0)
             && self
                 .translate
                 .is_none_or(|translate| translate == Point::default())
@@ -1545,6 +1548,15 @@ mod tests {
     fn layer_scale_builder_sets_a_paint_filter() {
         let refinement = StyleRefinement::default().layer_scale(0.9973);
         assert_eq!(refinement.filter.unwrap().scale, Some(0.9973));
+    }
+
+    #[test]
+    fn layer_opacity_builder_sets_and_clamps_filter_opacity() {
+        let refinement = StyleRefinement::default().layer_opacity(0.56);
+        assert_eq!(refinement.filter.unwrap().opacity, Some(0.56));
+        let clamped = StyleRefinement::default().layer_opacity(1.5);
+        assert_eq!(clamped.filter.unwrap().opacity, Some(1.0));
+        assert!(clamped.filter.unwrap().is_none());
     }
 
     #[test]

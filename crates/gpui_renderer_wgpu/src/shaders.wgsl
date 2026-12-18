@@ -1922,6 +1922,7 @@ struct Mask {
     clip: Bounds,
     corners: Corners,
     corner_smoothing: f32,
+    opacity: f32,
     // Where the sampled texture starts in the frame, and its size in texels. A layer's own target
     // holds the whole frame, a kept copy of a blurred layer only the part its composite reads.
     texture_origin: vec2<f32>,
@@ -2091,5 +2092,5 @@ fn mask_coverage(mask: Mask, destination_point: vec2<f32>, source_point: vec2<f3
         fade *= saturate(0.5 - outside * mask.scale);
     }
 
-    return coverage * fade;
+    return coverage * fade * mask.opacity;
 }

@@ -273,10 +273,12 @@ struct FilterParams {
     /// The texel of the texture a blur pass reads where the part it may read starts, as `end`
     /// ends it.
     start: [f32; 2],
+    /// Uniform opacity applied when compositing the layer (`0.0..=1.0`).
+    opacity: f32,
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<FilterParams>() == 33 * std::mem::size_of::<f32>());
+    assert!(std::mem::size_of::<FilterParams>() == 34 * std::mem::size_of::<f32>());
     assert!(std::mem::offset_of!(FilterParams, source_bounds) == 0);
     assert!(std::mem::offset_of!(FilterParams, fade_bounds) == 16);
     assert!(std::mem::offset_of!(FilterParams, direction) == 32);
@@ -293,6 +295,7 @@ const _: () = {
     assert!(std::mem::offset_of!(FilterParams, corners) == 104);
     assert!(std::mem::offset_of!(FilterParams, corner_smoothing) == 120);
     assert!(std::mem::offset_of!(FilterParams, start) == 124);
+    assert!(std::mem::offset_of!(FilterParams, opacity) == 132);
 };
 
 #[derive(Clone, Copy)]
@@ -649,6 +652,7 @@ impl D3D11Renderer {
             clip: layer.filter.clip,
             corners: layer.filter.corners,
             corner_smoothing: layer.filter.corner_smoothing,
+            opacity: layer.filter.opacity,
             ..Default::default()
         }];
 
@@ -935,6 +939,7 @@ impl D3D11Renderer {
             source_bounds: bounds,
             fade_bounds: bounds,
             scale: 1.,
+            opacity: 1.,
             ..Default::default()
         }];
         unsafe {
