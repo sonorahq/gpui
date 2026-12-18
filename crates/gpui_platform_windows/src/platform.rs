@@ -698,6 +698,33 @@ impl Platform for WindowsPlatform {
         )
     }
 
+    fn debug_state(&self) -> serde_json::Value {
+        // SAFETY: Only compare the foreground HWND with our registered windows.
+        let foreground = unsafe { GetForegroundWindow() };
+        let mut registered_window_ids = Vec::new();
+        self.inner.windows.for_each_live_inner(|window| {
+            registered_window_ids.push(window.handle.window_id().as_u64());
+        });
+        let state = &self.inner.state;
+        let graphics = state.graphics.try_borrow().ok();
+        let vsync_running = state
+            .vsync
+            .try_borrow()
+            .ok()
+            .map(|worker| worker.as_ref().is_some_and(|worker| !worker.is_stopped()));
+        serde_json::json!({
+            "registered_window_ids": registered_window_ids,
+            "foreground_window_id": self.inner.windows.get(foreground)
+                .map(|window| window.handle.window_id().as_u64()),
+            "window_resources": self.window_resources.is_some(),
+            "graphics_available": graphics.as_deref().map(Option::is_some),
+            "direct_composition": graphics.as_deref().and_then(Option::as_ref)
+                .map(WindowGraphics::uses_direct_composition),
+            "vsync_running": vsync_running,
+            "shutting_down": self.inner.shutting_down.get(),
+        })
+    }
+
     fn open_window(
         &self,
         handle: AnyWindowHandle,
@@ -1762,6 +1789,22 @@ mod tests {
     use windows::core::{PCWSTR, PWSTR};
 
     use super::{encode_restart_arguments, username_and_password};
+
+    #[test]
+    fn debug_state_without_window_resources() -> anyhow::Result<()> {
+        use gpui::Platform;
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let snapshot = platform.debug_state();
+        assert_eq!(snapshot["window_resources"], false);
+        assert_eq!(snapshot["graphics_available"], false);
+        assert_eq!(snapshot["vsync_running"], false);
+        assert_eq!(snapshot["registered_window_ids"], serde_json::json!([]));
+
+        let _graphics = platform.inner.state.graphics.borrow_mut();
+        assert!(platform.debug_state()["graphics_available"].is_null());
+        Ok(())
+    }
 
     #[test]
     fn foreground_wakes_coalesce_across_resize_and_repost_after_yield() -> anyhow::Result<()> {

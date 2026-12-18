@@ -6,7 +6,7 @@ mod registry;
 
 use std::{
     cell::{Cell, RefCell},
-    num::NonZeroIsize,
+    num::{NonZeroIsize, NonZeroU32},
     path::PathBuf,
     rc::{Rc, Weak},
     str::FromStr,
@@ -1087,6 +1087,84 @@ impl Drop for WindowsWindow {
 }
 
 impl PlatformWindow for WindowsWindow {
+    fn debug_state(&self) -> serde_json::Value {
+        let state = &self.state;
+        let restore = state.restore.get().map(|restore| {
+            let (mode, frame) = match restore {
+                Restore::Maximized(frame) => ("maximized", frame),
+                Restore::Fullscreen { frame, style: _ } => ("fullscreen", frame),
+            };
+            serde_json::json!({
+                "mode": mode,
+                "frame": frame.bounds,
+                "capture_scale": frame.capture_scale,
+            })
+        });
+        let display = state.display.get();
+        let cached = serde_json::json!({
+            "frame": state.frame.get(),
+            "client_size": state.client_size.get(),
+            "scale_factor": state.scale_factor.get(),
+            "monitor_bounds": display.physical_bounds(),
+            "restore": restore,
+            "last_visibility": state.last_visibility.get().map(|value| format!("{value:?}")),
+            "frame_requested": state.frame_requested.load(Ordering::Relaxed),
+            "force_render_pending": state.force_render_pending.get(),
+        });
+        let hwnd = self.hwnd;
+        let native = (!self.destroyed.get()).then(|| {
+            let placement = state.placement().ok().map(|placement| {
+                serde_json::json!({
+                    "show_cmd": placement.showCmd,
+                    "flags": placement.flags.0,
+                    "normal_position": rect_bounds(placement.rcNormalPosition),
+                })
+            });
+            let mut client = RECT::default();
+            // SAFETY: These queries run on the HWND's owner thread. The client
+            // rectangle is writable and no handles escape the snapshot.
+            let (dpi, monitor, client_size) = unsafe {
+                let dpi = NonZeroU32::new(GetDpiForWindow(hwnd));
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+                let client_size = GetClientRect(hwnd, &mut client)
+                    .ok()
+                    .map(|()| rect_bounds(client).size);
+                (dpi, monitor, client_size)
+            };
+            let monitor = (!monitor.is_invalid()).then_some(monitor);
+            // SAFETY: These queries only compare or inspect the live window handle.
+            let (active, visible, minimized, maximized) = unsafe {
+                (
+                    GetActiveWindow() == hwnd,
+                    IsWindowVisible(hwnd).as_bool(),
+                    IsIconic(hwnd).as_bool(),
+                    IsZoomed(hwnd).as_bool(),
+                )
+            };
+            serde_json::json!({
+                "frame": state.measure_frame().ok(),
+                "client_size": client_size,
+                "dpi": dpi,
+                "scale_factor": dpi.map(|dpi| dpi.get() as f32 / USER_DEFAULT_SCREEN_DPI as f32),
+                "monitor_matches_cache": monitor.map(|monitor| monitor == display.handle),
+                "monitor_bounds": monitor.and_then(|monitor| get_monitor_info(monitor).ok())
+                    .map(|info| rect_bounds(info.monitorInfo.rcMonitor)),
+                "active": active,
+                "visible": visible,
+                "minimized": minimized,
+                "maximized": maximized,
+                "cloaked": window_cloaked(hwnd),
+                "placement": placement,
+            })
+        });
+        serde_json::json!({
+            "destroyed": self.destroyed.get(),
+            "geometry_units": "device_pixels",
+            "cached": cached,
+            "native": native,
+        })
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.state.bounds()
     }
@@ -2443,7 +2521,12 @@ fn is_shown_and_not_minimized(hwnd: HWND) -> bool {
 }
 
 fn is_cloaked(hwnd: HWND) -> bool {
+    window_cloaked(hwnd).unwrap_or(false)
+}
+
+fn window_cloaked(hwnd: HWND) -> Option<bool> {
     let mut cloaked = 0u32;
+    // SAFETY: DWMWA_CLOAKED writes a DWORD into the supplied buffer.
     unsafe {
         DwmGetWindowAttribute(
             hwnd,
@@ -2452,7 +2535,8 @@ fn is_cloaked(hwnd: HWND) -> bool {
             std::mem::size_of::<u32>() as u32,
         )
     }
-    .is_ok_and(|()| cloaked != 0)
+    .ok()
+    .map(|()| cloaked != 0)
 }
 
 #[cfg(test)]
@@ -2467,6 +2551,59 @@ mod tests {
     use std::{cell::Cell, path::PathBuf, time::Duration};
     use windows::Win32::UI::Shell::HDROP;
     use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON};
+
+    #[test]
+    fn debug_state_distinguishes_cached_native_and_destroyed_windows() -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use gpui::{AsyncApp, Platform, PlatformWindow, WindowBounds};
+        use std::rc::Rc;
+        use windows::Win32::{System::Ole::RevokeDragDrop, UI::WindowsAndMessaging::DestroyWindow};
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let snapshot = AsyncApp::update(cx, |cx| cx.debug_state());
+                let window = &snapshot["windows"][0]["platform"];
+                let native = &window["native"];
+                ensure!(native["visible"] == false);
+                ensure!(native["active"] == false);
+                ensure!(native["minimized"] == false);
+                ensure!(native["monitor_matches_cache"] == true);
+                ensure!(
+                    native["frame"].is_object() && native["frame"] == window["cached"]["frame"]
+                );
+                ensure!(native["placement"]["normal_position"].is_object());
+                ensure!(
+                    snapshot["platform"]["registered_window_ids"]
+                        == serde_json::json!([inner.handle.window_id().as_u64()])
+                );
+
+                let scale = inner.state.scale_factor.replace(0.5);
+                let stale = AsyncApp::update(cx, |cx| cx.debug_state());
+                inner.state.scale_factor.set(scale);
+                let stale = &stale["windows"][0]["platform"];
+                ensure!(stale["cached"]["scale_factor"] == 0.5);
+                ensure!(stale["native"]["scale_factor"] == scale);
+                ensure!(stale["native"]["dpi"] == native["dpi"]);
+                ensure!(native["dpi"].is_u64());
+
+                // SAFETY: The hidden HWND belongs to this test's UI thread.
+                unsafe {
+                    RevokeDragDrop(hwnd)?;
+                    DestroyWindow(hwnd)?;
+                }
+                let destroyed = super::WindowsWindow { inner }.debug_state();
+                ensure!(destroyed["destroyed"] == true);
+                ensure!(destroyed["native"].is_null());
+                ensure!(platform.debug_state()["registered_window_ids"] == serde_json::json!([]));
+                Ok(())
+            },
+        )?
+    }
 
     #[test]
     fn a_hidden_window_does_not_require_vsync() -> anyhow::Result<()> {
