@@ -35,6 +35,8 @@ pub struct LineWrapper {
     text_buffer: String,
 }
 
+const MAX_POOLED_NON_ASCII_WIDTHS: usize = 4096;
+
 /// Cached character widths for one font and size.
 pub(crate) struct CharWidthCache {
     ascii: [Option<Pixels>; 128],
@@ -110,8 +112,8 @@ impl LineWrapper {
         }
     }
 
-    pub(crate) fn into_char_widths(self) -> CharWidthCache {
-        self.char_widths
+    pub(super) fn into_poolable_widths(self) -> Option<CharWidthCache> {
+        (self.char_widths.other.len() <= MAX_POOLED_NON_ASCII_WIDTHS).then_some(self.char_widths)
     }
 
     /// Wrap a line of text to the given width with this wrapper's font and font size.
@@ -715,6 +717,40 @@ mod tests {
     use crate::{TextRun, WrapBoundary};
     use itertools::Itertools as _;
     use proptest::prelude::*;
+
+    #[test]
+    fn font_installation_evicts_idle_widths_and_rejects_late_returns() {
+        let system = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
+        let checkout = || system.line_wrapper(font("Lilex"), px(10.));
+        let mut active = checkout();
+        let mut idle = checkout();
+        for wrapper in [&mut active, &mut idle] {
+            wrapper.char_widths.other.insert('界', px(99.));
+        }
+        drop(idle);
+        assert_eq!(checkout().width_for_char('界'), px(99.));
+        system.add_fonts(Vec::new()).unwrap();
+        assert!(system.wrapper_pool.lock().is_empty());
+        let mut fresh = checkout();
+        assert_eq!(fresh.width_for_char('界'), px(6.));
+        drop(active);
+        assert!(system.wrapper_pool.lock().is_empty());
+    }
+
+    #[test]
+    fn oversized_width_cache_is_discarded_only_on_return() {
+        let system = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
+        let mut wrapper = system.line_wrapper(font("Lilex"), px(10.));
+        for c in ('\u{4e00}'..='\u{9fff}').take(MAX_POOLED_NON_ASCII_WIDTHS + 1) {
+            wrapper.width_for_char(c);
+        }
+        assert_eq!(
+            wrapper.char_widths.other.len(),
+            MAX_POOLED_NON_ASCII_WIDTHS + 1
+        );
+        drop(wrapper);
+        assert!(system.wrapper_pool.lock().is_empty());
+    }
 
     fn build_wrapper() -> LineWrapper {
         let dispatcher = TestDispatcher::new(0);
