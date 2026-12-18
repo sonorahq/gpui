@@ -746,10 +746,12 @@ impl ScrollDelta {
         }
     }
 
-    /// Combines two scroll deltas into one.
-    /// If the signs of the deltas are the same (both positive or both negative),
-    /// the deltas are added together. If the signs are opposite, the second delta
-    /// (other) is used, effectively overriding the first delta.
+    /// Adds same-sign deltas per axis, keeping only the newer value on a sign change.
+    /// If the units differ, returns `other`.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use `pixel_delta` and apply each scroll event individually instead"
+    )]
     pub fn coalesce(self, other: ScrollDelta) -> ScrollDelta {
         match (self, other) {
             (ScrollDelta::Pixels(a), ScrollDelta::Pixels(b)) => {
