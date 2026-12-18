@@ -3345,9 +3345,10 @@ impl Window {
 
     /// Returns whether this window is considered to be the window
     /// that currently owns the mouse cursor.
-    /// On mac, this is equivalent to `is_window_active`.
+    /// On platforms without window hover tracking, this follows window activation.
     pub fn is_window_hovered(&self) -> bool {
         if cfg!(any(
+            target_os = "macos",
             target_os = "windows",
             target_os = "linux",
             target_os = "freebsd"
@@ -6405,7 +6406,6 @@ impl Window {
     }
 
     fn reset_cursor_style(&self, cx: &mut App) {
-        // Set the cursor only if we're the active window.
         if self.is_window_hovered() {
             // A drag can start before the next paint records its cursor in the frame.
             let style = cx

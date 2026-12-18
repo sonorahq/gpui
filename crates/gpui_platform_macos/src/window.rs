@@ -161,6 +161,10 @@ unsafe fn build_classes() {
                 handle_view_event as extern "C" fn(_, Sel, *mut AnyObject),
             );
             decl.add_method(
+                sel!(mouseEntered:),
+                handle_view_event as extern "C" fn(_, Sel, *mut AnyObject),
+            );
+            decl.add_method(
                 sel!(mouseExited:),
                 handle_view_event as extern "C" fn(_, Sel, *mut AnyObject),
             );
@@ -678,6 +682,8 @@ struct MacWindowState {
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
+    hovered: bool,
+    hover_callback: Option<Box<dyn FnMut(bool)>>,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
     // `None` until a callback is registered, so notifications during
     // construction are not queued for delivery to a callback registered later.
@@ -1206,6 +1212,8 @@ impl MacWindow {
                     request_frame_callback: None,
                     event_callback: None,
                     activate_callback: None,
+                    hovered: false,
+                    hover_callback: None,
                     visibility_callback: None,
                     last_visibility: None,
                     resize_callback: None,
@@ -1330,6 +1338,7 @@ impl MacWindow {
             // SAFETY: This is the live GPUIView (an NSView subclass) added to the
             // content view above, and window creation runs on the main thread.
             let tracking_view = &*native_view.cast::<NSView>();
+            add_mouse_tracking_area(tracking_view);
 
             match kind {
                 WindowKind::Normal | WindowKind::Floating => {
@@ -1340,7 +1349,6 @@ impl MacWindow {
                     } else {
                         let _: () = msg_send![native_window, setLevel: NSNormalWindowLevel];
                         let _: () = msg_send![native_window, setAcceptsMouseMovedEvents: Bool::NO];
-                        add_mouse_tracking_area(tracking_view);
                     }
 
                     if let Some(tabbing_identifier) = tabbing_identifier {
@@ -1353,8 +1361,6 @@ impl MacWindow {
                 // `AnchoredPopup` is rejected in `MacPlatform::open_window`, grouped here only
                 // for exhaustiveness.
                 WindowKind::PopUp | WindowKind::AnchoredPopup(_) => {
-                    add_mouse_tracking_area(tracking_view);
-
                     let _: () = msg_send![native_window, setLevel: NSPopUpWindowLevel];
                     let _: () = msg_send![
                         native_window,
@@ -1520,6 +1526,7 @@ impl Drop for MacWindow {
         // A delivery task queued by `report_visibility` may still run after the
         // GPUI window is gone; without a callback it has nothing to notify.
         this.visibility_callback.take();
+        this.hover_callback.take();
         this.foreground_executor
             .spawn(async move {
                 unsafe {
@@ -2023,9 +2030,8 @@ impl PlatformWindow for MacWindow {
         visibility(&self.0.lock())
     }
 
-    // is_hovered is unused on macOS. See Window::is_window_hovered.
     fn is_hovered(&self) -> bool {
-        false
+        self.0.lock().hovered
     }
 
     fn set_title(&mut self, title: &str) {
@@ -2264,7 +2270,9 @@ impl PlatformWindow for MacWindow {
         state.visibility_callback = Some(callback);
     }
 
-    fn on_hover_status_change(&self, _: Box<dyn FnMut(bool)>) {}
+    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.0.lock().hover_callback = Some(callback);
+    }
 
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
         self.0.as_ref().lock().resize_callback = Some(callback);
@@ -3253,6 +3261,31 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
     let mut lock = window_state.as_ref().lock();
     let window_height = lock.content_size().height;
     let native_event_type: NSEventType = unsafe { msg_send![native_event, type] };
+    if matches!(
+        native_event_type,
+        NSEventType::MouseEntered | NSEventType::MouseExited
+    ) {
+        let hovered = native_event_type == NSEventType::MouseEntered;
+        if lock.hovered != hovered {
+            lock.hovered = hovered;
+            let state = weak_window_state.clone();
+            lock.foreground_executor
+                .spawn(async move {
+                    let Some(state) = state.upgrade() else {
+                        return;
+                    };
+                    let callback = state.lock().hover_callback.take();
+                    if let Some(mut callback) = callback {
+                        callback(hovered);
+                        state.lock().hover_callback.get_or_insert(callback);
+                    }
+                })
+                .detach();
+        }
+        if hovered {
+            return;
+        }
+    }
     match native_event_type {
         NSEventType::LeftMouseDown => {
             // AppKit owns `native_event` for the callback; retain it so the drag session can still
