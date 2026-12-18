@@ -877,6 +877,25 @@ impl Platform for WindowsPlatform {
             .on_response(&self.foreground_executor, callback);
     }
 
+    fn add_recent_document(&self, path: &Path) {
+        if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
+            return;
+        }
+        let path = path.to_owned();
+        self.foreground_executor
+            .background_executor()
+            .spawn_blocking(move || {
+                let Some(path) = std::path::absolute(path).log_err() else {
+                    return;
+                };
+                let path = HSTRING::from(path.as_os_str());
+                // SAFETY: SHARD_PATHW takes a null-terminated UTF-16 path, which
+                // the HSTRING owns for the call. A null pointer would clear history.
+                unsafe { SHAddToRecentDocs(SHARD_PATHW.0 as u32, Some(path.as_ptr().cast())) }
+            })
+            .detach();
+    }
+
     fn set_dock_menu(&self, menus: Vec<MenuItem>, _keymap: &Keymap) {
         self.inner
             .state
