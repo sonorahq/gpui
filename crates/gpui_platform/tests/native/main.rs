@@ -13,6 +13,8 @@ cfg_select! {
         use runner::NativeTest;
 
         use gpui_platform::application;
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
+        mod auxiliary_executable;
         #[path = "../desktop/mod.rs"]
         mod desktop;
         mod bounds;

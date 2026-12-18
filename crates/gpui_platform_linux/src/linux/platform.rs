@@ -988,10 +988,8 @@ impl Platform for LinuxPlatform {
         Ok(app_path)
     }
 
-    fn path_for_auxiliary_executable(&self, _name: &str) -> Result<PathBuf> {
-        Err(anyhow::Error::msg(
-            "Platform<LinuxPlatform>::path_for_auxiliary_executable is not implemented yet",
-        ))
+    fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
+        gpui_util::sibling_executable(name)
     }
 
     fn set_cursor_style(&self, style: CursorStyle) {

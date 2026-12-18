@@ -425,7 +425,7 @@ impl Application {
         self.0.borrow().text_system.clone()
     }
 
-    /// Returns the file URL of the executable with the specified name in the application bundle
+    /// Resolves a bundled helper by name. See [`App::path_for_auxiliary_executable`].
     pub fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
         self.0.borrow().path_for_auxiliary_executable(name)
     }
@@ -2280,7 +2280,10 @@ impl App {
         self.platform.platform_info()
     }
 
-    /// Returns the file URL of the executable with the specified name in the application bundle
+    /// Resolves a helper executable by filename in the application bundle.
+    ///
+    /// On Windows, Linux and FreeBSD this returns a path beside the running
+    /// executable without checking for existence. Windows adds `.exe` if omitted.
     pub fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
         self.platform.path_for_auxiliary_executable(name)
     }

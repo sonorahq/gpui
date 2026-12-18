@@ -17,6 +17,27 @@ pub mod collections;
 #[doc(hidden)]
 pub mod font_data_cache;
 
+/// Resolves a single helper filename beside the running executable, without
+/// searching `PATH` or checking the filesystem for the helper.
+pub fn sibling_executable(name: &str) -> anyhow::Result<std::path::PathBuf> {
+    let filename = std::path::Path::new(name);
+    anyhow::ensure!(
+        filename.file_name() == Some(filename.as_os_str()) && !name.contains('\0'),
+        "expected an executable filename, got {name:?}"
+    );
+    #[cfg(target_os = "windows")]
+    {
+        anyhow::ensure!(!name.contains(':'), "invalid executable filename {name:?}");
+        if !filename
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            return Ok(env::current_exe()?.with_file_name(format!("{name}.exe")));
+        }
+    }
+    Ok(env::current_exe()?.with_file_name(filename))
+}
+
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000_u32;
 
