@@ -120,7 +120,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std",
 objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTCoreTypes", "UTType"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationAction", "UNNotificationCategory", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 oo7 = { version = "0.7.3", default-features = false }
-parking_lot = "0.12.1"
+parking_lot = "0.13.0"
 pathfinder_geometry = "0.5"
 perf-event = { package = "perf-event2", version = "0.7.4" }
 pollster = "1.0.3"

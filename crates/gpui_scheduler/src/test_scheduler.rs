@@ -676,11 +676,25 @@ impl Scheduler for TestScheduler {
         #[cfg(not(target_family = "wasm"))]
         if self.state.lock().blocking.enabled {
             self.state.lock().blocking.pending += 1;
-            let task = BlockingTask {
-                state: self.state.clone(),
-                scheduler_thread: self.thread.clone(),
-            };
-            blocking::unblock(move || task.run(runnable)).detach();
+            let thread = self.thread.clone();
+            let completion = mem::DropGuard::new(self.state.clone(), move |state| {
+                let mut state = state.lock();
+                state.blocking.workers.remove(&thread::current().id());
+                state.blocking.pending -= 1;
+                state.blocking.completed_since_poll = true;
+                state.unparked = true;
+                drop(state);
+                thread.unpark();
+            });
+            blocking::unblock(move || {
+                completion
+                    .lock()
+                    .blocking
+                    .workers
+                    .insert(thread::current().id());
+                runnable.run();
+            })
+            .detach();
             return;
         }
         self.schedule_background(runnable);
@@ -799,34 +813,6 @@ impl ScheduledRunnable {
 struct ScheduledTimer {
     expiration: Instant,
     _notify: oneshot::Sender<()>,
-}
-
-#[cfg(not(target_family = "wasm"))]
-struct BlockingTask {
-    state: Arc<Mutex<SchedulerState>>,
-    scheduler_thread: Thread,
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl BlockingTask {
-    fn run(self, runnable: Runnable<RunnableMeta>) {
-        let worker = thread::current().id();
-        self.state.lock().blocking.workers.insert(worker);
-        runnable.run();
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl Drop for BlockingTask {
-    fn drop(&mut self) {
-        let mut state = self.state.lock();
-        state.blocking.workers.remove(&thread::current().id());
-        state.blocking.pending -= 1;
-        state.blocking.completed_since_poll = true;
-        state.unparked = true;
-        drop(state);
-        self.scheduler_thread.unpark();
-    }
 }
 
 #[derive(Default)]
