@@ -44,63 +44,55 @@ impl Window {
                 return Some(element);
             }
 
-            window.with_element_state::<ViewRecording, _>(
-                global_id.unwrap(),
-                |recording, window| {
-                    let cache_key = ViewCacheKey {
-                        bounds,
-                        content_mask: window.content_mask(),
-                        text_style: window.text_style(),
-                        rem_size: window.rem_size(),
-                        opacity_bits: window.element_opacity().to_bits(),
-                    };
+            window.with_element_state_mut::<ViewRecording, _>(global_id.unwrap(), |slot, window| {
+                let cache_key = ViewCacheKey {
+                    bounds,
+                    content_mask: window.content_mask(),
+                    text_style: window.text_style(),
+                    rem_size: window.rem_size(),
+                    opacity_bits: window.element_opacity().to_bits(),
+                };
 
-                    if let Some(recording) = recording
-                        && window.rendered_frame.records.is_reusable(recording.record)
-                        && recording.cache_key == cache_key
-                        && window.outer_groups_match(recording.record)
-                        && !window.dirty_views.contains(&entity_id)
-                        && !window.refreshing
-                        && !window.is_a11y_active()
-                    {
-                        window.reuse_prepaint_record(recording.record);
-                        cx.replay_accessed_entities(&recording.accessed_entities);
-                        return (None, recording);
-                    }
+                if let Some(recording) = slot.as_ref()
+                    && window.rendered_frame.records.is_reusable(recording.record)
+                    && recording.cache_key == cache_key
+                    && window.outer_groups_match(recording.record)
+                    && !window.dirty_views.contains(&entity_id)
+                    && !window.refreshing
+                    && !window.is_a11y_active()
+                {
+                    window.reuse_prepaint_record(recording.record);
+                    cx.replay_accessed_entities(&recording.accessed_entities);
+                    return None;
+                }
 
-                    let layout_start = window.text_system.layout_index();
-                    let (record, (element, accessed_entities)) = window.record_prepaint(|window| {
-                        cx.detect_accessed_entities(|cx| {
-                            let mut element = render(window, cx);
-                            element.layout_as_root(
-                                Size::<AvailableSpace>::from(bounds.size),
-                                window,
-                                cx,
-                            );
-                            element.prepaint_at(bounds.origin, window, cx);
-                            element
-                        })
-                    });
-                    let prepaint_layouts = (
-                        window.rendered_frame.records.generation(),
-                        layout_start..window.text_system.layout_index(),
-                    );
+                let layout_start = window.text_system.layout_index();
+                let (record, (element, accessed_entities)) = window.record_prepaint(|window| {
+                    cx.detect_accessed_entities(|cx| {
+                        let mut element = render(window, cx);
+                        element.layout_as_root(
+                            Size::<AvailableSpace>::from(bounds.size),
+                            window,
+                            cx,
+                        );
+                        element.prepaint_at(bounds.origin, window, cx);
+                        element
+                    })
+                });
+                let prepaint_layouts = (
+                    window.rendered_frame.records.generation(),
+                    layout_start..window.text_system.layout_index(),
+                );
 
-                    (
-                        Some(element),
-                        ViewRecording {
-                            record,
-                            prepaint_layouts,
-                            paint_layouts: (
-                                0,
-                                LineLayoutIndex::default()..LineLayoutIndex::default(),
-                            ),
-                            cache_key,
-                            accessed_entities,
-                        },
-                    )
-                },
-            )
+                *slot = Some(ViewRecording {
+                    record,
+                    prepaint_layouts,
+                    paint_layouts: (0, LineLayoutIndex::default()..LineLayoutIndex::default()),
+                    cache_key,
+                    accessed_entities,
+                });
+                Some(element)
+            })
         })
     }
 
@@ -119,10 +111,10 @@ impl Window {
                 return;
             }
 
-            window.with_element_state::<ViewRecording, _>(
+            window.with_element_state_mut::<ViewRecording, _>(
                 global_id.unwrap(),
                 |recording, window| {
-                    let mut recording = recording.unwrap();
+                    let recording = recording.as_mut().unwrap();
                     let opacity_bits = window.element_opacity().to_bits();
 
                     // Hover and drag-over styles use the current frame's hit test, which isn't
@@ -152,7 +144,6 @@ impl Window {
                             window.request_animation_frame();
                         }
                     }
-                    ((), recording)
                 },
             );
         });

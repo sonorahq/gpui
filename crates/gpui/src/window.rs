@@ -4929,14 +4929,14 @@ impl Window {
     ) -> Entity<S> {
         let current_view = self.current_view();
         self.with_global_id(key.into(), |global_id, window| {
-            window.with_element_state(global_id, |state: Option<Entity<S>>, window| {
-                if let Some(state) = state {
-                    (state.clone(), state)
-                } else {
-                    let new_state = cx.new(|cx| init(window, cx));
-                    Self::observe_keyed_state(&new_state, current_view, cx);
-                    (new_state.clone(), new_state)
-                }
+            window.with_element_state_mut(global_id, |state, window| {
+                state
+                    .get_or_insert_with(|| {
+                        let state = cx.new(|cx| init(window, cx));
+                        Self::observe_keyed_state(&state, current_view, cx);
+                        state
+                    })
+                    .clone()
             })
         })
     }
@@ -4972,64 +4972,69 @@ impl Window {
     where
         S: 'static,
     {
+        self.with_element_state_mut(global_id, |slot, window| {
+            let (result, state) = f(slot.take(), window);
+            *slot = Some(state);
+            result
+        })
+    }
+
+    /// Borrows an element's state during drawing without moving it out of storage.
+    /// The slot is `None` on first use. Initialize it with [`Option::get_or_insert_with`]
+    /// or [`Option::get_or_insert_default`] to reuse the value across frames.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the callback leaves the slot empty.
+    #[inline(always)]
+    pub fn with_element_state_mut<S: 'static, R>(
+        &mut self,
+        global_id: &GlobalElementId,
+        f: impl FnOnce(&mut Option<S>, &mut Self) -> R,
+    ) -> R {
         self.invalidator.debug_assert_paint_or_prepaint();
 
         let (key, state) = self.take_element_state(global_id, TypeId::of::<S>());
-
-        if let Some(any) = state {
-            let ElementStateBox {
-                inner,
-                #[cfg(debug_assertions)]
-                type_name,
-            } = any;
-            // Using the extra inner option to avoid needing to reallocate a new box.
-            let mut state_box = inner
-                .downcast::<Option<S>>()
-                .map_err(|_| {
-                    #[cfg(debug_assertions)]
-                    {
-                        anyhow::anyhow!(
-                            "invalid element state type for id, requested {:?}, actual: {:?}",
-                            std::any::type_name::<S>(),
-                            type_name
-                        )
-                    }
-
-                    #[cfg(not(debug_assertions))]
-                    {
-                        anyhow::anyhow!(
-                            "invalid element state type for id, requested {:?}",
-                            std::any::type_name::<S>(),
-                        )
-                    }
-                })
-                .unwrap();
-
-            let state = state_box.take().expect(
-                "reentrant call to with_element_state for the same state type and element id",
+        let mut state = state.unwrap_or_else(|| ElementStateBox {
+            inner: Box::new(None::<S>),
+            #[cfg(debug_assertions)]
+            type_name: std::any::type_name::<S>(),
+        });
+        let slot = state.inner.downcast_mut::<Option<S>>().unwrap_or_else(|| {
+            #[cfg(debug_assertions)]
+            panic!(
+                "invalid element state type for id, requested {:?}, actual: {:?}",
+                std::any::type_name::<S>(),
+                state.type_name
             );
-            let (result, state) = f(Some(state), self);
-            state_box.replace(state);
-            self.insert_element_state(
-                key,
-                ElementStateBox {
-                    inner: state_box,
-                    #[cfg(debug_assertions)]
-                    type_name,
-                },
+            #[cfg(not(debug_assertions))]
+            panic!(
+                "invalid element state type for id, requested {:?}",
+                std::any::type_name::<S>()
             );
-            result
-        } else {
-            let (result, state) = f(None, self);
-            self.insert_element_state(
-                key,
-                ElementStateBox {
-                    inner: Box::new(Some(state)),
-                    #[cfg(debug_assertions)]
-                    type_name: std::any::type_name::<S>(),
-                },
-            );
-            result
+        });
+        let result = f(slot, self);
+        assert!(
+            slot.is_some(),
+            "element state must be initialized before returning"
+        );
+        self.insert_element_state(key, state);
+        result
+    }
+
+    /// Borrow default-initialized state for an identified element, or pass `None`
+    /// for an anonymous element. Keep ownership out of the drawing callback.
+    pub(crate) fn with_optional_state_mut<S: Default + 'static, R>(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        f: impl FnOnce(Option<&mut S>, &mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        match global_id {
+            Some(id) => self.with_element_state_mut(id, |state, window| {
+                f(Some(state.get_or_insert_default()), window)
+            }),
+            None => f(None, self),
         }
     }
 
@@ -8856,6 +8861,55 @@ mod tests {
         WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
         size,
     };
+
+    #[gpui::test]
+    fn borrowed_and_owned_element_state_share_a_slot(cx: &mut TestAppContext) {
+        struct Counter(usize);
+
+        cx.add_empty_window()
+            .draw(Point::default(), size(px(10.), px(10.)), |_, _| {
+                canvas(
+                    |_, window, _| {
+                        window.with_global_id("counter".into(), |id, window| {
+                            window.with_element_state_mut(id, |slot, _| {
+                                assert!(slot.is_none());
+                                *slot = Some(Counter(1));
+                            });
+                        });
+                    },
+                    |_, _, window, _| {
+                        window.with_global_id("counter".into(), |id, window| {
+                            window.with_element_state::<Counter, _>(id, |state, _| {
+                                ((), Counter(state.unwrap().0 + 1))
+                            });
+                            let count =
+                                window.with_element_state_mut::<Counter, _>(id, |slot, _| {
+                                    let state = slot.as_mut().unwrap();
+                                    state.0 += 1;
+                                    state.0
+                                });
+                            assert_eq!(count, 3);
+                        });
+                    },
+                )
+            });
+    }
+
+    #[gpui::test]
+    #[should_panic(expected = "element state must be initialized")]
+    fn borrowed_element_state_cannot_be_left_empty(cx: &mut TestAppContext) {
+        cx.add_empty_window()
+            .draw(Point::default(), size(px(10.), px(10.)), |_, _| {
+                canvas(
+                    |_, window, _| {
+                        window.with_global_id("empty".into(), |id, window| {
+                            window.with_element_state_mut::<usize, _>(id, |_, _| {});
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+            });
+    }
 
     #[gpui::test]
     fn test_dropped_focus_handle_blurs_only_its_windows(cx: &mut TestAppContext) {
