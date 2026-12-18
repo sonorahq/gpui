@@ -4,8 +4,8 @@ use block2::RcBlock;
 use futures::{StreamExt, channel::mpsc};
 use gpui::{AppContext, WindowBounds, WindowOptions, WindowVisibility};
 use gpui::{AsyncApp, EmptyView, Window, WindowHandle};
-use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSView};
+use objc2::{MainThreadMarker, class, msg_send, rc::Retained};
+use objc2_app_kit::{NSApplication, NSCursor, NSView};
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -70,6 +70,45 @@ async fn window_title_round_trip(cx: &mut AsyncApp) {
         })
         .unwrap();
     assert_eq!(title, "GPUI – native");
+}
+
+#[test]
+async fn window_resize_cursors_are_distinct_from_column_and_row_cursors(cx: &mut AsyncApp) {
+    MainThreadMarker::new().expect("cursors must be used on the main thread");
+    // SAFETY: These `NSCursor` class methods return cursors, and this runs on the
+    // main thread. GPUI uses the same private methods for its window resize styles.
+    let (east_west, north_south): (Retained<NSCursor>, Retained<NSCursor>) = unsafe {
+        (
+            msg_send![class!(NSCursor), _windowResizeEastWestCursor],
+            msg_send![class!(NSCursor), _windowResizeNorthSouthCursor],
+        )
+    };
+    #[expect(
+        deprecated,
+        reason = "GPUI uses these cursors for its column and row styles"
+    )]
+    let (column, row) = (
+        NSCursor::resizeLeftRightCursor(),
+        NSCursor::resizeUpDownCursor(),
+    );
+
+    // `debug_state` maps AppKit's current cursor back to the style GPUI sets it for.
+    let original = NSCursor::currentCursor();
+    let styles = [&east_west, &column, &north_south, &row].map(|cursor| {
+        cursor.set();
+        cx.update(|cx| cx.debug_state())["platform"]["current_cursor_style"].clone()
+    });
+    original.set();
+
+    assert_eq!(
+        styles,
+        [
+            "ResizeLeftRight",
+            "ResizeColumn",
+            "ResizeUpDown",
+            "ResizeRow"
+        ]
+    );
 }
 
 async fn open_window(show: bool, cx: &mut AsyncApp) -> WindowHandle<EmptyView> {
