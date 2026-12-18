@@ -36,6 +36,18 @@ use std::{
     time::Duration,
 };
 
+/// When to poll a task on its local queue. The policy never changes its destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalDispatch {
+    /// Enqueue each poll as ordinary local work.
+    Normal,
+    /// Prefer idle time where supported. The timeout applies separately to each poll.
+    WhenIdle {
+        /// Maximum deferral before requesting an ordinary poll, if any.
+        timeout: Option<Duration>,
+    },
+}
+
 /// Task priority for background tasks.
 ///
 /// Higher priority tasks are more likely to be scheduled before lower priority tasks,
@@ -123,6 +135,12 @@ impl RunnableMeta {
 }
 
 pub trait Scheduler: Send + Sync {
+    /// Whether the current execution context is the scheduler's main thread.
+    fn is_main_thread(&self) -> bool;
+
+    /// Number of logical CPUs available for background work.
+    fn num_cpus(&self) -> usize;
+
     /// Block until the given future completes or timeout occurs.
     ///
     /// Returns `true` if the future completed, `false` if it timed out.
@@ -140,7 +158,18 @@ pub trait Scheduler: Send + Sync {
     /// Runnables scheduled here run in order on whichever thread drains the
     /// session — the main thread for ordinary sessions, or a dedicated OS
     /// thread for sessions created via `spawn_dedicated_thread`.
-    fn schedule_local(&self, session_id: SessionId, runnable: Runnable<RunnableMeta>);
+    /// Queues without idle scheduling can treat both policies as ordinary work.
+    fn schedule_local(
+        &self,
+        session_id: SessionId,
+        runnable: Runnable<RunnableMeta>,
+        policy: LocalDispatch,
+    );
+
+    /// Remaining time in the current idle slice, if metered.
+    fn idle_time_remaining(&self) -> Option<Duration> {
+        None
+    }
 
     /// Schedule a background task with the given priority.
     fn schedule_background_with_priority(

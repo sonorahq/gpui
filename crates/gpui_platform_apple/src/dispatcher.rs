@@ -88,13 +88,6 @@ impl PlatformDispatcher for AppleDispatcher {
         })?;
         Ok(())
     }
-
-    fn prevent_app_nap(&self, reason: &str) -> ActivityGuard {
-        AppleActivity::begin(
-            reason,
-            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
-        )
-    }
 }
 
 pub struct AppleActivity {
@@ -105,6 +98,14 @@ pub struct AppleActivity {
 unsafe impl Send for AppleActivity {}
 
 impl AppleActivity {
+    /// Begin user-initiated work while allowing the system to sleep when idle.
+    pub fn prevent_app_nap(reason: &str) -> ActivityGuard {
+        Self::begin(
+            reason,
+            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+        )
+    }
+
     pub fn begin(reason: &str, options: NSActivityOptions) -> ActivityGuard {
         let activity = Self {
             activity: NSProcessInfo::processInfo()

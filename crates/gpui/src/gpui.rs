@@ -138,8 +138,8 @@ pub use app::{
 pub use app::{AppCell, AppRef, AppRefMut};
 #[cfg(feature = "bench-support")]
 pub use app::{
-    BenchAppContext, BenchMeasurement, BenchReport, BenchWindowContext, CountingAllocator,
-    MetricReport, bench_platform,
+    BenchAppContext, BenchMeasurement, BenchPlatform, BenchReport, BenchWindowContext,
+    CountingAllocator, MetricReport, bench_platform,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use app::{HeadlessAppContext, TestApp, TestAppContext, TestAppWindow, VisualTestContext};

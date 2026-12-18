@@ -2,7 +2,7 @@ use crate::{PlatformDispatcher, RunnableMeta};
 use async_task::Runnable;
 use futures::channel::oneshot;
 use gpui_scheduler::{
-    Clock, DedicatedOptions, LocalExecutor, Priority, Scheduler, SessionId, Task, TestScheduler,
+    Clock, DedicatedOptions, LocalDispatch, LocalExecutor, Priority, Scheduler, SessionId, Task,
     ThreadPriority, Timer, spawn_dedicated_thread_with,
 };
 use gpui_scheduler::{Instant, SystemTime};
@@ -42,23 +42,20 @@ impl PlatformScheduler {
         }
     }
 
-    pub(crate) fn foreground_executor(self: &Arc<Self>) -> LocalExecutor {
-        LocalExecutor::for_session(self.clone(), self.next_session_id())
-    }
-
-    fn next_session_id(&self) -> SessionId {
+    pub(crate) fn next_session_id(&self) -> SessionId {
         SessionId::new(self.next_session_id.fetch_add(1, Ordering::SeqCst))
-    }
-
-    #[cfg(feature = "profiler")]
-    pub(crate) fn foreground_runnable_counter(
-        &self,
-    ) -> crate::profiler::journal::ForegroundRunnableCounter {
-        self.foreground_runnables.clone()
     }
 }
 
 impl Scheduler for PlatformScheduler {
+    fn is_main_thread(&self) -> bool {
+        self.dispatcher.is_main_thread()
+    }
+
+    fn num_cpus(&self) -> usize {
+        num_cpus::get()
+    }
+
     #[cfg(not(target_family = "wasm"))]
     fn block(
         &self,
@@ -99,11 +96,26 @@ impl Scheduler for PlatformScheduler {
         }
     }
 
-    fn schedule_local(&self, _session_id: SessionId, runnable: Runnable<RunnableMeta>) {
+    fn schedule_local(
+        &self,
+        _session_id: SessionId,
+        runnable: Runnable<RunnableMeta>,
+        policy: LocalDispatch,
+    ) {
         #[cfg(feature = "profiler")]
         self.foreground_runnables.queued();
-        self.dispatcher
-            .dispatch_on_main_thread(runnable, Priority::default());
+        match policy {
+            LocalDispatch::Normal => self
+                .dispatcher
+                .dispatch_on_main_thread(runnable, Priority::default()),
+            LocalDispatch::WhenIdle { timeout } => self
+                .dispatcher
+                .dispatch_on_main_thread_when_idle(runnable, timeout),
+        }
+    }
+
+    fn idle_time_remaining(&self) -> Option<Duration> {
+        self.dispatcher.idle_time_remaining()
     }
 
     fn schedule_background_with_priority(
@@ -187,10 +199,6 @@ impl Scheduler for PlatformScheduler {
         let session_id = self.next_session_id();
         spawn_dedicated_thread_with(session_id, self, options, f)
     }
-
-    fn as_test(&self) -> Option<&TestScheduler> {
-        None
-    }
 }
 
 /// A production clock that uses the platform dispatcher's time.
@@ -217,10 +225,14 @@ mod tests {
     #[derive(Default)]
     struct SmokeDispatcher {
         expected_priority: ThreadPriority,
+        idle: parking_lot::Mutex<Option<(RunnableVariant, Option<Duration>)>>,
     }
 
     fn background_executor(expected_priority: ThreadPriority) -> BackgroundExecutor {
-        let dispatcher = Arc::new(SmokeDispatcher { expected_priority });
+        let dispatcher = Arc::new(SmokeDispatcher {
+            expected_priority,
+            ..Default::default()
+        });
         BackgroundExecutor::new(Arc::new(PlatformScheduler::new(dispatcher)))
     }
 
@@ -233,6 +245,16 @@ mod tests {
         }
         fn dispatch_on_main_thread(&self, _runnable: RunnableVariant, _priority: Priority) {
             panic!("SmokeDispatcher does not implement a main thread");
+        }
+        fn dispatch_on_main_thread_when_idle(
+            &self,
+            runnable: RunnableVariant,
+            timeout: Option<Duration>,
+        ) {
+            assert!(self.idle.lock().replace((runnable, timeout)).is_none());
+        }
+        fn idle_time_remaining(&self) -> Option<Duration> {
+            Some(Duration::from_millis(5))
         }
         fn dispatch_after(&self, _duration: Duration, _runnable: RunnableVariant) {
             panic!("SmokeDispatcher does not implement timers");
@@ -250,15 +272,46 @@ mod tests {
     }
 
     #[test]
+    fn idle_polls_forward_timeout_and_budget_on_every_wake() {
+        let dispatcher = Arc::new(SmokeDispatcher::default());
+        let foreground = crate::ForegroundExecutor::new(dispatcher.clone());
+        let timeout = Some(Duration::from_millis(100));
+        let (tx, rx) = oneshot::channel();
+        let executor = foreground.clone();
+        let task = foreground.spawn_when_idle(timeout, async move {
+            rx.await.unwrap();
+            executor.idle_time_remaining()
+        });
+        let poll = || {
+            let (runnable, requested_timeout) = dispatcher.idle.lock().take().unwrap();
+            assert_eq!(requested_timeout, timeout);
+            runnable.run();
+        };
+        poll();
+        assert!(!task.is_ready());
+        tx.send(()).unwrap();
+        poll();
+        assert_eq!(
+            futures::executor::block_on(task),
+            Some(Duration::from_millis(5))
+        );
+    }
+
+    #[test]
     fn high_priority_reaches_the_platform_and_pins_local_work() {
         let foreground = crate::ForegroundExecutor::new(Arc::new(SmokeDispatcher {
             expected_priority: ThreadPriority::High,
+            ..Default::default()
         }));
         let task = foreground
             .background_executor()
             .spawn_dedicated_with_priority(ThreadPriority::High, |local| async move {
                 let thread = std::thread::current().id();
                 let child = local.spawn(async { std::thread::current().id() }).await;
+                let idle = local
+                    .spawn_when_idle(None, async { std::thread::current().id() })
+                    .await;
+                assert_eq!(idle, thread);
                 (thread, child)
             });
         let (thread, child) = futures::executor::block_on(task);

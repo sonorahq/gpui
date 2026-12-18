@@ -1,6 +1,6 @@
 use crate::{
-    BackgroundExecutor, Clock, Instant, LocalExecutor, Priority, RunnableMeta, Scheduler,
-    SessionId, Task, TestClock, ThreadPriority, Timer,
+    BackgroundExecutor, Clock, Instant, LocalDispatch, LocalExecutor, Priority, RunnableMeta,
+    Scheduler, SessionId, Task, TestClock, ThreadPriority, Timer,
 };
 use async_task::Runnable;
 use backtrace::{Backtrace, BacktraceFrame};
@@ -170,6 +170,7 @@ impl TestScheduler {
                 pending_traces: BTreeMap::new(),
                 next_trace_id: TraceId(0),
                 is_main_thread: true,
+                num_cpus_override: None,
                 non_determinism_error: None,
                 finished: false,
                 parking_allowed_once: false,
@@ -236,6 +237,16 @@ impl TestScheduler {
 
     pub fn is_main_thread(&self) -> bool {
         self.thread.id() == thread::current().id() && self.state.lock().is_main_thread
+    }
+
+    /// Override the CPU count for every session. Zero restores the default of four.
+    pub fn set_num_cpus(&self, count: usize) {
+        self.state.lock().num_cpus_override = std::num::NonZeroUsize::new(count);
+    }
+
+    /// The configured CPU count, if overridden.
+    pub fn num_cpus_override(&self) -> Option<usize> {
+        self.state.lock().num_cpus_override.map(|count| count.get())
     }
 
     pub fn allocate_session_id(&self) -> SessionId {
@@ -602,6 +613,14 @@ fn assert_correct_thread(expected: &Thread, state: &Arc<Mutex<SchedulerState>>) 
 }
 
 impl Scheduler for TestScheduler {
+    fn is_main_thread(&self) -> bool {
+        self.is_main_thread()
+    }
+
+    fn num_cpus(&self) -> usize {
+        self.num_cpus_override().unwrap_or(4)
+    }
+
     /// Block until the given future completes, with an optional timeout. If the
     /// future is unable to make progress at any moment before the timeout and
     /// no other tasks or timers remain, we panic unless parking is allowed. If
@@ -619,7 +638,12 @@ impl Scheduler for TestScheduler {
         self.block_until(session_id, future, timeout)
     }
 
-    fn schedule_local(&self, session_id: SessionId, runnable: Runnable<RunnableMeta>) {
+    fn schedule_local(
+        &self,
+        session_id: SessionId,
+        runnable: Runnable<RunnableMeta>,
+        _policy: LocalDispatch,
+    ) {
         assert_correct_thread(&self.thread, &self.state);
         let mut state = self.state.lock();
         let ix = if state.randomize_order {
@@ -714,7 +738,7 @@ impl Scheduler for TestScheduler {
             .metadata(RunnableMeta::new_with_callers_location())
             .spawn(move |_| async move { f() }, |runnable| drop(runnable));
         task.detach();
-        self.schedule_local(self.allocate_session_id(), runnable);
+        self.schedule_local(self.allocate_session_id(), runnable, LocalDispatch::Normal);
     }
 
     #[track_caller]
@@ -849,6 +873,7 @@ struct SchedulerState {
     next_trace_id: TraceId,
     pending_traces: BTreeMap<TraceId, Backtrace>,
     is_main_thread: bool,
+    num_cpus_override: Option<std::num::NonZeroUsize>,
     non_determinism_error: Option<(String, Backtrace)>,
     parking_allowed_once: bool,
     finished: bool,

@@ -77,7 +77,7 @@ impl TestApp {
         asset_source: Arc<dyn crate::AssetSource>,
     ) -> Self {
         let dispatcher = TestDispatcher::new(seed);
-        let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
+        let foreground_executor = dispatcher.new_session_executor();
         let background_executor = foreground_executor.background_executor();
         let platform = match platform_text_system.clone() {
             Some(ts) => TestPlatform::with_text_system(foreground_executor.clone(), ts),

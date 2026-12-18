@@ -175,8 +175,10 @@ impl TestHarness {
             needs_executor,
         } = self;
         let needs_executor = needs_executor || asyncness.is_some();
-        let executor = needs_executor.then(|| quote! {
-            let foreground_executor = ::gpui::ForegroundExecutor::new(std::sync::Arc::new(dispatcher.clone()));
+        let executor = needs_executor.then(|| {
+            quote! {
+                let foreground_executor = dispatcher.new_session_executor();
+            }
         });
         let call = match asyncness {
             Some(_) => quote!(foreground_executor.block_test(#call)),

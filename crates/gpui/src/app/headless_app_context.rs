@@ -73,7 +73,7 @@ impl HeadlessAppContext {
             .unwrap_or(0);
 
         let dispatcher = TestDispatcher::new(seed);
-        let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
+        let foreground_executor = dispatcher.new_session_executor();
         let background_executor = foreground_executor.background_executor();
 
         let renderer_factory: Box<dyn Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>>> =

@@ -497,10 +497,6 @@ impl PlatformDispatcher for ThreadedDispatcher {
         thread::Builder::new().name(name).spawn(body)?;
         Ok(())
     }
-
-    fn as_threaded(&self) -> Option<&ThreadedDispatcher> {
-        Some(self)
-    }
 }
 
 #[cfg(test)]

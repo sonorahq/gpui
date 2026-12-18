@@ -25,8 +25,8 @@ use slotmap::SlotMap;
 pub use async_context::*;
 #[cfg(feature = "bench-support")]
 pub use bench_context::{
-    BenchAppContext, BenchMeasurement, BenchReport, BenchWindowContext, CountingAllocator,
-    MetricReport, bench_platform,
+    BenchAppContext, BenchMeasurement, BenchPlatform, BenchReport, BenchWindowContext,
+    CountingAllocator, MetricReport, bench_platform,
 };
 pub use context::*;
 use drag::DragState;
@@ -1951,6 +1951,14 @@ impl App {
     /// Returns the current thermal state of the system.
     pub fn thermal_state(&self) -> ThermalState {
         self.platform.thermal_state()
+    }
+
+    /// Prevents App Nap-style throttling while the returned guard is held.
+    ///
+    /// This does not prevent idle sleep. For background work, move the guard
+    /// into the task so it stays alive until the task finishes.
+    pub fn prevent_app_nap(&self, reason: &str) -> ActivityGuard {
+        self.platform.prevent_app_nap(reason)
     }
 
     /// Prevents idle sleep while the returned guard is held.

@@ -1,6 +1,6 @@
 use crate::{
-    DedicatedOptions, Instant, Priority, RunnableMeta, Scheduler, SessionId, SystemTime,
-    ThreadPriority, Timer,
+    DedicatedOptions, Instant, LocalDispatch, Priority, RunnableMeta, Scheduler, SessionId,
+    SystemTime, ThreadPriority, Timer,
 };
 use async_task::Runnable;
 use std::{
@@ -17,6 +17,8 @@ use std::{
     time::Duration,
 };
 
+type LocalDestination = dyn Fn(Runnable<RunnableMeta>, LocalDispatch) + Send + Sync;
+
 /// A `!Send` executor pinned to a single session. Tasks spawned on it run in
 /// order on whichever thread drains the dispatch destination supplied at
 /// construction time — typically the main thread for the default session, or
@@ -28,7 +30,7 @@ pub struct LocalExecutor {
     // Spawned tasks' schedule callbacks each hold an `Arc` clone of this
     // closure, so the destination it captures stays alive as long as work
     // could still land on it.
-    dispatch: Arc<dyn Fn(Runnable<RunnableMeta>) + Send + Sync>,
+    dispatch: Arc<LocalDestination>,
     not_send: PhantomData<Rc<()>>,
 }
 
@@ -36,11 +38,16 @@ impl LocalExecutor {
     /// Routes local tasks through the scheduler's queue for an existing session.
     pub fn for_session(scheduler: Arc<dyn Scheduler>, session_id: SessionId) -> Self {
         let weak = Arc::downgrade(&scheduler);
-        Self::new(session_id, scheduler, move |runnable| {
-            if let Some(scheduler) = weak.upgrade() {
-                scheduler.schedule_local(session_id, runnable);
-            }
-        })
+        Self {
+            session_id,
+            scheduler,
+            dispatch: Arc::new(move |runnable, policy| {
+                if let Some(scheduler) = weak.upgrade() {
+                    scheduler.schedule_local(session_id, runnable, policy);
+                }
+            }),
+            not_send: PhantomData,
+        }
     }
 
     /// Constructs a local executor that runs spawned tasks by sending their
@@ -57,7 +64,7 @@ impl LocalExecutor {
         Self {
             session_id,
             scheduler,
-            dispatch: Arc::new(dispatch),
+            dispatch: Arc::new(move |runnable, _policy| dispatch(runnable)),
             not_send: PhantomData,
         }
     }
@@ -90,7 +97,23 @@ impl LocalExecutor {
         F::Output: 'static,
     {
         let dispatch = self.dispatch.clone();
-        self.spawn_with_dispatch(future, move |runnable| dispatch(runnable))
+        self.spawn_with_dispatch(future, move |runnable| {
+            dispatch(runnable, LocalDispatch::Normal)
+        })
+    }
+
+    /// Request idle polls on this executor's queue. Custom destinations created
+    /// with [`Self::new`] deliver them as ordinary local work.
+    #[track_caller]
+    pub fn spawn_when_idle<F>(&self, timeout: Option<Duration>, future: F) -> Task<F::Output>
+    where
+        F: Future + 'static,
+        F::Output: 'static,
+    {
+        let dispatch = self.dispatch.clone();
+        self.spawn_with_dispatch(future, move |runnable| {
+            dispatch(runnable, LocalDispatch::WhenIdle { timeout })
+        })
     }
 
     /// Like [`Self::spawn`], but routes the task's runnables through the
@@ -206,7 +229,7 @@ impl LocalExecutor {
 #[derive(Clone)]
 pub struct SendLocalExecutor {
     _scheduler: Arc<dyn Scheduler>,
-    dispatch: Arc<dyn Fn(Runnable<RunnableMeta>) + Send + Sync>,
+    dispatch: Arc<LocalDestination>,
 }
 
 impl SendLocalExecutor {
@@ -224,7 +247,10 @@ impl SendLocalExecutor {
                 location,
                 spawned: crate::SpawnTime(Instant::now()),
             })
-            .spawn(move |_| future, move |runnable| dispatch(runnable));
+            .spawn(
+                move |_| future,
+                move |runnable| dispatch(runnable, LocalDispatch::Normal),
+            );
         runnable.schedule();
         Task(TaskState::Spawned(task))
     }

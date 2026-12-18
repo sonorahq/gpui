@@ -43,6 +43,39 @@ fn test_foreground_executor_spawn() {
 }
 
 #[test]
+fn idle_polls_stay_on_the_custom_destination() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let (sender, queue) = flume::unbounded();
+    let executor = LocalExecutor::new(
+        scheduler.allocate_session_id(),
+        scheduler.clone(),
+        move |runnable| {
+            sender.send(runnable).unwrap();
+        },
+    );
+    let (wake, wait) = oneshot::channel();
+    let task = executor.spawn_when_idle(None, async move { wait.await.unwrap() });
+    queue.try_recv().unwrap().run();
+    wake.send(42).unwrap();
+    queue.try_recv().unwrap().run();
+    assert_eq!(task.now_or_never(), Some(42));
+    assert!(!scheduler.has_pending_tasks());
+}
+
+#[test]
+fn queued_idle_work_does_not_keep_the_scheduler_alive() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let weak = Arc::downgrade(&scheduler);
+    scheduler
+        .foreground()
+        .spawn_when_idle(None, async {})
+        .detach();
+    assert_eq!(scheduler.pending_task_counts(), (1, 0));
+    drop(scheduler);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
 fn test_send_local_executor_worker_submission_and_wakeup() {
     let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
     let dispatch_thread = std::thread::current().id();
