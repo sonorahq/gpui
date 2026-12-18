@@ -1,7 +1,7 @@
 use anyhow::{Context as _, anyhow};
 use x11rb::connection::RequestConnection;
 
-use crate::linux::X11ClientStatePtr;
+use crate::linux::{ImeInput, X11ClientStatePtr};
 use gpui::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, ForegroundExecutor, GpuSpecs,
     Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
@@ -1260,57 +1260,15 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub(crate) fn handle_ime_commit(&self, text: String) {
+    pub(crate) fn handle_ime(&self, ime: ImeInput) {
         if self.is_blocked() {
             return;
         }
         let mut state = self.state.borrow_mut();
         if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
-            input_handler.replace_text_in_range(None, &text);
-            let mut state = self.state.borrow_mut();
-            state.input_handler = Some(input_handler);
-        }
-    }
-
-    pub(crate) fn handle_ime_preedit(&self, text: String) {
-        if self.is_blocked() {
-            return;
-        }
-        let mut state = self.state.borrow_mut();
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            input_handler.replace_and_mark_text_in_range(None, &text, None);
-            let mut state = self.state.borrow_mut();
-            state.input_handler = Some(input_handler);
-        }
-    }
-
-    pub(crate) fn handle_ime_unmark(&self) {
-        if self.is_blocked() {
-            return;
-        }
-        let mut state = self.state.borrow_mut();
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            input_handler.unmark_text();
-            let mut state = self.state.borrow_mut();
-            state.input_handler = Some(input_handler);
-        }
-    }
-
-    pub(crate) fn handle_ime_delete(&self) {
-        if self.is_blocked() {
-            return;
-        }
-        let mut state = self.state.borrow_mut();
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            if let Some(marked) = input_handler.marked_text_range() {
-                input_handler.replace_text_in_range(Some(marked), "");
-            }
-            let mut state = self.state.borrow_mut();
-            state.input_handler = Some(input_handler);
+            ime.dispatch(&mut input_handler);
+            self.state.borrow_mut().input_handler = Some(input_handler);
         }
     }
 

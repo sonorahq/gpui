@@ -1,7 +1,6 @@
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     ffi::c_void,
-    ops::Range,
     ptr::NonNull,
     rc::Rc,
     time::Instant,
@@ -33,7 +32,9 @@ use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
-use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
+use crate::linux::{
+    Globals, ImeInput, Output, PendingActivation, WaylandClientStatePtr, get_window,
+};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
     FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
@@ -787,12 +788,6 @@ enum FrameLoop {
 }
 
 pub(crate) struct WaylandWindow(pub(super) WaylandWindowStatePtr);
-pub(crate) enum ImeInput {
-    InsertText(String),
-    SetMarkedText(String, Option<Range<usize>>),
-    UnmarkText,
-    DeleteText,
-}
 
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
@@ -1470,22 +1465,7 @@ impl WaylandWindowStatePtr {
         let mut state = self.state.borrow_mut();
         if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
-            match ime {
-                ImeInput::InsertText(text) => {
-                    input_handler.replace_text_in_range(None, &text);
-                }
-                ImeInput::SetMarkedText(text, new_selected_range) => {
-                    input_handler.replace_and_mark_text_in_range(None, &text, new_selected_range);
-                }
-                ImeInput::UnmarkText => {
-                    input_handler.unmark_text();
-                }
-                ImeInput::DeleteText => {
-                    if let Some(marked) = input_handler.marked_text_range() {
-                        input_handler.replace_text_in_range(Some(marked), "");
-                    }
-                }
-            }
+            ime.dispatch(&mut input_handler);
             self.state.borrow_mut().input_handler = Some(input_handler);
         }
     }

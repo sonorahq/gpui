@@ -163,4 +163,25 @@ pub(super) async fn check(cx: &mut AsyncApp) {
             .update(cx, |field, _, _| field.client.marked.borrow().is_none())
             .unwrap()
     );
+
+    if cx.update(|cx| cx.compositor_name() == "X11") {
+        let id = super::x11_window(handle, cx);
+        let status = async_process::Command::new("xdotool")
+            .args(["mousemove", "--window", &id, "60", "60"])
+            .args(["key", "dead_acute"])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        assert!(matches!(edits.next().await, Some(Edit::Mark { .. })));
+        assert!(!cx.update(|cx| cx.is_cursor_visible()));
+        let status = async_process::Command::new("xdotool")
+            .args(["mousemove", "--window", &id, "80", "80", "click", "1"])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(edits.next().await, Some(Edit::Commit(None, "´".into())));
+        assert!(cx.update(|cx| cx.is_cursor_visible()));
+    }
 }
