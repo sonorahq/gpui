@@ -107,6 +107,7 @@ pub(super) struct WaylandWindowState {
     /// block, popups don't). Children are closed before this window closes.
     children: FxHashMap<ObjectId, bool>,
     pub(super) surface: wl_surface::WlSurface,
+    title: String,
     app_id: Option<String>,
     appearance: WindowAppearance,
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
@@ -655,11 +656,17 @@ impl WaylandWindowState {
                 .set_max_size(max_texture_size, max_texture_size);
         }
 
+        let title = surface_state
+            .toplevel()
+            .and(options.titlebar)
+            .and_then(|titlebar| titlebar.title)
+            .unwrap_or_default();
         Ok(Self {
             surface_state,
             parent,
             children: FxHashMap::default(),
             surface,
+            title: title.to_string(),
             app_id: options.app_id,
             kde_blur: None,
             background_effects: None,
@@ -1928,9 +1935,15 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().hovered
     }
 
+    fn get_title(&self) -> String {
+        self.borrow().title.clone()
+    }
+
     fn set_title(&mut self, title: &str) {
-        if let Some(toplevel) = self.borrow().surface_state.toplevel() {
+        let mut state = self.borrow_mut();
+        if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.set_title(title.to_string());
+            title.clone_into(&mut state.title);
         }
     }
 

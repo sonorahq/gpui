@@ -297,6 +297,7 @@ impl WmState {
 }
 
 pub(crate) struct X11WindowState {
+    title: String,
     parent: Option<X11WindowStatePtr>,
     children: FxHashSet<xproto::Window>,
     client: X11ClientStatePtr,
@@ -618,9 +619,8 @@ impl X11WindowState {
                 ),
             )?;
 
-            if let Some(titlebar) = params.titlebar
-                && let Some(title) = titlebar.title
-            {
+            let title = params.titlebar.and_then(|titlebar| titlebar.title);
+            if let Some(title) = &title {
                 check_reply(
                     || "X11 ChangeProperty8 on WM_NAME failed.",
                     xcb.change_property8(
@@ -857,6 +857,7 @@ impl X11WindowState {
                     .unwrap_or(false);
 
             Ok(Self {
+                title: title.unwrap_or_default().to_string(),
                 parent,
                 children: FxHashSet::default(),
                 client,
@@ -1727,6 +1728,10 @@ impl PlatformWindow for X11Window {
         self.0.state.borrow().hovered
     }
 
+    fn get_title(&self) -> String {
+        self.0.state.borrow().title.clone()
+    }
+
     fn set_title(&mut self, title: &str) {
         check_reply(
             || "X11 ChangeProperty8 on WM_NAME failed.",
@@ -1740,7 +1745,7 @@ impl PlatformWindow for X11Window {
         )
         .log_err();
 
-        check_reply(
+        let updated = check_reply(
             || "X11 ChangeProperty8 on _NET_WM_NAME failed.",
             self.0.xcb.change_property8(
                 xproto::PropMode::REPLACE,
@@ -1751,6 +1756,9 @@ impl PlatformWindow for X11Window {
             ),
         )
         .log_err();
+        if updated.is_some() {
+            title.clone_into(&mut self.0.state.borrow_mut().title);
+        }
         xcb_flush(&self.0.xcb);
     }
 

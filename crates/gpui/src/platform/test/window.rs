@@ -130,7 +130,10 @@ impl TestWindow {
             handle,
             sprite_atlas,
             renderer,
-            title: Default::default(),
+            title: params
+                .titlebar
+                .and_then(|bar| bar.title)
+                .map(|title| title.to_string()),
             #[cfg(target_os = "macos")]
             edited: false,
             document_path: None,
@@ -645,6 +648,10 @@ impl PlatformWindow for TestWindow {
 
     fn is_subpixel_rendering_supported(&self) -> bool {
         false
+    }
+
+    fn get_title(&self) -> String {
+        self.0.lock().title.clone().unwrap_or_default()
     }
 
     fn set_title(&mut self, title: &str) {

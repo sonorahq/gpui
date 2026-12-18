@@ -1,11 +1,36 @@
 use std::{cell::Cell, rc::Rc};
 
-use crate::{desktop::window_options, test, transition::open_window};
+use crate::{
+    desktop::window_options,
+    test,
+    transition::{open_window, open_with_options},
+};
 use futures::channel::oneshot;
 use gpui::{
-    AnyWindowHandle, AppContext, AsyncApp, Context, Empty, IntoElement, Render, Window,
-    WindowOptions, px, size,
+    AnyWindowHandle, AppContext, AsyncApp, Context, Empty, IntoElement, Render, TitlebarOptions,
+    Window, WindowOptions, px, size,
 };
+
+#[test]
+async fn window_title_round_trip(cx: &mut AsyncApp) {
+    let options = WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some("Initial – title".into()),
+            ..Default::default()
+        }),
+        ..window_options()
+    };
+    let handle = open_with_options(options, cx).await;
+    handle
+        .update(cx, |_, window, _| {
+            assert_eq!(window.window_title(), "Initial – title");
+            for title in ["Updated 🦀", ""] {
+                window.set_window_title(title);
+                assert_eq!(window.window_title(), title);
+            }
+        })
+        .unwrap();
+}
 
 #[test]
 async fn closing_during_resize_does_not_target_a_replacement(cx: &mut AsyncApp) {

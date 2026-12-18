@@ -50,7 +50,10 @@ impl HeadlessWindow {
             bounds: params.window_bounds.get_bounds(),
             _lease: lease,
             input_handler: None,
-            title: None,
+            title: params
+                .titlebar
+                .and_then(|bar| bar.title)
+                .map(|title| title.to_string()),
             is_fullscreen: false,
         })))
     }
