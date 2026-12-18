@@ -3370,8 +3370,7 @@ impl Window {
         self.platform_window.show_window_menu(position)
     }
 
-    /// Handle window movement for Linux and macOS.
-    /// Tells the compositor to take control of window movement (Wayland and X11)
+    /// Hands an active pointer press to the window system to move the window.
     ///
     /// Events may not be received during a move operation.
     pub fn start_window_move(&self) {

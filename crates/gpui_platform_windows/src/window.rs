@@ -42,7 +42,9 @@ use crate::display::{
 };
 use crate::graphics::{GraphicsRenderer, WindowGraphics};
 use crate::keyboard::{current_capslock, current_modifiers};
-use crate::messages::{WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG};
+use crate::messages::{
+    WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG, WM_GPUI_START_WINDOW_DRAG,
+};
 use crate::platform::WindowsPlatformInner;
 use crate::system_settings::WindowsSystemSettings;
 use crate::util::{
@@ -616,6 +618,20 @@ impl WindowsWindowInner {
             events::notify_frame_changed(self.hwnd);
         }
         Ok(())
+    }
+
+    fn request_window_drag(&self, hit: u32) {
+        // SAFETY: Post only integer values. The modal move/resize loop must
+        // start after GPUI has finished dispatching the current mouse press.
+        unsafe {
+            PostMessageW(
+                Some(self.hwnd),
+                WM_GPUI_START_WINDOW_DRAG,
+                WPARAM(self.resources.validation_number),
+                LPARAM(hit as isize),
+            )
+        }
+        .log_err();
     }
 
     fn request_window_menu(&self, screen_position: LPARAM) {
@@ -1416,6 +1432,28 @@ impl PlatformWindow for WindowsWindow {
             let packed = (screen.y as u32) << 16 | screen.x as u16 as u32;
             self.request_window_menu(LPARAM(packed as isize));
         }
+    }
+
+    fn start_window_move(&self) {
+        if self.is_movable {
+            self.request_window_drag(HTCAPTION);
+        }
+    }
+
+    fn start_window_resize(&self, edge: ResizeEdge) {
+        if !self.is_resizable || self.state.is_maximized() {
+            return;
+        }
+        self.request_window_drag(match edge {
+            ResizeEdge::Top => HTTOP,
+            ResizeEdge::TopRight => HTTOPRIGHT,
+            ResizeEdge::Right => HTRIGHT,
+            ResizeEdge::BottomRight => HTBOTTOMRIGHT,
+            ResizeEdge::Bottom => HTBOTTOM,
+            ResizeEdge::BottomLeft => HTBOTTOMLEFT,
+            ResizeEdge::Left => HTLEFT,
+            ResizeEdge::TopLeft => HTTOPLEFT,
+        });
     }
 
     fn can_start_external_drag(&self) -> bool {
@@ -3649,6 +3687,50 @@ mod tests {
             assert_eq!(result, expected, "message {msg:#x}, wParam {key:#x}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn interactive_move_and_resize_post_native_hit_targets() -> anyhow::Result<()> {
+        use crate::messages::WM_GPUI_START_WINDOW_DRAG;
+        use gpui::ResizeEdge;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+            HTTOPRIGHT, MSG, PM_REMOVE, PeekMessageW,
+        };
+
+        with_custom_title_bar(|window, hwnd, _, _| {
+            let request = || {
+                let mut msg = MSG::default();
+                // SAFETY: Remove only this window's posted request, without entering a modal loop.
+                unsafe {
+                    PeekMessageW(
+                        &mut msg,
+                        Some(hwnd),
+                        WM_GPUI_START_WINDOW_DRAG,
+                        WM_GPUI_START_WINDOW_DRAG,
+                        PM_REMOVE,
+                    )
+                }
+                .as_bool()
+                .then_some(msg.lParam.0 as u32)
+            };
+            window.start_window_move();
+            anyhow::ensure!(request() == Some(HTCAPTION), "missing move request");
+            for (edge, hit) in [
+                (ResizeEdge::Top, HTTOP),
+                (ResizeEdge::TopRight, HTTOPRIGHT),
+                (ResizeEdge::Right, HTRIGHT),
+                (ResizeEdge::BottomRight, HTBOTTOMRIGHT),
+                (ResizeEdge::Bottom, HTBOTTOM),
+                (ResizeEdge::BottomLeft, HTBOTTOMLEFT),
+                (ResizeEdge::Left, HTLEFT),
+                (ResizeEdge::TopLeft, HTTOPLEFT),
+            ] {
+                window.start_window_resize(edge);
+                anyhow::ensure!(request() == Some(hit), "wrong resize request for {edge:?}");
+            }
+            Ok(())
+        })?
     }
 
     #[test]

@@ -24,7 +24,7 @@ use crate::keyboard::{current_capslock, current_modifiers, parse_normal_key};
 use crate::messages::WM_GPUI_GPU_DEVICE_LOST;
 use crate::messages::{
     WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_KEYBOARD_LAYOUT_CHANGED, WM_GPUI_PRESENTABILITY_CHANGED,
-    WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG,
+    WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG, WM_GPUI_START_WINDOW_DRAG,
 };
 use crate::util::{HiLoWord, logical_point};
 use crate::window::{
@@ -145,6 +145,7 @@ impl WindowsWindowInner {
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
             WM_GPUI_FORCE_UPDATE_WINDOW
             | WM_GPUI_SHOW_WINDOW_MENU
+            | WM_GPUI_START_WINDOW_DRAG
             | WM_GPUI_START_EXTERNAL_DRAG => self.handle_gpui_events(handle, msg, wparam, lparam),
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
@@ -1477,11 +1478,35 @@ impl WindowsWindowInner {
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             WM_GPUI_START_EXTERNAL_DRAG => self.handle_start_external_drag(handle),
+            WM_GPUI_START_WINDOW_DRAG => {
+                self.start_window_drag(handle, lparam.0 as u32);
+                Some(0)
+            }
             WM_GPUI_SHOW_WINDOW_MENU => {
                 self.show_system_menu(handle, lparam);
                 Some(0)
             }
             _ => unreachable!(),
+        }
+    }
+
+    fn start_window_drag(&self, handle: HWND, hit: u32) {
+        if self.state.is_fullscreen() || !is_window_presentable(handle) {
+            return;
+        }
+        // SAFETY: The HWND belongs to the receiving UI thread. Give the
+        // native frame the press without redispatching it through GPUI.
+        unsafe {
+            if GetKeyState(VK_LBUTTON.0.into()) >= 0 {
+                return;
+            }
+            let position = LPARAM(GetMessagePos() as isize);
+            if GetCapture() == handle {
+                ReleaseCapture().log_err();
+            }
+            if !self.destroyed.get() {
+                DefWindowProcW(handle, WM_NCLBUTTONDOWN, WPARAM(hit as usize), position);
+            }
         }
     }
 
