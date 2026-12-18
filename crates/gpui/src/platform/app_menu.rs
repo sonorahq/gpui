@@ -1,4 +1,12 @@
-use crate::{Action, App, Platform, SharedString};
+use crate::{Action, App, KeyBinding, Platform, SharedString};
+
+/// A native command's availability and preferred shortcut in the current focus context.
+pub struct MenuCommandState {
+    /// Whether a handler can receive the action.
+    pub enabled: bool,
+    /// The highest-precedence active binding, if any.
+    pub binding: Option<KeyBinding>,
+}
 
 /// A menu of the application, either a main menu or a submenu
 #[derive(Clone)]
@@ -276,10 +284,25 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
     platform.on_validate_app_menu_command(Box::new({
         let cx = cx.to_async();
         move |action| {
-            cx.app
-                .upgrade()
-                .map(|app| app.borrow_mut().update(|cx| cx.is_action_available(action)))
-                .unwrap_or(false)
+            let app = cx.app.upgrade()?;
+            let cx = app.try_borrow_mut().ok()?;
+            if let Some(handle) = cx.active_window() {
+                let window = cx.windows.get(handle.window_id())?.as_ref()?;
+                return Some(MenuCommandState {
+                    enabled: window.is_action_available(action, &cx),
+                    binding: window.highest_precedence_binding_for_action(action),
+                });
+            }
+            Some(MenuCommandState {
+                enabled: cx.has_global_action_listener(action),
+                binding: cx
+                    .keymap
+                    .try_borrow()
+                    .ok()?
+                    .bindings_for_action_in_context(action, &[])
+                    .next_back()
+                    .cloned(),
+            })
         }
     }));
 
@@ -296,6 +319,58 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
 #[cfg(test)]
 mod tests {
     use crate::{App, Menu, MenuItem, NoAction};
+
+    #[gpui::test]
+    fn menu_shortcuts_follow_focus(cx: &mut gpui::TestAppContext) {
+        use crate::{
+            Context, FocusHandle, InteractiveElement, KeyBinding, ParentElement, Render, Window,
+            div,
+        };
+        gpui::actions!(menu_tests, [Run, Override]);
+
+        struct Panes([FocusHandle; 2]);
+        impl Render for Panes {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+                div()
+                    .key_context("Root")
+                    .child(div().key_context("Left").track_focus(&self.0[0]))
+                    .child(
+                        div()
+                            .key_context("Right")
+                            .track_focus(&self.0[1])
+                            .on_action(|_: &Override, _, _| {}),
+                    )
+            }
+        }
+
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("ctrl-a", Run, Some("Root > Left")),
+                KeyBinding::new("ctrl-c", Run, Some("Right")),
+                KeyBinding::new("ctrl-d", Run, Some("Right")),
+                KeyBinding::new("ctrl-b", Run, Some("Right")),
+                KeyBinding::new("ctrl-b", Override, Some("Right")),
+            ]);
+            cx.set_menus([Menu::new("App").items([MenuItem::action("Run", Run)])]);
+        });
+        let window = cx.add_window(|_, cx| Panes([cx.focus_handle(), cx.focus_handle()]));
+        for (index, key) in [(0, "a"), (1, "d"), (0, "a")] {
+            window
+                .update(cx, |panes, window, cx| {
+                    window.activate_window();
+                    panes.0[index].focus(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let mut callback = cx.test_platform().menu_command_state.borrow_mut();
+            let validate = callback.as_mut().unwrap();
+            let binding = validate(&Run).unwrap().binding.unwrap();
+            assert_eq!(binding.keystrokes()[0].key(), key);
+            let state = validate(&Override).unwrap();
+            assert_eq!(state.enabled, index == 1);
+            assert_eq!(state.binding.is_some(), index == 1);
+        }
+    }
 
     #[gpui::test]
     fn app_menu_snapshot(cx: &App) {
