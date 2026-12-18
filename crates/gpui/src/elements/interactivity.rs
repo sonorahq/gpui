@@ -2151,9 +2151,28 @@ impl Interactivity {
 
                             let scroll_offset =
                                 self.clamp_scroll_position(bounds, content_size, &style, window);
+                            let pushed_group =
+                                if let (Some(group), Some(hitbox)) = (&self.group, &hitbox) {
+                                    let contains_mouse = hitbox
+                                        .bounds
+                                        .intersect(&hitbox.content_mask.bounds)
+                                        .contains(&window.mouse_position());
+                                    let depth = window.rendered_frame.records.depth() as u32;
+                                    window.prepaint_group_hover.push((
+                                        group.clone(),
+                                        depth,
+                                        contains_mouse,
+                                    ));
+                                    true
+                                } else {
+                                    false
+                                };
                             let result = window.with_element_opacity(style.opacity, |window| {
                                 f(&style, scroll_offset, hitbox, window, cx)
                             });
+                            if pushed_group {
+                                window.prepaint_group_hover.pop();
+                            }
                             (result, element_state)
                         },
                     )
@@ -2309,7 +2328,7 @@ impl Interactivity {
                 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
                 if let Some(debug_selector) = &self.debug_selector {
                     window
-                        .next_frame
+                        .rendered_frame
                         .record_debug_bounds(debug_selector.clone(), bounds);
                 }
 
@@ -2351,7 +2370,7 @@ impl Interactivity {
                                             }
 
                                             if let Some(group) = self.group.clone() {
-                                                GroupHitboxes::push(group, hitbox.id, cx);
+                                                GroupHitboxes::push(group, hitbox, window, cx);
                                             }
 
                                             if let Some(area) = self.window_control {
@@ -2651,7 +2670,7 @@ impl Interactivity {
         }
 
         if let Some(group_hover) = self.group_hover_style.as_ref() {
-            if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, cx) {
+            if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, window, cx) {
                 let hover_state = element_state
                     .as_ref()
                     .and_then(|element| element.hover_state.as_ref())
@@ -3035,11 +3054,12 @@ impl Interactivity {
                 let active_group_hitbox = self
                     .group_active_style
                     .as_ref()
-                    .and_then(|group_active| GroupHitboxes::get(&group_active.group, cx));
+                    .and_then(|group_active| GroupHitboxes::get(&group_active.group, window, cx));
                 let hitbox = hitbox.clone();
                 window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _cx| {
                     if phase == DispatchPhase::Bubble && !window.default_prevented() {
                         let group_hovered = active_group_hitbox
+                            .as_ref()
                             .is_some_and(|group_hitbox_id| group_hitbox_id.is_hovered(window));
                         let element_hovered = hitbox.is_hovered(window);
                         if group_hovered || element_hovered {
@@ -3091,7 +3111,7 @@ impl Interactivity {
         let group_hitbox = self
             .group_hover_style
             .as_ref()
-            .and_then(|group_hover| GroupHitboxes::get(&group_hover.group, cx));
+            .and_then(|group_hover| GroupHitboxes::get(&group_hover.group, window, cx));
 
         if let Some(group_hitbox) = group_hitbox {
             let was_hovered = group_hitbox.is_hovered(window);
@@ -3234,19 +3254,20 @@ impl Interactivity {
 
         if !cx.has_active_drag() {
             if let Some(group_hover) = self.group_hover_style.as_ref() {
-                let is_group_hovered =
-                    if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, cx) {
-                        !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
-                    } else if let Some(element_state) = element_state.as_ref() {
-                        !window.last_input_was_touch()
-                            && element_state
-                                .hover_state
-                                .as_ref()
-                                .map(|state| state.borrow().group)
-                                .unwrap_or(false)
-                    } else {
-                        false
-                    };
+                let is_group_hovered = if let Some(group_hitbox_id) =
+                    GroupHitboxes::get(&group_hover.group, window, cx)
+                {
+                    !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
+                } else if let Some(element_state) = element_state.as_ref() {
+                    !window.last_input_was_touch()
+                        && element_state
+                            .hover_state
+                            .as_ref()
+                            .map(|state| state.borrow().group)
+                            .unwrap_or(false)
+                } else {
+                    false
+                };
 
                 if is_group_hovered {
                     style.refine(&group_hover.style);
@@ -3281,7 +3302,8 @@ impl Interactivity {
                     return;
                 }
                 for (state_type, group_drag_style) in &self.group_drag_over_styles {
-                    if let Some(group_hitbox_id) = GroupHitboxes::get(&group_drag_style.group, cx)
+                    if let Some(group_hitbox_id) =
+                        GroupHitboxes::get(&group_drag_style.group, window, cx)
                         && *state_type == value.type_id()
                         && group_hitbox_id.is_hovered(window)
                     {
@@ -3450,26 +3472,77 @@ pub struct ElementHoverState {
     pub element: bool,
 }
 
+#[derive(Clone)]
+enum GroupHitbox {
+    Static(HitboxId),
+    Dynamic(Rc<Cell<HitboxId>>),
+}
+
+impl GroupHitbox {
+    fn is_hovered(&self, window: &Window) -> bool {
+        match self {
+            Self::Static(id) => id.is_hovered(window),
+            Self::Dynamic(cell) => cell.get().is_hovered(window),
+        }
+    }
+}
+
 #[derive(Default)]
-struct GroupHitboxes(FxHashMap<SharedString, SmallVec<[HitboxId; 1]>>);
+pub(crate) struct GroupHitboxes(FxHashMap<SharedString, SmallVec<[(HitboxId, usize, bool); 1]>>);
 
 impl Global for GroupHitboxes {}
 
 impl GroupHitboxes {
-    fn get(name: &SharedString, cx: &mut App) -> Option<HitboxId> {
-        cx.default_global::<Self>()
+    fn get(name: &SharedString, window: &mut Window, cx: &mut App) -> Option<GroupHitbox> {
+        let Some((hitbox_id, push_depth, contains_mouse)) = cx
+            .default_global::<Self>()
             .0
             .get(name)
             .and_then(|bounds_stack| bounds_stack.last())
-            .cloned()
+            .copied()
+        else {
+            if window.invalidator.is_paint() {
+                window
+                    .rendered_frame
+                    .records
+                    .record_missing_outer_group(name);
+            }
+            return None;
+        };
+        if window.rendered_frame.records.depth() > push_depth {
+            let was_hovered = hitbox_id.is_hovered(window);
+            let cell = window.rendered_frame.records.bind_outer_group(
+                name,
+                hitbox_id,
+                push_depth,
+                contains_mouse,
+                was_hovered,
+            );
+            Some(GroupHitbox::Dynamic(cell))
+        } else {
+            Some(GroupHitbox::Static(hitbox_id))
+        }
     }
 
-    fn push(name: SharedString, hitbox_id: HitboxId, cx: &mut App) {
+    pub(crate) fn current_hitbox(name: &SharedString, cx: &App) -> Option<HitboxId> {
+        cx.try_global::<Self>()?
+            .0
+            .get(name)?
+            .last()
+            .map(|(id, _, _)| *id)
+    }
+
+    fn push(name: SharedString, hitbox: &Hitbox, window: &Window, cx: &mut App) {
+        let depth = window.rendered_frame.records.depth();
+        let contains_mouse = hitbox
+            .bounds
+            .intersect(&hitbox.content_mask.bounds)
+            .contains(&window.mouse_position());
         cx.default_global::<Self>()
             .0
             .entry(name)
             .or_default()
-            .push(hitbox_id);
+            .push((hitbox.id, depth, contains_mouse));
     }
 
     fn pop(name: &SharedString, cx: &mut App) {

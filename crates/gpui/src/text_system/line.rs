@@ -894,11 +894,11 @@ mod tests {
                 ] {
                     let origin = point(px(origin_x), px(12.25));
                     let line_height = px(20.);
-                    window.next_frame.scene.clear();
+                    window.clear_painted_scene();
                     line.paint(origin, line_height, align, align_width, window, cx)
                         .unwrap();
-                    let original = window.next_frame.scene.underlines.clone();
-                    window.next_frame.scene.clear();
+                    let original = window.flatten_painted_scene().underlines.clone();
+                    window.clear_painted_scene();
                     line.layout
                         .paint(
                             origin,
@@ -910,9 +910,12 @@ mod tests {
                             cx,
                         )
                         .unwrap();
-                    assert_underline_primitives_eq(&window.next_frame.scene.underlines, &original);
+                    assert_underline_primitives_eq(
+                        &window.flatten_painted_scene().underlines,
+                        &original,
+                    );
 
-                    window.next_frame.scene.clear();
+                    window.clear_painted_scene();
                     let mut strokes = Vec::new();
                     line.paint_with_underline_handler(
                         origin,
@@ -937,9 +940,12 @@ mod tests {
                             (5..7, point(start + px(32.), y), px(16.), last_style),
                         ]
                     );
-                    assert_underline_primitives_eq(&window.next_frame.scene.underlines, &original);
+                    assert_underline_primitives_eq(
+                        &window.flatten_painted_scene().underlines,
+                        &original,
+                    );
 
-                    window.next_frame.scene.clear();
+                    window.clear_painted_scene();
                     let mut captured = Vec::new();
                     line.paint_with_underline_handler(
                         origin,
@@ -954,7 +960,7 @@ mod tests {
                     )
                     .unwrap();
                     assert_eq!(captured, strokes);
-                    assert_eq!(window.next_frame.scene.underlines.len(), 0);
+                    assert_eq!(window.flatten_painted_scene().underlines.len(), 0);
                 }
             }
             for text in ["", "abc"] {
@@ -1015,11 +1021,11 @@ mod tests {
                 (TextAlign::Center, 16.),
                 (TextAlign::Right, 32.),
             ] {
-                window.next_frame.scene.clear();
+                window.clear_painted_scene();
                 line.paint(origin, line_height, align, Some(px(32.)), window, cx)
                     .unwrap();
-                let original = window.next_frame.scene.underlines.clone();
-                window.next_frame.scene.clear();
+                let original = window.flatten_painted_scene().underlines.clone();
+                window.clear_painted_scene();
                 let mut strokes = Vec::new();
                 line.paint_with_underline_handler(
                     origin,
@@ -1044,7 +1050,10 @@ mod tests {
                         (1..2, start, width, last_style),
                     ]
                 );
-                assert_underline_primitives_eq(&window.next_frame.scene.underlines, &original);
+                assert_underline_primitives_eq(
+                    &window.flatten_painted_scene().underlines,
+                    &original,
+                );
             }
         });
     }
@@ -1086,12 +1095,12 @@ mod tests {
                     text: line.text,
                     decoration_runs: line.decoration_runs.into_vec(),
                 };
-                window.next_frame.scene.clear();
+                window.clear_painted_scene();
                 wrapped
                     .paint(origin, line_height, TextAlign::Left, None, window, cx)
                     .unwrap();
-                let original = window.next_frame.scene.underlines.clone();
-                window.next_frame.scene.clear();
+                let original = window.flatten_painted_scene().underlines.clone();
+                window.clear_painted_scene();
                 let mut strokes = Vec::new();
                 paint_line(
                     wrapped
@@ -1118,7 +1127,10 @@ mod tests {
                         (0..4, point(start, y + line_height), width, style),
                     ]
                 );
-                assert_underline_primitives_eq(&window.next_frame.scene.underlines, &original);
+                assert_underline_primitives_eq(
+                    &window.flatten_painted_scene().underlines,
+                    &original,
+                );
             }
         });
     }
@@ -1209,17 +1221,18 @@ mod tests {
                     (TextAlign::Center, [px(4.), px(8.)]),
                     (TextAlign::Right, [px(8.), px(16.)]),
                 ] {
-                    window.next_frame.scene.clear();
+                    window.clear_painted_scene();
                     wrapped
                         .paint_background(origin, line_height, align, None, window, cx)
                         .unwrap();
                     wrapped
                         .paint(origin, line_height, align, None, window, cx)
                         .unwrap();
-                    let backgrounds = window.next_frame.scene.quads.clone();
-                    let strokes = window.next_frame.scene.underlines.clone();
+                    let scene = window.flatten_painted_scene();
+                    let backgrounds = scene.quads.clone();
+                    let strokes = scene.underlines.clone();
 
-                    window.next_frame.scene.clear();
+                    window.clear_painted_scene();
                     let row_count = if decorated_len == 3 { 1 } else { 2 };
                     for row in 0..row_count {
                         let x = origin.x + offsets[row];
@@ -1239,7 +1252,7 @@ mod tests {
                             &strikethrough,
                         );
                     }
-                    let scene = &window.next_frame.scene;
+                    let scene = window.flatten_painted_scene();
                     assert_eq!(backgrounds.len(), scene.quads.len());
                     for (actual, expected) in backgrounds.iter().zip(&scene.quads) {
                         assert_eq!(actual.bounds, expected.bounds, "{align:?}, {decorated_len}");
@@ -1278,7 +1291,7 @@ mod tests {
                     },
                 ],
             );
-            window.next_frame.scene.clear();
+            window.clear_painted_scene();
             let origin = point(px(4.), px(4.));
             line.paint_background(origin, px(20.), TextAlign::Left, None, window, cx)
                 .unwrap();
@@ -1294,7 +1307,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(segments, [(0..2, px(14.), px(10.))]);
-            assert_eq!(window.next_frame.scene.quads.len(), 1);
+            assert_eq!(window.flatten_painted_scene().quads.len(), 1);
         });
     }
 
@@ -1776,14 +1789,15 @@ mod tests {
                 (TextAlign::Center, 0.5),
                 (TextAlign::Right, 1.),
             ] {
-                window.next_frame.scene.clear();
+                window.clear_painted_scene();
                 line.paint_background(origin, height, align, None, window, cx)
                     .unwrap();
                 line.paint(origin, height, align, None, window, cx).unwrap();
-                let actual = decoration_columns(&window.next_frame.scene);
-                let sprites = window.next_frame.scene.monochrome_sprites.clone();
+                let scene = window.flatten_painted_scene();
+                let actual = decoration_columns(scene);
+                let sprites = scene.monochrome_sprites.clone();
                 assert_eq!(sprites.len(), cells.len());
-                window.next_frame.scene.clear();
+                window.clear_painted_scene();
                 for (row, chunk) in order.chunks(columns).enumerate() {
                     let left = origin.x + (width - px(8.) * chunk.len()) * fraction;
                     let y = origin.y + height * row;
@@ -1820,7 +1834,7 @@ mod tests {
                             .unwrap();
                     }
                 }
-                let scene = &window.next_frame.scene;
+                let scene = window.flatten_painted_scene();
                 assert_eq!(actual, decoration_columns(scene), "{align:?}");
                 assert_eq!(sprites.len(), scene.monochrome_sprites.len());
                 for (actual, expected) in sprites.iter().zip(&scene.monochrome_sprites) {
@@ -1914,10 +1928,9 @@ mod tests {
                 let last = height * (rows - 1);
                 let placed =
                     PlacedLine::new(&layout, &wraps, height, TextAlign::Left, layout.width);
-                let sprites = |window: &Window| {
+                let sprites = |window: &mut Window| {
                     window
-                        .next_frame
-                        .scene
+                        .flatten_painted_scene()
                         .monochrome_sprites
                         .iter()
                         .map(|glyph| (glyph.bounds, glyph.tile, glyph.color, glyph.content_mask))
@@ -1937,7 +1950,7 @@ mod tests {
                     .flat_map(|edge| [px(edge.0.next_down()), edge, px(edge.0.next_up())])
                     .chain(origins.iter().copied())
                 {
-                    window.next_frame.scene.clear();
+                    window.clear_painted_scene();
                     paint_line(
                         placed.at(point(px(4.), y)),
                         std::slice::from_ref(&plain),
@@ -1946,7 +1959,7 @@ mod tests {
                     )
                     .unwrap();
                     let actual = sprites(window);
-                    window.next_frame.scene.clear();
+                    window.clear_painted_scene();
                     for index in 0..len {
                         let origin = point(
                             px(4.) + px(8.) * (index % columns),

@@ -248,6 +248,20 @@ impl PathHash {
         id.hash(&mut hasher);
         Self(hasher.finish())
     }
+
+    /// Distinguishes layout scopes at different record nesting depths (e.g., a cached
+    /// view's outer placeholder box in its parent vs. its inner root element).
+    #[inline]
+    pub(crate) fn mix_depth(self, depth: usize) -> Self {
+        if depth == 0 {
+            self
+        } else {
+            Self(
+                self.0
+                    .wrapping_add((depth as u64).wrapping_mul(0x9e3779b97f4a7c15)),
+            )
+        }
+    }
 }
 
 impl GlobalElementId {

@@ -3637,9 +3637,9 @@ mod tests {
                 element_ids: window
                     .rendered_frame
                     .element_states
-                    .keys()
-                    .filter_map(|(global_id, _)| {
-                        let ElementId::NamedInteger(name, element_id) = global_id.last()? else {
+                    .values()
+                    .filter_map(|slot| {
+                        let ElementId::NamedInteger(name, element_id) = slot.key.0.last()? else {
                             return None;
                         };
                         (name.as_ref() == "randomized-element")
@@ -4021,7 +4021,6 @@ mod tests {
     }
 
     #[gpui::test(iterations = 2)]
-    #[ignore = "cached entity replay is not yet reliable"]
     fn cached_controls_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
         let config =
             RandomizedElementTreeConfig::controls(rng.random(), 128).with_cached_views(true);
@@ -4065,22 +4064,18 @@ mod tests {
     }
 
     #[gpui::test(iterations = 4)]
-    #[ignore = "cached entity replay is not yet reliable"]
     fn cached_updates_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
         let config = RandomizedElementTreeConfig::oracle(rng.random())
             .with_cached_views(true)
-            .with_deferred_views(false)
             .with_hover_styles(false);
         compare_frames(config, FrameDriver::CachedUpdates, &mut rng, cx);
     }
 
-    // Keep the strict case reproducible. The existing range cache can replay
-    // stale deferred dispatch IDs (seed 2), old group-hover opacity (7) or
-    // lose output across visibility (16).
-    // Run against frame records with --ignored; compare every frame, not just
-    // the settled result after a compensating refresh.
+    // Covers visibility toggles (seeds 2, 16) and root-clipping group-hover changes
+    // (seed 7) with cached views enabled. (Step 24 `Scroll` teleporting the pointer onto
+    // an un-notified cached `.hover(...)` element, e.g. seed 33, still shares the
+    // pre-existing hover-without-mousemove limitation below.)
     #[gpui::test(seeds(2, 7, 16))]
-    #[ignore = "existing cached view replay diverges from a forced refresh"]
     fn cached_frames_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
         let config = RandomizedElementTreeConfig::oracle(rng.random()).with_cached_views(true);
         compare_frames(config, FrameDriver::WhenDirty, &mut rng, cx);
@@ -4257,7 +4252,7 @@ mod tests {
                     "stale frame at step {step}, {change:?}, {config:?}: {:?} vs {:?}; \
                      first differing indices: quad {:?}, shadow {:?}, underline {:?}, path {:?}, \
                      sprite {:?}, hitbox {:?}, dispatch {:?}, tabs {:?}; focus {:?} vs {:?}, \
-                     listeners {} vs {}; element IDs match: {}; deferred hitboxes {:?}, cursors {:?}, \
+                     listeners {} vs {}; element IDs match: {}; cursors {:?}, \
                      tooltips {:?}, input handlers {:?}, images {:?}",
                     actual.0.counts,
                     expected.0.counts,
@@ -4274,10 +4269,6 @@ mod tests {
                     actual.0.frame.mouse_listeners,
                     expected.0.frame.mouse_listeners,
                     actual.0.element_ids == expected.0.element_ids,
-                    (
-                        &actual.0.frame.deferred_hitboxes,
-                        &expected.0.frame.deferred_hitboxes,
-                    ),
                     first_diff(
                         &actual.0.frame.cursor_styles,
                         &expected.0.frame.cursor_styles,
@@ -4307,7 +4298,6 @@ mod tests {
     }
 
     #[gpui::test(iterations = 2)]
-    #[ignore = "cached entity replay is not yet reliable"]
     fn cached_entities_match_rebuilding_layout(mut rng: StdRng, cx: &mut TestAppContext) {
         compare_layout_cache(&mut rng, cx, true);
     }
@@ -4432,8 +4422,9 @@ mod tests {
     fn snapshot_with_hitboxes(window: &Window) -> (SceneSnapshot, Vec<HitboxSnapshot>) {
         let hitboxes = window
             .rendered_frame
-            .hitboxes
-            .iter()
+            .records
+            .hitboxes()
+            .into_iter()
             .map(|hitbox| (hitbox.bounds, hitbox.content_mask, hitbox.behavior))
             .collect();
         (SceneSnapshot::from_window(window), hitboxes)

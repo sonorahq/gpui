@@ -1,3 +1,4 @@
+use super::frame_records::FrameRecords;
 use crate::{
     AtlasKey, AtlasTextureId, AtlasTile, DevicePixels, ImageId, ParsedSvg, PlatformAtlas,
     RenderImage, RenderImageParams, Size, Window,
@@ -133,7 +134,7 @@ impl WindowImageAtlasCache {
         data: &RenderImage,
         sprite_atlas: &dyn PlatformAtlas,
         rendered_painted: &[ImageTileKey],
-        next_painted: &[ImageTileKey],
+        records: &FrameRecords,
     ) {
         for frame_index in 0..data.frame_count() {
             let params = RenderImageParams {
@@ -141,7 +142,7 @@ impl WindowImageAtlasCache {
                 frame_index,
             };
             let key = ImageTileKey::Frame(params);
-            if rendered_painted.contains(&key) || next_painted.contains(&key) {
+            if rendered_painted.contains(&key) || records.contains_painted_image(key) {
                 if let Some(tile) = self.resident_tiles.get_mut(&key) {
                     tile.drop_requested = true;
                 }
@@ -155,7 +156,7 @@ impl WindowImageAtlasCache {
                 if !matches!(key, ImageTileKey::Svg(key) if key.image_id == data.id) {
                     return true;
                 }
-                if rendered_painted.contains(key) || next_painted.contains(key) {
+                if rendered_painted.contains(key) || records.contains_painted_image(*key) {
                     tile.drop_requested = true;
                     return true;
                 }
@@ -258,7 +259,7 @@ impl WindowImageAtlasCache {
         &mut self,
         sprite_atlas: &dyn PlatformAtlas,
         rendered_painted: &[ImageTileKey],
-        next_painted: &[ImageTileKey],
+        records: &FrameRecords,
     ) {
         if !self
             .live_images
@@ -272,7 +273,10 @@ impl WindowImageAtlasCache {
             let image_dropped = live_images
                 .get(&key.image_id())
                 .is_some_and(|weak| weak.strong_count() == 0);
-            if !image_dropped || rendered_painted.contains(key) || next_painted.contains(key) {
+            if !image_dropped
+                || rendered_painted.contains(key)
+                || records.contains_painted_image(*key)
+            {
                 return true;
             }
             sprite_atlas.remove(&AtlasKey::from(tile.params));
@@ -321,7 +325,7 @@ impl Window {
         if tile.bounds.is_empty() {
             return Ok(None);
         }
-        self.next_frame.painted_images.push(key);
+        self.rendered_frame.records.push_painted_image(key);
         self.image_atlas_cache
             .record_tile(image, key, params, self.sprite_atlas.as_ref(), tile);
         Ok(Some(tile))
@@ -362,7 +366,7 @@ impl Window {
             &data,
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
-            &self.next_frame.painted_images,
+            &self.rendered_frame.records,
         );
 
         Ok(())
@@ -372,7 +376,7 @@ impl Window {
         self.image_atlas_cache.reap_dropped_images(
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
-            &self.next_frame.painted_images,
+            &self.rendered_frame.records,
         );
     }
 
@@ -568,25 +572,34 @@ mod tests {
                         let image = make_test_render_image(1, 8, 8);
                         let image_id = image.id;
                         let bounds = Bounds::new(point(px(left), px(0.)), size(px(8.), px(8.)));
-                        let painted_images = window.next_frame.painted_images.len();
-                        let sprites = window.next_frame.scene.polychrome_sprites.len();
+                        let mut painted_buf = Vec::new();
+                        window
+                            .rendered_frame
+                            .records
+                            .collect_painted_images(&mut painted_buf);
+                        let painted_images = painted_buf.len();
+                        let sprites = window.rendered_frame.scene.polychrome_sprites.len();
 
                         window
                             .paint_image(bounds, bounds, Corners::default(), image, 0, false)
                             .unwrap();
 
+                        window
+                            .rendered_frame
+                            .records
+                            .collect_painted_images(&mut painted_buf);
                         assert_eq!(
                             window.has_image_frame_atlas_entry(image_id, 0),
                             visible,
                             "atlas entry at x={left}"
                         );
                         assert_eq!(
-                            window.next_frame.painted_images.len() - painted_images,
+                            painted_buf.len() - painted_images,
                             usize::from(visible),
                             "paint record at x={left}"
                         );
                         assert_eq!(
-                            window.next_frame.scene.polychrome_sprites.len() - sprites,
+                            window.rendered_frame.scene.polychrome_sprites.len() - sprites,
                             usize::from(visible),
                             "sprite at x={left}"
                         );

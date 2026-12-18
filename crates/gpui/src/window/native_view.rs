@@ -207,13 +207,13 @@ impl Element for NativeViewElement {
         // occurrence in paint order blocks mouse input. An occurrence that is
         // clipped away paints nothing and doesn't count as the first.
         let is_visible = !bounds.intersect(&window.content_mask().bounds).is_empty();
-        let hitbox_index = window.next_frame.hitboxes.len();
+        let hitbox_index = window.rendered_frame.records.current().hitboxes.len();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         if is_visible {
             window
-                .next_frame
-                .native_view_hitboxes
-                .push((state.id, hitbox_index));
+                .rendered_frame
+                .records
+                .push_native_view_hitbox(state.id, hitbox_index);
         }
         Some(hitbox)
     }
@@ -234,7 +234,7 @@ impl Element for NativeViewElement {
         let id = self.0.0.id;
         let bounds = window.snap_bounds(hitbox.bounds);
         let content_mask = window.snapped_content_mask();
-        window.next_frame.scene.insert_primitive(PaintNativeView {
+        window.rendered_frame.insert_primitive(PaintNativeView {
             order: 0,
             id,
             hitbox_id: hitbox.id,
@@ -815,7 +815,7 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(renders.get(), 1, "cached tile should reuse its prepaint");
             w.update(&mut cx, |_, window, _| {
-                let root_hitbox = window.rendered_frame.hitboxes[0].id;
+                let root_hitbox = window.rendered_frame.records.hitboxes()[0].id;
                 let root_hovered = |pos| {
                     let ht = window.rendered_frame.hit_test(pos);
                     ht.ids[..ht.hover_hitbox_count].contains(&root_hitbox)

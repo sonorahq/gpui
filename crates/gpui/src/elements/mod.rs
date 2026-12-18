@@ -21,6 +21,7 @@ pub use deferred::*;
 pub use div::*;
 pub use image_cache::*;
 pub use img::*;
+pub(crate) use interactivity::GroupHitboxes;
 pub use interactivity::*;
 pub use list::*;
 pub use surface::*;

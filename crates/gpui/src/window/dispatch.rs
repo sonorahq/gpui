@@ -7,7 +7,7 @@ use std::any::Any;
 impl Window {
     pub(super) fn dispatch_action_on_node(
         &mut self,
-        node_id: DispatchNodeId,
+        node_id: Option<DispatchNodeId>,
         action: &dyn Action,
         cx: &mut App,
     ) {

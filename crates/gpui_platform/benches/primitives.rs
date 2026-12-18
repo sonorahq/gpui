@@ -550,34 +550,24 @@ fn insert_lines(scene: &mut Scene, lines: usize) {
 fn text_lines(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
     let mut group = criterion.benchmark_group("Primitives/lines");
     for lines in [4, 32, 64] {
-        for mode in ["record", "replay"] {
-            let report = bench_metrics::MetricReport::new();
-            group.bench_function(format!("{mode}-{lines}"), |bencher| {
-                let mut previous = Scene::default();
-                insert_lines(&mut previous, lines);
-                previous.finish();
-                let mut scene = Scene::default();
-                let mut build = || {
-                    scene.clear();
-                    if mode == "record" {
-                        insert_lines(&mut scene, lines);
-                    } else {
-                        scene.replay(0..previous.len(), &previous);
-                    }
-                    scene.finish();
-                    std::hint::black_box(&scene);
-                };
-                build(); // Warm the reusable frame buffers.
-                report.iter(bencher, build);
-                assert_eq!(scene.len(), lines * 82);
-                assert_eq!(scene.monochrome_sprites.len(), lines * 80);
-                for (index, sprite) in scene.monochrome_sprites.iter().enumerate() {
-                    assert_eq!(sprite.tile.tile_id, TileId(index as u32));
-                    assert_eq!(sprite.order, 1);
-                }
-            });
-            report.print("  ");
-        }
+        let report = bench_metrics::MetricReport::new();
+        group.bench_function(format!("record-{lines}"), |bencher| {
+            let mut scene = Scene::default();
+            let mut build = || {
+                scene.clear();
+                insert_lines(&mut scene, lines);
+                scene.finish();
+                std::hint::black_box(&scene);
+            };
+            build(); // Warm the reusable frame buffers.
+            report.iter(bencher, build);
+            assert_eq!(scene.monochrome_sprites.len(), lines * 80);
+            for (index, sprite) in scene.monochrome_sprites.iter().enumerate() {
+                assert_eq!(sprite.tile.tile_id, TileId(index as u32));
+                assert_eq!(sprite.order, 1);
+            }
+        });
+        report.print("  ");
     }
     group.finish();
 }

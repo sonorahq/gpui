@@ -168,8 +168,9 @@ struct AbsoluteLayout {
 /// a reused node's style, children and measure function are always brought up to date.
 #[derive(Default)]
 struct LayoutScope {
-    /// How many of `nodes` were requested this frame.
+    /// How many of `nodes` were requested in `frame`.
     requested: usize,
+    frame: u64,
     nodes: SmallVec<[NodeId; 4]>,
 }
 
@@ -182,9 +183,10 @@ struct CachedNode {
     stretched: bool,
 }
 
-#[derive(Default)]
 struct LayoutCache {
     scopes: FxHashMap<PathHash, LayoutScope>,
+    /// Scopes requested for the first time during the current frame.
+    requested_scopes: Vec<PathHash>,
     nodes: SecondaryMap<DefaultKey, CachedNode>,
     /// Nodes no element requested last frame, detached from the tree. A request that
     /// misses reuses one before allocating, and those still unused at the end of this
@@ -193,6 +195,19 @@ struct LayoutCache {
     frame: u64,
     /// Scale factor Taffy's cached device-pixel styles and measurements were computed at.
     scale_factor: Option<f32>,
+}
+
+impl Default for LayoutCache {
+    fn default() -> Self {
+        Self {
+            scopes: FxHashMap::default(),
+            requested_scopes: Vec::new(),
+            nodes: SecondaryMap::new(),
+            free_nodes: Vec::new(),
+            frame: 1,
+            scale_factor: None,
+        }
+    }
 }
 
 fn node_key(id: NodeId) -> DefaultKey {
@@ -244,12 +259,25 @@ impl TaffyLayoutEngine {
         self.taffy.total_node_count()
     }
 
-    /// Ends the frame: nodes that weren't requested during it are evicted.
+    /// Ends a full frame: nodes that weren't requested during it are evicted.
     pub(crate) fn clear(&mut self) {
         self.cache
-            .evict_unrequested(&mut self.taffy, &mut self.contexts);
+            .evict_unrequested(&mut self.taffy, &mut self.contexts, None);
         self.absolute_layouts.clear();
         self.computed_layouts.clear();
+    }
+
+    /// Ends a frame where reused cached views kept their layout nodes: evicts only
+    /// unrequested nodes from scopes requested this frame or explicitly dropped.
+    pub(crate) fn clear_dropping(&mut self, dropped: &[PathHash]) {
+        self.cache
+            .evict_unrequested(&mut self.taffy, &mut self.contexts, Some(dropped));
+        self.absolute_layouts.clear();
+        self.computed_layouts.clear();
+    }
+
+    pub(crate) fn requested_scope_count(&self) -> usize {
+        self.cache.requested_scopes.len()
     }
 
     pub(crate) fn request_layout(
@@ -327,7 +355,13 @@ impl TaffyLayoutEngine {
         let cache = &mut self.cache;
 
         let frame = cache.frame;
-        let scope = cache.scopes.entry(scope).or_default();
+        let scope_hash = scope;
+        let scope = cache.scopes.entry(scope_hash).or_default();
+        if scope.frame != frame {
+            scope.frame = frame;
+            scope.requested = 0;
+            cache.requested_scopes.push(scope_hash);
+        }
         let ordinal = scope.requested;
         scope.requested += 1;
         let id = if let Some(&id) = scope.nodes.get(ordinal) {
@@ -701,18 +735,45 @@ impl LayoutCache {
         &mut self,
         taffy: &mut TaffyTree,
         contexts: &mut SecondaryMap<DefaultKey, NodeContext>,
+        dropped: Option<&[PathHash]>,
     ) {
         for id in self.free_nodes.drain(..) {
             self.nodes.remove(node_key(id));
             taffy.remove(id).expect(EXPECT_MESSAGE);
         }
 
+        let frame = self.frame;
         let free_nodes = &mut self.free_nodes;
-        self.scopes.retain(|_, scope| {
-            let requested = std::mem::take(&mut scope.requested);
-            free_nodes.extend(scope.nodes.drain(requested..));
-            requested > 0
-        });
+        match dropped {
+            Some(dropped) => {
+                for scope_hash in self.requested_scopes.iter().chain(dropped) {
+                    let Some(scope) = self.scopes.get_mut(scope_hash) else {
+                        continue;
+                    };
+                    let requested = if scope.frame == frame {
+                        scope.requested
+                    } else {
+                        0
+                    };
+                    free_nodes.extend(scope.nodes.drain(requested..));
+                    if requested == 0 {
+                        self.scopes.remove(scope_hash);
+                    }
+                }
+            }
+            None => {
+                self.scopes.retain(|_, scope| {
+                    let requested = if scope.frame == frame {
+                        scope.requested
+                    } else {
+                        0
+                    };
+                    free_nodes.extend(scope.nodes.drain(requested..));
+                    requested > 0
+                });
+            }
+        }
+        self.requested_scopes.clear();
 
         // Every node an element requested this frame had its children set to nodes also
         // requested this frame, so an unrequested node's parent is unrequested too (or it
