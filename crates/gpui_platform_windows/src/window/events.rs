@@ -5,7 +5,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::SystemServices::*,
+        System::{Ole::RevokeDragDrop, SystemServices::*},
         UI::{
             Controls::*,
             HiDpi::*,
@@ -281,14 +281,16 @@ impl WindowsWindowInner {
 
     fn handle_destroy_msg(&self) -> Option<isize> {
         self.destroyed.set(true);
-        // Windows also destroys owned windows when their owner is destroyed.
         self.unregister();
+        // SAFETY: WM_DESTROY runs while the HWND is still valid, including when
+        // Windows destroys owned windows without going through WindowsWindow::drop.
+        unsafe { RevokeDragDrop(self.hwnd) }.log_err();
         let callback = { self.state.callbacks.close.take() };
-        // Re-enable parent window if this was a modal dialog
-        if let Some(parent_hwnd) = self.parent_hwnd {
+        if let Some(owner) = self.modal_owner {
+            // SAFETY: The dialog is being destroyed before its native owner.
             unsafe {
-                let _ = EnableWindow(parent_hwnd, true);
-                let _ = SetForegroundWindow(parent_hwnd);
+                let _ = EnableWindow(owner, true);
+                let _ = SetForegroundWindow(owner);
             }
         }
 

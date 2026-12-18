@@ -106,12 +106,12 @@ impl WindowRegistry {
         let mut popup = None;
         for candidate in candidates {
             if let Some(active) = &active {
-                let mut owner = candidate.parent_hwnd;
+                let mut owner = candidate.modal_owner;
                 while let Some(hwnd) = owner {
                     if hwnd == active.hwnd {
                         return Some(candidate);
                     }
-                    owner = self.get(hwnd).and_then(|window| window.parent_hwnd);
+                    owner = self.get(hwnd).and_then(|window| window.modal_owner);
                 }
             }
             if candidate.is_popup() {
