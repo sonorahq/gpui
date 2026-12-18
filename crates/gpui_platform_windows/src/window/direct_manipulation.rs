@@ -23,8 +23,6 @@ pub(super) struct DirectManipulationHandler {
     manager: IDirectManipulationManager,
     update_manager: IDirectManipulationUpdateManager,
     viewport: IDirectManipulationViewport,
-    #[cfg(test)]
-    event_handler: IDirectManipulationViewportEventHandler,
     _handler_cookie: u32,
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
@@ -89,8 +87,6 @@ impl DirectManipulationHandler {
                 manager,
                 update_manager,
                 viewport,
-                #[cfg(test)]
-                event_handler,
                 _handler_cookie: handler_cookie,
                 window,
                 scale_factor,
@@ -138,9 +134,14 @@ impl DirectManipulationHandler {
     }
 
     #[cfg(test)]
-    pub(super) fn interaction_handler(&self) -> IDirectManipulationInteractionEventHandler {
-        use windows_core::Interface as _;
-        self.event_handler.cast().unwrap()
+    pub(super) fn new_interaction_handler(&self) -> IDirectManipulationInteractionEventHandler {
+        DirectManipulationEventHandler::new(
+            self.window,
+            self.scale_factor.clone(),
+            self.interacting.clone(),
+            self.pending_events.clone(),
+        )
+        .into()
     }
 }
 

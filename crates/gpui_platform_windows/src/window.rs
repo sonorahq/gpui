@@ -65,8 +65,6 @@ pub(crate) struct WindowResources {
     drop_target_helper: IDropTargetHelper,
     windows_build_number: u32,
     draw_coordinator: DrawCoordinator,
-    #[cfg(test)]
-    after_placement: Cell<Option<Box<dyn FnOnce(HWND)>>>,
 }
 
 impl WindowResources {
@@ -93,8 +91,6 @@ impl WindowResources {
             drop_target_helper,
             windows_build_number: windows_build_number(),
             draw_coordinator: DrawCoordinator::new(),
-            #[cfg(test)]
-            after_placement: Cell::default(),
         }))
     }
 }
@@ -751,6 +747,37 @@ impl WindowResources {
         params: WindowParams,
         graphics: WindowGraphics,
     ) -> Result<Box<dyn PlatformWindow>> {
+        let this = self.create_window(handle, &params, graphics)?;
+        self.registry.register(&this)?;
+        this.wake_vsync_if_shown();
+
+        // Both show the window in the state it was created in, while
+        // `SW_SHOWNOACTIVATE` would restore a maximized window.
+        let show = if params.show && !params.focus {
+            SW_SHOWNA
+        } else {
+            SW_SHOW
+        };
+        this.state.pending_show.set(Some(show));
+
+        if params.show {
+            // Presenting the first frame and `ShowWindow` both need `App` to be
+            // free, so show the window once the caller has returned.
+            let window = this.clone();
+            self.executor
+                .spawn(async move { window.show_initially() })
+                .detach();
+        }
+
+        Ok(Box::new(WindowsWindow { inner: this }))
+    }
+
+    fn create_window(
+        self: &Rc<Self>,
+        handle: AnyWindowHandle,
+        params: &WindowParams,
+        graphics: WindowGraphics,
+    ) -> Result<Rc<WindowsWindowInner>> {
         // Native popups are not implemented on Windows yet. Rejecting lets callers fall back to
         // gpui's in-window popovers.
         if let WindowKind::AnchoredPopup(_) = params.kind {
@@ -913,32 +940,7 @@ impl WindowResources {
         if let Some(size) = this.state.sync_geometry() {
             this.state.renderer.borrow_mut().resize(size);
         }
-        #[cfg(test)]
-        if let Some(after_placement) = self.after_placement.take() {
-            after_placement(hwnd);
-        }
-        self.registry.register(&this)?;
-        this.wake_vsync_if_shown();
-
-        // Both show the window in the state it was created in, while
-        // `SW_SHOWNOACTIVATE` would restore a maximized window.
-        let show = if params.show && !params.focus {
-            SW_SHOWNA
-        } else {
-            SW_SHOW
-        };
-        this.state.pending_show.set(Some(show));
-
-        if params.show {
-            // Presenting the first frame and `ShowWindow` both need `App` to be
-            // free, so show the window once the caller has returned.
-            let window = this.clone();
-            self.executor
-                .spawn(async move { window.show_initially() })
-                .detach();
-        }
-
-        Ok(Box::new(WindowsWindow { inner: this }))
+        Ok(this)
     }
 }
 
@@ -2702,7 +2704,7 @@ mod tests {
             async move |cx, _, _| {
                 let (_handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
                 let window = platform.window_for_test(hwnd).unwrap();
-                let handler = window.state.direct_manipulation.interaction_handler();
+                let handler = window.state.direct_manipulation.new_interaction_handler();
                 // Direct Manipulation calls the handler like this on the UI
                 // thread when a touchpad gesture begins and ends.
                 let interact = |interaction| {
@@ -2788,7 +2790,8 @@ mod tests {
 
     #[test]
     fn destruction_during_creation_does_not_register_a_dead_window() -> anyhow::Result<()> {
-        use gpui::{AppContext, Empty, WindowBounds, WindowOptions};
+        use crate::graphics::WindowGraphics;
+        use gpui::{AppContext, Empty, WindowBounds, WindowKind, WindowOptions, WindowParams};
         use std::rc::Rc;
         use windows::Win32::{System::Ole::RevokeDragDrop, UI::WindowsAndMessaging::DestroyWindow};
 
@@ -2797,36 +2800,49 @@ mod tests {
             platform.clone(),
             WindowBounds::Windowed,
             None,
-            async move |cx, first, _| {
+            async move |cx, first, bounds| {
                 let first_window = platform.window_for_test(first).unwrap();
                 let resources = &first_window.resources;
                 let vsync = resources.registry.vsync_windows().upgrade().unwrap();
-                let destroyed = Rc::new(Cell::new(None));
-                resources.after_placement.set(Some(Box::new({
-                    let destroyed = destroyed.clone();
-                    move |hwnd| {
-                        // SAFETY: The newly placed window is live and belongs to this UI thread.
-                        unsafe {
-                            RevokeDragDrop(hwnd).unwrap();
-                            DestroyWindow(hwnd).unwrap();
-                        }
-                        destroyed.set(Some(hwnd));
-                    }
-                })));
-                let options = || WindowOptions {
+                let params = WindowParams {
+                    window_bounds: WindowBounds::Windowed(bounds),
+                    titlebar: None,
+                    kind: WindowKind::Normal,
+                    is_movable: true,
+                    app_owns_titlebar_drag: false,
+                    is_resizable: true,
+                    is_minimizable: true,
+                    focus: false,
                     show: false,
-                    ..Default::default()
+                    icon: None,
+                    display_id: None,
+                    app_id: None,
+                    window_min_size: None,
                 };
-                let failed = cx.open_window(options(), |_, cx| cx.new(|_| Empty)).await;
-                let hwnd = destroyed.get().context("placement did not run")?;
+                let window = resources.create_window(
+                    first_window.handle,
+                    &params,
+                    WindowGraphics::Unrendered,
+                )?;
+                let hwnd = window.hwnd;
+                // SAFETY: The newly placed window is live and belongs to this UI thread.
+                unsafe {
+                    RevokeDragDrop(hwnd)?;
+                    DestroyWindow(hwnd)?;
+                }
+                anyhow::ensure!(resources.registry.register(&window).is_err());
                 anyhow::ensure!(
                     !vsync.contains(hwnd),
                     "destroyed window registered for vsync"
                 );
                 anyhow::ensure!(resources.registry.get(hwnd).is_none());
-                anyhow::ensure!(failed.is_err(), "opening a destroyed window succeeded");
+                drop(window);
 
-                let second = cx.open_window(options(), |_, cx| cx.new(|_| Empty)).await?;
+                let options = WindowOptions {
+                    show: false,
+                    ..Default::default()
+                };
+                let second = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
                 let hwnd = second.update(cx, |_, window, _| window_hwnd(window))?;
                 anyhow::ensure!(resources.registry.get(hwnd).is_some() && vsync.contains(hwnd));
                 second.update(cx, |_, window, _| window.remove_window())?;

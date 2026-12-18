@@ -1706,8 +1706,7 @@ mod tests {
         assert!(take_wake().is_some());
         assert!(take_wake().is_none());
 
-        queue.after_empty_pop.set(Some(Box::new(enqueue.clone())));
-        queue.handle_wake(Duration::MAX, || unreachable!());
+        queue.handle_wake_with_idle_hook(Duration::MAX, || unreachable!(), &enqueue);
         assert_eq!(completed.get(), 5);
         assert!(take_wake().is_none());
 
