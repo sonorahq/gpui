@@ -67,7 +67,7 @@ cbindgen.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-objc2-core-foundation = { workspace = true, features = ["CFDictionary"] }
+objc2-core-foundation = { workspace = true, features = ["CFDictionary", "CFNumber"] }
 objc2-core-video = { workspace = true, features = ["CVBase"] }
 
 [package.metadata.docs.rs]
