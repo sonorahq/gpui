@@ -3589,16 +3589,12 @@ impl Serialize for AbsoluteLength {
     }
 }
 
-/// A non-auto length that can be defined in pixels, rems, or percent of parent.
-///
-/// This enum represents lengths that have a specific value, as opposed to lengths that are automatically
-/// determined by the context. It includes absolute lengths in pixels or rems, and relative lengths as a
-/// fraction of the parent's size.
+/// A non-auto length in pixels, rems, or a fraction of a property-specific base.
 #[derive(Clone, Copy, Neg, PartialEq)]
 pub enum DefiniteLength {
     /// An absolute length specified in pixels or rems.
     Absolute(AbsoluteLength),
-    /// A relative length specified as a fraction of the parent's size, between 0 and 1.
+    /// A fraction of the reference size, where `1.0` means 100%. See [`relative`].
     Fraction(f32),
 }
 
@@ -3652,7 +3648,7 @@ impl Display for DefiniteLength {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DefiniteLength::Absolute(length) => write!(f, "{length}"),
-            DefiniteLength::Fraction(fraction) => write!(f, "{}%", (fraction * 100.0) as i32),
+            DefiniteLength::Fraction(fraction) => write!(f, "{}%", fraction * 100.0),
         }
     }
 }
@@ -3744,10 +3740,10 @@ impl Default for DefiniteLength {
     }
 }
 
-/// A length that can be defined in pixels, rems, percent of parent, or auto.
+/// A length in pixels, rems, percentages, or `auto`.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Length {
-    /// A definite length specified either in pixels, rems, or as a fraction of the parent's size.
+    /// A length specified in pixels, rems, or as a fraction of a reference size.
     Definite(DefiniteLength),
     /// An automatic length that is determined by the context in which it is used.
     Auto,
@@ -3828,18 +3824,10 @@ impl Serialize for Length {
     }
 }
 
-/// Constructs a `DefiniteLength` representing a relative fraction of a parent size.
+/// Constructs a fraction of a reference size. For example, `relative(1.5)` means 150%.
 ///
-/// This function creates a `DefiniteLength` that is a specified fraction of a parent's dimension.
-/// The fraction should be a floating-point number between 0.0 and 1.0, where 1.0 represents 100% of the parent's size.
-///
-/// # Arguments
-///
-/// * `fraction` - The fraction of the parent's size, between 0.0 and 1.0.
-///
-/// # Returns
-///
-/// A `DefiniteLength` representing the relative length as a fraction of the parent's size.
+/// The property determines the reference size and allowed range. For example,
+/// padding uses the containing block's width, while line height uses the element's font size.
 pub const fn relative(fraction: f32) -> DefiniteLength {
     DefiniteLength::Fraction(fraction)
 }
@@ -4109,6 +4097,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_percentages_round_trip() {
+        for value in ["12.5%", "0.5%", "-12.5%", "150.25%"] {
+            let length = Length::try_from(value).unwrap();
+            assert_eq!(length.to_string(), value);
+        }
+    }
 
     #[test]
     fn test_pixels_to_i32() {
