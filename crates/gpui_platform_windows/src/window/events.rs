@@ -914,8 +914,13 @@ impl WindowsWindowInner {
         self.resources
             .executor
             .spawn(async move {
+                if !this.is_registered() {
+                    return;
+                }
                 this.state.a11y.update_window_focus(activated);
-                if let Some(mut func) = this.state.callbacks.active_status_change.take() {
+                if this.is_registered()
+                    && let Some(mut func) = this.state.callbacks.active_status_change.take()
+                {
                     func(activated);
                     this.state.callbacks.active_status_change.set(Some(func));
                 }

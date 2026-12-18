@@ -208,6 +208,11 @@ struct WindowsWindowState {
     pending_external_drag: RefCell<Option<Owned<HGLOBAL>>>,
 }
 
+pub(crate) enum Activation {
+    Application,
+    Window,
+}
+
 pub(crate) struct WindowsWindowInner {
     hwnd: HWND,
     resources: Rc<WindowResources>,
@@ -711,7 +716,60 @@ impl WindowsWindowInner {
             .detach();
     }
 
+    fn is_registered(&self) -> bool {
+        !self.destroyed.get()
+            && self
+                .resources
+                .registry
+                .get(self.hwnd)
+                .is_some_and(|window| std::ptr::eq(window.as_ref(), self))
+    }
+
+    fn is_popup(&self) -> bool {
+        WINDOW_EX_STYLE(get_window_long(self.hwnd, GWL_EXSTYLE) as u32).contains(WS_EX_TOOLWINDOW)
+    }
+
+    fn can_activate(&self) -> bool {
+        // SAFETY: Both queries inspect the registered HWND on the UI thread.
+        self.is_registered()
+            && unsafe {
+                IsWindowVisible(self.hwnd).as_bool() && IsWindowEnabled(self.hwnd).as_bool()
+            }
+    }
+
+    pub(crate) fn activate(self: &Rc<Self>, activation: Activation) {
+        let this = self.clone();
+        self.resources
+            .executor
+            .spawn(async move {
+                match activation {
+                    Activation::Window => this.show_initially(),
+                    Activation::Application => {}
+                }
+                if !this.can_activate() {
+                    return;
+                }
+                // SAFETY: The target is registered on this UI thread. Restoring can
+                // re-enter window procedures, so recheck it before requesting focus.
+                unsafe {
+                    if IsIconic(this.hwnd).as_bool() {
+                        ShowWindowAsync(this.hwnd, SW_RESTORE).ok().log_err();
+                        if !this.can_activate() {
+                            return;
+                        }
+                    }
+                    // Windows may deny activation. A launcher forwarding an open
+                    // request can grant permission with AllowSetForegroundWindow.
+                    let _ = SetForegroundWindow(this.hwnd);
+                }
+            })
+            .detach();
+    }
+
     fn show_initially(&self) {
+        if !self.is_registered() {
+            return;
+        }
         let Some(show) = self.state.pending_show.take() else {
             return;
         };
@@ -722,10 +780,16 @@ impl WindowsWindowInner {
             });
             self.state.callbacks.request_frame.set(Some(request_frame));
         }
+        if !self.is_registered() {
+            return;
+        }
+        // SAFETY: The frame callback returned without closing this window.
         unsafe {
             let _ = ShowWindow(self.hwnd, show);
         }
-        self.state.sync_after_placement();
+        if self.is_registered() {
+            self.state.sync_after_placement();
+        }
     }
 
     fn system_settings(&self) -> &WindowsSystemSettings {
@@ -1164,26 +1228,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn activate(&self) {
-        let hwnd = self.inner.hwnd;
-        let this = self.inner.clone();
-        self.inner
-            .resources
-            .executor
-            .spawn(async move {
-                this.show_initially();
-
-                unsafe {
-                    // If the window is minimized, restore it.
-                    if IsIconic(hwnd).as_bool() {
-                        ShowWindowAsync(hwnd, SW_RESTORE).ok().log_err();
-                    }
-
-                    // Windows may deny activation. A launcher forwarding an open
-                    // request can grant permission with AllowSetForegroundWindow.
-                    let _ = SetForegroundWindow(hwnd);
-                }
-            })
-            .detach();
+        self.inner.activate(Activation::Window);
     }
 
     fn request_attention(&self) {
@@ -2796,6 +2841,292 @@ mod tests {
                     !request_frames(&vsync, &worker) && !is_invalidated(hwnd),
                     "an ended interaction kept requesting frames"
                 );
+                Ok(())
+            },
+        )?
+    }
+
+    fn private_desktop() -> anyhow::Result<impl Drop> {
+        use windows::Win32::System::{
+            StationsAndDesktops::{CreateDesktopW, GetThreadDesktop, HDESK, SetThreadDesktop},
+            Threading::GetCurrentThreadId,
+        };
+        use windows::core::HSTRING;
+
+        struct Desktop {
+            previous: HDESK,
+            _desktop: super::Owned<HDESK>,
+        }
+
+        impl Drop for Desktop {
+            fn drop(&mut self) {
+                // SAFETY: Detach this thread before closing its temporary desktop.
+                let _ = unsafe { SetThreadDesktop(self.previous) };
+            }
+        }
+
+        let name = HSTRING::from(format!("gpui-test-{}", rand::random::<u64>()));
+        // SAFETY: Attach only this test thread before creating any windows. Never
+        // switch the input desktop. The handle stays alive throughout the test.
+        unsafe {
+            let previous = GetThreadDesktop(GetCurrentThreadId())?;
+            let desktop = super::Owned::new(CreateDesktopW(
+                &name,
+                None,
+                None,
+                Default::default(),
+                super::GENERIC_ALL.0,
+                None,
+            )?);
+            SetThreadDesktop(*desktop)?;
+            Ok(Desktop {
+                previous,
+                _desktop: desktop,
+            })
+        }
+    }
+
+    #[test]
+    fn window_stack_tracks_native_order_and_teardown() -> anyhow::Result<()> {
+        use super::{
+            DestroyWindow, HWND_TOP, RevokeDragDrop, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SetWindowPos, ShowWindow,
+        };
+        use gpui::{AppContext, Empty, Platform, WindowBounds, WindowOptions};
+        use std::rc::Rc;
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        anyhow::ensure!(platform.window_stack() == Some(vec![]));
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, first, _| {
+                let older = cx.window_handle();
+                let newer = cx
+                    .open_window(
+                        WindowOptions {
+                            show: false,
+                            ..Default::default()
+                        },
+                        |_, cx| cx.new(|_| Empty),
+                    )
+                    .await?;
+                let second = newer.update(cx, |_, window, _| window_hwnd(window))?;
+                let newer = platform.window_for_test(second).unwrap().handle;
+                anyhow::ensure!(cx.update(|_, cx| cx.window_stack())? == Some(vec![]));
+                // SAFETY: Both HWNDs belong to this thread on its private desktop.
+                unsafe {
+                    let _ = ShowWindow(first, SW_SHOWNA);
+                    let _ = ShowWindow(second, SW_SHOWNA);
+                    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                    SetWindowPos(second, Some(HWND_TOP), 0, 0, 0, 0, flags)?;
+                    anyhow::ensure!(platform.window_stack() == Some(vec![newer, older]));
+                    SetWindowPos(first, Some(HWND_TOP), 0, 0, 0, 0, flags)?;
+                    anyhow::ensure!(platform.window_stack() == Some(vec![older, newer]));
+                    RevokeDragDrop(first)?;
+                    DestroyWindow(first)?;
+                }
+                anyhow::ensure!(platform.window_stack() == Some(vec![newer]));
+                Ok(())
+            },
+        )?
+    }
+
+    fn minimized_after_pending_shows(hwnd: super::HWND) -> bool {
+        // SAFETY: Process pending internal ShowWindowAsync work on the test's HWND
+        // without consuming posted executor wakes or entering the GPUI message loop.
+        unsafe {
+            let _ = super::PeekMessageW(
+                &mut super::MSG::default(),
+                Some(hwnd),
+                super::WM_APP,
+                super::WM_APP,
+                super::PM_NOREMOVE,
+            );
+            super::IsIconic(hwnd).as_bool()
+        }
+    }
+
+    #[test]
+    fn app_activation_restores_only_an_eligible_window() -> anyhow::Result<()> {
+        use super::{
+            EnableWindow, GetForegroundWindow, IsWindowVisible, SW_SHOWMINNOACTIVE, ShowWindow,
+        };
+        use gpui::{Platform, WindowBounds};
+        use std::rc::Rc;
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        platform.activate(false);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                cx.update(|_, cx| cx.activate(true))?;
+                cx.foreground_executor().spawn(async {}).await;
+                // SAFETY: This test thread owns the HWND on a private desktop.
+                unsafe {
+                    anyhow::ensure!(!IsWindowVisible(hwnd).as_bool());
+                    let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                    let _ = EnableWindow(hwnd, false);
+                }
+                anyhow::ensure!(platform.window_stack() == Some(vec![cx.window_handle()]));
+                cx.update(|_, cx| cx.activate(false))?;
+                cx.foreground_executor().spawn(async {}).await;
+                anyhow::ensure!(minimized_after_pending_shows(hwnd));
+                // SAFETY: The same HWND is live and disabled.
+                unsafe {
+                    let _ = EnableWindow(hwnd, true);
+                }
+                cx.update(|_, cx| cx.activate(false))?;
+                // SAFETY: Simulate a modal owner becoming disabled after selection.
+                unsafe {
+                    let _ = EnableWindow(hwnd, false);
+                }
+                cx.foreground_executor().spawn(async {}).await;
+                anyhow::ensure!(minimized_after_pending_shows(hwnd));
+                // SAFETY: The same HWND remains live on this thread.
+                unsafe {
+                    let _ = EnableWindow(hwnd, true);
+                }
+                cx.update(|_, cx| cx.activate(true))?;
+                cx.foreground_executor().spawn(async {}).await;
+                anyhow::ensure!(!minimized_after_pending_shows(hwnd));
+                // SAFETY: Windows denies foreground access on the non-input desktop.
+                anyhow::ensure!(unsafe { GetForegroundWindow() } != hwnd);
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn app_activation_prefers_the_active_window_or_its_modal_dialog() -> anyhow::Result<()> {
+        use super::{IsWindowEnabled, SW_HIDE, SW_SHOWNA, SetActiveWindow, ShowWindow};
+        use gpui::{AppContext, Empty, Platform, WindowBounds, WindowKind, WindowOptions};
+        use std::rc::Rc;
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let owner = platform.window_for_test(hwnd).unwrap();
+                let registry = &owner.resources.registry;
+                let mut open = async |kind| {
+                    let options = WindowOptions {
+                        show: false,
+                        kind,
+                        ..Default::default()
+                    };
+                    let handle = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
+                    let hwnd = handle.update(cx, |_, window, _| window_hwnd(window))?;
+                    // SAFETY: Show only the test's own HWND on a private desktop.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_SHOWNA);
+                    }
+                    Ok::<_, anyhow::Error>(registry.get(hwnd).unwrap())
+                };
+                // SAFETY: The owner belongs to this UI thread on a private desktop.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
+                    let _ = SetActiveWindow(hwnd);
+                }
+                let popup_window = open(WindowKind::PopUp).await?;
+                let popup = popup_window.handle;
+                anyhow::ensure!(platform.active_window() == Some(owner.handle));
+                let target = |active| {
+                    registry
+                        .activation_target(active)
+                        .map(|window| window.handle)
+                };
+                anyhow::ensure!(target(None) == Some(owner.handle));
+                anyhow::ensure!(target(Some(owner.clone())) == Some(owner.handle));
+                anyhow::ensure!(target(Some(popup_window)) == Some(popup));
+                // SAFETY: Hide only the test's owner, then restore it for dialog creation.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    anyhow::ensure!(target(None) == Some(popup));
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
+                    let _ = SetActiveWindow(hwnd);
+                }
+                let dialog = open(WindowKind::Dialog).await?.handle;
+                // SAFETY: The live owner was disabled during dialog creation.
+                anyhow::ensure!(!unsafe { IsWindowEnabled(hwnd) }.as_bool());
+                anyhow::ensure!(platform.window_stack() == Some(vec![popup, dialog, owner.handle]));
+                anyhow::ensure!(target(Some(owner.clone())) == Some(dialog));
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn window_activation_skips_destroyed_target() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                cx.update(|window, _| window.activate_window())?;
+                // SAFETY: Destroy our hidden HWND before the executor handles activation.
+                unsafe {
+                    super::RevokeDragDrop(hwnd)?;
+                    super::DestroyWindow(hwnd)?;
+                }
+                cx.foreground_executor().spawn(async {}).await;
+                anyhow::ensure!(inner.state.pending_show.get().is_some());
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn activation_notification_skips_destroyed_target() -> anyhow::Result<()> {
+        use super::{LPARAM, SendMessageW, WA_ACTIVE, WM_ACTIVATE, WPARAM};
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let notified = Rc::new(Cell::new(false));
+                inner
+                    .state
+                    .callbacks
+                    .active_status_change
+                    .set(Some(Box::new({
+                        let notified = notified.clone();
+                        move |_| notified.set(true)
+                    })));
+                // SAFETY: Both the scalar activation message and destruction target this
+                // thread's live window before its queued focus notification can run.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_ACTIVATE,
+                        Some(WPARAM(WA_ACTIVE as usize)),
+                        Some(LPARAM(0)),
+                    );
+                    super::RevokeDragDrop(hwnd)?;
+                    super::DestroyWindow(hwnd)?;
+                }
+                cx.foreground_executor().spawn(async {}).await;
+                anyhow::ensure!(!notified.get());
                 Ok(())
             },
         )?

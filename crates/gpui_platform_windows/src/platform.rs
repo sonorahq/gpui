@@ -54,7 +54,7 @@ use crate::util::{
 };
 use crate::vsync::VSyncProvider;
 use crate::vsync_worker::VsyncWorker;
-use crate::window::{WindowRegistry, WindowResources, WindowsWindowInner};
+use crate::window::{Activation, WindowRegistry, WindowResources, WindowsWindowInner};
 use crate::wrapper::SafeHwnd;
 use gpui::*;
 
@@ -658,7 +658,15 @@ impl Platform for WindowsPlatform {
             .detach();
     }
 
-    fn activate(&self, _ignoring_other_apps: bool) {}
+    fn activate(&self, _ignoring_other_apps: bool) {
+        if let Some(window) = self
+            .inner
+            .windows
+            .activation_target(self.active_window_inner())
+        {
+            window.activate(Activation::Application);
+        }
+    }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         WindowsDisplay::displays()
@@ -678,6 +686,16 @@ impl Platform for WindowsPlatform {
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
         self.active_window_inner().map(|inner| inner.handle)
+    }
+
+    fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
+        Some(
+            self.inner
+                .windows
+                .window_stack()?
+                .map(|window| window.handle)
+                .collect(),
+        )
     }
 
     fn open_window(
