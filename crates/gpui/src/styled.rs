@@ -761,6 +761,9 @@ pub trait Styled: Sized {
     }
 
     /// Sets the line height of this element and its children.
+    ///
+    /// A fraction such as `relative(1.5)` is inherited as a multiplier, like
+    /// unitless `line-height: 1.5` in CSS. Each child applies it to its own font size.
     fn line_height(mut self, line_height: impl Into<DefiniteLength>) -> Self {
         self.text_style().line_height = Some(line_height.into());
         self

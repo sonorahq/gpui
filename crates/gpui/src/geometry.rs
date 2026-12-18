@@ -3366,16 +3366,11 @@ impl<'a> std::iter::Sum<&'a ScaledPixels> for ScaledPixels {
     }
 }
 
-/// Represents a length in rems, a unit based on the font-size of the window, which can be assigned with [`Window::set_rem_size`][set_rem_size].
+/// A multiple of [`Window::rem_size`](crate::Window::rem_size), which defaults to 16px.
 ///
-/// Rems are used for defining lengths that are scalable and consistent across different UI elements.
-/// The value of `1rem` is typically equal to the font-size of the root element (often the `<html>` element in browsers),
-/// making it a flexible unit that adapts to the user's text size preferences. In this framework, `rems` serve a similar
-/// purpose, allowing for scalable and accessible design that can adjust to different display settings or user preferences.
-///
-/// For example, if the root element's font-size is `16px`, then `1rem` equals `16px`. A length of `2rems` would then be `32px`.
-///
-/// [set_rem_size]: crate::Window::set_rem_size
+/// Unlike CSS, GPUI does not derive this size from the root element's font size.
+/// Set it for the window with [`Window::set_rem_size`](crate::Window::set_rem_size)
+/// or override it for a subtree with [`Window::with_rem_size`](crate::Window::with_rem_size).
 #[derive(Clone, Copy, Default, Add, Sub, Mul, Div, Neg, PartialEq)]
 pub struct Rems(pub f32);
 
@@ -3428,10 +3423,8 @@ impl TryFrom<&'_ str> for Rems {
 
 /// Represents an absolute length in pixels or rems.
 ///
-/// `AbsoluteLength` can be either a fixed number of pixels, which is an absolute measurement not
-/// affected by the current font size, or a number of rems, which is relative to the font size of
-/// the root element. It is used for specifying dimensions that are either independent of or
-/// related to the typographic scale.
+/// Both units can be resolved without knowing the containing block's size
+/// or the current element's font size.
 #[derive(Clone, Copy, Neg, PartialEq)]
 pub enum AbsoluteLength {
     /// A length in pixels.

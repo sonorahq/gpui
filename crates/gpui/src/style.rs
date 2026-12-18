@@ -422,7 +422,7 @@ pub struct TextStyle {
     /// The font size to use, in pixels or rems.
     pub font_size: AbsoluteLength,
 
-    /// The line height to use, in pixels or fractions
+    /// Line height in pixels, rems, or a multiplier of each element's font size.
     pub line_height: DefiniteLength,
 
     /// The font weight, e.g. bold

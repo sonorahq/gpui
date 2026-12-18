@@ -342,6 +342,65 @@ impl FontCache {
     }
 }
 
+macro_rules! text_measurement_methods {
+    () => {
+        /// Returns the font-wide bounds scaled to the given size in y-up coordinates.
+        /// Variable font instances can extend beyond these bounds.
+        pub fn bounding_box(&self, font_id: FontId, font_size: Pixels) -> Bounds<Pixels> {
+            self.read_metrics(font_id, |metrics| metrics.bounding_box(font_size))
+        }
+
+        /// Returns the number of font design units per em.
+        pub fn units_per_em(&self, font_id: FontId) -> u32 {
+            self.read_metrics(font_id, |metrics| metrics.units_per_em)
+        }
+
+        /// Returns the height of capital letters in the given font and size.
+        pub fn cap_height(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+            self.read_metrics(font_id, |metrics| metrics.cap_height(font_size))
+        }
+
+        /// Returns the x-height of the given font and size.
+        pub fn x_height(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+            self.read_metrics(font_id, |metrics| metrics.x_height(font_size))
+        }
+
+        /// Returns the recommended distance above the baseline.
+        pub fn ascent(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+            self.read_metrics(font_id, |metrics| metrics.ascent(font_size))
+        }
+
+        /// Returns the recommended distance below the baseline.
+        pub fn descent(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+            self.read_metrics(font_id, |metrics| metrics.descent(font_size))
+        }
+
+        /// Returns the recommended baseline offset for the given font and line height.
+        pub fn baseline_offset(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+            line_height: Pixels,
+        ) -> Pixels {
+            self.read_metrics(font_id, |metrics| {
+                metrics.baseline_offset(font_size, line_height)
+            })
+        }
+
+        /// Returns the width of a character shaped in isolation. Summing these
+        /// widths need not give the width of a string shaped as a whole.
+        pub fn layout_width(&self, font_id: FontId, font_size: Pixels, ch: char) -> Pixels {
+            let mut buffer = [0; 4];
+            let text = ch.encode_utf8(&mut buffer);
+            let run = FontRun {
+                len: text.len(),
+                font_id,
+            };
+            self.single_char_width(text, font_size, &[run])
+        }
+    };
+}
+
 impl TextSystem {
     /// Create a new TextSystem with the given platform text system.
     pub fn new(platform_text_system: Arc<dyn PlatformTextSystem>) -> Self {
@@ -509,12 +568,7 @@ impl TextSystem {
         self.platform_text_system.prewarm_fonts(&font_ids);
     }
 
-    /// Get the bounding box for the given font and font size.
-    /// A font's bounding box is the smallest rectangle that could enclose all glyphs
-    /// in the font. superimposed over one another.
-    pub fn bounding_box(&self, font_id: FontId, font_size: Pixels) -> Bounds<Pixels> {
-        self.read_metrics(font_id, |metrics| metrics.bounding_box(font_size))
-    }
+    text_measurement_methods!();
 
     /// Get the typographic bounds for the given character, in the given font and size.
     pub fn typographic_bounds(
@@ -547,89 +601,44 @@ impl TextSystem {
         Ok(result * font_size)
     }
 
-    // Consider removing this?
-    /// Returns the shaped layout width of for the given character, in the given font and size.
-    pub fn layout_width(&self, font_id: FontId, font_size: Pixels, ch: char) -> Pixels {
-        let mut buffer = [0; 4];
-        let buffer = ch.encode_utf8(&mut buffer);
+    fn single_char_width(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> Pixels {
         self.platform_text_system
-            .layout_line(
-                buffer,
-                font_size,
-                &[FontRun {
-                    len: buffer.len(),
-                    font_id,
-                }],
-            )
+            .layout_line(text, font_size, runs)
             .width
     }
 
-    /// Returns the width of an `em`.
-    ///
-    /// Uses the width of the `m` character in the given font and size.
+    /// Returns the typographic bounds width of `m`. One CSS `em` is the font size itself.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use typographic_bounds(font_id, font_size, 'm')?.size.width instead"
+    )]
     pub fn em_width(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
         Ok(self.typographic_bounds(font_id, font_size, 'm')?.size.width)
     }
 
-    /// Returns the advance width of an `em`.
-    ///
-    /// Uses the advance width of the `m` character in the given font and size.
+    /// Returns the advance of `m`. One CSS `em` is the font size itself.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use advance(font_id, font_size, 'm')?.width instead"
+    )]
     pub fn em_advance(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
         Ok(self.advance(font_id, font_size, 'm')?.width)
     }
 
-    /// Returns the width of an `ch`.
-    ///
-    /// Uses the width of the `0` character in the given font and size.
+    /// Returns the typographic bounds width of `0`. For `ch`, use [`Self::ch_advance`].
+    #[deprecated(
+        since = "0.4.0",
+        note = "use ch_advance for ch or typographic_bounds(font_id, font_size, '0')?.size.width for glyph bounds instead"
+    )]
     pub fn ch_width(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
         Ok(self.typographic_bounds(font_id, font_size, '0')?.size.width)
     }
 
-    /// Returns the advance width of an `ch`.
+    /// Returns the horizontal advance of `0`, the measure used for one CSS `ch`.
     ///
-    /// Uses the advance width of the `0` character in the given font and size.
+    /// Returns an error rather than synthesizing a fallback if the glyph cannot be measured.
     pub fn ch_advance(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
         Ok(self.advance(font_id, font_size, '0')?.width)
-    }
-
-    /// Get the number of font size units per 'em square',
-    /// Per MDN: "an abstract square whose height is the intended distance between
-    /// lines of type in the same type size"
-    pub fn units_per_em(&self, font_id: FontId) -> u32 {
-        self.read_metrics(font_id, |metrics| metrics.units_per_em)
-    }
-
-    /// Get the height of a capital letter in the given font and size.
-    pub fn cap_height(&self, font_id: FontId, font_size: Pixels) -> Pixels {
-        self.read_metrics(font_id, |metrics| metrics.cap_height(font_size))
-    }
-
-    /// Get the height of the x character in the given font and size.
-    pub fn x_height(&self, font_id: FontId, font_size: Pixels) -> Pixels {
-        self.read_metrics(font_id, |metrics| metrics.x_height(font_size))
-    }
-
-    /// Get the recommended distance from the baseline for the given font
-    pub fn ascent(&self, font_id: FontId, font_size: Pixels) -> Pixels {
-        self.read_metrics(font_id, |metrics| metrics.ascent(font_size))
-    }
-
-    /// Get the recommended distance below the baseline for the given font,
-    /// in single spaced text.
-    pub fn descent(&self, font_id: FontId, font_size: Pixels) -> Pixels {
-        self.read_metrics(font_id, |metrics| metrics.descent(font_size))
-    }
-
-    /// Get the recommended baseline offset for the given font and line height.
-    pub fn baseline_offset(
-        &self,
-        font_id: FontId,
-        font_size: Pixels,
-        line_height: Pixels,
-    ) -> Pixels {
-        self.read_metrics(font_id, |metrics| {
-            metrics.baseline_offset(font_size, line_height)
-        })
     }
 
     fn read_metrics<T>(&self, font_id: FontId, read: impl FnOnce(&FontMetrics) -> T) -> T {
@@ -839,9 +848,9 @@ impl WindowTextSystem {
         font_id
     }
 
-    fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+    fn read_metrics<T>(&self, font_id: FontId, read: impl FnOnce(&FontMetrics) -> T) -> T {
         if let Some(Some(metrics)) = self.font_cache.borrow().font_metrics.get(font_id.0) {
-            return *metrics;
+            return read(metrics);
         }
         let metrics = self.text_system.read_metrics(font_id, |metrics| *metrics);
         if font_id.0 < MAX_DENSE_FONT_METRICS {
@@ -851,49 +860,10 @@ impl WindowTextSystem {
             }
             cache.font_metrics[font_id.0] = Some(metrics);
         }
-        metrics
+        read(&metrics)
     }
 
-    /// See [`TextSystem::bounding_box`].
-    pub fn bounding_box(&self, font_id: FontId, font_size: Pixels) -> Bounds<Pixels> {
-        self.font_metrics(font_id).bounding_box(font_size)
-    }
-
-    /// See [`TextSystem::units_per_em`].
-    pub fn units_per_em(&self, font_id: FontId) -> u32 {
-        self.font_metrics(font_id).units_per_em
-    }
-
-    /// See [`TextSystem::cap_height`].
-    pub fn cap_height(&self, font_id: FontId, font_size: Pixels) -> Pixels {
-        self.font_metrics(font_id).cap_height(font_size)
-    }
-
-    /// See [`TextSystem::x_height`].
-    pub fn x_height(&self, font_id: FontId, font_size: Pixels) -> Pixels {
-        self.font_metrics(font_id).x_height(font_size)
-    }
-
-    /// See [`TextSystem::ascent`].
-    pub fn ascent(&self, font_id: FontId, font_size: Pixels) -> Pixels {
-        self.font_metrics(font_id).ascent(font_size)
-    }
-
-    /// See [`TextSystem::descent`].
-    pub fn descent(&self, font_id: FontId, font_size: Pixels) -> Pixels {
-        self.font_metrics(font_id).descent(font_size)
-    }
-
-    /// See [`TextSystem::baseline_offset`].
-    pub fn baseline_offset(
-        &self,
-        font_id: FontId,
-        font_size: Pixels,
-        line_height: Pixels,
-    ) -> Pixels {
-        self.font_metrics(font_id)
-            .baseline_offset(font_size, line_height)
-    }
+    text_measurement_methods!();
 
     /// Changes whenever fonts are added, which can change how any text is shaped.
     pub(crate) fn font_generation(&self) -> usize {
@@ -1141,24 +1111,17 @@ impl WindowTextSystem {
         font_runs
     }
 
-    /// Returns the shaped layout width of for the given character, in the given font and size.
-    pub fn layout_width(&self, font_id: FontId, font_size: Pixels, ch: char) -> Pixels {
-        let mut buffer = [0; 4];
-        let buffer: &_ = ch.encode_utf8(&mut buffer);
+    fn single_char_width(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> Pixels {
         self.line_layout_cache
-            .layout_line(
-                buffer,
-                font_size,
-                &[FontRun {
-                    len: buffer.len(),
-                    font_id,
-                }],
-                None,
-            )
+            .layout_line(text, font_size, runs, None)
             .width
     }
 
-    /// Returns the shaped layout width of an `em`.
+    /// Returns the shaped layout width of `m`. One CSS `em` is the font size itself.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use layout_width(font_id, font_size, 'm') instead"
+    )]
     pub fn em_layout_width(&self, font_id: FontId, font_size: Pixels) -> Pixels {
         self.layout_width(font_id, font_size, 'm')
     }
@@ -1574,7 +1537,7 @@ impl FontMetrics {
         Pixels((self.x_height / self.units_per_em as f32) * font_size.0)
     }
 
-    /// Returns the outer limits of the area that the font covers in pixels.
+    /// Scales the font-wide bounds to pixels, preserving the font's y-up coordinates.
     pub fn bounding_box(&self, font_size: Pixels) -> Bounds<Pixels> {
         (self.bounding_box / self.units_per_em as f32 * font_size.0).map(px)
     }
