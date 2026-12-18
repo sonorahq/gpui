@@ -14576,8 +14576,10 @@ mod tests {
         let image_c = make_test_render_image(1, 16, 16);
         let frame_index = Rc::new(Cell::new(0usize));
 
+        // The atlas packs each 16x16 image with a one-texel border, so one inactive image
+        // weighs 18 * 18 * 4 bytes and the budget holds exactly one.
         let (view, cx) = cx.add_window_view(|window, _| {
-            window.set_max_inactive_image_atlas_bytes(1024);
+            window.set_max_inactive_image_atlas_bytes(18 * 18 * 4);
             AtlasTestView {
                 image: Some(image_a.clone()),
                 frame_index: frame_index.clone(),
