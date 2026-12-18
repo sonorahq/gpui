@@ -546,10 +546,10 @@ where
 pub struct GpuSpecs {
     /// Whether the GPU is really a fake (like `llvmpipe`) running on the CPU.
     pub is_software_emulated: bool,
-    /// The name of the device, as reported by Vulkan.
+    /// The name of the device used by the renderer.
     pub device_name: String,
-    /// The name of the driver, as reported by Vulkan.
+    /// The driver or graphics backend name.
     pub driver_name: String,
-    /// Further information about the driver, as reported by Vulkan.
+    /// Driver version information, or the OS version for Metal.
     pub driver_info: String,
 }

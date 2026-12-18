@@ -15,7 +15,7 @@ use objc2_core_video::{
     CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
     CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
 };
-use objc2_foundation::{NSRange, NSString};
+use objc2_foundation::{NSProcessInfo, NSRange, NSString};
 #[cfg(any(test, feature = "bench-support"))]
 use objc2_metal::MTLCommandBufferStatus;
 #[cfg(target_os = "macos")]
@@ -419,6 +419,19 @@ impl MetalRenderer {
 
     pub fn sprite_atlas(&self) -> &Rc<MetalAtlas> {
         &self.sprite_atlas
+    }
+
+    /// Reports the device selected for this renderer. Metal drivers ship with
+    /// the OS, so the system version and build identify the driver release.
+    pub fn gpu_specs(&self) -> gpui::GpuSpecs {
+        gpui::GpuSpecs {
+            is_software_emulated: false,
+            device_name: self.device.name().to_string(),
+            driver_name: "Metal".into(),
+            driver_info: NSProcessInfo::processInfo()
+                .operatingSystemVersionString()
+                .to_string(),
+        }
     }
 
     pub fn presents_with_transaction(&self) -> bool {

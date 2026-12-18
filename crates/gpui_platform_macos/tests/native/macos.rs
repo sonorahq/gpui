@@ -73,6 +73,18 @@ async fn window_title_round_trip(cx: &mut AsyncApp) {
 }
 
 #[test]
+async fn window_reports_metal_device(cx: &mut AsyncApp) {
+    let handle = open_window(false, cx).await;
+    let specs = handle
+        .update(cx, |_, window, _| window.gpu_specs())
+        .unwrap()
+        .unwrap();
+    assert!(!specs.device_name.is_empty());
+    assert_eq!(specs.driver_name, "Metal");
+    assert!(!specs.driver_info.is_empty());
+}
+
+#[test]
 async fn window_resize_cursors_are_distinct_from_column_and_row_cursors(cx: &mut AsyncApp) {
     MainThreadMarker::new().expect("cursors must be used on the main thread");
     // SAFETY: These `NSCursor` class methods return cursors, and this runs on the
