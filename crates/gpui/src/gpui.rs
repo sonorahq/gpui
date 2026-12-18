@@ -350,12 +350,12 @@ pub use view::{AnyView, AnyWeakView, EmptyView, View};
 #[cfg(debug_assertions)]
 pub use window::DebugBelow;
 pub use window::{
-    A11ySubtreeBuilder, AnyWindowHandle, ArenaClearNeeded, DEFAULT_ADDITIONAL_WINDOW_SIZE,
-    DEFAULT_WINDOW_SIZE, DismissEvent, DispatchEventResult, DispatchPhase, ElementId,
-    FallbackPromptRenderer, FocusOutEvent, Focusable, Hitbox, HitboxBehavior, ManagedView,
-    NativeView, PaintQuad, PendingInputStatus, PendingInputTimeoutStatus, Prompt, PromptHandle,
-    PromptResponse, RenderablePromptHandle, TooltipId, Window, WindowControlArea, WindowHandle,
-    WindowId, fallback_prompt_renderer, fill, outline, quad,
+    A11ySubtreeBuilder, AnyWindowHandle, ArenaClearNeeded, DEFAULT_WINDOW_SIZE, DismissEvent,
+    DispatchEventResult, DispatchPhase, ElementId, FallbackPromptRenderer, FocusOutEvent,
+    Focusable, Hitbox, HitboxBehavior, ManagedView, NativeView, PaintQuad, PendingInputStatus,
+    PendingInputTimeoutStatus, Prompt, PromptHandle, PromptResponse, RenderablePromptHandle,
+    TooltipId, Window, WindowControlArea, WindowHandle, WindowId, fallback_prompt_renderer, fill,
+    outline, quad,
 };
 
 #[cfg(not(target_family = "wasm"))]

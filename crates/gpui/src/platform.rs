@@ -641,15 +641,16 @@ pub trait Platform: 'static {
         Task::ready(Ok(self.read_from_clipboard()))
     }
 
-    fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>>;
+    /// Stores credentials under an application-supplied key.
+    fn write_credentials(&self, key: &str, username: &str, password: &[u8]) -> Task<Result<()>>;
 
-    /// Atomically writes credentials unless an item with this URL and username exists.
+    /// Atomically writes credentials unless an item with this key and username exists.
     ///
     /// Returns `true` if written, `false` if the existing item was left unchanged,
     /// or an error if the platform cannot guarantee an atomic write.
     fn write_credentials_if_not_exists(
         &self,
-        _url: &str,
+        _key: &str,
         _username: &str,
         _password: &[u8],
     ) -> Task<Result<bool>> {
@@ -658,8 +659,8 @@ pub trait Platform: 'static {
         )))
     }
 
-    fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>>;
-    fn delete_credentials(&self, url: &str) -> Task<Result<()>>;
+    fn read_credentials(&self, key: &str) -> Task<Result<Option<(String, Vec<u8>)>>>;
+    fn delete_credentials(&self, key: &str) -> Task<Result<()>>;
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout>;
     #[deprecated(since = "0.4.0", note = "use keyboard_layout().mapper() instead")]
@@ -1003,7 +1004,7 @@ pub struct WindowButtonLayout {
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 impl WindowButtonLayout {
-    /// Returns Zed's built-in fallback button layout for Linux titlebars.
+    /// Returns the fallback button layout for Linux titlebars.
     pub fn linux_default() -> Self {
         Self {
             left: [None; MAX_BUTTONS_PER_SIDE],

@@ -9,7 +9,7 @@ homepage.workspace = true
 keywords = ["gpui", "http", "client"]
 categories = ["web-programming::http-client"]
 readme = "README.md"
-description = "HTTP client abstractions for GPUI and Zed"
+description = "HTTP client abstractions for GPUI"
 
 [lints]
 workspace = true
@@ -32,5 +32,4 @@ log = { workspace = true, optional = true }
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde_urlencoded.workspace = true
 url.workspace = true

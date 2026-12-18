@@ -1266,17 +1266,10 @@ impl fmt::Debug for BacktraceFormatter {
                 && let Some(filename) = name.as_str()
             {
                 match filename {
-                    "test::run_test_in_process"
-                    | "gpui_scheduler::executor::spawn_local_with_source_location::impl$1::poll<core::pin::Pin<alloc::boxed::Box<dyn$<core::future::future::Future<assoc$<Output,enum2$<core::result::Result<workspace::OpenResult,anyhow::Error> > > > >,alloc::alloc::Global> > >" => {
-                        strip = true
-                    }
+                    "test::run_test_in_process" => break,
                     "gpui::app::entity_map::LeakDetector::handle_created" => {
                         strip = false;
                         continue;
-                    }
-                    "zed::main" => {
-                        strip = true;
-                        f.frame().backtrace_frame(frame)?;
                     }
                     _ => {}
                 }

@@ -56,8 +56,8 @@ impl Pasteboard {
         // outlive the autorelease pool in which it was created.
         Self {
             inner,
-            text_hash_type: NSString::from_str("zed-text-hash"),
-            metadata_type: NSString::from_str("zed-metadata"),
+            text_hash_type: NSString::from_str("dev.gpui.text-hash"),
+            metadata_type: NSString::from_str("dev.gpui.metadata"),
         }
     }
 
@@ -423,8 +423,11 @@ mod tests {
     fn test_custom_types_survive_creation_autorelease_pool() {
         let pasteboard = autoreleasepool(|_| TestPasteboard::unique());
 
-        assert_eq!(pasteboard.0.text_hash_type.to_string(), "zed-text-hash");
-        assert_eq!(pasteboard.0.metadata_type.to_string(), "zed-metadata");
+        assert_eq!(
+            pasteboard.0.text_hash_type.to_string(),
+            "dev.gpui.text-hash"
+        );
+        assert_eq!(pasteboard.0.metadata_type.to_string(), "dev.gpui.metadata");
 
         let item = ClipboardItem {
             entries: vec![ClipboardEntry::String(

@@ -92,10 +92,6 @@ pub(crate) unsafe fn set_window_long(
     }
 }
 
-pub(crate) fn windows_credentials_target_name(url: &str) -> String {
-    format!("zed:url={}", url)
-}
-
 pub(crate) fn load_cursor(style: CursorStyle) -> windows::core::Result<HCURSOR> {
     let name = match style {
         CursorStyle::Arrow

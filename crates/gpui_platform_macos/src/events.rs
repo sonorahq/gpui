@@ -437,7 +437,7 @@ pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
             // * Czech            7 | ý    | cmd-ý | cmd-7        (layout has shifted numbers)
             // * Norwegian        7 | 7    | cmd-7 | cmd-/        (macOS reports cmd-shift-7 instead of cmd-/)
             // * Russian          7 | 7    | cmd-7 | cmd-&        (shift-7 is . but when cmd is down, should use cmd layout)
-            // * German QWERTZ    ; | ö    | cmd-ö | cmd-Ö        (Zed's shift special case only applies to a-z)
+            // * German QWERTZ    ; | ö    | cmd-ö | cmd-Ö        (the shift special case only applies to a-z)
             //
             let mut chars_ignoring_modifiers =
                 chars_for_modified_key(native_event.keyCode(), NO_MOD);

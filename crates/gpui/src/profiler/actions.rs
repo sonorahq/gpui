@@ -143,7 +143,7 @@ impl ActionStatistics {
 }
 
 #[doc(hidden)]
-/// UNSTABLE only for use in the profiler and zed-reliability
+/// Unstable timing data for profiler consumers.
 #[derive(Copy, Clone)]
 pub struct ActionTiming {
     pub name: &'static str,

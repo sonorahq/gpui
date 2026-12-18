@@ -2171,16 +2171,21 @@ impl App {
     }
 
     /// Writes credentials to the platform keychain.
+    ///
+    /// Choose a stable, application-specific key such as `com.example.myapp:github.com`.
+    /// GPUI does not add an application namespace. The key can be visible in the
+    /// system credential manager, so do not include secrets in it.
     pub fn write_credentials(
         &self,
-        url: &str,
+        key: &str,
         username: &str,
         password: &[u8],
     ) -> Task<Result<()>> {
-        self.platform.write_credentials(url, username, password)
+        self.platform.write_credentials(key, username, password)
     }
 
-    /// Atomically writes credentials unless an item with this URL and username exists.
+    /// Atomically writes credentials unless an item with this key and username exists.
+    /// Choose the key as for [`Self::write_credentials`].
     ///
     /// Returns `true` if written, or `false` if the existing item was left unchanged.
     ///
@@ -2190,22 +2195,22 @@ impl App {
     /// support atomic creation. Currently supported on macOS and iOS.
     pub fn write_credentials_if_not_exists(
         &self,
-        url: &str,
+        key: &str,
         username: &str,
         password: &[u8],
     ) -> Task<Result<bool>> {
         self.platform
-            .write_credentials_if_not_exists(url, username, password)
+            .write_credentials_if_not_exists(key, username, password)
     }
 
-    /// Reads credentials from the platform keychain.
-    pub fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
-        self.platform.read_credentials(url)
+    /// Reads credentials using the key supplied to [`Self::write_credentials`].
+    pub fn read_credentials(&self, key: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        self.platform.read_credentials(key)
     }
 
-    /// Deletes credentials from the platform keychain.
-    pub fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
-        self.platform.delete_credentials(url)
+    /// Deletes credentials using the key supplied to [`Self::write_credentials`].
+    pub fn delete_credentials(&self, key: &str) -> Task<Result<()>> {
+        self.platform.delete_credentials(key)
     }
 
     /// Directs the platform's default browser to open the given URL.
@@ -2213,7 +2218,7 @@ impl App {
         self.platform.open_url(url);
     }
 
-    /// Registers the given URL scheme (e.g. `zed` for `zed://` urls) to be
+    /// Registers the given URL scheme (e.g. `myapp` for `myapp://` URLs) to be
     /// opened by the current app.
     ///
     /// On some platforms (e.g. macOS) you may be able to register URL schemes
@@ -4235,11 +4240,11 @@ mod test {
     #[gpui::test]
     async fn test_restart_preserves_path_and_arguments(cx: &mut TestAppContext) {
         #[cfg(unix)]
-        let user_data_dir = OsString::from_vec(b"/tmp/zed data/\xff".to_vec());
+        let user_data_dir = OsString::from_vec(b"/tmp/app data/\xff".to_vec());
         #[cfg(not(unix))]
-        let user_data_dir = OsString::from("C:\\zed data");
+        let user_data_dir = OsString::from("C:\\app data");
         let arguments = vec![OsString::from("--user-data-dir"), user_data_dir];
-        let restart_path = PathBuf::from("updated-zed");
+        let restart_path = PathBuf::from("updated-app");
         let _application =
             super::Application(cx.app.clone()).with_restart_arguments(arguments.clone());
         let restart = cx.expect_restart();
@@ -4258,7 +4263,7 @@ mod test {
     async fn test_restart_arguments_can_be_set_after_launch(cx: &mut TestAppContext) {
         let _application = super::Application(cx.app.clone())
             .with_restart_arguments(vec![OsString::from("--launch-argument")]);
-        let arguments = vec![OsString::from("zed://open-after-restart")];
+        let arguments = vec![OsString::from("myapp://open-after-restart")];
         let restart = cx.expect_restart();
 
         cx.update(|cx| {

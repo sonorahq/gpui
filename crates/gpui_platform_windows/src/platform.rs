@@ -50,10 +50,7 @@ use crate::messages::{
     WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
 };
 use crate::system_notifications::SystemNotificationState;
-use crate::util::{
-    get_window_long, load_cursor, set_window_long, system_appearance,
-    windows_credentials_target_name,
-};
+use crate::util::{get_window_long, load_cursor, set_window_long, system_appearance};
 use crate::vsync::VSyncProvider;
 use crate::vsync_worker::VsyncWorker;
 use crate::window::{Activation, WindowRegistry, WindowResources, WindowsWindowInner};
@@ -1004,24 +1001,22 @@ impl Platform for WindowsPlatform {
             .replace(Some(preferences));
     }
 
-    fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
+    fn write_credentials(&self, key: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
         // CredWriteW rejects larger blobs with the opaque RPC error
         // 0x800706F7 "The stub received bad data", so fail with a clear
         // message instead.
         if password.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
             return Task::ready(Err(anyhow!(
-                "credential for {url} is {} bytes, which exceeds the Windows Credential Manager limit of {CRED_MAX_CREDENTIAL_BLOB_SIZE} bytes",
+                "credential for {key} is {} bytes, which exceeds the Windows Credential Manager limit of {CRED_MAX_CREDENTIAL_BLOB_SIZE} bytes",
                 password.len()
             )));
         }
         let password = password.to_vec();
         let mut username = username.encode_utf16().chain(Some(0)).collect_vec();
-        let mut target_name = windows_credentials_target_name(url)
-            .encode_utf16()
-            .chain(Some(0))
-            .collect_vec();
+        let target_name = credential_target_name(key);
         let executor = self.foreground_executor.background_executor();
         executor.spawn(async move {
+            let mut target_name = target_name?;
             let credentials = CREDENTIALW {
                 LastWritten: unsafe { GetSystemTimeAsFileTime() },
                 Flags: CRED_FLAGS(0),
@@ -1045,13 +1040,11 @@ impl Platform for WindowsPlatform {
         })
     }
 
-    fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
-        let target_name = windows_credentials_target_name(url)
-            .encode_utf16()
-            .chain(Some(0))
-            .collect_vec();
+    fn read_credentials(&self, key: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        let target_name = credential_target_name(key);
         let executor = self.foreground_executor.background_executor();
         executor.spawn(async move {
+            let target_name = target_name?;
             let mut credentials: *mut CREDENTIALW = std::ptr::null_mut();
             let result = unsafe {
                 CredReadW(
@@ -1082,13 +1075,11 @@ impl Platform for WindowsPlatform {
         })
     }
 
-    fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
-        let target_name = windows_credentials_target_name(url)
-            .encode_utf16()
-            .chain(Some(0))
-            .collect_vec();
+    fn delete_credentials(&self, key: &str) -> Task<Result<()>> {
+        let target_name = credential_target_name(key);
         let executor = self.foreground_executor.background_executor();
         executor.spawn(async move {
+            let target_name = target_name?;
             unsafe {
                 CredDeleteW(
                     PCWSTR::from_raw(target_name.as_ptr()),
@@ -1746,7 +1737,7 @@ fn is_window_station_visible() -> bool {
     result.is_ok() && flags.dwFlags & WSF_VISIBLE as u32 != 0
 }
 
-const PLATFORM_WINDOW_CLASS_NAME: PCWSTR = w!("Zed::PlatformWindow");
+const PLATFORM_WINDOW_CLASS_NAME: PCWSTR = w!("GPUI::PlatformWindow");
 
 fn register_platform_window_class() {
     let wc = WNDCLASSW {
@@ -1809,6 +1800,14 @@ unsafe extern "system" fn window_procedure(
     result
 }
 
+fn credential_target_name(key: &str) -> Result<Vec<u16>> {
+    anyhow::ensure!(
+        !key.contains('\0'),
+        "credential key contains a NUL character"
+    );
+    Ok(key.encode_utf16().chain(Some(0)).collect())
+}
+
 /// Copies the username and secret out of a credential returned by `CredReadW`.
 ///
 /// Both `UserName` and `CredentialBlob` are optional in Credential Manager and
@@ -1851,7 +1850,7 @@ mod tests {
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    use super::{encode_restart_arguments, username_and_password};
+    use super::{credential_target_name, encode_restart_arguments, username_and_password};
 
     #[test]
     fn debug_state_without_window_resources() -> anyhow::Result<()> {
@@ -2206,14 +2205,16 @@ mod tests {
     }
 
     fn round_trip_credential(username: Option<&str>, secret: &[u8]) -> (String, Vec<u8>) {
-        let mut target_name: Vec<u16> = format!(
-            "zed-test-{}-{}",
+        let key = format!(
+            "gpui-test-{}-{}",
             std::process::id(),
             username.unwrap_or_default()
-        )
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+        );
+        let mut target_name = credential_target_name(&key).unwrap();
+        assert_eq!(
+            target_name,
+            key.encode_utf16().chain([0]).collect::<Vec<_>>()
+        );
         let mut username: Vec<u16> = username
             .map(|username| username.encode_utf16().chain(Some(0)).collect())
             .unwrap_or_default();
@@ -2360,9 +2361,9 @@ mod tests {
         assert_eq!(
             encode_restart_arguments(&[
                 OsString::from("--user-data-dir"),
-                OsString::from(r"C:\Zed Data"),
+                OsString::from(r"C:\App Data"),
             ]),
-            OsStr::new(r#""--user-data-dir" "C:\Zed Data""#)
+            OsStr::new(r#""--user-data-dir" "C:\App Data""#)
         );
         assert_eq!(
             encode_restart_arguments(&[OsString::from(r"C:\")]),

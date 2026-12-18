@@ -26,6 +26,7 @@ pub(crate) struct TestWindowState {
     pub(crate) title: Option<String>,
     #[cfg(target_os = "macos")]
     pub(crate) edited: bool,
+    #[cfg(any(target_os = "macos", test, feature = "test-support"))]
     pub(crate) document_path: Option<std::path::PathBuf>,
     pub(crate) previewed_file: Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)>,
     platform: Weak<TestPlatform>,
@@ -136,6 +137,7 @@ impl TestWindow {
                 .map(|title| title.to_string()),
             #[cfg(target_os = "macos")]
             edited: false,
+            #[cfg(any(target_os = "macos", test, feature = "test-support"))]
             document_path: None,
             previewed_file: None,
             should_close_handler: None,
