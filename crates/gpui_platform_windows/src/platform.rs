@@ -9,12 +9,14 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow};
-use futures::channel::oneshot::Receiver;
+use futures::StreamExt as _;
+use futures::channel::{mpsc, oneshot::Receiver};
 use gpui_util::{ResultExt, get_powershell, new_std_command};
 use itertools::Itertools;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 use windows::{
+    Foundation::TypedEventHandler,
     UI::ViewManagement::UISettings,
     Win32::{
         Foundation::*,
@@ -72,6 +74,21 @@ pub struct WindowsPlatform {
     has_package_identity: bool,
     app_identity: RefCell<Option<(String, String)>>,
     system_notifications: RefCell<SystemNotificationState>,
+    text_scale_listener: RefCell<Option<TextScaleListener>>,
+}
+
+struct TextScaleListener {
+    settings: UISettings,
+    token: i64,
+    _task: Task<()>,
+}
+
+impl Drop for TextScaleListener {
+    fn drop(&mut self) {
+        self.settings
+            .RemoveTextScaleFactorChanged(self.token)
+            .log_err();
+    }
 }
 
 pub(crate) struct WindowsPlatformInner {
@@ -293,6 +310,7 @@ impl WindowsPlatform {
             has_package_identity: has_package_identity(),
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(system_notifications),
+            text_scale_listener: RefCell::new(None),
         })
     }
 
@@ -470,6 +488,42 @@ impl Platform for WindowsPlatform {
 
     fn text_system(&self) -> Arc<dyn PlatformTextSystem> {
         self.text_system.clone()
+    }
+
+    fn text_scale_factor(&self) -> f32 {
+        let settings = self
+            .text_scale_listener
+            .borrow()
+            .as_ref()
+            .map(|listener| listener.settings.clone());
+        let Some(settings) = settings.or_else(|| UISettings::new().log_err()) else {
+            return 1.0;
+        };
+        settings.TextScaleFactor().log_err().unwrap_or(1.0) as f32
+    }
+
+    fn on_text_scale_factor_change(&self, mut callback: Box<dyn FnMut()>) {
+        let Some(settings) = UISettings::new().log_err() else {
+            return;
+        };
+        let (sender, mut changes) = mpsc::unbounded();
+        let handler = TypedEventHandler::<UISettings, IInspectable>::new(move |_, _| {
+            sender.unbounded_send(()).ok();
+            Ok(())
+        });
+        let Some(token) = settings.TextScaleFactorChanged(&handler).log_err() else {
+            return;
+        };
+        let task = self.foreground_executor.spawn(async move {
+            while changes.next().await.is_some() {
+                callback();
+            }
+        });
+        self.text_scale_listener.replace(Some(TextScaleListener {
+            settings,
+            token,
+            _task: task,
+        }));
     }
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
@@ -1375,6 +1429,7 @@ unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
 
 impl Drop for WindowsPlatform {
     fn drop(&mut self) {
+        self.text_scale_listener.get_mut().take();
         self.inner.replace_vsync(None);
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
@@ -2163,9 +2218,15 @@ mod tests {
 
         if std::env::var_os(CHILD_ENV).is_some() {
             for _ in 0..2 {
-                let _platform =
+                use gpui::Platform as _;
+                let platform =
                     super::WindowsPlatform::new(true).expect("WindowsPlatform::new(true)");
-                // Release UISettings before teardown, leaving only the cached factory.
+                platform.on_text_scale_factor_change(Box::new(|| {}));
+                assert!(platform.text_scale_listener.borrow().is_some());
+                assert_eq!(
+                    platform.text_scale_factor(),
+                    super::UISettings::new().unwrap().TextScaleFactor().unwrap() as f32
+                );
                 super::should_auto_hide_scrollbars().expect("read scrollbar settings");
             }
             println!("{COMPLETED}");
