@@ -115,6 +115,7 @@ x11rb = { version = "0.13.1", features = [
     "allow-unsafe-code",
     "xkb",
     "randr",
+    "shape",
     "xinput",
     "cursor",
     "resource_manager",

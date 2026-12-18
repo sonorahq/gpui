@@ -73,6 +73,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
     }
     if compositor == "X11" {
         check_selection(cx);
+        #[cfg(feature = "x11")]
+        check_input_region(handle, cx);
         check_pointer(handle, &mut received, cx).await;
         check_minimize_without_unmapping(cx).await;
     }
@@ -80,6 +82,45 @@ async fn exercise_display(cx: &mut AsyncApp) {
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
     compose::check(cx).await;
+}
+
+#[cfg(feature = "x11")]
+fn check_input_region(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
+    use x11rb::protocol::shape;
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let id = x11_window(handle, cx).parse().unwrap();
+    let input = || {
+        shape::get_rectangles(&connection, id, shape::SK::INPUT)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .rectangles
+            .into_iter()
+            .map(|r| (r.x, r.y, r.width, r.height))
+            .collect::<Vec<_>>()
+    };
+    let original = input();
+    handle
+        .update(cx, |_, window, _| {
+            let rect = gpui::Bounds::new(point(px(12.), px(8.)), gpui::size(px(80.), px(40.)));
+            window.set_input_region(Some(&[rect]));
+            let device = rect.to_device_pixels(window.scale_factor());
+            assert_eq!(
+                input(),
+                [(
+                    device.origin.x.0 as i16,
+                    device.origin.y.0 as i16,
+                    device.size.width.0 as u16,
+                    device.size.height.0 as u16,
+                )]
+            );
+            window.set_input_region(Some(&[]));
+            assert!(input().is_empty());
+            window.set_input_region(None);
+            assert_eq!(input(), original);
+        })
+        .unwrap();
 }
 
 const TEXT: &str = "GPUI\n世界 🦀";

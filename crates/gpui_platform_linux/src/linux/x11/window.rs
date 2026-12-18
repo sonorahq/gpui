@@ -20,7 +20,7 @@ use x11rb::{
     errors::ConnectionError,
     properties::{WmHints, WmSizeHints},
     protocol::{
-        sync,
+        shape, sync,
         xinput::{self, ConnectionExt as _},
         xproto::{self, ClientMessageEvent, ConnectionExt, TranslateCoordinatesReply},
     },
@@ -2024,6 +2024,55 @@ impl PlatformWindow for X11Window {
                 Decorations::Client { tiling }
             }
         }
+    }
+
+    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        let xcb = self.0.xcb.as_ref();
+        let window = self.0.x_window;
+        let request = match region {
+            None => shape::mask(
+                xcb,
+                shape::SO::SET,
+                shape::SK::INPUT,
+                window,
+                0,
+                0,
+                x11rb::NONE,
+            ),
+            Some(bounds) => {
+                let scale = self.scale_factor();
+                let rectangles = bounds
+                    .iter()
+                    .map(|rect| rect.to_device_pixels(scale))
+                    .filter(|rect| !rect.is_empty())
+                    .map(|rect| {
+                        Ok(xproto::Rectangle {
+                            x: rect.origin.x.0.try_into()?,
+                            y: rect.origin.y.0.try_into()?,
+                            width: rect.size.width.0.try_into()?,
+                            height: rect.size.height.0.try_into()?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, std::num::TryFromIntError>>();
+                let Some(rectangles) = rectangles
+                    .context("input region exceeds X11 coordinate limits")
+                    .log_err()
+                else {
+                    return;
+                };
+                shape::rectangles(
+                    xcb,
+                    shape::SO::SET,
+                    shape::SK::INPUT,
+                    xproto::ClipOrdering::UNSORTED,
+                    window,
+                    0,
+                    0,
+                    &rectangles,
+                )
+            }
+        };
+        check_reply(|| "X11 setting the window input shape failed", request).log_err();
     }
 
     fn set_client_inset(&self, inset: Pixels) {
