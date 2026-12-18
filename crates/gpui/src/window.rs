@@ -1929,11 +1929,10 @@ impl Window {
                 // arrived re-entrantly while a draw is on this thread's stack
                 // (e.g. via a nested message pump in the Windows window
                 // procedure), drawing would nest draws, and even touching the
-                // App would panic on its already-mutable borrow. Skip instead;
-                // the platform leaves the window invalidated (or re-invalidates
-                // it), so a fresh request arrives once the in-progress draw
-                // unwinds. Remember force_render so the deferred frame still
-                // bypasses the view cache.
+                // App would panic on its already-mutable borrow. Request another
+                // frame without borrowing App: the platform may already have
+                // validated the paint region. Preserve force_render so the
+                // deferred frame still bypasses the view cache.
                 //
                 // Returning here skips `complete_frame`, which on Wayland would
                 // stall the window's frame callbacks (no `surface.commit()`) —
@@ -1943,6 +1942,7 @@ impl Window {
                 if draw_in_progress() {
                     log::debug!("deferring re-entrant window draw request");
                     deferred_force_render |= request_frame_options.force_render;
+                    invalidator.wake_platform();
                     #[cfg(feature = "profiler")]
                     profiler::journal::record_reentrant_frame_skipped(window_id, clock.now());
                     return;

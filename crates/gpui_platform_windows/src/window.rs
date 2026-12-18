@@ -10,7 +10,10 @@ use std::{
     path::PathBuf,
     rc::{Rc, Weak},
     str::FromStr,
-    sync::{Arc, Once},
+    sync::{
+        Arc, Once,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -166,6 +169,9 @@ struct WindowsWindowState {
 
     callbacks: Callbacks,
     frame_signal: Arc<PlatformFrameSignal>,
+    /// Set when GPUI wants a frame. The vsync worker clears it when it
+    /// invalidates the window.
+    frame_requested: Arc<AtomicBool>,
     input_handler: Cell<Option<PlatformInputHandler>>,
     ime_enabled: Cell<bool>,
     pending_surrogate: Cell<Option<u16>>,
@@ -261,6 +267,7 @@ impl WindowsWindowState {
             min_size,
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
+            frame_requested: Arc::new(AtomicBool::new(false)),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
@@ -513,6 +520,14 @@ impl WindowsWindowInner {
             && let Some(platform) = self.resources.platform.upgrade()
         {
             platform.wake_vsync();
+        }
+    }
+
+    /// Asks the vsync worker to invalidate the window at the next vsync. A
+    /// window that can't be presented keeps the request until it can.
+    fn request_vsync_frame(&self) {
+        if !self.state.frame_requested.swap(true, Ordering::AcqRel) {
+            self.wake_vsync_if_shown();
         }
     }
 
@@ -1309,7 +1324,24 @@ impl PlatformWindow for WindowsWindow {
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
             .log_err();
+        // As with the display link on macOS, the window goes idle only after a
+        // frame that neither presents nor asks for another. This keeps the
+        // presentation GPUI sustains after high-rate input going.
+        self.request_vsync_frame();
         gpui::DrawOutcome::Presented
+    }
+
+    fn schedule_frame(&self) {
+        self.request_vsync_frame();
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let window = Rc::downgrade(&self.inner);
+        Some(Rc::new(move || {
+            if let Some(window) = window.upgrade() {
+                window.request_vsync_frame();
+            }
+        }))
     }
 
     #[cfg(feature = "test-support")]
@@ -2414,6 +2446,288 @@ mod tests {
                 anyhow::ensure!(
                     shown && restored,
                     "vsync wakes: show={shown}, restore={restored}"
+                );
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn an_idle_window_is_invalidated_only_when_it_needs_a_frame() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let woken = worker.woken_by(|| {
+                    handle.update(cx, |_, window, _| window.refresh()).unwrap();
+                });
+                anyhow::ensure!(woken, "a refresh did not wake vsync");
+                anyhow::ensure!(
+                    request_frames(&vsync, &worker) && is_invalidated(hwnd),
+                    "a refresh did not invalidate the window"
+                );
+                serve_vsync_until_idle(&vsync, &worker, hwnd)
+            },
+        )?
+    }
+
+    #[test]
+    fn a_presentation_without_a_redraw_requests_one_more_frame() -> anyhow::Result<()> {
+        use gpui::{RequestFrameOptions, WindowBounds};
+        use std::rc::Rc;
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (_handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let window = platform.window_for_test(hwnd).unwrap();
+                let callback = &window.state.callbacks.request_frame;
+                let mut request_frame = callback.take().unwrap();
+                // Exercise the same present-only path as sustained high-rate input
+                // without racing the input tracker's clock.
+                request_frame(RequestFrameOptions {
+                    require_presentation: true,
+                    ..Default::default()
+                });
+                callback.set(Some(request_frame));
+                anyhow::ensure!(
+                    request_frames(&vsync, &worker) && is_invalidated(hwnd),
+                    "presentation did not request a follow-up frame"
+                );
+                paint(hwnd)?;
+                anyhow::ensure!(!request_frames(&vsync, &worker) && !is_invalidated(hwnd));
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn a_failed_invalidation_is_retried_on_the_next_vsync() -> anyhow::Result<()> {
+        use gpui::{FrameRequestSource, WindowBounds};
+        use std::rc::Rc;
+        use windows::Win32::Foundation::E_FAIL;
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                handle.update(cx, |_, window, _| window.refresh())?;
+                let mut attempted = None;
+                let active = vsync.request_frames_with(
+                    &worker,
+                    None,
+                    FrameRequestSource::LocalSchedule,
+                    |target| {
+                        attempted = Some(target);
+                        Err(E_FAIL.into())
+                    },
+                );
+                anyhow::ensure!(active && attempted == Some(hwnd) && !is_invalidated(hwnd));
+                anyhow::ensure!(
+                    request_frames(&vsync, &worker) && is_invalidated(hwnd),
+                    "a failed invalidation consumed the frame request"
+                );
+                serve_vsync_until_idle(&vsync, &worker, hwnd)
+            },
+        )?
+    }
+
+    struct DuringRender(std::rc::Rc<Cell<Option<Box<dyn FnOnce(&mut gpui::Window)>>>>);
+
+    impl gpui::Render for DuringRender {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            if let Some(task) = self.0.take() {
+                task(window);
+            }
+            gpui::Empty
+        }
+    }
+
+    #[test]
+    fn a_forced_frame_during_a_synchronous_gpui_draw_is_retried() -> anyhow::Result<()> {
+        use crate::messages::WM_GPUI_FORCE_UPDATE_WINDOW;
+        use gpui::{AppContext, WindowBounds};
+        use std::rc::Rc;
+        use windows::Win32::{Foundation::WPARAM, UI::WindowsAndMessaging::SendMessageW};
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let task = Rc::new(Cell::new(None));
+                let view = DuringRender(task.clone());
+                let (outer, _, _) =
+                    open_idle_vsync_window_with(cx, &platform, &worker, move || view).await?;
+                let pending = Rc::new(Cell::new(None));
+                let view = DuringRender(pending.clone());
+                let (_inner, hwnd, vsync) =
+                    open_idle_vsync_window_with(cx, &platform, &worker, move || view).await?;
+                let window = platform.window_for_test(hwnd).unwrap();
+                let validation = WPARAM(window.resources.validation_number);
+                let rendered = Rc::new(Cell::new(false));
+                pending.set(Some(Box::new({
+                    let rendered = rendered.clone();
+                    move |_| rendered.set(true)
+                })));
+                task.set(Some(Box::new(move |_| {
+                    // SAFETY: The test owns this live HWND. The recovery redraw carries no pointers.
+                    unsafe {
+                        SendMessageW(hwnd, WM_GPUI_FORCE_UPDATE_WINDOW, Some(validation), None);
+                    }
+                })));
+                // A synchronous GPUI draw, unlike WM_PAINT, does not hold DrawCoordinator.
+                cx.update_window(outer.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+                anyhow::ensure!(task.take().is_none() && !rendered.get());
+                anyhow::ensure!(
+                    request_frames(&vsync, &worker) && is_invalidated(hwnd),
+                    "GPUI deferred the forced redraw without requesting another frame"
+                );
+                paint(hwnd)?;
+                anyhow::ensure!(rendered.get(), "the deferred redraw never ran");
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn a_vsync_invalidation_during_a_frame_survives_it() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let task = Rc::new(Cell::new(None));
+                let view = DuringRender(task.clone());
+                let (handle, hwnd, vsync) =
+                    open_idle_vsync_window_with(cx, &platform, &worker, move || view).await?;
+                // The vsync worker can scan while the UI thread draws a frame
+                // that has already asked for the next one.
+                task.set(Some(Box::new({
+                    let vsync = vsync.clone();
+                    let worker = worker.clone();
+                    move |window: &mut gpui::Window| {
+                        window.on_next_frame(|_, _| {});
+                        request_frames(&vsync, &worker);
+                    }
+                })));
+                handle.update(cx, |_, window, _| window.refresh())?;
+                anyhow::ensure!(request_frames(&vsync, &worker));
+                paint(hwnd)?;
+                anyhow::ensure!(task.take().is_none(), "the frame did not render the view");
+                anyhow::ensure!(
+                    is_invalidated(hwnd),
+                    "the frame cleared an invalidation made while it was drawing"
+                );
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn a_deferred_draw_is_retried_on_the_next_vsync() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::Graphics::Gdi::InvalidateRect;
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (_handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let window = platform.window_for_test(hwnd).unwrap();
+                let drawing = window.resources.draw_coordinator.try_begin_draw().unwrap();
+                // SAFETY: The test owns this live HWND on the calling thread.
+                unsafe { InvalidateRect(Some(hwnd), None, false) }.ok()?;
+                let woken = worker.woken_by(|| paint(hwnd).unwrap());
+                drop(drawing);
+                anyhow::ensure!(woken, "a deferred draw did not wake vsync");
+                anyhow::ensure!(
+                    !is_invalidated(hwnd),
+                    "a deferred draw left the window invalid"
+                );
+                anyhow::ensure!(
+                    request_frames(&vsync, &worker) && is_invalidated(hwnd),
+                    "a deferred draw was not retried"
+                );
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn a_touchpad_interaction_requests_frames_until_it_ends() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::Graphics::DirectManipulation::{
+            DIRECTMANIPULATION_INTERACTION_BEGIN, DIRECTMANIPULATION_INTERACTION_END,
+            IDirectManipulationViewport2,
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (_handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let window = platform.window_for_test(hwnd).unwrap();
+                let handler = window.state.direct_manipulation.interaction_handler();
+                // Direct Manipulation calls the handler like this on the UI
+                // thread when a touchpad gesture begins and ends.
+                let interact = |interaction| {
+                    // SAFETY: The handler and its window are live on this thread.
+                    unsafe {
+                        handler.OnInteraction(None::<&IDirectManipulationViewport2>, interaction)
+                    }
+                };
+                interact(DIRECTMANIPULATION_INTERACTION_BEGIN)?;
+                anyhow::ensure!(
+                    is_invalidated(hwnd),
+                    "a beginning interaction did not request a paint"
+                );
+                for _ in 0..3 {
+                    paint(hwnd)?;
+                    anyhow::ensure!(
+                        request_frames(&vsync, &worker) && is_invalidated(hwnd),
+                        "a running interaction stopped requesting frames"
+                    );
+                }
+                interact(DIRECTMANIPULATION_INTERACTION_END)?;
+                paint(hwnd)?;
+                anyhow::ensure!(
+                    !request_frames(&vsync, &worker) && !is_invalidated(hwnd),
+                    "an ended interaction kept requesting frames"
                 );
                 Ok(())
             },
@@ -3934,6 +4248,97 @@ mod tests {
             }
         });
         result.take().context("hidden window did not open")
+    }
+
+    /// Opens and shows a window, then serves vsync until it stops asking for
+    /// frames.
+    async fn open_idle_vsync_window(
+        cx: &mut gpui::AsyncWindowContext,
+        platform: &crate::WindowsPlatform,
+        worker: &crate::vsync_worker::VsyncWorker,
+    ) -> anyhow::Result<(
+        gpui::WindowHandle<gpui::Empty>,
+        super::HWND,
+        std::sync::Arc<super::registry::VsyncWindows>,
+    )> {
+        open_idle_vsync_window_with(cx, platform, worker, || gpui::Empty).await
+    }
+
+    async fn open_idle_vsync_window_with<V: 'static + gpui::Render>(
+        cx: &mut gpui::AsyncWindowContext,
+        platform: &crate::WindowsPlatform,
+        worker: &crate::vsync_worker::VsyncWorker,
+        view: impl FnOnce() -> V + 'static,
+    ) -> anyhow::Result<(
+        gpui::WindowHandle<V>,
+        super::HWND,
+        std::sync::Arc<super::registry::VsyncWindows>,
+    )> {
+        use gpui::{AppContext, WindowOptions};
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNA, ShowWindow};
+
+        // Frame rate limits would defer the frames a test draws back to back.
+        let options = WindowOptions {
+            show: false,
+            inactive_frame_interval: None,
+            low_power_frame_interval: None,
+            thermal_frame_interval: None,
+            ..Default::default()
+        };
+        let handle = cx.open_window(options, |_, cx| cx.new(|_| view())).await?;
+        let hwnd = handle.update(cx, |_, window, _| window_hwnd(window))?;
+        let window = platform
+            .window_for_test(hwnd)
+            .context("window not registered")?;
+        let vsync = window
+            .resources
+            .registry
+            .vsync_windows()
+            .upgrade()
+            .context("vsync registry dropped")?;
+        // SAFETY: The test owns this live HWND on the calling thread. Showing it
+        // without activation leaves the foreground to other windows.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+        }
+        serve_vsync_until_idle(&vsync, worker, hwnd)?;
+        Ok((handle, hwnd, vsync))
+    }
+
+    /// Paints and serves vsync until the window stops asking for frames.
+    fn serve_vsync_until_idle(
+        vsync: &super::registry::VsyncWindows,
+        worker: &crate::vsync_worker::VsyncWorker,
+        hwnd: super::HWND,
+    ) -> anyhow::Result<()> {
+        for _ in 0..10 {
+            paint(hwnd)?;
+            if !request_frames(vsync, worker) {
+                anyhow::ensure!(!is_invalidated(hwnd), "an idle window was invalidated");
+                return Ok(());
+            }
+        }
+        anyhow::bail!("a drawn window kept requesting vsync")
+    }
+
+    /// Runs one vsync scan, as the vsync worker does after each vblank.
+    fn request_frames(
+        vsync: &super::registry::VsyncWindows,
+        worker: &crate::vsync_worker::VsyncWorker,
+    ) -> bool {
+        vsync.request_frames(worker, None, gpui::FrameRequestSource::LocalSchedule)
+    }
+
+    /// Delivers `WM_PAINT` now if the window is invalid.
+    fn paint(hwnd: super::HWND) -> anyhow::Result<()> {
+        // SAFETY: The test owns this live HWND on the calling thread.
+        unsafe { windows::Win32::Graphics::Gdi::UpdateWindow(hwnd) }.ok()?;
+        Ok(())
+    }
+
+    fn is_invalidated(hwnd: super::HWND) -> bool {
+        // SAFETY: The test owns this live HWND on the calling thread.
+        unsafe { windows::Win32::Graphics::Gdi::GetUpdateRect(hwnd, None, false) }.as_bool()
     }
 
     async fn update_and_wait(
