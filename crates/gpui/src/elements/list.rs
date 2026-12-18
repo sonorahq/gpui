@@ -872,10 +872,11 @@ fn replace_item_range(
 impl StateInner {
     fn max_scroll_offset(&self) -> Pixels {
         let bounds = self.last_layout_bounds.unwrap_or_default();
+        let padding = self.last_padding.unwrap_or_default();
         let height = self
             .scrollbar_drag_start_height
             .unwrap_or_else(|| self.items.summary().height);
-        (height - bounds.size.height).max(px(0.))
+        (height + padding.top + padding.bottom - bounds.size.height).max(px(0.))
     }
 
     fn visible_range(
@@ -1439,18 +1440,11 @@ impl StateInner {
     // Scrollbar support
 
     fn set_offset_from_scrollbar(&mut self, point: Point<Pixels>) {
-        let Some(bounds) = self.last_layout_bounds else {
+        if self.last_layout_bounds.is_none() {
             return;
-        };
-        let height = bounds.size.height;
+        }
 
-        let padding = self.last_padding.unwrap_or_default();
-        // Scrollbar drag positions are computed from the content height
-        // captured at drag start, so map them back using the same height.
-        let content_height = self
-            .scrollbar_drag_start_height
-            .unwrap_or_else(|| self.items.summary().height);
-        let scroll_max = (content_height + padding.top + padding.bottom - height).max(px(0.));
+        let scroll_max = self.max_scroll_offset();
         let new_scroll_top = (-point.y).max(px(0.)).min(scroll_max);
 
         // If content grew during the drag, the frozen bottom is below the
@@ -1530,11 +1524,7 @@ impl Element for List {
                         // we might just use the overdraw value as the available height to layout enough items.
                         state.overdraw
                     };
-                    let padding = content_insets(
-                        &style,
-                        state.last_layout_bounds.unwrap_or_default().size,
-                        window.rem_size(),
-                    );
+                    let padding = state.last_padding.unwrap_or_default();
 
                     let layout_response = state.layout_items(
                         None,
@@ -1600,7 +1590,7 @@ impl Element for List {
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
-        let padding = content_insets(&style, bounds.size, window.rem_size());
+        let padding = window.element_padding() + style.border_widths.to_pixels(window.rem_size());
 
         // If the width of the list or the list content insets have changed,
         // invalidate all cached item heights
@@ -1695,13 +1685,6 @@ impl Element for List {
 /// room for earlier rows; positive values consume at most the top padding.
 fn reveal_offset(item_height: Pixels, viewport_height: Pixels, padding: &Edges<Pixels>) -> Pixels {
     (padding.top + item_height + padding.bottom - viewport_height).min(padding.top)
-}
-
-fn content_insets(style: &Style, size: Size<Pixels>, rem_size: Pixels) -> Edges<Pixels> {
-    let padding = style.padding.to_pixels(size.into(), rem_size);
-    let border = style.border_widths.to_pixels(rem_size);
-
-    padding + border
 }
 
 impl Styled for List {

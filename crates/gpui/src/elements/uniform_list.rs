@@ -333,9 +333,7 @@ impl Element for UniformList {
             .interactivity
             .compute_style(global_id, None, window, cx);
         let border = style.border_widths.to_pixels(window.rem_size());
-        let padding = style
-            .padding
-            .to_pixels(bounds.size.into(), window.rem_size());
+        let padding = window.element_padding();
 
         let padded_bounds = Bounds::from_corners(
             bounds.origin + point(border.left + padding.left, border.top + padding.top),

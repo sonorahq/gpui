@@ -683,20 +683,32 @@ impl TaffyLayoutEngine {
     //    guaranteed.
     //
     // We apply absolute edge rounding for each element's outer box in
-    // post-layout rounding to preserve closure. Border and padding widths
-    // are not touched by post-layout rounding; they keep their pre-layout
-    // rounded value so that they remain stable under translation.
+    // post-layout rounding to preserve closure. Absolute border and padding
+    // lengths keep their pre-layout snapped values regardless of position.
     //
-    // This gives both closure and translation stability in the case that
-    // all local metrics are integer device-pixel lengths. Pre-layout
-    // rounding covers that in most cases. The exception is metrics
-    // resolved by layout relationships, such as percentages. Outer box
-    // edges will still close globally, and painted border widths are still
-    // snapped independently, but the raw content-box origin can carry a
-    // 1dp residual into descendants.
+    // The distance between snapped edges can nevertheless differ from
+    // the resolved padding by a device pixel. For example, -0.5 and 1.5
+    // snap to 0 and 1. Scroll containers and lists use these distances
+    // so their content bounds agree with the snapped positions of children.
 
     pub(crate) fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
         self.absolute_layout(id, scale_factor).bounds
+    }
+
+    pub(crate) fn snapped_padding(&mut self, id: LayoutId, scale_factor: f32) -> Edges<Pixels> {
+        let origin = self.absolute_layout(id, scale_factor).outer_origin;
+        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
+        let far = origin + Point::from(Size::from(layout.size));
+        let padding = layout.padding;
+        let span = |start, end| {
+            Pixels((round_half_toward_zero(end) - round_half_toward_zero(start)) / scale_factor)
+        };
+        Edges {
+            top: span(origin.y, origin.y + padding.top),
+            right: span(far.x - padding.right, far.x),
+            bottom: span(far.y - padding.bottom, far.y),
+            left: span(origin.x, origin.x + padding.left),
+        }
     }
 
     fn absolute_layout(&mut self, id: LayoutId, scale_factor: f32) -> AbsoluteLayout {

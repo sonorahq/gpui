@@ -490,7 +490,7 @@ impl<E: Element> Drawable<E> {
                     }
                 }
 
-                let (node_id, mut prepaint) = window.prepaint_dispatch_node(|window| {
+                let (node_id, mut prepaint) = window.prepaint_dispatch_node(layout_id, |window| {
                     self.element.prepaint(
                         global_id.as_ref(),
                         inspector_id.as_ref(),

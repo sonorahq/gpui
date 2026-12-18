@@ -1994,10 +1994,10 @@ impl Edges<DefiniteLength> {
         }
     }
 
-    /// Converts the `DefiniteLength` to `Pixels` based on the parent size and the REM size.
+    /// Resolves horizontal edges against the supplied width and vertical edges against the height.
     ///
-    /// This method allows for a `DefiniteLength` value to be converted into pixels, taking into account
-    /// the size of the parent element (for percentage-based lengths) and the size of a rem unit (for rem-based lengths).
+    /// This is appropriate for positional insets. For padding, all four percentages
+    /// use the containing block's width instead.
     ///
     /// # Arguments
     ///
