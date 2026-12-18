@@ -46,8 +46,7 @@ use crate::messages::{WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG};
 use crate::platform::WindowsPlatformInner;
 use crate::system_settings::WindowsSystemSettings;
 use crate::util::{
-    configure_dwm_dark_mode, get_window_long, logical_point, set_window_long, system_appearance,
-    windows_build_number,
+    configure_dwm_dark_mode, get_window_long, logical_point, set_window_long, windows_build_number,
 };
 use crate::window::direct_manipulation::DirectManipulationHandler;
 use gpui::*;
@@ -485,6 +484,17 @@ impl WindowsWindowState {
 }
 
 impl WindowsWindowInner {
+    pub(crate) fn apply_appearance(&self, appearance: WindowAppearance) {
+        if self.state.appearance.replace(appearance) == appearance {
+            return;
+        }
+        configure_dwm_dark_mode(self.hwnd, appearance, self.resources.windows_build_number);
+        if let Some(mut callback) = self.state.callbacks.appearance_changed.take() {
+            callback();
+            self.state.callbacks.appearance_changed.set(Some(callback));
+        }
+    }
+
     pub(crate) fn is_hovered(&self) -> bool {
         self.state.hovered.get()
     }
@@ -852,7 +862,11 @@ impl WindowResources {
             .and_then(WindowsDisplay::new)
             .or_else(WindowsDisplay::primary_monitor)
             .context("failed to find any monitor")?;
-        let appearance = system_appearance().unwrap_or_default();
+        let appearance = self
+            .platform
+            .upgrade()
+            .context("platform closed")?
+            .window_appearance();
         let (display, requested_frame) = restore_bounds(target, params.window_bounds);
         let border_offset =
             WindowBorderOffset::new(dwstyle, dwexstyle, display.dpi(), hide_title_bar)?;
@@ -3702,7 +3716,7 @@ mod tests {
 
     #[test]
     fn dark_mode_follows_system_theme_without_an_appearance_callback() -> anyhow::Result<()> {
-        use gpui::{TitlebarOptions, WindowAppearance, WindowBounds};
+        use gpui::{Platform as _, TitlebarOptions, WindowAppearance, WindowBounds};
         use std::rc::Rc;
         use windows::Win32::{
             Foundation::LPARAM,
@@ -3748,18 +3762,41 @@ mod tests {
                 } else {
                     WindowAppearance::Dark
                 };
+                platform.set_window_appearance(Some(opposite));
+                anyhow::ensure!(
+                    platform.window_appearance() == opposite,
+                    "app ignored override"
+                );
+                anyhow::ensure!(
+                    inner.state.appearance.get() == opposite,
+                    "window ignored override"
+                );
+                anyhow::ensure!(read_frame()? != dark, "could not set opposite frame");
+                let notify_theme_change = || {
+                    // SAFETY: The static setting name outlives the synchronous message.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_SETTINGCHANGE,
+                            None,
+                            Some(LPARAM(w!("ImmersiveColorSet").as_ptr() as isize)),
+                        );
+                    }
+                };
+                notify_theme_change();
+                anyhow::ensure!(
+                    read_frame()? != dark,
+                    "system change overrode app appearance"
+                );
+                platform.set_window_appearance(None);
+                anyhow::ensure!(inner.state.appearance.get() == crate::util::system_appearance()?);
+                anyhow::ensure!(
+                    read_frame()? == dark,
+                    "frame did not resume tracking the system"
+                );
                 inner.state.appearance.set(opposite);
                 super::configure_dwm_dark_mode(hwnd, opposite, build);
-                anyhow::ensure!(read_frame()? != dark, "could not set opposite frame");
-                // SAFETY: The static setting name outlives the synchronous message.
-                unsafe {
-                    SendMessageW(
-                        hwnd,
-                        WM_SETTINGCHANGE,
-                        None,
-                        Some(LPARAM(w!("ImmersiveColorSet").as_ptr() as isize)),
-                    );
-                }
+                notify_theme_change();
                 anyhow::ensure!(read_frame()? == dark, "frame did not follow theme change");
                 Ok(())
             },

@@ -78,10 +78,14 @@ impl WindowRegistry {
             .and_then(|(_, window)| window.upgrade())
     }
 
-    /// Dispatch can re-enter teardown. Release the borrow before the first
-    /// callback and skip HWNDs destroyed and possibly reused since the snapshot.
     #[cfg(any(feature = "d3d11", test))]
     pub(crate) fn for_each_live_window(&self, mut visit: impl FnMut(HWND)) {
+        self.for_each_live_inner(|window| visit(window.hwnd));
+    }
+
+    /// Dispatch can re-enter teardown. Release the borrow before the first
+    /// callback and skip HWNDs destroyed and possibly reused since the snapshot.
+    pub(crate) fn for_each_live_inner(&self, mut visit: impl FnMut(&WindowsWindowInner)) {
         let windows: SmallVec<[_; 4]> = self
             .windows
             .borrow()
@@ -90,7 +94,7 @@ impl WindowRegistry {
             .collect();
         for window in windows {
             if !window.destroyed.get() {
-                visit(window.hwnd);
+                visit(&window);
             }
         }
     }

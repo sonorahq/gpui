@@ -1,6 +1,5 @@
 use std::rc::Rc;
 
-use anyhow::Context as _;
 use gpui_util::ResultExt;
 use windows::{
     Win32::{
@@ -27,7 +26,7 @@ use crate::messages::{
     WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_KEYBOARD_LAYOUT_CHANGED, WM_GPUI_PRESENTABILITY_CHANGED,
     WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG,
 };
-use crate::util::{HiLoWord, configure_dwm_dark_mode, logical_point, system_appearance};
+use crate::util::{HiLoWord, logical_point};
 use crate::window::{
     CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
     is_window_presentable, start_file_drag,
@@ -1381,13 +1380,13 @@ impl WindowsWindowInner {
 
             self.system_settings().update(wparam.0);
         } else {
-            self.handle_system_theme_changed(handle, lparam)?;
+            self.handle_system_theme_changed(lparam)?;
         };
 
         Some(0)
     }
 
-    fn handle_system_theme_changed(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+    fn handle_system_theme_changed(&self, lparam: LPARAM) -> Option<isize> {
         // lParam is a pointer to a string that indicates the area containing the system parameter
         // that was changed.
         let parameter = PCWSTR::from_raw(lparam.0 as _);
@@ -1396,22 +1395,7 @@ impl WindowsWindowInner {
         {
             log::info!("System settings changed: {}", parameter_string);
             if parameter_string.as_str() == "ImmersiveColorSet" {
-                let new_appearance = system_appearance()
-                    .context("unable to get system appearance when handling ImmersiveColorSet")
-                    .log_err()?;
-
-                if new_appearance != self.state.appearance.get() {
-                    self.state.appearance.set(new_appearance);
-                    configure_dwm_dark_mode(
-                        handle,
-                        new_appearance,
-                        self.resources.windows_build_number,
-                    );
-                    if let Some(mut callback) = self.state.callbacks.appearance_changed.take() {
-                        callback();
-                        self.state.callbacks.appearance_changed.set(Some(callback));
-                    }
-                }
+                self.apply_appearance(self.resources.platform.upgrade()?.window_appearance());
             }
         }
         Some(0)

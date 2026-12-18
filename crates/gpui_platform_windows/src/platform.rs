@@ -76,6 +76,7 @@ pub struct WindowsPlatform {
 
 pub(crate) struct WindowsPlatformInner {
     windows: Rc<WindowRegistry>,
+    appearance_override: Cell<Option<WindowAppearance>>,
     state: WindowsPlatformState,
     clipboard_image_preferences: RefCell<Option<ClipboardImagePreferences>>,
     shutting_down: Cell<bool>,
@@ -646,7 +647,15 @@ impl Platform for WindowsPlatform {
     }
 
     fn window_appearance(&self) -> WindowAppearance {
-        system_appearance().log_err().unwrap_or_default()
+        self.inner.window_appearance()
+    }
+
+    fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
+        self.inner.appearance_override.set(appearance);
+        let appearance = self.window_appearance();
+        self.inner
+            .windows
+            .for_each_live_inner(|window| window.apply_appearance(appearance));
     }
 
     fn open_url(&self, url: &str) {
@@ -1010,6 +1019,12 @@ impl Platform for WindowsPlatform {
 }
 
 impl WindowsPlatformInner {
+    pub(crate) fn window_appearance(&self) -> WindowAppearance {
+        self.appearance_override
+            .get()
+            .unwrap_or_else(|| system_appearance().log_err().unwrap_or_default())
+    }
+
     fn replace_vsync(&self, next: Option<Arc<VsyncWorker>>) {
         if let Some(previous) = self.state.vsync.replace(next) {
             // Never join here. Recovery may be sending a synchronous UI message.
@@ -1033,6 +1048,7 @@ impl WindowsPlatformInner {
             state: WindowsPlatformState::new()?,
             clipboard_image_preferences: RefCell::default(),
             windows: WindowRegistry::new(context.validation_number),
+            appearance_override: Cell::new(None),
             shutting_down: Cell::new(false),
             closing_windows: RefCell::default(),
             foreground: ForegroundQueue::new(hwnd, context.validation_number),
