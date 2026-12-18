@@ -1,3 +1,5 @@
+mod power;
+
 use std::{
     cell::{Cell, RefCell},
     ffi::{OsStr, OsString},
@@ -110,7 +112,8 @@ struct WindowsPlatformState {
     cursor_visible: Cell<bool>,
     graphics: RefCell<Option<WindowGraphics>>,
     vsync: RefCell<Option<Arc<VsyncWorker>>>,
-    low_power_mode_enabled: Cell<bool>,
+    power_mode: Cell<PowerMode>,
+    effective_power: RefCell<Option<(power::Registration, Task<()>)>>,
 }
 
 #[derive(Default)]
@@ -122,7 +125,7 @@ struct PlatformCallbacks {
     keyboard_layout_change: Cell<Option<Box<dyn FnMut()>>>,
     system_sleep: Cell<Option<Box<dyn FnMut()>>>,
     system_wake: Cell<Option<Box<dyn FnMut()>>>,
-    low_power_mode_change: Cell<Option<Box<dyn FnMut()>>>,
+    power_mode_change: Cell<Option<Box<dyn FnMut()>>>,
     displays_changed: Cell<Option<Box<dyn FnMut()>>>,
 }
 
@@ -136,7 +139,8 @@ impl WindowsPlatformState {
             cursor_visible: Cell::new(true),
             graphics: RefCell::new(None),
             vsync: RefCell::new(None),
-            low_power_mode_enabled: Cell::new(false),
+            power_mode: Cell::new(PowerMode::Unknown),
+            effective_power: RefCell::new(None),
         })
     }
 }
@@ -222,6 +226,7 @@ impl WindowsPlatform {
     }
 
     fn create(headless: bool) -> Result<Self> {
+        let power_subscription = power::Registration::subscribe();
         keep_winrt_factories_loaded()?;
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
@@ -268,15 +273,8 @@ impl WindowsPlatform {
             .inner
             .take()
             .context("CreateWindowExW did not run correctly")??;
-        let mut power_status = SYSTEM_POWER_STATUS::default();
-        match unsafe { GetSystemPowerStatus(&mut power_status) } {
-            Ok(()) => inner
-                .state
-                .low_power_mode_enabled
-                .set(power_status.SystemStatusFlag == 1),
-            Err(error) => log::warn!("Failed to query Windows battery saver status: {error}"),
-        }
         let handle = result?;
+        inner.monitor_power_mode(power_subscription);
 
         let disable_direct_composition = std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
             .is_ok_and(|value| value == "true" || value == "1");
@@ -854,21 +852,17 @@ impl Platform for WindowsPlatform {
     }
 
     fn power_mode(&self) -> PowerMode {
-        if self.inner.state.low_power_mode_enabled.get() {
-            PowerMode::LowPower
-        } else {
-            PowerMode::HighPower
-        }
+        self.inner.state.power_mode.get()
     }
 
     fn on_power_mode_change(&self, callback: Box<dyn FnMut()>) {
-        self.inner
-            .state
-            .callbacks
-            .low_power_mode_change
-            .set(Some(callback));
+        self.inner.set_power_mode_callback(callback);
+        if self.inner.state.effective_power.borrow().is_some() {
+            return;
+        }
         let mut notification = self.power_saving_notification.borrow_mut();
         if notification.is_none() {
+            // SAFETY: The platform window receives broadcasts until unregistration.
             *notification = unsafe {
                 RegisterPowerSettingNotification(
                     HANDLE(self.handle.0),
@@ -1412,6 +1406,61 @@ impl WindowsPlatformInner {
         Some(0)
     }
 
+    fn monitor_power_mode(
+        self: &Rc<Self>,
+        subscription: Option<(power::Registration, mpsc::UnboundedReceiver<PowerMode>)>,
+    ) {
+        let mut status = SYSTEM_POWER_STATUS::default();
+        // SAFETY: status is writable for the duration of the call.
+        match unsafe { GetSystemPowerStatus(&mut status) } {
+            Ok(()) => self
+                .state
+                .power_mode
+                .set(saver_mode(status.SystemStatusFlag == 1)),
+            Err(error) => log::warn!("Failed to query Windows battery saver status: {error}"),
+        }
+        let Some((registration, mut changes)) = subscription else {
+            return;
+        };
+        // Registration can deliver several initial samples. Use the latest
+        // before App reads its initial mode, without waiting for a callback.
+        while let Ok(mode) = changes.try_recv() {
+            self.state.power_mode.set(mode);
+        }
+        let this = Rc::downgrade(self);
+        let task = self.foreground.executor().spawn(async move {
+            while let Some(mode) = changes.next().await {
+                let Some(this) = this.upgrade() else { break };
+                this.state.power_mode.set(mode);
+                this.with_callback(
+                    |callbacks| &callbacks.power_mode_change,
+                    |callback| callback(),
+                );
+            }
+        });
+        self.state
+            .effective_power
+            .replace(Some((registration, task)));
+    }
+
+    fn set_power_mode_callback(self: &Rc<Self>, mut callback: Box<dyn FnMut()>) {
+        // Several broadcasts can arrive before the foreground task runs.
+        // Only notify when the mode the observer can read has changed.
+        let mut last_mode = self.state.power_mode.get();
+        let this = Rc::downgrade(self);
+        self.state
+            .callbacks
+            .power_mode_change
+            .set(Some(Box::new(move || {
+                let Some(this) = this.upgrade() else { return };
+                let mode = this.state.power_mode.get();
+                if last_mode != mode {
+                    last_mode = mode;
+                    callback();
+                }
+            })));
+    }
+
     fn handle_power_broadcast(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         let event = wparam.0 as u32;
         if matches!(event, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
@@ -1422,12 +1471,16 @@ impl WindowsPlatformInner {
             PBT_APMRESUMEAUTOMATIC => |callbacks| &callbacks.system_wake,
             // The setting behind `lparam` is only valid during this broadcast,
             // so it is read now and only the callback runs later.
-            PBT_POWERSETTINGCHANGE => match unsafe { power_saving_status(lparam) } {
-                Some(enabled) if self.state.low_power_mode_enabled.replace(enabled) != enabled => {
-                    |callbacks| &callbacks.low_power_mode_change
+            PBT_POWERSETTINGCHANGE if self.state.effective_power.borrow().is_none() => {
+                // SAFETY: Windows supplies the setting for this broadcast only.
+                let Some(mode) = (unsafe { power_saving_status(lparam) }).map(saver_mode) else {
+                    return Some(1);
+                };
+                if self.state.power_mode.replace(mode) == mode {
+                    return Some(1);
                 }
-                _ => return Some(1),
-            },
+                |callbacks| &callbacks.power_mode_change
+            }
             _ => return Some(1),
         };
         // Broadcasts can be delivered while the app is mid-update, e.g. inside a
@@ -1474,6 +1527,14 @@ impl WindowsPlatformInner {
     }
 }
 
+fn saver_mode(enabled: bool) -> PowerMode {
+    if enabled {
+        PowerMode::LowPower
+    } else {
+        PowerMode::Unknown
+    }
+}
+
 unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
     let setting = unsafe { (lparam.0 as *const POWERBROADCAST_SETTING).as_ref()? };
     if setting.PowerSetting != GUID_POWER_SAVING_STATUS || setting.DataLength != 4 {
@@ -1493,6 +1554,8 @@ unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
 
 impl Drop for WindowsPlatform {
     fn drop(&mut self) {
+        self.inner.state.callbacks.power_mode_change.take();
+        self.inner.state.effective_power.borrow_mut().take();
         self.text_scale_listener.get_mut().take();
         self.inner.replace_vsync(None);
         unsafe {
@@ -2218,7 +2281,6 @@ mod tests {
         for (callback, name) in [
             (&callbacks.system_sleep, "sleep"),
             (&callbacks.system_wake, "wake"),
-            (&callbacks.low_power_mode_change, "power mode"),
             (&callbacks.displays_changed, "displays"),
         ] {
             let events = events.clone();
@@ -2235,10 +2297,15 @@ mod tests {
             .0
         };
         let broadcast = |event: u32, lparam: isize| send(WM_POWERBROADCAST, event as usize, lparam);
-        let initially_low_power = platform.power_mode() == PowerMode::LowPower;
+        platform.inner.state.effective_power.borrow_mut().take();
+        platform.inner.state.power_mode.set(PowerMode::LowPower);
+        platform.inner.set_power_mode_callback(Box::new({
+            let events = events.clone();
+            move || events.borrow_mut().push("power mode")
+        }));
         assert_eq!(broadcast(PBT_APMSUSPEND, 0), 1);
         assert_eq!(broadcast(PBT_APMRESUMEAUTOMATIC, 0), 1);
-        let mut status = power_saving_status(!initially_low_power);
+        let mut status = power_saving_status(false);
         assert_eq!(
             broadcast(PBT_POWERSETTINGCHANGE, &raw const status as isize),
             1
@@ -2246,7 +2313,7 @@ mod tests {
         // The setting is only valid during the broadcast, so a later read
         // would see this instead.
         std::hint::black_box(&mut status).data = u32::MAX;
-        let unchanged = power_saving_status(!initially_low_power);
+        let unchanged = power_saving_status(false);
         assert_eq!(
             broadcast(PBT_POWERSETTINGCHANGE, &raw const unchanged as isize),
             1
@@ -2255,23 +2322,36 @@ mod tests {
         assert_eq!(send(WM_DISPLAYCHANGE, 32, 0), 0);
 
         assert!(events.borrow().is_empty());
-        assert_eq!(
-            platform.power_mode() == PowerMode::LowPower,
-            !initially_low_power
-        );
+        assert_eq!(platform.power_mode(), PowerMode::Unknown);
 
-        let mut message = MSG::default();
-        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
-            unsafe { DispatchMessageW(&message) };
-        }
+        let pump = || {
+            let mut message = MSG::default();
+            // SAFETY: Dispatch only messages removed from this thread's queue.
+            unsafe {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+            }
+        };
+        pump();
         assert_eq!(
             *events.borrow(),
             ["sleep", "wake", "power mode", "displays"]
         );
-        assert_eq!(
-            platform.power_mode() == PowerMode::LowPower,
-            !initially_low_power
-        );
+        assert_eq!(platform.power_mode(), PowerMode::Unknown);
+
+        events.borrow_mut().clear();
+        for enabled in [true, false, true] {
+            let status = power_saving_status(enabled);
+            assert_eq!(
+                broadcast(PBT_POWERSETTINGCHANGE, &raw const status as isize),
+                1
+            );
+        }
+        assert!(events.borrow().is_empty());
+        assert_eq!(platform.power_mode(), PowerMode::LowPower);
+        pump();
+        assert_eq!(*events.borrow(), ["power mode"]);
     }
 
     #[test]
