@@ -1576,10 +1576,10 @@ impl App {
     /// Returns whether a window's last frame read this entity without drawing it as a view.
     /// Notifying such an entity doesn't redraw the views that read it.
     ///
-    /// A window that is being updated counts as such a read. `false` covers only the views
-    /// on the path from the entity's view node to the window root. A frame keeps one view
-    /// node per entity, so notifying doesn't redraw other cached views that read the entity
-    /// or draw it a second time.
+    /// A window being updated counts as a read without a view. A `false` result doesn't
+    /// guarantee that notifying this entity redraws every cached view that read it.
+    /// Notification marks every occurrence of the entity as a view and all its ancestors
+    /// dirty, but not unrelated cached views that only read the entity.
     pub fn is_read_without_view(&self, entity_id: EntityId) -> bool {
         self.tracked_entities
             .iter()
