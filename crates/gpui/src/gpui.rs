@@ -182,7 +182,8 @@ pub use elements::{
 };
 pub use executor::{
     BackgroundExecutor, DedicatedBuilder, DedicatedExecutor, FallibleTask, ForegroundExecutor,
-    Instant, Priority, SchedulerLocalExecutor, SendForegroundExecutor, Task, TaskExt, Timer,
+    Instant, Priority, SchedulerLocalExecutor, SendForegroundExecutor, Task, TaskExt,
+    ThreadPriority, Timer,
 };
 pub use focus::{FocusHandle, FocusId, WeakFocusHandle};
 pub use geometry::{

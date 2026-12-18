@@ -10,7 +10,7 @@ use parking_lot::{Condvar, Mutex};
 #[cfg(not(target_family = "wasm"))]
 use crate::platform::run_blocking;
 use crate::{
-    PlatformDispatcher, Priority, RunnableVariant, profiler,
+    PlatformDispatcher, Priority, RunnableVariant, ThreadPriority, profiler,
     queue::{PriorityQueueReceiver, PriorityQueueSender},
 };
 
@@ -488,13 +488,14 @@ impl PlatformDispatcher for ThreadedDispatcher {
         self.timers.condvar.notify_one();
     }
 
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        // This dispatcher does not need realtime scheduling priority; a plain
-        // thread keeps it portable.
-        thread::Builder::new()
-            .name("ThreadedDispatcherRealtime".to_owned())
-            .spawn(f)
-            .expect("failed to spawn threaded dispatcher realtime thread");
+    fn spawn_dedicated_thread(
+        &self,
+        name: String,
+        _priority: ThreadPriority,
+        body: Box<dyn FnOnce() + Send>,
+    ) -> anyhow::Result<()> {
+        thread::Builder::new().name(name).spawn(body)?;
+        Ok(())
     }
 
     fn as_threaded(&self) -> Option<&ThreadedDispatcher> {

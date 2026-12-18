@@ -27,7 +27,7 @@ use crate::messages::WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD;
 use crate::wrapper::SafeHwnd;
 use gpui::{
     ForegroundExecutor, PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSender,
-    RunnableVariant, TimerResolutionGuard,
+    RunnableVariant, ThreadPriority, TimerResolutionGuard,
 };
 
 /// UI-thread consumer of the dispatcher's foreground tasks.
@@ -191,9 +191,8 @@ impl PlatformDispatcher for WindowsDispatcher {
 
     fn dispatch(&self, runnable: RunnableVariant, priority: Priority) {
         let priority = match priority {
-            Priority::RealtimeAudio => {
-                panic!("RealtimeAudio priority should use spawn_realtime, not dispatch")
-            }
+            #[allow(deprecated)]
+            Priority::RealtimeAudio => unreachable!("realtime work uses a dedicated thread"),
             Priority::High => TP_CALLBACK_PRIORITY_HIGH,
             Priority::Medium => TP_CALLBACK_PRIORITY_NORMAL,
             Priority::Low => TP_CALLBACK_PRIORITY_LOW,
@@ -226,18 +225,27 @@ impl PlatformDispatcher for WindowsDispatcher {
         self.dispatch_on_threadpool_after(runnable, duration);
     }
 
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        std::thread::spawn(move || {
-            // SAFETY: always safe to call
-            let thread_handle = unsafe { GetCurrentThread() };
-
-            // SAFETY: thread_handle is a valid handle to the current thread
-            unsafe { SetThreadPriority(thread_handle, THREAD_PRIORITY_TIME_CRITICAL) }
-                .context("thread priority")
-                .log_err();
-
-            f();
-        });
+    fn spawn_dedicated_thread(
+        &self,
+        name: String,
+        priority: ThreadPriority,
+        body: Box<dyn FnOnce() + Send>,
+    ) -> anyhow::Result<()> {
+        std::thread::Builder::new().name(name).spawn(move || {
+            match priority {
+                ThreadPriority::Normal
+                | ThreadPriority::UserInteractive
+                | ThreadPriority::Utility => {}
+                ThreadPriority::High => {
+                    // SAFETY: The pseudo-handle refers to the calling thread.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) }
+                        .context("thread priority")
+                        .log_err();
+                }
+            }
+            body();
+        })?;
+        Ok(())
     }
 
     fn increase_timer_resolution(&self) -> TimerResolutionGuard {

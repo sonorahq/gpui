@@ -76,6 +76,7 @@ impl<T> PriorityQueueState<T> {
 
     fn push(queues: &mut PriorityQueues<T>, priority: Priority, item: T) {
         match priority {
+            #[allow(deprecated)]
             Priority::RealtimeAudio => unreachable!(
                 "Realtime audio priority runs on a dedicated thread and is never queued"
             ),

@@ -6,7 +6,7 @@ use std::{fmt, future::Future, sync::Arc, time::Duration};
 
 pub use gpui_scheduler::{
     DedicatedBuilder, DedicatedExecutor, FallibleTask, Instant,
-    LocalExecutor as SchedulerLocalExecutor, Priority, Task, Timer,
+    LocalExecutor as SchedulerLocalExecutor, Priority, Task, ThreadPriority, Timer,
 };
 
 /// A pointer to the executor that is currently running,
@@ -116,6 +116,23 @@ impl BackgroundExecutor {
         self.inner.dedicated()
     }
 
+    /// Runs a possibly `!Send` future on its own thread with the requested
+    /// OS priority. The supplied executor runs additional work on that thread.
+    /// Tests use a deterministic session instead, so work must not block.
+    #[track_caller]
+    pub fn spawn_dedicated_with_priority<F, Fut>(
+        &self,
+        priority: ThreadPriority,
+        f: F,
+    ) -> Task<Fut::Output>
+    where
+        F: FnOnce(SchedulerLocalExecutor) -> Fut + Send + 'static,
+        Fut: Future + 'static,
+        Fut::Output: Send + Sync + 'static,
+    {
+        self.inner.spawn_dedicated_with_priority(priority, f)
+    }
+
     /// Starts a dedicated session shared by all tasks spawned on the returned executor.
     /// For a single task or a named thread, use [`Self::dedicated`] instead.
     #[track_caller]
@@ -167,8 +184,7 @@ impl BackgroundExecutor {
 
     /// Enqueues the given future to be run to completion on a background thread with the given priority.
     ///
-    /// When `Priority::RealtimeAudio` is used, the task runs on a dedicated thread with
-    /// realtime scheduling priority, suitable for audio processing.
+    /// For realtime audio use [`Self::spawn_dedicated_with_priority`] instead.
     #[track_caller]
     pub fn spawn_with_priority<R>(
         &self,

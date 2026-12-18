@@ -20,16 +20,13 @@ doctest = false
 
 [features]
 test-support = []
-# Allows `spawn_dedicated` to create real threads on wasm targets by spawning
-# web workers. Off by default because it requires shared-memory threading
-# (atomics + bulk-memory); wasm consumers without those build flags keep
-# compiling, and `spawn_dedicated` panics at runtime instead.
+# Enable when the platform creates dedicated sessions on web workers.
 #
 # `flume/spin` replaces flume's internal `std::sync::Mutex` with a spinlock:
 # a contended `std` lock parks with `Atomics.wait`, which the browser forbids
 # on the main thread, and the main thread sends on flume channels every time
 # it schedules work onto a dedicated thread.
-wasm-threads = ["dep:wasm_thread", "flume/spin"]
+wasm-threads = ["flume/spin"]
 
 [dependencies]
 async-task.workspace = true
@@ -42,9 +39,3 @@ web-time.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 blocking.workspace = true
-
-[target.'cfg(target_family = "wasm")'.dependencies]
-wasm_thread = { workspace = true, optional = true }
-
-[target.'cfg(target_vendor = "apple")'.dependencies]
-libc.workspace = true

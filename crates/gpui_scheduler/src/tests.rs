@@ -20,15 +20,17 @@ use std::{
 };
 
 #[test]
-fn realtime_priority_bypasses_the_background_queue() {
-    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
-    let task = scheduler
-        .background()
-        .spawn_with_priority(Priority::RealtimeAudio, async {
-            std::thread::current().id()
-        });
-    assert_eq!(scheduler.pending_task_counts(), (0, 0));
-    assert_ne!(block_on(task), std::thread::current().id());
+#[allow(deprecated)]
+fn realtime_priority_stays_on_the_test_scheduler() {
+    TestScheduler::once(async |scheduler| {
+        let task = scheduler
+            .background()
+            .spawn_with_priority(Priority::RealtimeAudio, async {
+                std::cell::Cell::new(std::thread::current().id())
+            });
+        assert_eq!(scheduler.pending_task_counts(), (1, 0));
+        assert_eq!(task.await.get(), std::thread::current().id());
+    });
 }
 
 #[test]

@@ -1,5 +1,6 @@
 use crate::{
-    DedicatedOptions, Instant, Priority, RunnableMeta, Scheduler, SessionId, SystemTime, Timer,
+    DedicatedOptions, Instant, Priority, RunnableMeta, Scheduler, SessionId, SystemTime,
+    ThreadPriority, Timer,
 };
 use async_task::Runnable;
 use std::{
@@ -257,12 +258,11 @@ impl DedicatedBuilder {
 
     /// Sets the scheduling priority of the dedicated thread.
     ///
-    /// On Apple platforms, this sets the thread's QoS class (`High` maps to
-    /// `QOS_CLASS_USER_INTERACTIVE` and `Low` maps to `QOS_CLASS_UTILITY`).
-    /// This is currently a no-op on non-Apple platforms and under
-    /// `TestScheduler`.
-    pub fn priority(mut self, priority: Priority) -> Self {
-        self.options.priority = priority;
+    /// Prefer [`ThreadPriority`]. For compatibility, [`Priority::High`] and
+    /// [`Priority::Low`] map to [`ThreadPriority::UserInteractive`] and
+    /// [`ThreadPriority::Utility`], respectively.
+    pub fn priority(mut self, priority: impl Into<ThreadPriority>) -> Self {
+        self.options.priority = priority.into();
         self
     }
 
@@ -336,6 +336,7 @@ impl BackgroundExecutor {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        #[allow(deprecated)]
         if priority == Priority::RealtimeAudio {
             return self.spawn_realtime(future);
         }
@@ -385,34 +386,22 @@ impl BackgroundExecutor {
     }
 
     /// Spawns a future on a dedicated realtime thread for audio processing.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use spawn_dedicated_with_priority(ThreadPriority::High, ...) instead"
+    )]
     #[track_caller]
     pub fn spawn_realtime<F>(&self, future: F) -> Task<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let location = Location::caller();
-        let (tx, rx) = flume::bounded::<async_task::Runnable<RunnableMeta>>(1);
-
-        self.scheduler.spawn_realtime(Box::new(move || {
-            while let Ok(runnable) = rx.recv() {
-                runnable.run();
-            }
-        }));
-
-        let (runnable, task) = async_task::Builder::new()
-            .metadata(RunnableMeta {
-                location,
-                spawned: crate::SpawnTime(Instant::now()),
-            })
-            .spawn(
-                move |_| future,
-                move |runnable| {
-                    let _ = tx.send(runnable);
-                },
-            );
-        runnable.schedule();
-        Task(TaskState::Spawned(task))
+        let (task, delivery) = Task::rendezvous();
+        self.spawn_dedicated_with_priority(ThreadPriority::High, move |local| async move {
+            delivery.deliver(local.spawn(future));
+        })
+        .detach();
+        task
     }
 
     /// Starts a timer now. A zero duration is immediately ready.
@@ -455,6 +444,22 @@ impl BackgroundExecutor {
         Fut::Output: Send + Sync + 'static,
     {
         self.dedicated().spawn(f)
+    }
+
+    /// Like [`Self::spawn_dedicated`], requesting an OS scheduling priority.
+    /// The test scheduler runs the session deterministically and ignores priority.
+    #[track_caller]
+    pub fn spawn_dedicated_with_priority<F, Fut>(
+        &self,
+        priority: ThreadPriority,
+        f: F,
+    ) -> Task<Fut::Output>
+    where
+        F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
+        Fut: Future + 'static,
+        Fut::Output: Send + Sync + 'static,
+    {
+        self.dedicated().priority(priority).spawn(f)
     }
 
     /// Returns a builder for dedicated work, which can name the thread it runs on.

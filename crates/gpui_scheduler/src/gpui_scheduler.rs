@@ -44,9 +44,11 @@ use std::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Priority {
-    /// Realtime priority
-    ///
-    /// Spawning a task with this priority will spin it off on a separate thread dedicated just to that task. Only use for audio.
+    /// Dedicated realtime audio work, not a queue priority.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use spawn_dedicated_with_priority(ThreadPriority::High, ...) instead"
+    )]
     RealtimeAudio,
     /// High priority - use for tasks critical to user experience/responsiveness.
     High,
@@ -65,8 +67,35 @@ impl Priority {
             Priority::High => 60,
             Priority::Medium => 30,
             Priority::Low => 10,
-            // realtime priorities are not considered for probability scheduling
+            #[allow(deprecated)]
             Priority::RealtimeAudio => 0,
+        }
+    }
+}
+
+/// OS scheduling policy for a dedicated thread, ignored by the test scheduler
+/// and by platforms that don't support the requested policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ThreadPriority {
+    /// Use the platform default.
+    #[default]
+    Normal,
+    /// Request realtime scheduling for latency-sensitive audio processing.
+    High,
+    /// Prioritize work that directly affects input or rendering latency.
+    UserInteractive,
+    /// Run long-lived work that can yield to interactive tasks.
+    Utility,
+}
+
+impl From<Priority> for ThreadPriority {
+    fn from(priority: Priority) -> Self {
+        match priority {
+            #[allow(deprecated)]
+            Priority::RealtimeAudio => Self::High,
+            Priority::High => Self::UserInteractive,
+            Priority::Medium => Self::Normal,
+            Priority::Low => Self::Utility,
         }
     }
 }
@@ -126,7 +155,19 @@ pub trait Scheduler: Send + Sync {
     fn schedule_blocking(&self, runnable: Runnable<RunnableMeta>);
 
     /// Spawn a closure on a dedicated realtime thread for audio processing.
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>);
+    #[deprecated(since = "0.4.0", note = "use spawn_dedicated_with instead")]
+    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
+        self.spawn_dedicated_thread("realtime".into(), ThreadPriority::High, f);
+    }
+
+    /// Starts a dedicated session's run loop on a fresh thread without
+    /// blocking the caller. Apply `priority` where supported.
+    fn spawn_dedicated_thread(
+        &self,
+        name: String,
+        priority: ThreadPriority,
+        body: Box<dyn FnOnce() + Send>,
+    );
 
     /// Schedule a background task with default (medium) priority.
     fn schedule_background(&self, runnable: Runnable<RunnableMeta>) {
@@ -195,10 +236,7 @@ pub struct DedicatedOptions {
     /// named after its session.
     pub name: Option<String>,
     /// The scheduling priority of the dedicated thread.
-    ///
-    /// On Apple platforms, this sets the thread's QoS class. On other
-    /// platforms and under `TestScheduler`, this is currently a no-op.
-    pub priority: Priority,
+    pub priority: ThreadPriority,
 }
 
 /// Spawn work on a fresh OS thread that's exclusive to the returned task and
@@ -214,13 +252,8 @@ pub struct DedicatedOptions {
 /// This function never blocks: the returned task starts as an asynchronous
 /// rendezvous that resolves to the root task's handle once the dedicated
 /// thread has spawned it, and behaves like that handle from then on. That
-/// makes it safe to call from threads that must not block, such as the web
-/// main thread. On wasm targets the thread is a web worker and requires the
-/// `wasm-threads` cargo feature (and a shared-memory build); without it this
-/// panics. Spawning a worker is far more expensive than an OS thread —
-/// module instantiation plus a fresh function table — so on the web treat a
-/// dedicated session as a long-lived place to send work, not a per-job
-/// convenience.
+/// makes it safe to call from threads that must not block, provided
+/// [`Scheduler::spawn_dedicated_thread`] also returns without waiting.
 ///
 /// The caller is responsible for supplying a `session_id` that's distinct from
 /// every other live session on `scheduler`. Concrete schedulers typically wrap
@@ -251,9 +284,9 @@ where
     Fut::Output: Send + 'static,
 {
     let (task, delivery) = Task::rendezvous();
-    let priority = options.priority;
+    let DedicatedOptions { name, priority } = options;
+    let thread_scheduler = scheduler.clone();
     let thread_body = move || {
-        apply_dedicated_thread_priority(priority);
         let (runnable_sender, runnable_receiver) = flume::unbounded::<Runnable<RunnableMeta>>();
         let dispatch = move |runnable: Runnable<RunnableMeta>| {
             let _ = runnable_sender.send(runnable);
@@ -272,54 +305,9 @@ where
             runnable.run();
         }
     };
-    let thread_name = options
-        .name
-        .unwrap_or_else(|| format!("spawn_dedicated session {session_id:?}"));
-    spawn_dedicated_os_thread(thread_name, thread_body);
+    let thread_name = name.unwrap_or_else(|| format!("spawn_dedicated session {session_id:?}"));
+    thread_scheduler.spawn_dedicated_thread(thread_name, priority, Box::new(thread_body));
     task
-}
-
-fn apply_dedicated_thread_priority(priority: Priority) {
-    cfg_select! {
-        all(target_vendor = "apple", not(miri)) => {
-            let qos = match priority {
-                Priority::High | Priority::RealtimeAudio => {
-                    Some(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE)
-                }
-                Priority::Medium => None,
-                Priority::Low => Some(libc::qos_class_t::QOS_CLASS_UTILITY),
-            };
-            if let Some(qos) = qos {
-                // SAFETY: Sets only the current dedicated thread's own QoS class.
-                unsafe {
-                    libc::pthread_set_qos_class_self_np(qos, 0);
-                }
-            }
-        }
-        _ => {
-            let _ = priority;
-        }
-    }
-}
-
-fn spawn_dedicated_os_thread(thread_name: String, thread_body: impl FnOnce() + Send + 'static) {
-    #[cfg(not(target_family = "wasm"))]
-    std::thread::Builder::new()
-        .name(thread_name)
-        .spawn(thread_body)
-        .expect("failed to spawn dedicated thread");
-    #[cfg(all(target_family = "wasm", feature = "wasm-threads"))]
-    wasm_thread::Builder::new()
-        .name(thread_name)
-        .spawn(thread_body)
-        .expect("failed to spawn dedicated thread");
-    #[cfg(all(target_family = "wasm", not(feature = "wasm-threads")))]
-    {
-        let _ = (thread_name, thread_body);
-        panic!(
-            "spawn_dedicated on wasm requires the gpui_scheduler crate's `wasm-threads` feature"
-        );
-    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -357,28 +345,5 @@ impl Future for Timer {
             return Poll::Ready(());
         };
         Pin::new(receiver).poll(cx).map(|_| ())
-    }
-}
-
-#[cfg(all(test, target_vendor = "apple", not(miri)))]
-mod apple_priority_tests {
-    use super::*;
-
-    #[test]
-    fn high_priority_sets_user_interactive_qos() {
-        let qos = std::thread::spawn(|| {
-            apply_dedicated_thread_priority(Priority::High);
-            let mut qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
-            let mut relative = 0;
-            // SAFETY: Queries the current thread's own QoS class into valid locals.
-            let status = unsafe {
-                libc::pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut relative)
-            };
-            assert_eq!(status, 0);
-            qos
-        })
-        .join()
-        .unwrap();
-        assert!(matches!(qos, libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE));
     }
 }

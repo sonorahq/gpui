@@ -270,7 +270,7 @@ impl DrawableRequest {
             executor
                 .dedicated()
                 .name("gpui-metal-drawable")
-                .priority(gpui::Priority::High)
+                .priority(gpui::ThreadPriority::UserInteractive)
                 .executor()
         });
         let mailbox = self.mailbox.clone();

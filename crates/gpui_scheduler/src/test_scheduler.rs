@@ -1,6 +1,6 @@
 use crate::{
     BackgroundExecutor, Clock, Instant, LocalExecutor, Priority, RunnableMeta, Scheduler,
-    SessionId, Task, TestClock, Timer,
+    SessionId, Task, TestClock, ThreadPriority, Timer,
 };
 use async_task::Runnable;
 use backtrace::{Backtrace, BacktraceFrame};
@@ -700,10 +700,21 @@ impl Scheduler for TestScheduler {
         self.schedule_background(runnable);
     }
 
+    fn spawn_dedicated_thread(
+        &self,
+        _name: String,
+        _priority: ThreadPriority,
+        _body: Box<dyn FnOnce() + Send>,
+    ) {
+        panic!("TestScheduler runs dedicated sessions through spawn_dedicated, not OS threads");
+    }
+
     fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        std::thread::spawn(move || {
-            f();
-        });
+        let (runnable, task) = async_task::Builder::new()
+            .metadata(RunnableMeta::new_with_callers_location())
+            .spawn(move |_| async move { f() }, |runnable| drop(runnable));
+        task.detach();
+        self.schedule_local(self.allocate_session_id(), runnable);
     }
 
     #[track_caller]
