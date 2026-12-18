@@ -296,6 +296,15 @@ impl Drop for MissingGlyphReceiver {
     }
 }
 
+/// Maximum number of glyph raster bounds retained by [`TextSystem`].
+///
+/// Each entry is roughly a hundred bytes, so 65,536 entries cap the cache near
+/// 6 MiB while comfortably holding several thousand glyphs across multiple
+/// sizes, scale factors, and CJK sets. Without a cap, font-size animations,
+/// zooming, and display scale changes grow the map for the lifetime of the
+/// process.
+const MAX_RASTER_BOUNDS: usize = 1 << 16;
+
 /// The GPUI text rendering sub system.
 pub struct TextSystem {
     platform_text_system: Arc<dyn PlatformTextSystem>,
@@ -413,6 +422,7 @@ impl TextSystem {
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.platform_text_system.add_fonts(fonts)?;
         self.font_ids_by_font.write().clear();
+        self.raster_bounds.write().clear();
         self.missing_glyph_reporter.reset();
         self.font_generation.fetch_add(1, Ordering::Release);
         Ok(())
@@ -654,6 +664,9 @@ impl TextSystem {
         } else {
             let mut raster_bounds = RwLockUpgradableReadGuard::upgrade(raster_bounds);
             let bounds = self.platform_text_system.glyph_raster_bounds(params)?;
+            if raster_bounds.len() >= MAX_RASTER_BOUNDS {
+                raster_bounds.clear();
+            }
             raster_bounds.insert(params.clone(), bounds);
             Ok(bounds)
         }
@@ -1838,5 +1851,55 @@ mod missing_glyph_tests {
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
         MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
+    }
+}
+
+#[cfg(test)]
+mod raster_bounds_tests {
+    use super::*;
+    use crate::NoopTextSystem;
+
+    fn params(glyph: u32) -> RenderGlyphParams {
+        RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(glyph),
+            font_size: px(13.),
+            subpixel_variant: Point::default(),
+            scale_factor: 2.,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        }
+    }
+
+    #[test]
+    fn raster_bounds_never_exceeds_its_cap() {
+        let text_system = TextSystem::new(Arc::new(NoopTextSystem::new()));
+        let glyphs = MAX_RASTER_BOUNDS as u32 + 3;
+        for glyph in 0..glyphs {
+            text_system.raster_bounds(&params(glyph)).unwrap();
+            assert!(text_system.raster_bounds.read().len() <= MAX_RASTER_BOUNDS);
+        }
+        // The table was emptied once when full; entries added after are retained.
+        assert_eq!(text_system.raster_bounds.read().len(), 3);
+        assert!(
+            text_system
+                .raster_bounds
+                .read()
+                .contains_key(&params(glyphs - 1))
+        );
+        // Previously evicted entries are measured again on demand.
+        text_system.raster_bounds(&params(0)).unwrap();
+        assert_eq!(text_system.raster_bounds.read().len(), 4);
+    }
+
+    #[test]
+    fn add_fonts_clears_cached_raster_bounds() {
+        let text_system = TextSystem::new(Arc::new(NoopTextSystem::new()));
+        text_system.raster_bounds(&params(7)).unwrap();
+        assert_eq!(text_system.raster_bounds.read().len(), 1);
+
+        text_system.add_fonts(Vec::new()).unwrap();
+        assert!(text_system.raster_bounds.read().is_empty());
     }
 }
