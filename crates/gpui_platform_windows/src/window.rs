@@ -2041,9 +2041,14 @@ struct RestoreFrame {
 
 impl RestoreFrame {
     fn scale_factor(self) -> f32 {
-        get_scale_factor_for_monitor(self.monitor)
-            .log_err()
-            .unwrap_or(self.capture_scale)
+        match get_scale_factor_for_monitor(self.monitor) {
+            Ok(scale) => scale,
+            Err(error) if error.code() == E_HANDLE => self.capture_scale,
+            Err(error) => {
+                gpui_util::log_err(&error);
+                self.capture_scale
+            }
+        }
     }
 
     fn logical(self) -> Bounds<Pixels> {
