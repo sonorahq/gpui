@@ -186,11 +186,14 @@ pub use executor::{
     ThreadPriority, Timer,
 };
 pub use focus::{FocusHandle, FocusId, WeakFocusHandle};
+#[expect(deprecated)]
+pub use geometry::legacy_angles::{Percentage, percentage};
 pub use geometry::{
     AbsoluteLength, Along, Anchor, Axis, Bounds, BoundsRefinement, Corners, CornersRefinement,
     DefiniteLength, DevicePixels, Edges, EdgesRefinement, GridLocation, GridPlacement, Half,
-    IsZero, Length, Percentage, Pixels, Point, PointRefinement, Radians, Rems, ScaledPixels, Size,
-    SizeRefinement, auto, bounds, percentage, phi, point, px, radians, relative, rems, size,
+    IsZero, Length, Pixels, Point, PointRefinement, Radians, Rems, ScaledPixels, Size,
+    SizeRefinement, auto, bounds, degrees, gradians, phi, point, px, radians, relative, rems, size,
+    turns,
 };
 pub use gestures::{
     GestureKinds, GestureTuning, NullPlatformGestures, OngoingScroll, PlatformGestures,

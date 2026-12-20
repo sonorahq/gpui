@@ -9,8 +9,8 @@ use anyhow::Result;
 use gpui::{
     Animation, AnimationExt as _, AnimationPhase, App, AssetSource, Bounds, Context, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, SharedString, SpringAnimation, SpringConfig,
-    Transformation, Window, WindowBounds, WindowOptions, bounce, div, ease_in_out, percentage,
-    prelude::*, px, relative, rgba, size, svg,
+    Transformation, Window, WindowBounds, WindowOptions, bounce, div, ease_in_out, prelude::*, px,
+    relative, rgba, size, svg, turns,
 };
 use gpui_platform::application;
 
@@ -283,9 +283,7 @@ impl Render for AnimationExample {
                                             .repeat()
                                             .with_easing(bounce(ease_in_out)),
                                         |svg, delta| {
-                                            svg.with_transformation(Transformation::rotate(
-                                                percentage(delta),
-                                            ))
+                                            svg.with_transformation(Transformation::rotate(turns(delta)))
                                         },
                                     ),
                             ),

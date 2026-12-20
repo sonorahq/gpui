@@ -2631,7 +2631,7 @@ impl From<Pixels> for Corners<Pixels> {
     }
 }
 
-/// Represents an angle in Radians
+/// An angle in radians. See [`radians`], [`degrees`], [`gradians`] and [`turns`].
 #[derive(
     Clone,
     Copy,
@@ -2651,43 +2651,67 @@ impl From<Pixels> for Corners<Pixels> {
 #[repr(transparent)]
 pub struct Radians(pub f32);
 
-/// Create a `Radian` from a raw value
-pub fn radians(value: f32) -> Radians {
+/// Creates an angle in radians. One turn is 2π radians.
+pub const fn radians(value: f32) -> Radians {
     Radians(value)
 }
 
-/// A type representing a percentage value.
-#[derive(
-    Clone,
-    Copy,
-    Default,
-    Add,
-    AddAssign,
-    Sub,
-    SubAssign,
-    Neg,
-    Div,
-    DivAssign,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    Debug,
-)]
-#[repr(transparent)]
-pub struct Percentage(pub f32);
-
-/// Generate a `Radian` from a percentage of a full circle.
-pub fn percentage(value: f32) -> Percentage {
-    debug_assert!(
-        (0.0..=1.0).contains(&value),
-        "Percentage must be between 0 and 1"
-    );
-    Percentage(value)
+/// Creates an angle in degrees. One turn is 360 degrees.
+pub const fn degrees(value: f32) -> Radians {
+    radians(value.to_radians())
 }
 
-impl From<Percentage> for Radians {
-    fn from(value: Percentage) -> Self {
-        radians(value.0 * std::f32::consts::PI * 2.0)
+/// Creates an angle in gradians. One turn is 400 gradians.
+pub const fn gradians(value: f32) -> Radians {
+    turns(value / 400.)
+}
+
+/// Creates an angle in turns, preserving negative and multiple revolutions.
+pub const fn turns(value: f32) -> Radians {
+    radians(value * std::f32::consts::TAU)
+}
+
+#[expect(deprecated)]
+pub(crate) mod legacy_angles {
+    use crate::{Radians, turns};
+    use derive_more::{Add, AddAssign, Div, DivAssign, Neg, Sub, SubAssign};
+    use serde::{Deserialize, Serialize};
+
+    /// A fraction of a full turn.
+    #[deprecated(since = "0.4.0", note = "use Radians and turns(value) instead")]
+    #[derive(
+        Clone,
+        Copy,
+        Default,
+        Add,
+        AddAssign,
+        Sub,
+        SubAssign,
+        Neg,
+        Div,
+        DivAssign,
+        PartialEq,
+        Serialize,
+        Deserialize,
+        Debug,
+    )]
+    #[repr(transparent)]
+    pub struct Percentage(pub f32);
+
+    /// Creates a fraction of a full turn between zero and one.
+    #[deprecated(since = "0.4.0", note = "use turns(value) instead")]
+    pub fn percentage(value: f32) -> Percentage {
+        debug_assert!(
+            (0.0..=1.0).contains(&value),
+            "Percentage must be between 0 and 1"
+        );
+        Percentage(value)
+    }
+
+    impl From<Percentage> for Radians {
+        fn from(value: Percentage) -> Self {
+            turns(value.0)
+        }
     }
 }
 
@@ -4090,6 +4114,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn angle_units_preserve_direction_and_revolutions() {
+        const QUARTER: Radians = radians(std::f32::consts::FRAC_PI_2);
+        const ANGLES: [Radians; 3] = [degrees(90.), gradians(100.), turns(0.25)];
+        assert_eq!(ANGLES, [QUARTER; 3]);
+        assert_eq!(degrees(-90.), -QUARTER);
+        assert_eq!(gradians(-100.), -QUARTER);
+        assert_eq!(turns(-0.25), -QUARTER);
+        assert_eq!(turns(2.5), radians(2.5 * std::f32::consts::TAU));
+    }
 
     #[test]
     fn fractional_percentages_round_trip() {
