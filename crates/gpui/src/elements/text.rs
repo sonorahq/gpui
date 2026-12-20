@@ -1763,13 +1763,13 @@ mod tests {
         with_links(cx, |links, window, cx| {
             let inside = links.at(3);
             let outside = point(inside.x, links.layout.bounds().bottom() + px(1.));
-            window.simulate_mouse_move(links.at(1), cx);
-            window.simulate_mouse_move(inside, cx);
+            window.dispatch_mouse_move(links.at(1), cx);
+            window.dispatch_mouse_move(inside, cx);
             window.draw(cx).clear(cx);
-            window.simulate_mouse_move(inside + point(px(0.), px(1.)), cx);
-            window.simulate_mouse_move(outside, cx);
-            window.simulate_mouse_move(outside, cx);
-            window.simulate_mouse_move(inside, cx);
+            window.dispatch_mouse_move(inside + point(px(0.), px(1.)), cx);
+            window.dispatch_mouse_move(outside, cx);
+            window.dispatch_mouse_move(outside, cx);
+            window.dispatch_mouse_move(inside, cx);
             assert_eq!(*links.hovers.borrow(), [Some(1), Some(3), None, Some(3)]);
         });
     }

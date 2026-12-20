@@ -16,19 +16,6 @@ use std::{
     cell::RefCell, future::Future, ops::Deref, path::PathBuf, rc::Rc, sync::Arc, time::Duration,
 };
 
-pub(crate) fn test_window(app: &AppCell, window: AnyWindowHandle) -> TestWindow {
-    app.borrow_mut()
-        .windows
-        .get_mut(window.id)
-        .expect("window not found")
-        .as_deref_mut()
-        .expect("window is being updated")
-        .platform_window
-        .as_test()
-        .expect("window is not a TestWindow")
-        .clone()
-}
-
 /// A TestAppContext is provided to tests created with `#[gpui::test]`, it provides
 /// an implementation of `Context` with additional methods that are useful in tests.
 #[derive(Clone)]
@@ -285,7 +272,7 @@ impl TestAppContext {
     }
 
     /// Adds a new window. The Window will always be backed by a `TestWindow` which
-    /// can be retrieved with `self.test_window(handle)`
+    /// can be retrieved with `self.platform().window(handle.into())`.
     pub fn add_window<F, V>(&mut self, build_window: F) -> WindowHandle<V>
     where
         F: FnOnce(&mut Window, &mut Context<V>) -> V,
@@ -474,7 +461,9 @@ impl TestAppContext {
 
     /// Simulates the user resizing the window to the new size.
     pub fn simulate_window_resize(&self, window_handle: AnyWindowHandle, size: Size<Pixels>) {
-        self.test_window(window_handle).simulate_resize(size);
+        self.platform()
+            .expect_window(window_handle)
+            .simulate_resize(size);
     }
 
     /// Simulates a change in whether the platform is presenting the window.
@@ -483,7 +472,8 @@ impl TestAppContext {
         window_handle: AnyWindowHandle,
         visibility: WindowVisibility,
     ) {
-        self.test_window(window_handle)
+        self.platform()
+            .expect_window(window_handle)
             .simulate_visibility_change(visibility);
     }
 
@@ -493,7 +483,8 @@ impl TestAppContext {
         window_handle: AnyWindowHandle,
         decorations: Decorations,
     ) {
-        self.test_window(window_handle)
+        self.platform()
+            .expect_window(window_handle)
             .simulate_decorations_change(decorations);
     }
 
@@ -507,8 +498,8 @@ impl TestAppContext {
             .simulate_display_added(display_id, refresh_interval);
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_platform(&self) -> &TestPlatform {
+    /// Returns the simulated platform for this app without borrowing [`App`].
+    pub fn platform(&self) -> &TestPlatform {
         &self.test_platform
     }
 
@@ -533,7 +524,8 @@ impl TestAppContext {
         window_handle: AnyWindowHandle,
         bounds: Bounds<Pixels>,
     ) {
-        self.test_window(window_handle)
+        self.platform()
+            .expect_window(window_handle)
             .simulate_visual_viewport_change(bounds);
     }
 
@@ -543,7 +535,8 @@ impl TestAppContext {
         window_handle: AnyWindowHandle,
         scale_factor: f32,
     ) {
-        self.test_window(window_handle)
+        self.platform()
+            .expect_window(window_handle)
             .simulate_scale_factor_change(scale_factor);
     }
 
@@ -678,11 +671,6 @@ impl TestAppContext {
             window.dispatch_keystroke(keystroke, cx)
         })
         .unwrap();
-    }
-
-    /// Returns the `TestWindow` backing the given handle.
-    pub(crate) fn test_window(&self, window: AnyWindowHandle) -> TestWindow {
-        test_window(&self.app, window)
     }
 
     /// Returns a stream of notifications whenever the entity calls [`Context::notify`].
@@ -889,6 +877,12 @@ impl VisualTestContext {
         }
     }
 
+    /// Returns this window's simulated platform handle. Panics if the window closed.
+    #[track_caller]
+    pub fn platform_window(&self) -> TestWindow {
+        self.platform().expect_window(self.window)
+    }
+
     /// Wait until there are no more pending tasks.
     pub fn run_until_parked(&self) {
         self.cx.background_executor.run_until_parked();
@@ -903,31 +897,19 @@ impl VisualTestContext {
     }
 
     /// Read the title off the window (set by `Window#set_window_title`)
-    pub fn window_title(&mut self) -> Option<String> {
-        self.cx.test_window(self.window).0.lock().title.clone()
+    pub fn window_title(&self) -> Option<String> {
+        self.platform_window().title()
     }
 
     /// Read the document path off the window (set by `Window#set_document_path`)
-    pub fn document_path(&mut self) -> Option<std::path::PathBuf> {
-        self.cx
-            .test_window(self.window)
-            .0
-            .lock()
-            .document_path
-            .clone()
+    pub fn document_path(&self) -> Option<std::path::PathBuf> {
+        self.platform_window().document_path()
     }
 
     /// Read the last previewed file and its dismiss keystrokes off the window
     /// (set by `Window#preview_file`)
-    pub fn previewed_file(
-        &mut self,
-    ) -> Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)> {
-        self.cx
-            .test_window(self.window)
-            .0
-            .lock()
-            .previewed_file
-            .clone()
+    pub fn previewed_file(&self) -> Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)> {
+        self.platform_window().previewed_file()
     }
 
     /// Simulate a sequence of keystrokes `cx.simulate_keystrokes("cmd-p escape")`
@@ -1045,8 +1027,7 @@ impl VisualTestContext {
 
     /// Simulates a screen reader connecting to this window.
     pub fn simulate_accessibility_activation(&mut self) {
-        self.test_window(self.window)
-            .simulate_accessibility_activation();
+        self.platform_window().simulate_accessibility_activation();
         self.background_executor.run_until_parked();
     }
 
@@ -1066,7 +1047,7 @@ impl VisualTestContext {
     /// Simulate an event from the platform, e.g. a ScrollEvent
     /// Make sure you've called [VisualTestContext::draw] first!
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
-        self.test_window(self.window)
+        self.platform_window()
             .simulate_input(event.to_platform_input());
         self.background_executor.run_until_parked();
     }
@@ -1079,33 +1060,9 @@ impl VisualTestContext {
         self.background_executor.run_until_parked();
     }
 
-    /// Simulates the user closing the window.
-    /// Returns true if the window was closed.
+    /// Asks the window's close handler whether the window may close.
     pub fn simulate_close(&mut self) -> bool {
-        let handler = self
-            .cx
-            .update_window(self.window, |_, window, _| {
-                window
-                    .platform_window
-                    .as_test()
-                    .unwrap()
-                    .0
-                    .lock()
-                    .should_close_handler
-                    .take()
-            })
-            .unwrap();
-        if let Some(mut handler) = handler {
-            let should_close = handler();
-            self.cx
-                .update_window(self.window, |_, window, _| {
-                    window.platform_window.on_should_close(handler);
-                })
-                .unwrap();
-            should_close
-        } else {
-            false
-        }
+        self.platform_window().simulate_should_close()
     }
 
     /// Get an &mut VisualTestContext (which is mostly what you need to pass to other methods).
@@ -1297,6 +1254,42 @@ mod tests {
 
     struct StreamEmitter;
     impl EventEmitter<u32> for StreamEmitter {}
+
+    #[gpui::test]
+    fn test_window_lookup_during_update(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| crate::EmptyView);
+        let visual = crate::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(cx, |_, _, _| {
+                visual.platform_window();
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    #[should_panic(expected = "simulated test window not found: WindowId(")]
+    fn closed_window_diagnostic_identifies_the_window(cx: &mut TestAppContext) {
+        let visual = cx.add_empty_window();
+        visual.update(|window, _| window.remove_window());
+        visual.platform_window();
+    }
+
+    #[gpui::test]
+    fn closing_an_active_window_releases_registration(cx: &mut TestAppContext) {
+        use crate::Platform as _;
+        let window = cx.add_window(|_, _| crate::EmptyView);
+        let inspection = cx.platform().window(window.into()).unwrap();
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        assert_eq!(cx.platform().active_window(), Some(window.into()));
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        assert!(cx.platform().window(window.into()).is_none());
+        assert_eq!(cx.platform().active_window(), None);
+        drop(inspection);
+    }
 
     #[gpui::test]
     fn entity_streams_unsubscribe_on_drop(cx: &mut TestAppContext) {

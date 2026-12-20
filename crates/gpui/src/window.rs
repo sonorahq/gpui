@@ -2394,14 +2394,7 @@ impl Window {
                     .log_err()
                     .unwrap_or(None)
             });
-            cfg_select! {
-                target_os = "windows" => platform_window.on_hit_test_window_control(hit_test),
-                _ => {
-                    if let Some(window) = platform_window.as_test() {
-                        window.set_window_control_hit_test(hit_test);
-                    }
-                }
-            }
+            platform_window.on_hit_test_window_control(hit_test);
         }
         platform_window.on_hit_test_native_view({
             let mut cx = cx.to_async();
@@ -8150,14 +8143,21 @@ impl Window {
         self.modifiers = modifiers;
     }
 
-    /// For testing: simulate a mouse move event to the given position.
-    /// This dispatches the event through the normal event handling path,
-    /// which will trigger hover states and tooltips.
+    /// Dispatches a mouse move directly, without changing platform cursor state.
     #[cfg(any(test, feature = "test-support"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use `dispatch_mouse_move` for direct dispatch or `VisualTestContext::simulate_mouse_move` for platform input"
+    )]
     pub fn simulate_mouse_move(&mut self, position: Point<Pixels>, cx: &mut App) {
-        if let Some(window) = self.platform_window.as_test() {
-            window.restore_cursor_visibility();
-        }
+        self.dispatch_mouse_move(position, cx);
+    }
+
+    /// Dispatches mouse motion inside a window update to exercise hover and tooltip
+    /// handlers without changing cursor visibility. For simulated platform input,
+    /// use [`crate::VisualTestContext::simulate_mouse_move`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn dispatch_mouse_move(&mut self, position: Point<Pixels>, cx: &mut App) {
         let event = PlatformInput::MouseMove(MouseMoveEvent {
             position,
             modifiers: self.modifiers,
@@ -8984,7 +8984,7 @@ mod tests {
     #[gpui::test]
     fn test_native_close_defers_app_access(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);
-        let platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         {
             let app = cx.app.borrow_mut();
             platform_window.simulate_close();
@@ -9004,7 +9004,7 @@ mod tests {
 
         cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
         let window = cx.add_window(|_, _| EmptyView);
-        let platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         platform_window.simulate_active_status_change(true);
         platform_window.simulate_frame_request(RequestFrameOptions::default());
         let (journal, _guard) =
@@ -9080,7 +9080,7 @@ mod tests {
                     |_, cx| cx.new(|_| EmptyView),
                 )
                 .expect("open inactive test window");
-            let platform_window = cx.test_window(window.into());
+            let platform_window = cx.platform().expect_window(window.into());
             platform_window.simulate_active_status_change(false);
             platform_window.simulate_frame_request(RequestFrameOptions::default());
             let callback_ran = Rc::new(Cell::new(false));
@@ -9188,7 +9188,7 @@ mod tests {
             .borrow_mut()
             .open_window_sync(options, |_, cx| cx.new(|_| EmptyView))
             .expect("open inactive test window");
-        let platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         let window_id = window.window_id();
         let request_frame = |require_presentation| {
             platform_window.simulate_frame_request(RequestFrameOptions {
@@ -9279,7 +9279,7 @@ mod tests {
                 |_, cx| cx.new(|_| NotifiesOnMouseMove),
             )
             .expect("open test window");
-        let mut platform_window = cx.test_window(window.into());
+        let mut platform_window = cx.platform().expect_window(window.into());
         let unthrottled_frame = RequestFrameOptions {
             require_presentation: true,
             ..Default::default()
@@ -9350,7 +9350,8 @@ mod tests {
         assert_eq!(state["visibility"]["cached"], "Visible");
         assert_eq!(state["visibility"]["platform"], "Visible");
 
-        cx.test_window(window.into())
+        cx.platform()
+            .expect_window(window.into())
             .simulate_visibility_change(WindowVisibility::Hidden);
         let state = window_state(cx);
         assert_eq!(state["visibility"]["cached"], "Hidden");
@@ -9379,7 +9380,7 @@ mod tests {
                 }
             })
             .unwrap();
-        let test_window = cx.test_window(window.into());
+        let test_window = cx.platform().expect_window(window.into());
         let frame_wake_count = test_window.frame_wake_count();
 
         test_window.simulate_visibility_change(WindowVisibility::Hidden);
@@ -9442,13 +9443,13 @@ mod tests {
                 }
             })
             .unwrap();
-        let test_window = cx.test_window(window.into());
+        let test_window = cx.platform().expect_window(window.into());
 
         // The window may hear that it moved before App hears the display was
         // connected. App learns about the display before the window's
         // observers run, and the platform's later notification changes
         // nothing.
-        cx.test_platform()
+        cx.platform()
             .connect_display(DisplayId(2), Some(one_hundred_twenty_hertz));
         test_window.simulate_move_to_display(DisplayId(2));
         assert_eq!(
@@ -9692,7 +9693,7 @@ mod tests {
     #[gpui::test]
     fn test_fully_visible_bounds_preserve_layout_viewport(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);
-        let mut platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         platform_window.simulate_resize(size(px(400.), px(800.)));
         window
             .update(cx, |_, window, _| {
@@ -10264,7 +10265,7 @@ mod tests {
     #[gpui::test]
     fn test_frame_waker_fires_on_frame_demand(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);
-        let test_window = cx.test_window(window.into());
+        let test_window = cx.platform().expect_window(window.into());
         // This test exercises idle wakeups, not the inactive-window frame limit.
         test_window.simulate_active_status_change(true);
 
@@ -10324,7 +10325,7 @@ mod tests {
     #[gpui::test]
     fn test_pending_next_frame_callbacks_are_not_stranded(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);
-        let test_window = cx.test_window(window.into());
+        let test_window = cx.platform().expect_window(window.into());
         // Establish a recent last-frame time so the inactive-window throttle
         // can engage on the next request.
         test_window.simulate_frame_request(RequestFrameOptions::default());
@@ -10386,7 +10387,7 @@ mod tests {
                 }
             })
             .unwrap();
-        let test_window = cx.test_window(window.into());
+        let test_window = cx.platform().expect_window(window.into());
 
         cx.update(|_| {
             test_window.simulate_appearance_change(WindowAppearance::Dark);
@@ -10400,7 +10401,7 @@ mod tests {
     #[gpui::test]
     fn queued_frame_callback_wakes_a_parked_render_loop(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| Empty);
-        let test_window = cx.test_window(window.into());
+        let test_window = cx.platform().expect_window(window.into());
 
         assert!(test_window.simulate_scheduled_frame());
         assert!(test_window.simulate_scheduled_frame());
@@ -10428,7 +10429,7 @@ mod tests {
     #[gpui::test]
     fn pending_presentation_wakes_a_parked_render_loop(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| Empty);
-        let test_window = cx.test_window(window.into());
+        let test_window = cx.platform().expect_window(window.into());
 
         assert!(test_window.simulate_scheduled_frame());
         assert!(test_window.simulate_scheduled_frame());
@@ -10446,7 +10447,7 @@ mod tests {
     #[gpui::test]
     fn callback_queued_during_a_frame_requests_a_follow_up(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| Empty);
-        let test_window = cx.test_window(window.into());
+        let test_window = cx.platform().expect_window(window.into());
 
         let callback_ran = Rc::new(Cell::new(false));
         cx.update_window(window.into(), |_, window, _| {
@@ -10639,7 +10640,8 @@ mod tests {
                 }
             })
             .into();
-        cx.test_window(window)
+        cx.platform()
+            .expect_window(window)
             .set_start_external_drag_result(platform_result);
 
         let update_result = cx.update_window(window, |_, window, cx| {
@@ -10671,7 +10673,12 @@ mod tests {
             "failed to start drag: {update_result:?}"
         );
 
-        assert!(cx.test_window(window).external_drag_files().is_empty());
+        assert!(
+            cx.platform()
+                .expect_window(window)
+                .external_drag_files()
+                .is_empty()
+        );
         Drag {
             window,
             observed_drag_moves,
@@ -10705,7 +10712,12 @@ mod tests {
                 update_result.is_ok(),
                 "failed to promote drag: {update_result:?}"
             );
-            assert_eq!(cx.test_window(drag.window).external_drag_files(), expected);
+            assert_eq!(
+                cx.platform()
+                    .expect_window(drag.window)
+                    .external_drag_files(),
+                expected
+            );
         }
     }
 
@@ -10731,7 +10743,9 @@ mod tests {
             "failed to promote drag: {update_result:?}"
         );
         assert_eq!(
-            cx.test_window(successful.window).external_drag_files(),
+            cx.platform()
+                .expect_window(successful.window)
+                .external_drag_files(),
             [(successful_path.clone(), true)]
         );
         // Views must still see the move that leaves the window, otherwise they never learn to tear
@@ -10965,7 +10979,9 @@ mod tests {
             "failed to retain drag after platform failure: {update_result:?}"
         );
         assert_eq!(
-            cx.test_window(failed.window).external_drag_files(),
+            cx.platform()
+                .expect_window(failed.window)
+                .external_drag_files(),
             [(failed_path, true)]
         );
     }
@@ -12343,7 +12359,7 @@ mod tests {
 
         // Changing the wrapper's opacity redraws the child; unchanged opacity reuses it.
         let move_outside = |_: &mut Root, window: &mut Window, cx: &mut Context<Root>| {
-            window.simulate_mouse_move(outside, cx)
+            window.dispatch_mouse_move(outside, cx)
         };
         assert_eq!(update_and_draw(window, &child, cx, move_outside), (1., 1));
         assert_eq!(update_and_draw(window, &child, cx, |_, _, _| {}), (1., 1));
@@ -12353,11 +12369,11 @@ mod tests {
 
         // Hover opacity applies when the mouse enters and leaves.
         let move_inside = |_: &mut Root, window: &mut Window, cx: &mut Context<Root>| {
-            window.simulate_mouse_move(inside, cx)
+            window.dispatch_mouse_move(inside, cx)
         };
         assert_eq!(update_and_draw(window, &child, cx, move_inside).0, 1.);
         let move_beside = |_: &mut Root, window: &mut Window, cx: &mut Context<Root>| {
-            window.simulate_mouse_move(beside, cx)
+            window.dispatch_mouse_move(beside, cx)
         };
         assert_eq!(update_and_draw(window, &child, cx, move_beside).0, 0.5);
 
@@ -12403,7 +12419,7 @@ mod tests {
         let window = cx.add_window(|_, _| Root {
             button: button.clone(),
         });
-        let mut platform_window = cx.test_window(window.into());
+        let mut platform_window = cx.platform().expect_window(window.into());
         platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
             position: point(px(16.), px(16.)),
             pressed_button: None,
@@ -12548,7 +12564,7 @@ mod tests {
             assert!(cx.has_active_drag());
             // Asserted here because leaving this update flushes effects, which paints a frame.
             assert_eq!(
-                cursor_observer.test_platform().cursor_style(),
+                cursor_observer.platform().cursor_style(),
                 CursorStyle::ResizeColumn
             );
 
@@ -12569,7 +12585,7 @@ mod tests {
             "failed to run drag: {update_result:?}"
         );
         assert_eq!(
-            cursor_observer.test_platform().cursor_style(),
+            cursor_observer.platform().cursor_style(),
             CursorStyle::IBeam
         );
     }
@@ -13331,7 +13347,7 @@ mod inspector_tests {
                     .expect("middle sibling is pickable")
                     .bounds
                     .center();
-                window.simulate_mouse_move(position, cx);
+                window.dispatch_mouse_move(position, cx);
                 window.dispatch_event(
                     PlatformInput::MouseDown(MouseDownEvent {
                         position,

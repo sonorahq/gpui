@@ -13,7 +13,7 @@ use crate::{
     Context, Entity, EntityId, ForegroundExecutor, Global, Pixels, PlatformHeadlessRenderer,
     PlatformTextSystem, Render, Reservation, Size, Task, TestDispatcher, TextSystem, Window,
     WindowBounds, WindowHandle, WindowOptions,
-    app::{GpuiBorrow, GpuiMode, test_context::test_window},
+    app::{GpuiBorrow, GpuiMode},
     platform::TestPlatform,
 };
 use anyhow::Result;
@@ -43,6 +43,7 @@ pub struct HeadlessAppContext {
     /// The foreground executor for running tasks on the main thread.
     pub foreground_executor: ForegroundExecutor,
     dispatcher: TestDispatcher,
+    platform: Rc<TestPlatform>,
     text_system: Arc<TextSystem>,
 }
 
@@ -76,17 +77,15 @@ impl HeadlessAppContext {
         let foreground_executor = dispatcher.new_session_executor();
         let background_executor = foreground_executor.background_executor();
 
-        let renderer_factory: Box<dyn Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>>> =
-            Box::new(renderer_factory);
         let platform = TestPlatform::with_platform(
             foreground_executor.clone(),
             platform_text_system.clone(),
-            Some(renderer_factory),
+            Some(Rc::new(renderer_factory)),
         );
 
         let text_system = Arc::new(TextSystem::new(platform_text_system));
         let http_client = http_client::FakeHttpClient::with_404_response();
-        let app = App::new_app(platform, asset_source, http_client);
+        let app = App::new_app(platform.clone(), asset_source, http_client);
         app.borrow_mut().mode = GpuiMode::test();
 
         Self {
@@ -94,6 +93,7 @@ impl HeadlessAppContext {
             background_executor,
             foreground_executor,
             dispatcher,
+            platform,
             text_system,
         }
     }
@@ -134,7 +134,9 @@ impl HeadlessAppContext {
         window: AnyWindowHandle,
         scale_factor: f32,
     ) {
-        test_window(&self.app, window).simulate_scale_factor_change(scale_factor);
+        self.platform
+            .expect_window(window)
+            .simulate_scale_factor_change(scale_factor);
     }
 
     /// Advances the simulated clock.

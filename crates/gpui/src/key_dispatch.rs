@@ -830,8 +830,7 @@ mod tests {
         Action, App, Bounds, Context, DispatchEventResult, DispatchPhase, Entity, FocusHandle,
         InputHandler, InputPreference, IntoElement, KeyBinding, KeyContext, KeyDownEvent, Keymap,
         Modifiers, Pixels, PlatformInput, PlatformWindow, Point, Render, Subscription,
-        TestAppContext, UTF16Selection, Unbind, VisualContext, VisualTestContext, Window,
-        action::ActionRegistry,
+        TestAppContext, UTF16Selection, Unbind, VisualTestContext, Window, action::ActionRegistry,
     };
 
     actions!(dispatch_test, [TestAction, SecondaryTestAction]);
@@ -1108,7 +1107,7 @@ mod tests {
     }
 
     fn query_prefers_ime_for_printable_keys(cx: &mut VisualTestContext) -> Option<bool> {
-        let mut platform_window = cx.test_window(cx.window_handle());
+        let mut platform_window = cx.platform_window();
         let mut input_handler = platform_window.take_input_handler()?;
         let prefers_ime = input_handler.query_prefers_ime_for_printable_keys();
         platform_window.set_input_handler(input_handler);
@@ -1531,8 +1530,7 @@ mod tests {
             assert!(count_after_focus_change > *count_after_pending_for_assertion.borrow());
         });
         assert_eq!(
-            cx.test_window(cx.window_handle())
-                .text_input_state_changes(),
+            cx.platform_window().text_input_state_changes(),
             [
                 crate::TextInputStateChange::FocusGained,
                 crate::TextInputStateChange::FocusLost,
@@ -2526,7 +2524,7 @@ mod tests {
             window.focus(&test.focus_handle, cx);
             window.activate_window();
         });
-        let mut platform = cx.test_window(cx.window_handle());
+        let mut platform = cx.platform_window();
         let mut handler = platform.take_input_handler().unwrap();
         handler.replace_and_mark_text_in_range(None, "", None);
         handler.replace_text_in_range(None, "");
@@ -2548,7 +2546,11 @@ mod tests {
         platform.set_input_handler(handler);
         assert!(!cx.update(|_, cx| cx.is_cursor_visible()));
         cx.update(|window, cx| {
-            window.simulate_mouse_move(point(px(20.), px(20.)), cx);
+            window.dispatch_mouse_move(point(px(20.), px(20.)), cx);
+            assert!(!cx.is_cursor_visible());
+        });
+        cx.simulate_mouse_move(point(px(20.), px(20.)), None, Modifiers::default());
+        cx.update(|_, cx| {
             assert!(cx.is_cursor_visible());
             cx.set_cursor_hide_mode(CursorHideMode::Never);
         });
@@ -2575,7 +2577,7 @@ mod tests {
             ]);
         });
 
-        let mut platform = cx.test_window(cx.window_handle());
+        let mut platform = cx.platform_window();
         for (key, character) in [
             ("alt-z", "Ω"),
             ("alt-shift-l", "Ò"),
@@ -2628,7 +2630,7 @@ mod tests {
         assert_eq!(query_prefers_ime_for_printable_keys(cx), Some(false));
 
         let prefers_ime_after_blur = {
-            let mut platform_window = cx.test_window(cx.window_handle());
+            let mut platform_window = cx.platform_window();
             let mut input_handler = platform_window.take_input_handler().unwrap();
             cx.update(|window, cx| {
                 window.blur(cx);

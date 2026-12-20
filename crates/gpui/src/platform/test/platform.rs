@@ -1,9 +1,12 @@
 use crate::{
     ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle,
-    ForegroundExecutor, Platform, PlatformDisplay, PlatformHeadlessRenderer,
-    PlatformKeyboardLayout, PlatformTextSystem, PromptButton, SharedString, SystemNotification,
-    SystemNotificationResponse, Task, WindowAppearance, WindowParams,
-    platform::test::{TestDisplay, TestWindow},
+    ForegroundExecutor, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
+    PromptButton, SharedString, SystemNotification, SystemNotificationResponse, Task,
+    WindowAppearance, WindowId, WindowParams,
+    platform::{
+        HeadlessRendererFactory,
+        test::{TestDisplay, TestWindow, window::TestWindowState},
+    },
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::{DisplayId, NoopTextSystem, PathPromptOptions};
@@ -16,6 +19,7 @@ use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::{
@@ -25,12 +29,13 @@ use std::{
     time::Duration,
 };
 
-/// TestPlatform implements the Platform trait for use in tests.
-pub(crate) struct TestPlatform {
+/// In-memory windowing backend for GPUI tests and benchmarks.
+pub struct TestPlatform {
     pub(crate) platform_info: Cell<crate::PlatformInfo>,
     foreground_executor: ForegroundExecutor,
 
-    pub(crate) active_window: RefCell<Option<TestWindow>>,
+    windows: RefCell<BTreeMap<WindowId, Weak<Mutex<TestWindowState>>>>,
+    active_window: Cell<Option<AnyWindowHandle>>,
     pub(crate) menu_command_state:
         RefCell<Option<Box<dyn FnMut(&dyn crate::Action) -> Option<crate::MenuCommandState>>>>,
     displays: RefCell<Vec<TestDisplay>>,
@@ -53,8 +58,7 @@ pub(crate) struct TestPlatform {
     idle_sleep_prevention_count: Arc<AtomicUsize>,
     idle_sleep_prevention_delay: Cell<Duration>,
     idle_sleep_prevention_fails: Cell<bool>,
-    headless_renderer_factory:
-        Option<Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>>,
+    headless_renderer_factory: Option<Rc<HeadlessRendererFactory>>,
     weak: Weak<Self>,
     pub(crate) app_lifecycle_callback: RefCell<Option<Box<dyn FnMut(AppLifecyclePhase)>>>,
     pub(crate) memory_warning_callback: RefCell<Option<Box<dyn FnMut()>>>,
@@ -89,6 +93,7 @@ pub(crate) struct TestPrompts {
 }
 
 impl TestPlatform {
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn restore_cursor_visibility(&self) {
         self.cursor_visible.set(true);
     }
@@ -170,9 +175,7 @@ impl TestPlatform {
     pub(crate) fn with_platform(
         foreground_executor: ForegroundExecutor,
         text_system: Arc<dyn PlatformTextSystem>,
-        headless_renderer_factory: Option<
-            Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>,
-        >,
+        headless_renderer_factory: Option<Rc<HeadlessRendererFactory>>,
     ) -> Rc<Self> {
         Rc::new_cyclic(|weak| TestPlatform {
             platform_info: Cell::new(crate::PlatformInfo {
@@ -209,6 +212,7 @@ impl TestPlatform {
             cursor_visible: Cell::new(true),
             displays: RefCell::new(vec![TestDisplay::new()]),
             displays_changed_callback: Default::default(),
+            windows: Default::default(),
             active_window: Default::default(),
             menu_command_state: Default::default(),
             expect_restart: Default::default(),
@@ -343,22 +347,78 @@ impl TestPlatform {
         oneshot::channel().1
     }
 
-    pub(crate) fn set_active_window(&self, window: Option<TestWindow>) {
-        let executor = self.foreground_executor();
-        let previous_window = self.active_window.borrow_mut().take();
-        self.active_window.borrow_mut().clone_from(&window);
+    /// Looks up a window of this application without borrowing the app.
+    /// Returns `None` after the window closes, even if an inspection handle remains.
+    pub fn window(&self, handle: AnyWindowHandle) -> Option<TestWindow> {
+        self.window_by_id(handle.window_id())
+    }
 
-        executor
+    #[track_caller]
+    pub(crate) fn expect_window(&self, handle: AnyWindowHandle) -> TestWindow {
+        let Some(window) = self.window(handle) else {
+            panic!("simulated test window not found: {:?}", handle.window_id());
+        };
+        window
+    }
+
+    pub(crate) fn window_by_id(&self, id: WindowId) -> Option<TestWindow> {
+        self.windows
+            .borrow()
+            .get(&id)?
+            .upgrade()
+            .map(TestWindow::from_state)
+    }
+
+    #[cfg(feature = "bench-support")]
+    pub(crate) fn windows(&self) -> Vec<TestWindow> {
+        self.windows
+            .borrow()
+            .values()
+            .filter_map(Weak::upgrade)
+            .map(TestWindow::from_state)
+            .collect()
+    }
+
+    #[cfg(feature = "bench-support")]
+    pub(crate) fn pending_frames(&self) -> Vec<WindowId> {
+        self.windows
+            .borrow()
+            .iter()
+            .filter_map(|(&id, state)| {
+                TestWindow::from_state(state.upgrade()?)
+                    .frame_scheduled()
+                    .then_some(id)
+            })
+            .collect()
+    }
+
+    pub(super) fn remove_window(&self, id: WindowId) {
+        self.windows.borrow_mut().remove(&id);
+        if self
+            .active_window
+            .get()
+            .is_some_and(|handle| handle.window_id() == id)
+        {
+            self.active_window.set(None);
+        }
+    }
+
+    pub(crate) fn set_active_window(&self, window: Option<AnyWindowHandle>) {
+        let previous = self.active_window.replace(window);
+        if previous == window {
+            return;
+        }
+
+        let platform = self.weak.clone();
+        self.foreground_executor
             .spawn(async move {
-                if let Some(previous_window) = previous_window {
-                    if let Some(window) = window.as_ref()
-                        && Rc::ptr_eq(&previous_window.0, &window.0)
-                    {
-                        return;
-                    }
-                    previous_window.simulate_active_status_change(false);
+                let Some(platform) = platform.upgrade() else {
+                    return;
+                };
+                if let Some(previous) = previous.and_then(|handle| platform.window(handle)) {
+                    previous.simulate_active_status_change(false);
                 }
-                if let Some(window) = window {
+                if let Some(window) = window.and_then(|handle| platform.window(handle)) {
                     window.simulate_active_status_change(true);
                 }
             })
@@ -543,10 +603,7 @@ impl Platform for TestPlatform {
     }
 
     fn active_window(&self) -> Option<crate::AnyWindowHandle> {
-        self.active_window
-            .borrow()
-            .as_ref()
-            .map(|window| window.0.lock().handle)
+        self.active_window.get()
     }
 
     fn open_window(
@@ -569,6 +626,9 @@ impl Platform for TestPlatform {
             .or_else(|| self.primary_display())
             .unwrap_or_else(|| Rc::new(TestDisplay::new()));
         let window = TestWindow::new(handle, params, self.weak.clone(), display, renderer);
+        self.windows
+            .borrow_mut()
+            .insert(handle.window_id(), Rc::downgrade(&window.0));
         match window_bounds {
             crate::WindowBounds::Maximized(_) => crate::PlatformWindow::zoom(&window),
             crate::WindowBounds::Fullscreen(_) => crate::PlatformWindow::toggle_fullscreen(&window),

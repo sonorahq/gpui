@@ -1761,7 +1761,7 @@ mod tests {
     fn wake_rechecks_native_visibility(cx: &mut crate::TestAppContext) {
         use crate::PlatformWindow as _;
         let handle = cx.add_window(|_, _| crate::Empty);
-        let platform = cx.test_window(handle.into());
+        let platform = cx.platform().expect_window(handle.into());
         platform.on_visibility_change(Box::new(|_| {}));
         platform.simulate_visibility_change(WindowVisibility::Hidden);
         handle

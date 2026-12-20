@@ -458,38 +458,24 @@ impl<V: 'static + Render> TestAppWindow<V> {
 
     /// Simulate an input event.
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
-        crate::app::test_window(&self.app, self.handle.into())
+        self.platform
+            .expect_window(self.handle.into())
             .simulate_input(event.to_platform_input());
         self.background_executor.run_until_parked();
     }
 
     /// Simulate resizing the window.
-    pub fn simulate_resize(&mut self, size: Size<Pixels>) {
-        let window_id = self.handle.window_id();
-        let mut app = self.app.borrow_mut();
-        if let Some(Some(window)) = app.windows.get_mut(window_id) {
-            if let Some(test_window) = window.platform_window.as_test() {
-                test_window.simulate_resize(size);
-            }
+    pub fn simulate_resize(&self, size: Size<Pixels>) {
+        if let Some(window) = self.platform.window(self.handle.into()) {
+            window.simulate_resize(size);
         }
-        drop(app);
         self.background_executor.run_until_parked();
     }
 
     /// Simulate the window moving to a display with a different scale factor.
-    pub fn simulate_scale_factor_change(&mut self, scale_factor: f32) {
-        let window_id = self.handle.window_id();
-        let test_window = {
-            let mut app = self.app.borrow_mut();
-            app.windows
-                .get_mut(window_id)
-                .and_then(|window| window.as_mut())
-                .and_then(|window| window.platform_window.as_test())
-                .cloned()
-        };
-        // The resize callback needs to borrow the app again synchronously.
-        if let Some(mut test_window) = test_window {
-            test_window.simulate_scale_factor_change(scale_factor);
+    pub fn simulate_scale_factor_change(&self, scale_factor: f32) {
+        if let Some(window) = self.platform.window(self.handle.into()) {
+            window.simulate_scale_factor_change(scale_factor);
         }
         self.background_executor.run_until_parked();
     }
@@ -566,6 +552,17 @@ mod tests {
             assert_eq!(counter.count, 1);
         });
 
+        drop(window);
+        app.update(|cx| cx.shutdown());
+    }
+
+    #[test]
+    fn resize_reenters_the_application() {
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|_, _| crate::EmptyView);
+        let size = crate::size(crate::px(640.), crate::px(480.));
+        window.simulate_resize(size);
+        window.update(|_, window, _| assert_eq!(window.viewport_size(), size));
         drop(window);
         app.update(|cx| cx.shutdown());
     }

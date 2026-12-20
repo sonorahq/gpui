@@ -362,7 +362,7 @@ mod tests {
                 })
                 .unwrap();
             cx.run_until_parked();
-            let mut callback = cx.test_platform().menu_command_state.borrow_mut();
+            let mut callback = cx.platform().menu_command_state.borrow_mut();
             let validate = callback.as_mut().unwrap();
             let binding = validate(&Run).unwrap().binding.unwrap();
             assert_eq!(binding.keystrokes()[0].key(), key);

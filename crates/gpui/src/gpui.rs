@@ -246,8 +246,6 @@ pub use path::{
 pub use platform::ActivationPolicy;
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use platform::PlatformHeadlessRenderer;
-#[cfg(any(test, feature = "test-support"))]
-pub use platform::TestDispatcher;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use platform::ThreadedDispatcher;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
@@ -286,6 +284,8 @@ pub use platform::{GpuStats, GpuStatsUnsupported};
 pub use platform::{OwnedMenu, OwnedMenuItem, OwnedOsMenu};
 #[doc(inline)]
 pub use platform::{RunnableVariant, TimerResolutionGuard};
+#[cfg(any(test, feature = "test-support"))]
+pub use platform::{TestDispatcher, TestPlatform, TestWindow};
 pub use profiler::{
     ActionStatistics, ActionTiming, ActiveTiming, GLOBAL_THREAD_TIMINGS, GlobalThreadTimings,
     GuardedTaskTimings, ProfilingCollector, SerializedLocation, SerializedTaskTiming,

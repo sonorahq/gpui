@@ -5,5 +5,5 @@ mod platform;
 mod window;
 
 use display::TestDisplay;
-pub(crate) use platform::TestPlatform;
-pub(crate) use window::TestWindow;
+pub use platform::TestPlatform;
+pub use window::TestWindow;

@@ -158,7 +158,11 @@ fn first_frame_and_listener_lifetime(cx: &mut TestAppContext) {
             assert!(old.upgrade().is_some());
             match step {
                 1 => {
-                    assert!(app.test_window(driver.window).frame_scheduled());
+                    assert!(
+                        app.platform()
+                            .expect_window(driver.window)
+                            .frame_scheduled()
+                    );
                     app.update_window(driver.window, |_, window, cx| {
                         assert_eq!(window.simulate_next_frame(cx), 1);
                     })
