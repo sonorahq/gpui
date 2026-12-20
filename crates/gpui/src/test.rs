@@ -149,10 +149,19 @@ pub fn run_test(
     }
 }
 
-/// A test struct for converting an observation callback into a stream.
+/// A stream that unsubscribes from its entity when dropped.
 pub struct Observation<T> {
     rx: Pin<Box<async_channel::Receiver<T>>>,
     _subscription: Subscription,
+}
+
+impl<T> Observation<T> {
+    pub(crate) fn new(rx: async_channel::Receiver<T>, subscription: Subscription) -> Self {
+        Self {
+            rx: Box::pin(rx),
+            _subscription: subscription,
+        }
+    }
 }
 
 impl<T: 'static> futures::Stream for Observation<T> {
@@ -166,15 +175,19 @@ impl<T: 'static> futures::Stream for Observation<T> {
     }
 }
 
-/// observe returns a stream of the change events from the given `Entity`
+impl<T: 'static> futures::stream::FusedStream for Observation<T> {
+    fn is_terminated(&self) -> bool {
+        self.rx.is_terminated()
+    }
+}
+
+/// Observes entity notifications until the entity is released or the stream is dropped.
 pub fn observe<T: 'static>(entity: &Entity<T>, cx: &mut TestAppContext) -> Observation<()> {
     let (tx, rx) = async_channel::unbounded();
-    let _subscription = cx.update(|cx| {
+    let subscription = cx.update(|cx| {
         cx.observe(entity, move |_, _| {
-            let _ = gpui::block_on(tx.send(()));
+            let _ = tx.try_send(());
         })
     });
-    let rx = Box::pin(rx);
-
-    Observation { rx, _subscription }
+    Observation::new(rx, subscription)
 }

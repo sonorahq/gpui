@@ -78,7 +78,7 @@ where
                     callback,
                 },
             );
-        let this = self.0.clone();
+        let this = Rc::downgrade(&self.0);
 
         let subscription = Subscription {
             unsubscribe: Some(Box::new({
@@ -86,6 +86,9 @@ where
                 move || {
                     state.set(SubscriberState::Dropped);
 
+                    let Some(this) = this.upgrade() else {
+                        return;
+                    };
                     let mut lock = this.borrow_mut();
                     let Some(subscribers) = lock.subscribers.get_mut(&emitter_key) else {
                         return;
