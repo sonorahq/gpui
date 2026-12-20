@@ -2472,38 +2472,40 @@ mod tests {
     #[test]
     fn touchpad_coast_keeps_the_fingers_direction_until_they_rest_again() {
         let position = point(px(10.), px(10.));
-        let fingers = |touch_phase, y: f32| ScrollEvent {
-            position,
-            delta: ScrollDelta::Pixels(point(px(0.), px(y))),
-            touch_phase,
-            inverted: true,
-            ..ScrollEvent::default()
-        };
-        let mut coast = ScrollCoast::new();
-        let now = Instant::now();
-        coast.observe_at(&fingers(TouchPhase::Started, -20.), now);
-        for frame in 1..=6 {
+        for inverted in [true, false] {
+            let fingers = |touch_phase, y: f32| ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(px(0.), px(y))),
+                touch_phase,
+                inverted,
+                ..ScrollEvent::default()
+            };
+            let mut coast = ScrollCoast::new();
+            let now = Instant::now();
+            coast.observe_at(&fingers(TouchPhase::Started, -20.), now);
+            for frame in 1..=6 {
+                coast.observe_at(
+                    &fingers(TouchPhase::Moved, -40.),
+                    now + Duration::from_millis(frame * 8),
+                );
+            }
+            let lift = now + Duration::from_millis(56);
+            coast.observe_at(&fingers(TouchPhase::Ended, 0.), lift);
+            assert!(coast.has_momentum());
+
+            // A slider under the pointer reads the coast the way it read the fingers.
+            let step = coast
+                .tick_at(position, lift + Duration::from_millis(16))
+                .expect("the coast moves");
+            assert_eq!(step.inverted, inverted);
+            assert!(step.delta.pixel_delta(px(1.)).y < Pixels::ZERO);
+
+            // Fingers coming to rest on the touchpad report a scroll that starts and goes nowhere.
             coast.observe_at(
-                &fingers(TouchPhase::Moved, -40.),
-                now + Duration::from_millis(frame * 8),
+                &fingers(TouchPhase::Started, 0.),
+                lift + Duration::from_millis(100),
             );
+            assert!(!coast.has_momentum());
         }
-        let lift = now + Duration::from_millis(56);
-        coast.observe_at(&fingers(TouchPhase::Ended, 0.), lift);
-        assert!(coast.has_momentum());
-
-        // A slider under the pointer reads the coast the way it read the fingers.
-        let step = coast
-            .tick_at(position, lift + Duration::from_millis(16))
-            .expect("the coast moves");
-        assert!(step.inverted);
-        assert!(step.delta.pixel_delta(px(1.)).y < Pixels::ZERO);
-
-        // Fingers coming to rest on the touchpad report a scroll that starts and goes nowhere.
-        coast.observe_at(
-            &fingers(TouchPhase::Started, 0.),
-            lift + Duration::from_millis(100),
-        );
-        assert!(!coast.has_momentum());
     }
 }
