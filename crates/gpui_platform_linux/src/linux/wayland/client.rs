@@ -2094,6 +2094,10 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
             }
             if capabilities.contains(wl_seat::Capability::Pointer) {
                 let pointer = seat.get_pointer(qh, ());
+                // A scroll or hold of the old pointer never ends, so the new one starts afresh.
+                state.finger_scroll = false;
+                state.finger_scroll_stopped = false;
+                state.finger_hold = false;
 
                 if let Some(cursor_shape_device) = state.cursor_shape_device.take() {
                     cursor_shape_device.destroy();
