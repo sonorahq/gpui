@@ -9113,11 +9113,12 @@ impl Window {
         coast.ticking = true;
         self.on_next_frame(|window, cx| {
             let position = window.mouse_position;
+            let scale_factor = window.scale_factor();
             let Some(coast) = window.scroll_coast.as_mut() else {
                 return;
             };
             coast.ticking = false;
-            if let Some(step) = coast.tick(position) {
+            if let Some(step) = coast.tick(position, scale_factor) {
                 cx.propagate_event = true;
                 window.dispatch_mouse_event(&step, cx);
             }
@@ -9133,7 +9134,8 @@ impl Window {
 
     fn schedule_touch_momentum_tick(&mut self) {
         self.on_next_frame(|window, cx| {
-            if let Some(gesture) = window.touch_gestures.tick_momentum() {
+            let scale_factor = window.scale_factor();
+            if let Some(gesture) = window.touch_gestures.tick_momentum(scale_factor) {
                 window.dispatch_recognized_touch_gesture(gesture, cx);
             }
             if window.touch_gestures.has_momentum() {
