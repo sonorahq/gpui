@@ -75,6 +75,8 @@ pub fn cases() -> Vec<Case> {
     cases.push(flat_veil("flat_veil_dark", 11, 1.));
     cases.push(flat_veil("flat_veil_light", 250, 1.));
     cases.push(flat_veil("flat_veil_clear", 11, 0.9));
+    cases.push(dimmed_layer_backdrop(1.));
+    cases.push(dimmed_layer_backdrop(0.5));
     cases
 }
 
@@ -543,6 +545,54 @@ fn backdrop_beside_what_it_reaches() -> Case {
         })?;
         expect(image, 32, 44, "the image blurred", |[r, ..]| r > 200)?;
         expect_color(image, 32, 4, BLACK)
+    })
+}
+
+/// A layer at `opacity` over a frame that is white on the left and black on the right, holding a
+/// red square and a backdrop across its lower half. A whole layer's backdrop blurs the frame's
+/// edge under it, and a dimmed one blurs only what the layer holds and lands at half strength.
+fn dimmed_layer_backdrop(opacity: f32) -> Case {
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad(rect(0., 0., 32., 64.), WHITE));
+    scene.insert_primitive(quad(rect(32., 0., 32., 64.), BLACK));
+    scene.push_filter(
+        frame(),
+        frame().center(),
+        frame(),
+        Filter {
+            opacity,
+            ..Filter::default()
+        },
+    );
+    scene.insert_primitive(quad(rect(0., 0., 16., 16.), RED));
+    scene.insert_primitive(backdrop(rect(0., 32., 64., 32.), 6., frame()));
+    scene.pop_filter();
+    scene.finish();
+    let name = match opacity < 1. {
+        true => "dimmed_layer_backdrop",
+        false => "whole_layer_backdrop",
+    };
+    Case::new(name, scene, move |image| match opacity < 1. {
+        true => {
+            expect_color(image, 30, 48, WHITE)?;
+            expect_color(image, 34, 48, BLACK)?;
+            expect(
+                image,
+                8,
+                8,
+                "red at half strength over white",
+                |[r, g, b, _]| r > 250 && (118..=138).contains(&g) && (118..=138).contains(&b),
+            )
+        }
+        false => {
+            expect(image, 30, 48, "white blurred towards black", |[r, ..]| {
+                r < 230
+            })?;
+            expect(image, 34, 48, "black blurred towards white", |[r, ..]| {
+                r > 25
+            })?;
+            expect_color(image, 8, 8, RED)
+        }
     })
 }
 

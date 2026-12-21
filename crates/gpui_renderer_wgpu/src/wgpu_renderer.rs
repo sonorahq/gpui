@@ -7010,66 +7010,6 @@ mod tests {
         scene
     }
 
-    /// A layer with an opacity is a backdrop root: a backdrop inside it blurs only what the layer
-    /// holds, so what lies under the layer stays sharp, and the layer lands at its opacity.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_backdrop_inside_a_dimmed_layer_blurs_only_the_layer() -> anyhow::Result<()> {
-        let size = device_size(120, 80);
-        let frame = Bounds {
-            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
-            size: gpui::size(ScaledPixels(120.), ScaledPixels(80.)),
-        };
-        let glass = Bounds {
-            origin: point(ScaledPixels(0.), ScaledPixels(40.)),
-            size: gpui::size(ScaledPixels(120.), ScaledPixels(40.)),
-        };
-        let scene = |opacity: f32| {
-            let mut scene = Scene::default();
-            scene.insert_primitive(solid_quad(0.0, 0.0, 60.0, 80.0, gpui::white()));
-            scene.insert_primitive(solid_quad(60.0, 0.0, 60.0, 80.0, gpui::black()));
-            let filter = gpui::Filter {
-                opacity,
-                ..Default::default()
-            };
-            scene.push_filter(frame, frame.center(), frame, filter);
-            scene.insert_primitive(solid_quad(0.0, 0.0, 30.0, 30.0, gpui::red()));
-            scene.insert_primitive(gpui::Backdrop {
-                blur: 12.,
-                opacity: 1.,
-                bounds: glass,
-                content_mask: ContentMask { bounds: glass },
-                saturation: 1.,
-                ..Default::default()
-            });
-            scene.pop_filter();
-            scene.finish();
-            scene
-        };
-        let mut renderer = WgpuHeadlessRenderer::with_alpha_mode(wgpu::CompositeAlphaMode::Opaque)?;
-        let whole = renderer.render_scene_to_image(&scene(1.), size)?;
-        let dimmed = renderer.render_scene_to_image(&scene(0.5), size)?;
-        // Beside the edge under the glass, a backdrop that reads the frame blurs white into black.
-        let beside = |image: &image::RgbaImage| image.get_pixel(58, 60).0[0];
-        assert!(
-            beside(&whole) < 230,
-            "the whole layer blurs what lies under it"
-        );
-        assert_eq!(
-            beside(&dimmed),
-            255,
-            "the dimmed layer leaves what lies under it alone"
-        );
-        // The red square lands halfway over the white under it.
-        let square = dimmed.get_pixel(10, 10).0;
-        assert_eq!(square[0], 255);
-        assert!(
-            (120..=136).contains(&square[1]),
-            "the dimmed layer lands at half opacity, got {square:?}"
-        );
-        Ok(())
-    }
-
     /// A frame that asks for coarse backdrops blurs a wide backdrop a level shallower on a hardware
     /// adapter's path, and the glass still looks like the full blur.
     #[cfg(target_os = "linux")]
