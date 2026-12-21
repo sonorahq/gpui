@@ -456,11 +456,12 @@ impl A11y {
     }
 
     /// Clear per-frame state and push the root node to start a new frame.
-    pub(crate) fn begin_frame(&mut self) {
+    pub(crate) fn begin_frame(&mut self, root_bounds: accesskit::Rect) {
         self.focus_ids.clear();
         self.node_bounds.clear();
         self.focus_log.clear();
-        self.nodes.begin_frame(self.window_title.as_ref());
+        self.nodes
+            .begin_frame(self.window_title.as_ref(), root_bounds);
     }
 
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter. The nodes and
@@ -696,7 +697,7 @@ impl A11yNodeBuilder {
     }
 
     /// Push the root node to start a new frame.
-    fn begin_frame(&mut self, window_title: Option<&SharedString>) {
+    fn begin_frame(&mut self, window_title: Option<&SharedString>, root_bounds: accesskit::Rect) {
         self.all_nodes.clear();
         self.ids_stack.clear();
         self.nodes_stack.clear();
@@ -704,6 +705,7 @@ impl A11yNodeBuilder {
         #[cfg(debug_assertions)]
         self.node_info.clear();
         let mut root_node = accesskit::Node::new(accesskit::Role::Window);
+        root_node.set_bounds(root_bounds);
         if let Some(title) = window_title {
             root_node.set_label(title.to_string());
         }
@@ -890,14 +892,29 @@ mod tests {
 
     fn new_builder() -> A11yNodeBuilder {
         let mut builder = A11yNodeBuilder::new();
-        builder.begin_frame(None);
+        builder.begin_frame(None, accesskit::Rect::default());
         builder
     }
 
     fn new_a11y() -> A11y {
         let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
-        a11y.begin_frame();
+        a11y.begin_frame(accesskit::Rect::default());
         a11y
+    }
+
+    #[test]
+    fn root_node_carries_frame_bounds() {
+        let bounds = accesskit::Rect::new(12.0, 12.0, 954.0, 1036.0);
+        let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
+        a11y.begin_frame(bounds);
+
+        let update = a11y.end_frame(Default::default(), &mut Default::default());
+        let root = update
+            .nodes
+            .iter()
+            .find_map(|(id, node)| (*id == ROOT_NODE_ID).then_some(node))
+            .expect("root node missing from update");
+        assert_eq!(root.bounds(), Some(bounds));
     }
 
     #[test]

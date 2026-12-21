@@ -2445,6 +2445,10 @@ impl Window {
         #[cfg(not(target_family = "wasm"))]
         if !accessibility_force_disabled {
             let mut initial_root_node = accesskit::Node::new(accesskit::Role::Window);
+            initial_root_node.set_bounds(a11y::device_rect(
+                Bounds::new(Point::default(), platform_window.content_size()),
+                platform_window.scale_factor(),
+            ));
             if let Some(title) = &initial_window_title {
                 initial_root_node.set_label(title.to_string());
             }
@@ -2505,6 +2509,7 @@ impl Window {
                     })
                 },
             });
+            platform_window.a11y_update_window_bounds();
 
             // A11y can be activated at any time, and so we cannot compute a
             // correct `TreeUpdate` on-demand. When this happens, we return a
@@ -3976,6 +3981,7 @@ impl Window {
             }
         }
         self.viewport_size = self.platform_window.content_size() / self.zoom;
+        self.platform_window.a11y_update_window_bounds();
         cx.sync_window_update_display(self);
         self.mouse_position = self.platform_window.mouse_position() / self.zoom;
 
@@ -4224,6 +4230,7 @@ impl Window {
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
         self.platform_window.set_client_inset(inset * self.zoom);
+        self.platform_window.a11y_update_window_bounds();
     }
 
     /// Sets the client-drawn corner radii so platform effects can match the window's shape.
@@ -5341,7 +5348,7 @@ impl Window {
 
         self.a11y.sync_active_flag();
         if self.a11y.is_active() {
-            self.a11y.begin_frame();
+            self.a11y.begin_frame(self.a11y_root_bounds());
         }
 
         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
@@ -10238,6 +10245,27 @@ impl Window {
     /// with the window, for others it's just a simple global function call.
     pub fn play_system_bell(&self) {
         self.platform_window.play_system_bell()
+    }
+
+    /// Returns the window's visible geometry in device pixels for the root accessibility node.
+    fn a11y_root_bounds(&self) -> accesskit::Rect {
+        let mut bounds = Bounds::new(Point::default(), self.viewport_size);
+        if let (Decorations::Client { tiling }, Some(inset)) =
+            (self.window_decorations(), self.client_inset)
+        {
+            let left = if tiling.left { px(0.) } else { inset };
+            let right = if tiling.right { px(0.) } else { inset };
+            let top = if tiling.top { px(0.) } else { inset };
+            let bottom = if tiling.bottom { px(0.) } else { inset };
+            bounds = Bounds::new(
+                point(left, top),
+                size(
+                    (bounds.size.width - left - right).max(px(0.)),
+                    (bounds.size.height - top - bottom).max(px(0.)),
+                ),
+            );
+        }
+        a11y::device_rect(bounds, self.scale_factor)
     }
 
     /// Returns whether accessibility support is enabled for this window.

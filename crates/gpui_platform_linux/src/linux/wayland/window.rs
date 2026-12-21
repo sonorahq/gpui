@@ -2467,7 +2467,23 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn a11y_update_window_bounds(&self) {
-        // Wayland doesn't expose window position, so this is a no-op
+        let mut state = self.borrow_mut();
+        let scale = state.scale;
+        let width = f32::from(state.bounds.size.width);
+        let height = f32::from(state.bounds.size.height);
+
+        // Wayland does not expose screen position, so anchor the surface at the
+        // origin and pass its device-pixel size for window-relative extents.
+        let surface = accesskit::Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: (width * scale) as f64,
+            y1: (height * scale) as f64,
+        };
+
+        if let Some(adapter) = state.accesskit_adapter.as_mut() {
+            adapter.set_root_window_bounds(surface, surface);
+        }
     }
 }
 

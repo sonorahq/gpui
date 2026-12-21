@@ -2091,13 +2091,14 @@ impl PlatformWindow for X11Window {
         let mut state = self.0.state.borrow_mut();
         let scale = state.scale_factor;
         let bounds = state.bounds;
-        let [left, right, top, bottom] = state.last_insets;
 
         let x = f32::from(bounds.origin.x);
         let y = f32::from(bounds.origin.y);
         let width = f32::from(bounds.size.width);
         let height = f32::from(bounds.size.height);
 
+        // AccessKit node coordinates are relative to the X11 window origin,
+        // including any client-side decoration inset laid out by GPUI.
         let outer = accesskit::Rect {
             x0: (x * scale) as f64,
             y0: (y * scale) as f64,
@@ -2105,15 +2106,8 @@ impl PlatformWindow for X11Window {
             y1: ((y + height) * scale) as f64,
         };
 
-        let inner = accesskit::Rect {
-            x0: (x * scale) as f64 + left as f64,
-            y0: (y * scale) as f64 + top as f64,
-            x1: ((x + width) * scale) as f64 - right as f64,
-            y1: ((y + height) * scale) as f64 - bottom as f64,
-        };
-
         if let Some(adapter) = state.accesskit_adapter.as_mut() {
-            adapter.set_root_window_bounds(outer, inner);
+            adapter.set_root_window_bounds(outer, outer);
         }
     }
 }
