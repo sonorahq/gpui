@@ -610,6 +610,19 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Fades this element and its subtree as one composited image, where [`Self::opacity`] fades
+    /// each primitive on its own, so overlapping children do not show through each other.
+    ///
+    /// The layer is a backdrop root, as an element with an opacity is in CSS. A backdrop blur
+    /// inside it blurs only what the layer holds, never what is painted under it, so the blur
+    /// is part of the faded image rather than a frost that grows over whatever lies below. The
+    /// current WebGL renderer does not composite layer filters.
+    fn layer_opacity(mut self, opacity: f32) -> Self {
+        assert!(opacity.is_finite(), "layer opacity must be finite");
+        self.style().filter.get_or_insert_default().opacity = Some(opacity.clamp(0., 1.));
+        self
+    }
+
     /// Blurs whatever is painted behind this element.
     fn backdrop_blur(mut self, blur: Pixels) -> Self {
         self.style().backdrop_blur = Some(blur);

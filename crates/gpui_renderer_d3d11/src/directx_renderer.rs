@@ -273,10 +273,12 @@ struct FilterParams {
     /// The texel of the texture a blur pass reads where the part it may read starts, as `end`
     /// ends it.
     start: [f32; 2],
+    /// How much of a layer its opacity takes away, so params left zeroed keep a layer whole.
+    dim: f32,
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<FilterParams>() == 33 * std::mem::size_of::<f32>());
+    assert!(std::mem::size_of::<FilterParams>() == 34 * std::mem::size_of::<f32>());
     assert!(std::mem::offset_of!(FilterParams, source_bounds) == 0);
     assert!(std::mem::offset_of!(FilterParams, fade_bounds) == 16);
     assert!(std::mem::offset_of!(FilterParams, direction) == 32);
@@ -293,6 +295,7 @@ const _: () = {
     assert!(std::mem::offset_of!(FilterParams, corners) == 104);
     assert!(std::mem::offset_of!(FilterParams, corner_smoothing) == 120);
     assert!(std::mem::offset_of!(FilterParams, start) == 124);
+    assert!(std::mem::offset_of!(FilterParams, dim) == 132);
 };
 
 #[derive(Clone, Copy)]
@@ -649,6 +652,7 @@ impl D3D11Renderer {
             clip: layer.filter.clip,
             corners: layer.filter.corners,
             corner_smoothing: layer.filter.corner_smoothing,
+            dim: 1. - layer.filter.opacity,
             ..Default::default()
         }];
 
@@ -907,9 +911,13 @@ impl D3D11Renderer {
     }
 
     /// Flattens open layers in source coordinates without changing their eventual composites.
+    /// `root` is the depth of the innermost open layer that dims, a backdrop root, and the
+    /// flattening starts there instead of at the frame, so nothing under that layer reaches the
+    /// blur.
     fn backdrop_source(
         &mut self,
         depth: usize,
+        root: Option<usize>,
         clip: Option<Bounds<ScaledPixels>>,
     ) -> Result<Option<ID3D11ShaderResourceView>> {
         let frame = self.filter_target(FilterTarget::Frame)?;
@@ -917,8 +925,11 @@ impl D3D11Renderer {
             return Ok(frame.source);
         }
         let target = self.filter_target(FilterTarget::Backdrop)?;
-        let mut sources = vec![frame.source];
-        for level in 0..depth {
+        let mut sources = Vec::with_capacity(depth + 1);
+        if root.is_none() {
+            sources.push(frame.source);
+        }
+        for level in root.unwrap_or(0)..depth {
             sources.push(self.filter_target(FilterTarget::Layer(level))?.source);
         }
         let (device, context, sampler, batch_params) = self.pipeline_handles()?;
@@ -982,12 +993,13 @@ impl D3D11Renderer {
         clip: Bounds<ScaledPixels>,
         mirrored: bool,
         stack: &[usize],
+        root: Option<usize>,
     ) -> Result<()> {
         if self.scissor(clip, 1)?.is_none() {
             return Ok(());
         }
         let reach = clip.dilate(BlurPasses::for_sigma(sigma).source_margin());
-        let frame = self.backdrop_source(stack.len(), Some(reach))?;
+        let frame = self.backdrop_source(stack.len(), root, Some(reach))?;
         let blurred = self.blur_source(frame, None, sigma, Some(clip), None)?;
         self.resume_target(stack, mirrored)?;
 
@@ -1376,7 +1388,18 @@ impl D3D11Renderer {
                         .map(|backdrop| backdrop.bounds.intersect(&backdrop.content_mask.bounds))
                         .reduce(|union, bounds| union.union(&bounds))
                     {
-                        self.draw_backdrops(range.start, range.len(), sigma, clip, mirrored, &stack)?;
+                        let root = stack
+                            .iter()
+                            .rposition(|index| scene.effects[*index].filter.dims());
+                        self.draw_backdrops(
+                            range.start,
+                            range.len(),
+                            sigma,
+                            clip,
+                            mirrored,
+                            &stack,
+                            root,
+                        )?;
                     }
                     Ok(())
                 }

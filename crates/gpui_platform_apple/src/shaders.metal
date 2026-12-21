@@ -1737,7 +1737,7 @@ fragment float4 mask_fragment(
   float2 low = max(floor(source_origin), float2(0.0)) + 0.5;
   float2 high = min(ceil(source_end), extent) - 0.5;
   return mask_sample(source, source_point, params->scale, low, max(low, high), extent) *
-         coverage * fade;
+         coverage * fade * (1.0 - params->dim);
 }
 
 bool has_rounded_corners(Corners_ScaledPixels corner_radii) {

@@ -1298,10 +1298,14 @@ impl MetalRenderer {
                         .reduce(|union, bounds| union.union(&bounds));
 
                     command_encoder.endEncoding();
+                    let root = stack
+                        .iter()
+                        .rposition(|index| scene.effects[*index].filter.dims());
                     let source = self.backdrop_source(
                         &command_buffer,
                         &main_texture,
                         &wiped,
+                        root,
                         viewport_size,
                         clip.map(|clip| clip.dilate(BlurPasses::for_sigma(sigma).source_margin())),
                     )?;
@@ -1748,11 +1752,15 @@ impl MetalRenderer {
     }
 
     /// Flattens open layers in source coordinates without changing their eventual composites.
+    /// `root` is the depth of the innermost open layer that dims, a backdrop root, and the
+    /// flattening starts there instead of at the frame, so nothing under that layer reaches the
+    /// blur.
     fn backdrop_source(
         &mut self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         frame: &ProtocolObject<dyn MTLTexture>,
         wiped: &[Bounds<ScaledPixels>],
+        root: Option<usize>,
         viewport_size: Size<DevicePixels>,
         clip: Option<Bounds<ScaledPixels>>,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
@@ -1776,9 +1784,12 @@ impl MetalRenderer {
         };
         // Each open layer is read only where it was wiped when it opened, since the rest of its
         // target still holds whatever an earlier layer left there.
-        let mut sources = vec![(frame.retain(), clip)];
+        let mut sources = Vec::with_capacity(depth + 1);
+        if root.is_none() {
+            sources.push((frame.retain(), clip));
+        }
         sources.extend(
-            (0..depth)
+            (root.unwrap_or(0)..depth)
                 .map(|level| {
                     let within = match clip {
                         Some(clip) => clip.intersect(&wiped[level]),
@@ -2773,10 +2784,12 @@ pub struct MaskParams {
     pub corners: Corners<ScaledPixels>,
     /// How far the corners of `clip` are smoothed towards a squircle.
     pub corner_smoothing: f32,
+    /// How much of the layer its opacity takes away, so params left zeroed keep a layer whole.
+    pub dim: f32,
 }
 
 const _: () = {
-    assert!(mem::size_of::<MaskParams>() == 27 * mem::size_of::<f32>());
+    assert!(mem::size_of::<MaskParams>() == 28 * mem::size_of::<f32>());
     assert!(mem::offset_of!(MaskParams, source_bounds) == 0);
     assert!(mem::offset_of!(MaskParams, fade_bounds) == 16);
     assert!(mem::offset_of!(MaskParams, transform_origin) == 32);
@@ -2790,6 +2803,7 @@ const _: () = {
     assert!(mem::offset_of!(MaskParams, clip) == 72);
     assert!(mem::offset_of!(MaskParams, corners) == 88);
     assert!(mem::offset_of!(MaskParams, corner_smoothing) == 104);
+    assert!(mem::offset_of!(MaskParams, dim) == 108);
 };
 
 #[repr(C)]
@@ -2826,6 +2840,7 @@ fn mask_params(layer: LayerEffect, destination_clip: Bounds<ScaledPixels>) -> Ma
         clip: layer.filter.clip,
         corners: layer.filter.corners,
         corner_smoothing: layer.filter.corner_smoothing,
+        dim: 1. - layer.filter.opacity,
     }
 }
 
