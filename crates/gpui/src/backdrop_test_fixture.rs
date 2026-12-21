@@ -549,9 +549,11 @@ fn backdrop_beside_what_it_reaches() -> Case {
 }
 
 /// A layer at `opacity` over a frame that is white on the left and black on the right, holding a
-/// red square and a backdrop across its lower half. A whole layer's backdrop blurs the frame's
-/// edge under it, and a dimmed one blurs only what the layer holds and lands at half strength.
+/// red square up top and another under a backdrop across its lower half. A whole layer's backdrop
+/// blurs the frame's edge under it. A dimmed one blurs only what the layer holds, so the lower
+/// square softens while the frame's edge stays sharp, and the layer lands at half strength.
 fn dimmed_layer_backdrop(opacity: f32) -> Case {
+    let dimmed = opacity < 1.;
     let mut scene = Scene::default();
     scene.insert_primitive(quad(rect(0., 0., 32., 64.), WHITE));
     scene.insert_primitive(quad(rect(32., 0., 32., 64.), BLACK));
@@ -565,14 +567,15 @@ fn dimmed_layer_backdrop(opacity: f32) -> Case {
         },
     );
     scene.insert_primitive(quad(rect(0., 0., 16., 16.), RED));
-    scene.insert_primitive(backdrop(rect(0., 32., 64., 32.), 6., frame()));
+    scene.insert_primitive(quad(rect(6., 40., 12., 16.), RED));
+    scene.insert_primitive(backdrop(rect(0., 32., 64., 32.), 4., frame()));
     scene.pop_filter();
     scene.finish();
-    let name = match opacity < 1. {
+    let name = match dimmed {
         true => "dimmed_layer_backdrop",
         false => "whole_layer_backdrop",
     };
-    Case::new(name, scene, move |image| match opacity < 1. {
+    Case::new(name, scene, move |image| match dimmed {
         true => {
             expect_color(image, 30, 48, WHITE)?;
             expect_color(image, 34, 48, BLACK)?;
@@ -582,6 +585,13 @@ fn dimmed_layer_backdrop(opacity: f32) -> Case {
                 8,
                 "red at half strength over white",
                 |[r, g, b, _]| r > 250 && (118..=138).contains(&g) && (118..=138).contains(&b),
+            )?;
+            expect(
+                image,
+                19,
+                48,
+                "red blurred past its edge at half strength",
+                |[r, g, _, _]| r > 250 && (150..=245).contains(&g),
             )
         }
         false => {
@@ -591,7 +601,14 @@ fn dimmed_layer_backdrop(opacity: f32) -> Case {
             expect(image, 34, 48, "black blurred towards white", |[r, ..]| {
                 r > 25
             })?;
-            expect_color(image, 8, 8, RED)
+            expect_color(image, 8, 8, RED)?;
+            expect(
+                image,
+                19,
+                48,
+                "red blurred past its edge",
+                |[r, g, _, _]| r > 250 && g < 235,
+            )
         }
     })
 }

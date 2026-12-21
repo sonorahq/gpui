@@ -618,6 +618,7 @@ pub trait Styled: Sized {
     /// is part of the faded image rather than a frost that grows over whatever lies below. The
     /// current WebGL renderer does not composite layer filters.
     fn layer_opacity(mut self, opacity: f32) -> Self {
+        assert!(opacity.is_finite(), "layer opacity must be finite");
         self.style().filter.get_or_insert_default().opacity = Some(opacity.clamp(0., 1.));
         self
     }

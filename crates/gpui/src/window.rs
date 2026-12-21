@@ -7132,6 +7132,9 @@ impl Window {
                 "layer translation must be finite"
             );
         }
+        if let Some(opacity) = filter.opacity {
+            assert!(opacity.is_finite(), "layer opacity must be finite");
+        }
         let grows_from = filter.scale_origin;
         let element_bounds = bounds.scale(scale_factor);
         // An unclipped layer leaves its clip empty, so siblings with the same effects still
