@@ -609,8 +609,43 @@ struct Momentum {
     speed: f32,
     started_at: Instant,
     duration: Duration,
-    /// Distance already emitted along `direction`, in pixels.
+    /// How far along `direction` the curve has carried the fling, in pixels. It never goes back.
     emitted_distance: f32,
+    /// How far the steps handed out so far have moved the content, in pixels.
+    emitted: Point<Pixels>,
+}
+
+impl Momentum {
+    /// Advances the fling to `now`, returning the step to scroll by and whether the fling has
+    /// ended. Steps move whole device pixels at `scale_factor`, since scrolled content is painted
+    /// on whole device pixels and a smaller step would draw the same frame again, so a slow tail
+    /// returns zero on most frames. The last step carries the remainder, so the fling still
+    /// covers its whole distance.
+    fn advance(
+        &mut self,
+        physics: ScrollPhysics,
+        now: Instant,
+        scale_factor: f32,
+    ) -> (Point<Pixels>, bool) {
+        let elapsed = now.duration_since(self.started_at);
+        // Prediction overshoot can start momentum ahead of its curve. Hold
+        // that position until the curve catches up instead of stepping back.
+        self.emitted_distance = self
+            .emitted_distance
+            .max(physics.fling_distance(self.speed, elapsed));
+        let ended = elapsed >= self.duration;
+        let target = point(
+            px(self.direction.x * self.emitted_distance),
+            px(self.direction.y * self.emitted_distance),
+        );
+        let step = match ended {
+            true => target - self.emitted,
+            false => (target - self.emitted)
+                .map(|axis| px((f32::from(axis) * scale_factor).trunc() / scale_factor)),
+        };
+        self.emitted += step;
+        (step, ended)
+    }
 }
 
 impl TouchGestureRecognizer {
@@ -884,6 +919,10 @@ impl TouchGestureRecognizer {
                                 started_at: now,
                                 duration,
                                 emitted_distance,
+                                emitted: point(
+                                    px(direction.x * emitted_distance),
+                                    px(direction.y * emitted_distance),
+                                ),
                             });
                         }
                     }
@@ -1027,43 +1066,35 @@ impl TouchGestureRecognizer {
         self.momentum.is_some()
     }
 
-    /// Advances post-fling momentum by one frame, returning the scroll step
-    /// to dispatch, or `None` when no momentum is in progress. The final step
-    /// carries [`TouchPhase::Ended`] to close the synthetic scroll stream.
-    pub(crate) fn tick_momentum(&mut self) -> Option<RecognizedTouchGesture> {
-        self.tick_momentum_at(Instant::now())
+    /// Advances post-fling momentum by one frame, returning the scroll step to dispatch. It is
+    /// `None` when no momentum is in progress, and on frames where the fling has not moved a
+    /// whole device pixel at `scale_factor` yet, which the window keeps ticking through. The final
+    /// step carries [`TouchPhase::Ended`] to close the synthetic scroll stream.
+    pub(crate) fn tick_momentum(&mut self, scale_factor: f32) -> Option<RecognizedTouchGesture> {
+        self.tick_momentum_at(Instant::now(), scale_factor)
     }
 
-    fn tick_momentum_at(&mut self, now: Instant) -> Option<RecognizedTouchGesture> {
+    fn tick_momentum_at(
+        &mut self,
+        now: Instant,
+        scale_factor: f32,
+    ) -> Option<RecognizedTouchGesture> {
         let momentum = self.momentum.as_mut()?;
-        let elapsed = now.duration_since(momentum.started_at);
-        let distance = self
-            .tuning
-            .scroll_physics
-            .fling_distance(momentum.speed, elapsed);
-        // Prediction overshoot can start momentum ahead of its curve. Hold
-        // that position until the curve catches up instead of stepping back.
-        let step = (distance - momentum.emitted_distance).max(0.);
-        momentum.emitted_distance = momentum.emitted_distance.max(distance);
-        let delta = point(
-            px(momentum.direction.x * step),
-            px(momentum.direction.y * step),
-        );
+        let (delta, ended) = momentum.advance(self.tuning.scroll_physics, now, scale_factor);
         let position = momentum.position;
-        if elapsed >= momentum.duration {
-            self.momentum = None;
-            Some(RecognizedTouchGesture::Scroll(scroll_event(
-                position,
-                delta,
-                TouchPhase::Ended,
-            )))
-        } else {
-            Some(RecognizedTouchGesture::Scroll(scroll_event(
-                position,
-                delta,
-                TouchPhase::Moved,
-            )))
-        }
+        let touch_phase = match ended {
+            true => {
+                self.momentum = None;
+                TouchPhase::Ended
+            }
+            false if delta == Point::default() => return None,
+            false => TouchPhase::Moved,
+        };
+        Some(RecognizedTouchGesture::Scroll(scroll_event(
+            position,
+            delta,
+            touch_phase,
+        )))
     }
 }
 
@@ -1160,6 +1191,7 @@ impl ScrollCoast {
                     started_at: now,
                     duration,
                     emitted_distance: 0.,
+                    emitted: Point::default(),
                 });
             }
             TouchPhase::Cancelled => self.stop(),
@@ -1176,27 +1208,32 @@ impl ScrollCoast {
         self.momentum.is_some()
     }
 
-    /// Advances the coast by one frame, returning the scroll step to dispatch at `position`, or
-    /// `None` when none is in progress. The final step carries [`TouchPhase::Ended`].
-    pub(crate) fn tick(&mut self, position: Point<Pixels>) -> Option<ScrollEvent> {
-        self.tick_at(position, Instant::now())
+    /// Advances the coast by one frame, returning the scroll step to dispatch at `position`. It is
+    /// `None` when no coast is in progress, and on frames where the coast has not moved a whole
+    /// device pixel at `scale_factor` yet, which the window keeps ticking through. The final step
+    /// carries [`TouchPhase::Ended`].
+    pub(crate) fn tick(
+        &mut self,
+        position: Point<Pixels>,
+        scale_factor: f32,
+    ) -> Option<ScrollEvent> {
+        self.tick_at(position, Instant::now(), scale_factor)
     }
 
-    fn tick_at(&mut self, position: Point<Pixels>, now: Instant) -> Option<ScrollEvent> {
+    fn tick_at(
+        &mut self,
+        position: Point<Pixels>,
+        now: Instant,
+        scale_factor: f32,
+    ) -> Option<ScrollEvent> {
         let momentum = self.momentum.as_mut()?;
-        let elapsed = now.duration_since(momentum.started_at);
-        let distance = TOUCHPAD_PHYSICS.fling_distance(momentum.speed, elapsed);
-        let step = (distance - momentum.emitted_distance).max(0.);
-        momentum.emitted_distance = momentum.emitted_distance.max(distance);
-        let delta = point(
-            px(momentum.direction.x * step),
-            px(momentum.direction.y * step),
-        );
-        let touch_phase = match elapsed >= momentum.duration {
+        let (delta, ended) = momentum.advance(TOUCHPAD_PHYSICS, now, scale_factor);
+        let touch_phase = match ended {
             true => {
                 self.momentum = None;
                 TouchPhase::Ended
             }
+            false if delta == Point::default() => return None,
             false => TouchPhase::Moved,
         };
         Some(ScrollEvent {
@@ -1736,7 +1773,7 @@ mod tests {
             assert!(recognizer.has_momentum());
             let mut tick = now + Duration::from_millis(91);
             while recognizer.has_momentum() {
-                if let Some(gesture) = recognizer.tick_momentum_at(tick) {
+                if let Some(gesture) = recognizer.tick_momentum_at(tick, 1.) {
                     drain(&[gesture], use_prediction);
                 }
                 tick += Duration::from_millis(16);
@@ -1776,7 +1813,7 @@ mod tests {
         assert!(recognizer.has_momentum());
 
         let tick = now + Duration::from_millis(6 * 16 + 16);
-        let recognized = recognizer.tick_momentum_at(tick);
+        let recognized = recognizer.tick_momentum_at(tick, 1.);
         let Some(RecognizedTouchGesture::Scroll(scroll)) = recognized else {
             panic!("expected momentum scroll, got {recognized:?}");
         };
@@ -1800,13 +1837,14 @@ mod tests {
             time += Duration::from_millis(16);
             ticks += 1;
             assert!(ticks < 1000, "momentum never stopped");
-            if let Some(RecognizedTouchGesture::Scroll(scroll)) = recognizer.tick_momentum_at(time)
+            if let Some(RecognizedTouchGesture::Scroll(scroll)) =
+                recognizer.tick_momentum_at(time, 1.)
             {
                 last_phase = scroll.touch_phase;
             }
         }
         assert_eq!(last_phase, TouchPhase::Ended);
-        assert!(recognizer.tick_momentum_at(time).is_none());
+        assert!(recognizer.tick_momentum_at(time, 1.).is_none());
     }
 
     #[test]
@@ -1840,7 +1878,8 @@ mod tests {
         let mut time = now + Duration::from_millis(6 * 16);
         while recognizer.has_momentum() {
             time += Duration::from_millis(16);
-            if let Some(RecognizedTouchGesture::Scroll(scroll)) = recognizer.tick_momentum_at(time)
+            if let Some(RecognizedTouchGesture::Scroll(scroll)) =
+                recognizer.tick_momentum_at(time, 1.)
             {
                 let delta = scroll.delta.pixel_delta(px(16.));
                 assert_eq!(delta.x, px(0.));
@@ -2186,7 +2225,7 @@ mod tests {
                 guard += 1;
                 assert!(guard < 10_000, "momentum never stopped");
                 if let Some(RecognizedTouchGesture::Scroll(scroll)) =
-                    recognizer.tick_momentum_at(time)
+                    recognizer.tick_momentum_at(time, 1.)
                 {
                     total += f32::from(scroll.delta.pixel_delta(px(16.)).y);
                 }
@@ -2495,7 +2534,7 @@ mod tests {
 
             // A slider under the pointer reads the coast the way it read the fingers.
             let step = coast
-                .tick_at(position, lift + Duration::from_millis(16))
+                .tick_at(position, lift + Duration::from_millis(16), 1.)
                 .expect("the coast moves");
             assert_eq!(step.inverted, inverted);
             assert!(step.delta.pixel_delta(px(1.)).y < Pixels::ZERO);
@@ -2507,5 +2546,72 @@ mod tests {
             );
             assert!(!coast.has_momentum());
         }
+    }
+
+    #[test]
+    fn touchpad_coast_steps_whole_device_pixels_and_rests_where_a_stalled_frame_does() {
+        let position = point(px(10.), px(10.));
+        let scale_factor = 1.25;
+        let coast_ticked_every = |frame: Duration| {
+            let fingers = |touch_phase, y: f32| ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(px(0.), px(y))),
+                touch_phase,
+                ..ScrollEvent::default()
+            };
+            let mut coast = ScrollCoast::new();
+            let now = Instant::now();
+            coast.observe_at(&fingers(TouchPhase::Started, -20.), now);
+            for step in 1..=6 {
+                coast.observe_at(
+                    &fingers(TouchPhase::Moved, -40.),
+                    now + Duration::from_millis(step * 8),
+                );
+            }
+            let lift = now + Duration::from_millis(56);
+            coast.observe_at(&fingers(TouchPhase::Ended, 0.), lift);
+            let mut steps = Vec::new();
+            let mut ticks = 0;
+            while coast.has_momentum() {
+                ticks += 1;
+                assert!(ticks < 10_000, "the coast never stopped");
+                if let Some(step) = coast.tick_at(position, lift + frame * ticks, scale_factor) {
+                    steps.push(step);
+                }
+            }
+            (steps, ticks as usize)
+        };
+        let travel = |steps: &[ScrollEvent]| -> f32 {
+            steps
+                .iter()
+                .map(|step| f32::from(step.delta.pixel_delta(px(1.)).y))
+                .sum()
+        };
+
+        let (steps, ticks) = coast_ticked_every(Duration::from_micros(5556));
+        let (last, moved) = steps.split_last().expect("the coast moves");
+        assert_eq!(last.touch_phase, TouchPhase::Ended);
+        for step in moved {
+            assert_eq!(step.touch_phase, TouchPhase::Moved);
+            let device = f32::from(step.delta.pixel_delta(px(1.)).y) * scale_factor;
+            assert!(
+                device <= -1. && (device - device.round()).abs() < 1e-3,
+                "a step of {device} device pixels"
+            );
+        }
+        // The slow tail moves less than a device pixel a frame, so it skips frames.
+        assert!(
+            steps.len() < ticks,
+            "{} steps in {ticks} ticks",
+            steps.len()
+        );
+
+        let (stalled, _) = coast_ticked_every(Duration::from_secs(60));
+        assert!(
+            (travel(&steps) - travel(&stalled)).abs() < 0.01,
+            "rested at {} rather than {}",
+            travel(&steps),
+            travel(&stalled)
+        );
     }
 }
