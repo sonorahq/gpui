@@ -45,7 +45,7 @@ use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1, ext_background_effect_surface_v1,
 };
 use wayland_protocols::wp::pointer_gestures::zv1::client::{
-    zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
+    zwp_pointer_gesture_hold_v1, zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
 };
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
     self, ZwpPrimarySelectionOfferV1,
@@ -372,6 +372,7 @@ pub(crate) struct WaylandClientState {
     wl_pointer: Option<wl_pointer::WlPointer>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
+    hold_gesture: Option<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1>,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     data_device: Option<wl_data_device::WlDataDevice>,
@@ -415,6 +416,12 @@ pub(crate) struct WaylandClientState {
     finger_scroll: bool,
     /// Whether the frame being gathered carries the `axis_stop` that ends a finger scroll.
     finger_scroll_stopped: bool,
+    /// Whether fingers rest on the touchpad without having scrolled yet, which began a finger
+    /// scroll that the end of the hold closes unless an axis event took it over.
+    finger_hold: bool,
+    /// Whether the frame being gathered scrolls against the motion on the device, as
+    /// `axis_relative_direction` says under natural scrolling.
+    scroll_inverted: bool,
     enter_token: Option<()>,
     button_pressed: Option<MouseButton>,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
@@ -1103,6 +1110,7 @@ impl WaylandConnection {
             wl_keyboard: None,
             pinch_gesture: None,
             pinch_scale: 1.0,
+            hold_gesture: None,
             cursor_shape_device: None,
             data_device,
             primary_selection,
@@ -1152,6 +1160,8 @@ impl WaylandConnection {
             scroll_event_received: false,
             finger_scroll: false,
             finger_scroll_stopped: false,
+            finger_hold: false,
+            scroll_inverted: false,
             axis_source: AxisSource::Wheel,
             mouse_location: None,
             continuous_scroll_delta: None,
@@ -2084,6 +2094,10 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
             }
             if capabilities.contains(wl_seat::Capability::Pointer) {
                 let pointer = seat.get_pointer(qh, ());
+                // A scroll or hold of the old pointer never ends, so the new one starts afresh.
+                state.finger_scroll = false;
+                state.finger_scroll_stopped = false;
+                state.finger_hold = false;
 
                 if let Some(cursor_shape_device) = state.cursor_shape_device.take() {
                     cursor_shape_device.destroy();
@@ -2100,6 +2114,16 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                         gesture_manager.get_pinch_gesture(&pointer, qh, ())
                     },
                 );
+
+                if let Some(hold_gesture) = state.hold_gesture.take() {
+                    hold_gesture.destroy();
+                }
+                state.hold_gesture = state
+                    .globals
+                    .gesture_manager
+                    .as_ref()
+                    .filter(|gesture_manager| gesture_manager.version() >= 3)
+                    .map(|gesture_manager| gesture_manager.get_hold_gesture(&pointer, qh, ()));
 
                 if let Some(wl_pointer) = &state.wl_pointer {
                     wl_pointer.release();
@@ -2552,6 +2576,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.cursor_hidden_window = None;
                     state.finger_scroll = false;
                     state.finger_scroll_stopped = false;
+                    state.finger_hold = false;
 
                     drop(state);
                     focused_window.handle_input(input);
@@ -2724,6 +2749,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 if state.axis_source == AxisSource::Wheel {
                     return;
                 }
+                // Fingers that rested before they scrolled carry their hold on as the scroll.
+                state.finger_hold = false;
                 let axis = if state.modifiers.shift {
                     wl_pointer::Axis::HorizontalScroll
                 } else {
@@ -2738,7 +2765,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 let scroll_delta = state
                     .continuous_scroll_delta
                     .get_or_insert(point(px(0.0), px(0.0)));
-                let modifier = 3.0;
+                // Pixels a page scrolls for each unit of travel a touchpad reports.
+                let modifier = 4.5;
                 match axis {
                     wl_pointer::Axis::VerticalScroll => {
                         scroll_delta.y += px(value as f32 * modifier * axis_modifier);
@@ -2804,6 +2832,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     _ => unreachable!(),
                 }
             }
+            wl_pointer::Event::AxisRelativeDirection {
+                direction: WEnum::Value(direction),
+                ..
+            } => {
+                state.scroll_inverted |= direction == wl_pointer::AxisRelativeDirection::Inverted;
+            }
             wl_pointer::Event::AxisStop { .. } => {
                 if state.finger_scroll {
                     state.scroll_event_received = true;
@@ -2811,6 +2845,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Frame => {
+                let inverted = std::mem::take(&mut state.scroll_inverted);
                 if state.scroll_event_received {
                     state.scroll_event_received = false;
                     let continuous = state.continuous_scroll_delta.take();
@@ -2840,6 +2875,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                             modifiers,
                             touch_phase,
                             source: ScrollSource::Pointer,
+                            inverted,
                         }));
                     } else if let Some(discrete) = discrete {
                         inputs.push(PlatformInput::Scroll(ScrollEvent {
@@ -2848,6 +2884,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                             modifiers,
                             touch_phase: TouchPhase::Moved,
                             source: ScrollSource::Pointer,
+                            inverted,
                         }));
                     }
                     if stopped && state.finger_scroll {
@@ -2858,6 +2895,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                             modifiers,
                             touch_phase: TouchPhase::Ended,
                             source: ScrollSource::Pointer,
+                            inverted,
                         }));
                     }
                     drop(state);
@@ -2953,6 +2991,53 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
             }
             _ => {}
         }
+    }
+}
+
+impl Dispatch<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1, ()> for WaylandClientStatePtr {
+    /// Turns fingers resting on the touchpad into the start of a finger scroll, the way macOS
+    /// reports fingers that may begin one, so resting them catches a coast. One finger rests on
+    /// the touchpad to move the pointer too, so only two or more count.
+    fn event(
+        this: &mut Self,
+        _: &zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1,
+        event: <zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        let (Some(window), Some(position)) =
+            (state.mouse_focused_window.clone(), state.mouse_location)
+        else {
+            return;
+        };
+        let touch_phase = match event {
+            zwp_pointer_gesture_hold_v1::Event::Begin { fingers, .. }
+                if fingers >= 2 && !state.finger_scroll =>
+            {
+                state.finger_scroll = true;
+                state.finger_hold = true;
+                TouchPhase::Started
+            }
+            zwp_pointer_gesture_hold_v1::Event::End { .. } if state.finger_hold => {
+                state.finger_scroll = false;
+                state.finger_hold = false;
+                TouchPhase::Ended
+            }
+            _ => return,
+        };
+        let input = PlatformInput::Scroll(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+            modifiers: state.modifiers,
+            touch_phase,
+            source: ScrollSource::Pointer,
+            inverted: false,
+        });
+        drop(state);
+        window.handle_input(input);
     }
 }
 

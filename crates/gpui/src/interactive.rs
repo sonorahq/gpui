@@ -535,6 +535,15 @@ pub struct ScrollEvent {
 
     /// The kind of input that produced this scroll.
     pub source: ScrollSource,
+
+    /// Whether `delta` runs against the motion on the device, as under natural
+    /// scrolling, where fingers moving up give a delta that scrolls toward the
+    /// end. A control that should move with the fingers, such as a slider,
+    /// negates the delta when this is set. Touch pans always set it, since the
+    /// content follows the finger. macOS and Wayland compositors that send
+    /// `wl_pointer.axis_relative_direction` report it for pointer devices;
+    /// elsewhere it stays false.
+    pub inverted: bool,
 }
 
 /// The former name of [`ScrollEvent`].

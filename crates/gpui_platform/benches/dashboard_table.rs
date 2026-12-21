@@ -295,6 +295,7 @@ fn table(scenario: &Scenario, cx: &mut BenchAppContext) {
                     modifiers: Modifiers::default(),
                     touch_phase: Default::default(),
                     source: Default::default(),
+                    inverted: false,
                 }),
                 cx,
             );
