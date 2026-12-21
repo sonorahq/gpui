@@ -2320,6 +2320,9 @@ pub struct Filter {
     pub corners: Corners<ScaledPixels>,
     /// How far the corners of `clip` are smoothed towards a squircle, from 0 to 1, as on a quad.
     pub corner_smoothing: f32,
+    /// How much of the layer lands in the frame, from 0 to 1. Below 1 the layer fades as one
+    /// image and a backdrop inside it blurs only what the layer holds.
+    pub opacity: f32,
 }
 
 /// The widest blur, as a standard deviation in scaled pixels, that runs as a gaussian at full
@@ -2471,6 +2474,7 @@ impl Default for Filter {
             clip: Bounds::default(),
             corners: Corners::default(),
             corner_smoothing: 0.0,
+            opacity: 1.0,
         }
     }
 }
@@ -2489,9 +2493,17 @@ impl Filter {
             || self.corners.bottom_left.0 > 0.
     }
 
-    /// Whether the layer goes back through a mask, for an edge fade or rounded corners.
+    /// Whether the layer goes back through a mask, for an edge fade, rounded corners or an
+    /// opacity.
     pub fn masks(&self) -> bool {
-        self.fades() || self.rounds()
+        self.fades() || self.rounds() || self.dims()
+    }
+
+    /// Whether the layer lands at less than full opacity. Such a layer is a backdrop root: a
+    /// backdrop inside it blurs what the layer holds and nothing painted under the layer, so the
+    /// blur fades in and out with the rest of it.
+    pub fn dims(&self) -> bool {
+        self.opacity < 1.
     }
 
     /// Whether the layer has to go through the blur passes.

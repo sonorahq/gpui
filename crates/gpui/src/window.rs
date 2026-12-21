@@ -7157,6 +7157,7 @@ impl Window {
             translate: filter.translate.map_or_else(Point::default, |translation| {
                 translation.scale(scale_factor)
             }),
+            opacity: filter.opacity.map_or(1., |opacity| opacity.clamp(0., 1.)),
         };
         if filter.is_noop() {
             return f(self);

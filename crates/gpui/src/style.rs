@@ -530,6 +530,8 @@ pub struct LayerFilter {
     /// Clip the layer to the element's bounds and its rounded corners. An element without
     /// rounded corners paints as it would without the layer.
     pub clip_corners: bool,
+    /// Fade the layer as one composited image to this opacity, from 0 to 1.
+    pub opacity: Option<f32>,
 }
 
 impl LayerFilter {
@@ -541,6 +543,7 @@ impl LayerFilter {
             && self.fade_left.is_none()
             && self.fade_right.is_none()
             && !self.clip_corners
+            && self.opacity.is_none_or(|opacity| opacity >= 1.0)
             && self.scale.is_none_or(|scale| scale == 1.0)
             && self
                 .translate

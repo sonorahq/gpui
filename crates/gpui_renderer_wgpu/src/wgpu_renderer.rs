@@ -329,8 +329,9 @@ struct MaskParams {
     corners: [f32; 4],
     /// How far the corners of `clip` are smoothed towards a squircle.
     corner_smoothing: f32,
-    /// Puts `texture_origin` on the eight byte boundary the shader reads it at.
-    pad_texture: f32,
+    /// How much of the layer its opacity takes away, so params left zeroed keep a layer whole.
+    /// It also puts `texture_origin` on the eight byte boundary the shader reads it at.
+    dim: f32,
     /// Where the sampled texture starts in the frame, in device pixels.
     texture_origin: [f32; 2],
     /// The size of the sampled texture in texels: the frame's for a layer's own target, the
@@ -2017,12 +2018,15 @@ impl WgpuRendererCore {
     }
 
     /// Flattens open layers in source coordinates so nested backdrops can sample their ancestors.
-    /// The original targets stay unchanged for their eventual filtered composites.
+    /// The original targets stay unchanged for their eventual filtered composites. `root` is the
+    /// depth of the innermost open layer that dims, a backdrop root, and the flattening starts
+    /// there instead of at the frame, so nothing under that layer reaches the blur.
     fn backdrop_source(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         frame: &wgpu::TextureView,
         depth: usize,
+        root: Option<usize>,
         clip: Option<Bounds<ScaledPixels>>,
         instance_offset: &mut u64,
     ) -> Result<wgpu::TextureView> {
@@ -2042,8 +2046,12 @@ impl WgpuRendererCore {
                 ..Default::default()
             },
         )?;
-        let mut sources = vec![frame.clone()];
-        sources.extend((0..depth).map(|level| self.filter_view(FilterTarget::Layer(level))));
+        let mut sources = Vec::with_capacity(depth + 1);
+        if root.is_none() {
+            sources.push(frame.clone());
+        }
+        let from = root.unwrap_or(0);
+        sources.extend((from..depth).map(|level| self.filter_view(FilterTarget::Layer(level))));
         let clip = clip.unwrap_or_else(|| {
             Bounds::new(
                 point(ScaledPixels(0.), ScaledPixels(0.)),
@@ -3430,10 +3438,14 @@ impl WgpuRendererCore {
                             continue;
                         }
                         drop(pass);
+                        let root = stack
+                            .iter()
+                            .rposition(|index| scene.effects[*index].filter.dims());
                         let source = self.backdrop_source(
                             &mut encoder,
                             &main_view,
                             stack.len(),
+                            root,
                             clip.map(|clip| clip.dilate(margin)),
                             &mut instance_offset,
                         )?;
@@ -6351,7 +6363,7 @@ fn mask_params(
             layer.filter.corners.bottom_left.0,
         ],
         corner_smoothing: layer.filter.corner_smoothing,
-        pad_texture: 0.,
+        dim: 1. - layer.filter.opacity,
         texture_origin: [0., 0.],
         texture_size: [frame_size.0 as f32, frame_size.1 as f32],
     }
@@ -6998,6 +7010,66 @@ mod tests {
         scene
     }
 
+    /// A layer with an opacity is a backdrop root: a backdrop inside it blurs only what the layer
+    /// holds, so what lies under the layer stays sharp, and the layer lands at its opacity.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_backdrop_inside_a_dimmed_layer_blurs_only_the_layer() -> anyhow::Result<()> {
+        let size = device_size(120, 80);
+        let frame = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: gpui::size(ScaledPixels(120.), ScaledPixels(80.)),
+        };
+        let glass = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(40.)),
+            size: gpui::size(ScaledPixels(120.), ScaledPixels(40.)),
+        };
+        let scene = |opacity: f32| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 60.0, 80.0, gpui::white()));
+            scene.insert_primitive(solid_quad(60.0, 0.0, 60.0, 80.0, gpui::black()));
+            let filter = gpui::Filter {
+                opacity,
+                ..Default::default()
+            };
+            scene.push_filter(frame, frame.center(), frame, filter);
+            scene.insert_primitive(solid_quad(0.0, 0.0, 30.0, 30.0, gpui::red()));
+            scene.insert_primitive(gpui::Backdrop {
+                blur: 12.,
+                opacity: 1.,
+                bounds: glass,
+                content_mask: ContentMask { bounds: glass },
+                saturation: 1.,
+                ..Default::default()
+            });
+            scene.pop_filter();
+            scene.finish();
+            scene
+        };
+        let mut renderer = WgpuHeadlessRenderer::with_alpha_mode(wgpu::CompositeAlphaMode::Opaque)?;
+        let whole = renderer.render_scene_to_image(&scene(1.), size)?;
+        let dimmed = renderer.render_scene_to_image(&scene(0.5), size)?;
+        // Beside the edge under the glass, a backdrop that reads the frame blurs white into black.
+        let beside = |image: &image::RgbaImage| image.get_pixel(58, 60).0[0];
+        assert!(
+            beside(&whole) < 230,
+            "the whole layer blurs what lies under it"
+        );
+        assert_eq!(
+            beside(&dimmed),
+            255,
+            "the dimmed layer leaves what lies under it alone"
+        );
+        // The red square lands halfway over the white under it.
+        let square = dimmed.get_pixel(10, 10).0;
+        assert_eq!(square[0], 255);
+        assert!(
+            (120..=136).contains(&square[1]),
+            "the dimmed layer lands at half opacity, got {square:?}"
+        );
+        Ok(())
+    }
+
     /// A frame that asks for coarse backdrops blurs a wide backdrop a level shallower on a hardware
     /// adapter's path, and the glass still looks like the full blur.
     #[cfg(target_os = "linux")]
@@ -7463,6 +7535,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(MaskParams, clip), 72);
         assert_eq!(std::mem::offset_of!(MaskParams, corners), 88);
         assert_eq!(std::mem::offset_of!(MaskParams, corner_smoothing), 104);
+        assert_eq!(std::mem::offset_of!(MaskParams, dim), 108);
         assert_eq!(std::mem::offset_of!(MaskParams, texture_origin), 112);
         assert_eq!(std::mem::offset_of!(MaskParams, texture_size), 120);
     }
