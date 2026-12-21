@@ -456,12 +456,11 @@ impl A11y {
     }
 
     /// Clear per-frame state and push the root node to start a new frame.
-    pub(crate) fn begin_frame(&mut self, root_bounds: accesskit::Rect) {
+    pub(crate) fn begin_frame(&mut self) {
         self.focus_ids.clear();
         self.node_bounds.clear();
         self.focus_log.clear();
-        self.nodes
-            .begin_frame(self.window_title.as_ref(), root_bounds);
+        self.nodes.begin_frame(self.window_title.as_ref());
     }
 
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter. The nodes and
@@ -469,9 +468,11 @@ impl A11y {
     /// on the frame after.
     pub(crate) fn end_frame(
         &mut self,
+        root_bounds: accesskit::Rect,
         frame: debug::FrameDebugInfo,
         next_frame: &mut A11yFrame,
     ) -> TreeUpdate {
+        self.nodes.set_root_bounds(root_bounds);
         let update = self.nodes.finalize();
         self.debug.capture(
             &update,
@@ -697,7 +698,7 @@ impl A11yNodeBuilder {
     }
 
     /// Push the root node to start a new frame.
-    fn begin_frame(&mut self, window_title: Option<&SharedString>, root_bounds: accesskit::Rect) {
+    fn begin_frame(&mut self, window_title: Option<&SharedString>) {
         self.all_nodes.clear();
         self.ids_stack.clear();
         self.nodes_stack.clear();
@@ -705,7 +706,6 @@ impl A11yNodeBuilder {
         #[cfg(debug_assertions)]
         self.node_info.clear();
         let mut root_node = accesskit::Node::new(accesskit::Role::Window);
-        root_node.set_bounds(root_bounds);
         if let Some(title) = window_title {
             root_node.set_label(title.to_string());
         }
@@ -714,6 +714,13 @@ impl A11yNodeBuilder {
         self.nodes_stack.push((root_node, None));
         self.focus = None;
         self.active_descendant = None;
+    }
+
+    /// Sets the root node's device-pixel bounds before [`Self::finalize`] pops it.
+    fn set_root_bounds(&mut self, root_bounds: accesskit::Rect) {
+        if let Some((root, _)) = self.nodes_stack.first_mut() {
+            root.set_bounds(root_bounds);
+        }
     }
 
     /// Returns whether a node with the given ID has been pushed in this frame.
@@ -892,23 +899,22 @@ mod tests {
 
     fn new_builder() -> A11yNodeBuilder {
         let mut builder = A11yNodeBuilder::new();
-        builder.begin_frame(None, accesskit::Rect::default());
+        builder.begin_frame(None);
         builder
     }
 
     fn new_a11y() -> A11y {
         let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
-        a11y.begin_frame(accesskit::Rect::default());
+        a11y.begin_frame();
         a11y
     }
 
     #[test]
     fn root_node_carries_frame_bounds() {
         let bounds = accesskit::Rect::new(12.0, 12.0, 954.0, 1036.0);
-        let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
-        a11y.begin_frame(bounds);
+        let mut a11y = new_a11y();
 
-        let update = a11y.end_frame(Default::default(), &mut Default::default());
+        let update = a11y.end_frame(bounds, Default::default(), &mut Default::default());
         let root = update
             .nodes
             .iter()
@@ -1158,7 +1164,11 @@ mod tests {
         a11y.nodes.pop(); // c
         a11y.nodes.pop(); // b
 
-        let update = a11y.end_frame(Default::default(), &mut Default::default());
+        let update = a11y.end_frame(
+            accesskit::Rect::default(),
+            Default::default(),
+            &mut Default::default(),
+        );
         assert_eq!(update.focus, a);
     }
 }

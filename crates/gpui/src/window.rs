@@ -2445,10 +2445,6 @@ impl Window {
         #[cfg(not(target_family = "wasm"))]
         if !accessibility_force_disabled {
             let mut initial_root_node = accesskit::Node::new(accesskit::Role::Window);
-            initial_root_node.set_bounds(a11y::device_rect(
-                Bounds::new(Point::default(), platform_window.content_size()),
-                platform_window.scale_factor(),
-            ));
             if let Some(title) = &initial_window_title {
                 initial_root_node.set_label(title.to_string());
             }
@@ -5348,7 +5344,7 @@ impl Window {
 
         self.a11y.sync_active_flag();
         if self.a11y.is_active() {
-            self.a11y.begin_frame(self.a11y_root_bounds());
+            self.a11y.begin_frame();
         }
 
         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
@@ -5482,7 +5478,11 @@ impl Window {
                 tab_stop_count: self.next_frame.tab_stops.tab_stop_count(),
             };
             // clear the builder state regardless
-            let tree_update = self.a11y.end_frame(frame_info, &mut self.next_frame.a11y);
+            let tree_update = self.a11y.end_frame(
+                self.a11y_root_bounds(),
+                frame_info,
+                &mut self.next_frame.a11y,
+            );
 
             if should_send_a11y_update {
                 log::debug!(
