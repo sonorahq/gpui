@@ -2505,6 +2505,7 @@ impl Window {
                     })
                 },
             });
+            platform_window.a11y_update_window_bounds();
 
             // A11y can be activated at any time, and so we cannot compute a
             // correct `TreeUpdate` on-demand. When this happens, we return a
@@ -3976,6 +3977,7 @@ impl Window {
             }
         }
         self.viewport_size = self.platform_window.content_size() / self.zoom;
+        self.platform_window.a11y_update_window_bounds();
         cx.sync_window_update_display(self);
         self.mouse_position = self.platform_window.mouse_position() / self.zoom;
 
@@ -5475,7 +5477,11 @@ impl Window {
                 tab_stop_count: self.next_frame.tab_stops.tab_stop_count(),
             };
             // clear the builder state regardless
-            let tree_update = self.a11y.end_frame(frame_info, &mut self.next_frame.a11y);
+            let tree_update = self.a11y.end_frame(
+                self.a11y_root_bounds(),
+                frame_info,
+                &mut self.next_frame.a11y,
+            );
 
             if should_send_a11y_update {
                 log::debug!(
@@ -10238,6 +10244,16 @@ impl Window {
     /// with the window, for others it's just a simple global function call.
     pub fn play_system_bell(&self) {
         self.platform_window.play_system_bell()
+    }
+
+    /// Returns the window's visible geometry in device pixels for the root accessibility node.
+    fn a11y_root_bounds(&self) -> accesskit::Rect {
+        a11y::root_bounds(
+            self.viewport_size,
+            self.window_decorations(),
+            self.client_inset,
+            self.scale_factor,
+        )
     }
 
     /// Returns whether accessibility support is enabled for this window.
