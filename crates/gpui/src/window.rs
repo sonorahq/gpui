@@ -4226,7 +4226,6 @@ impl Window {
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
         self.platform_window.set_client_inset(inset * self.zoom);
-        self.platform_window.a11y_update_window_bounds();
     }
 
     /// Sets the client-drawn corner radii so platform effects can match the window's shape.
@@ -10249,23 +10248,12 @@ impl Window {
 
     /// Returns the window's visible geometry in device pixels for the root accessibility node.
     fn a11y_root_bounds(&self) -> accesskit::Rect {
-        let mut bounds = Bounds::new(Point::default(), self.viewport_size);
-        if let (Decorations::Client { tiling }, Some(inset)) =
-            (self.window_decorations(), self.client_inset)
-        {
-            let left = if tiling.left { px(0.) } else { inset };
-            let right = if tiling.right { px(0.) } else { inset };
-            let top = if tiling.top { px(0.) } else { inset };
-            let bottom = if tiling.bottom { px(0.) } else { inset };
-            bounds = Bounds::new(
-                point(left, top),
-                size(
-                    (bounds.size.width - left - right).max(px(0.)),
-                    (bounds.size.height - top - bottom).max(px(0.)),
-                ),
-            );
-        }
-        a11y::device_rect(bounds, self.scale_factor)
+        a11y::root_bounds(
+            self.viewport_size,
+            self.window_decorations(),
+            self.client_inset,
+            self.scale_factor,
+        )
     }
 
     /// Returns whether accessibility support is enabled for this window.
