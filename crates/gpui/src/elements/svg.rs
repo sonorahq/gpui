@@ -391,6 +391,8 @@ mod tests {
 
         cx.update(|app| app.set_file_system(Arc::new(VirtualFiles::default())));
         let (_, mut window) = cx.add_window_view(|_, _| LinkedImage);
+        window.run_until_parked();
+        window.run_frame();
         window.update(|window, _| {
             let sprite = window.rendered_frame.scene.polychrome_sprites[0];
             assert_eq!(
@@ -501,7 +503,7 @@ mod tests {
         let pose_after = move |advance: Duration| {
             cx.executor().advance_clock(advance);
             cx.update(|window, cx| {
-                window.simulate_next_frame(cx);
+                window.run_next_frame_callbacks(cx);
                 window.advance_scene_animations(cx);
                 let sprite = window
                     .rendered_frame

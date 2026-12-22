@@ -5,7 +5,7 @@ use crate::{
     ModifiersChangedEvent, MouseButton, Observation, Pixels, Platform, PlatformHeadlessRenderer,
     PlatformTextSystem, Point, Render, Result, Size, Task, TextSystem, Window, WindowBounds,
     WindowContext, WindowHandle, WindowOptions, WindowVisibility,
-    app::{GpuiMode, test_input},
+    app::test_input,
     platform::{TestPlatform, TestWindow},
 };
 use anyhow::{anyhow, bail};
@@ -22,7 +22,7 @@ pub(super) fn start_test_app(
         .with_shared_assets(assets)
         .with_http_client(http_client::FakeHttpClient::with_404_response())
         .with_quit_mode(crate::QuitMode::Explicit)
-        .run_embedded(|cx| cx.mode = GpuiMode::test())
+        .run_embedded(|_| {})
 }
 
 pub(super) fn test_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
@@ -165,11 +165,6 @@ impl TestAppContext {
         .build()
     }
 
-    /// Skip all drawing operations for the duration of this test.
-    pub fn skip_drawing(&mut self) {
-        self.update(|cx| cx.mode = GpuiMode::Test { skip_drawing: true });
-    }
-
     /// Create a single TestAppContext, for non-multi-client tests
     pub fn single() -> Self {
         Self::builder().build()
@@ -279,7 +274,6 @@ impl TestAppContext {
         let window = self.add_window(build_root_view);
         let view = window.entity(self).unwrap();
         let cx = VisualTestContext::from_window(window.into(), self);
-        cx.run_until_parked();
         (view, cx)
     }
 
@@ -345,12 +339,33 @@ impl TestAppContext {
         self.app.to_async()
     }
 
-    /// Wait until there are no more pending tasks.
+    /// Drain ready tasks without delivering display ticks or advancing time.
     pub fn run_until_parked(&self) {
         self.scheduler.run();
     }
 
-    /// Simulate dispatching an action to the currently focused node in the window.
+    /// Deliver one display tick to each scheduled window in this app.
+    ///
+    /// Returns whether any tick was delivered. This does not drain tasks or advance
+    /// time. Follow-up frames wait for another tick. To target just one window,
+    /// use [`TestWindow::simulate_scheduled_frame`].
+    pub fn run_frame(&self) -> bool {
+        self.platform()
+            .dispatch_pending_frames(|| true, TestWindow::simulate_scheduled_frame)
+    }
+
+    /// Drain ready tasks, deliver one display tick, then drain tasks started by it.
+    ///
+    /// Like [`Self::run_frame`], this ticks only scheduled windows in this app.
+    /// It does not advance virtual time or deliver follow-up frames.
+    pub fn run_until_parked_with_frame(&self) {
+        self.run_until_parked();
+        if self.run_frame() {
+            self.run_until_parked();
+        }
+    }
+
+    /// Redraws a dirty window before dispatching to the focused node, then drains ready tasks.
     #[track_caller]
     pub fn dispatch_action<A>(&mut self, window: AnyWindowHandle, action: A)
     where
@@ -620,7 +635,7 @@ impl VisualTestContext {
     /// Returns `None` in builds without `debug_assertions`, which don't record
     /// selectors; see [`crate::InteractiveElement::debug_selector`].
     pub fn debug_bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
-        self.update(|window, _| window.rendered_frame.debug_bounds.get(selector).copied())
+        self.update(|window, _| window.debug_bounds(selector))
     }
 
     /// Simulates a screen reader connecting to this window.
@@ -630,7 +645,9 @@ impl VisualTestContext {
         self.run_until_parked();
     }
 
-    /// Draw an element to the window. Useful for simulating events or actions
+    /// Deliver pending window work before painting the element so it remains
+    /// the hit-test target for the next simulated event.
+    #[track_caller]
     pub fn draw<E>(
         &mut self,
         origin: Point<Pixels>,
@@ -640,15 +657,20 @@ impl VisualTestContext {
     where
         E: Element,
     {
+        self.platform_window().simulate_scheduled_frame();
         self.update(|window, cx| window.draw_element_for_test(origin, space.into(), f, cx))
     }
 
-    /// Simulate an event from the platform, e.g. a ScrollEvent
-    /// Make sure you've called [VisualTestContext::draw] first!
+    /// Deliver a pending frame before platform input so hit testing uses the
+    /// latest layout. Drain ready tasks after dispatch.
     #[track_caller]
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
-        self.platform_window()
-            .simulate_input(event.to_platform_input());
+        let event = event.to_platform_input();
+        self.platform_window().simulate_scheduled_frame();
+        // The frame callback may close the window.
+        if let Some(window) = self.platform().window(self.window) {
+            window.simulate_input(event);
+        }
         self.run_until_parked();
     }
 

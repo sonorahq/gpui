@@ -1107,7 +1107,7 @@ mod tests {
         )
     }
 
-    fn query_prefers_ime_for_printable_keys(cx: &mut VisualTestContext) -> Option<bool> {
+    fn query_prefers_ime_for_printable_keys(cx: &VisualTestContext) -> Option<bool> {
         let mut platform_window = cx.platform_window();
         let mut input_handler = platform_window.take_input_handler()?;
         let prefers_ime = input_handler.query_prefers_ime_for_printable_keys();
@@ -1530,6 +1530,8 @@ mod tests {
             let count_after_focus_change = *pending_input_changed_count.borrow();
             assert!(count_after_focus_change > *count_after_pending_for_assertion.borrow());
         });
+        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(
             cx.platform_window().text_input_state_changes(),
             [
@@ -2531,6 +2533,8 @@ mod tests {
             window.focus(&test.focus_handle, cx);
             window.activate_window();
         });
+        cx.run_until_parked();
+        cx.run_frame();
         let mut platform = cx.platform_window();
         let mut handler = platform.take_input_handler().unwrap();
         handler.replace_and_mark_text_in_range(None, "", None);
@@ -2584,6 +2588,8 @@ mod tests {
             ]);
         });
 
+        cx.run_until_parked();
+        cx.run_frame();
         let mut platform = cx.platform_window();
         for (key, character) in [
             ("alt-z", "Ω"),
@@ -2631,6 +2637,8 @@ mod tests {
             window.activate_window();
         });
 
+        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(query_prefers_ime_for_printable_keys(cx), Some(true));
         cx.simulate_keystrokes("ctrl-x");
         cx.update(|window, _| assert!(window.has_pending_keystrokes()));

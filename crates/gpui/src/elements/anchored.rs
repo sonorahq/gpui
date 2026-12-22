@@ -502,7 +502,7 @@ mod tests {
         window: WindowHandle<V>,
         cx: &mut TestAppContext,
     ) -> Bounds<Pixels> {
-        cx.run_until_parked();
+        cx.run_frame();
         window
             .update(
                 cx,

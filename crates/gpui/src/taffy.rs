@@ -1889,6 +1889,7 @@ mod tests {
         let mut node_counts = Vec::new();
         for _ in 0..20 {
             root.update(cx, |tree, cx| tree.churn_element_ids(cx));
+            cx.run_frame();
             let node_count = cx
                 .update_window(window.into(), |_, window, cx| {
                     window.draw(cx).clear(cx);

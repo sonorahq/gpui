@@ -13,7 +13,7 @@ use super::{
     TooltipRequest,
     tab_stop::{TabStopMap, TabStopOperation},
 };
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, all(debug_assertions, feature = "test-support")))]
 use crate::{Bounds, Pixels};
 use crate::{
     MonochromeSprite, NativeViewId, Scene, SharedString, WindowControlArea,
@@ -180,7 +180,7 @@ pub(crate) struct FrameRecords {
     window_control_hitboxes: SparseMap<SmallVec<[(u32, (WindowControlArea, HitboxId)); 1]>>,
     native_view_hitboxes: SparseMap<SmallVec<[(u32, (NativeViewId, usize)); 1]>>,
     outer_groups: SparseMap<SmallVec<[OuterGroupBinding; 1]>>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     debug_bounds: SparseMap<Vec<(String, Bounds<Pixels>)>>,
 }
 
@@ -212,7 +212,7 @@ impl Default for FrameRecords {
             window_control_hitboxes: SparseMap::with_hasher(FxBuildHasher),
             native_view_hitboxes: SparseMap::with_hasher(FxBuildHasher),
             outer_groups: SparseMap::with_hasher(FxBuildHasher),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
             debug_bounds: SparseMap::with_hasher(FxBuildHasher),
         }
     }
@@ -498,7 +498,7 @@ impl FrameRecords {
         if !self.outer_groups.is_empty() {
             self.outer_groups.remove(id);
         }
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
         if !self.debug_bounds.is_empty() {
             self.debug_bounds.remove(id);
         }
@@ -1254,7 +1254,7 @@ impl FrameRecords {
         changed
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     pub(crate) fn collect_debug_bounds(
         &self,
         out: &mut gpui_util::collections::FxHashMap<String, Bounds<Pixels>>,

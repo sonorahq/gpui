@@ -817,7 +817,7 @@ mod tests {
                 full,
             })
         });
-        window.run_until_parked();
+        window.run_frame();
         window.update(|window, cx| {
             let tile = window.rendered_frame.scene.polychrome_sprites[0].tile;
             assert_eq!(tile.bounds.size, size(DevicePixels(13), DevicePixels(10)));
@@ -860,7 +860,7 @@ mod tests {
                 full,
             })
         });
-        window.run_until_parked();
+        window.run_frame();
         window.update(|window, cx| {
             let tile = window.rendered_frame.scene.polychrome_sprites[0].tile;
             assert_eq!(tile.bounds.size, size(DevicePixels(1), DevicePixels(8192)));
@@ -892,7 +892,7 @@ mod tests {
                     full,
                 })
             });
-            window.run_until_parked();
+            window.run_frame();
             window.update(|window, cx| {
                 let tile = window.rendered_frame.scene.polychrome_sprites[0].tile;
                 assert_eq!(
@@ -1106,7 +1106,7 @@ mod tests {
                 root.1 = clipped;
                 cx.notify();
             });
-            cx.run_until_parked();
+            cx.run_frame();
             cx.update(|window, _| {
                 assert_eq!(window.has_image_atlas_entry(&image), !clipped);
                 assert_eq!(window.rendered_frame.painted_images.is_empty(), clipped);

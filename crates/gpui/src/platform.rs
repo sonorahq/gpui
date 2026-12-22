@@ -1167,6 +1167,9 @@ pub enum FrameRequestSource {
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 #[expect(missing_docs)]
 pub struct RequestFrameOptions {
+    /// Ignore the inactive-window interval for this tick without forcing presentation.
+    /// Power, thermal and animation limits still apply.
+    pub bypass_inactive_throttling: bool,
     /// Whether a presentation is required.
     pub require_presentation: bool,
     /// Force refresh of all rendering states when true.

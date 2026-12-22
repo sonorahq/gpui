@@ -21,12 +21,15 @@ impl TestAppContext {
         )
     }
 
-    /// Captures the rendered scene without delivering a display tick.
+    /// Delivers one pending frame for this window and captures the rendered scene.
     ///
     /// This does not drain tasks or advance the clock. Call [`Self::run_until_parked`]
     /// separately to settle any work started by the view. Capture requires a
     /// renderer from the factory configured with [`crate::TestAppBuilder::with_renderer_factory`].
     pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<BgraImage> {
+        if let Some(window) = self.platform().window(window) {
+            window.simulate_scheduled_frame();
+        }
         self.update_window(window, |_, window, _| window.render_to_image())?
     }
 }
@@ -40,7 +43,9 @@ mod tests {
     };
     use std::{cell::Cell, rc::Rc, sync::Arc};
 
-    struct TestRenderer;
+    struct TestRenderer {
+        frame_delivered: Rc<Cell<bool>>,
+    }
 
     impl PlatformHeadlessRenderer for TestRenderer {
         fn render_scene_to_image(
@@ -48,6 +53,7 @@ mod tests {
             _: &Scene,
             size: Size<DevicePixels>,
         ) -> Result<BgraImage> {
+            assert!(self.frame_delivered.get());
             let width = u32::from(size.width);
             let height = u32::from(size.height);
             BgraImage::from_bgra(width, height, vec![0; width as usize * height as usize * 4])
@@ -73,9 +79,12 @@ mod tests {
             .with_text_system(text.clone())
             .with_renderer_factory({
                 let renderer_requests = renderer_requests.clone();
+                let frame_delivered = frame_delivered.clone();
                 move || {
                     renderer_requests.set(renderer_requests.get() + 1);
-                    Ok(Some(Box::new(TestRenderer)))
+                    Ok(Some(Box::new(TestRenderer {
+                        frame_delivered: frame_delivered.clone(),
+                    })))
                 }
             })
             .build();
@@ -118,7 +127,7 @@ mod tests {
         assert!(!polled.get());
         let image = cx.capture_screenshot(window.into()).unwrap();
         assert_eq!(image.size(), size(DevicePixels(10), DevicePixels(20)));
-        assert!(!frame_delivered.get());
+        assert!(frame_delivered.get());
         assert!(!polled.get());
 
         cx.run_until_parked();

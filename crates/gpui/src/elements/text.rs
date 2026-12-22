@@ -1746,7 +1746,7 @@ mod tests {
         assert_eq!(before.at(start).y, before.at(middle).y);
         cx.simulate_mouse_down(before.at(start), MouseButton::Left, Default::default());
         cx.simulate_resize(size(px(80.), px(200.)));
-        cx.run_until_parked();
+        cx.run_frame();
         let after = view.read_with(&cx, |links, _| links.clone());
         let end = source.find("end").unwrap();
         assert!(after.at(start).y < after.at(middle).y);

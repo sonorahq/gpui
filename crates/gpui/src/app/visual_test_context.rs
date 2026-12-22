@@ -223,17 +223,18 @@ impl VisualTestAppContext {
         self.simulate_mouse_up(window, position, MouseButton::Left, modifiers);
     }
 
-    /// Simulates an input event on the given window.
+    /// Redraws a dirty window before dispatching input, then drains ready tasks.
     #[track_caller]
     pub fn simulate_event<E: InputEvent>(&mut self, window: AnyWindowHandle, event: E) {
         self.update_window(window, |_, window, cx| {
+            window.draw_if_dirty(cx);
             window.dispatch_event(event.to_platform_input(), cx);
         })
         .expect("failed to dispatch input event to test window");
         self.run_until_parked();
     }
 
-    /// Dispatches an action to the given window.
+    /// Redraws a dirty window before dispatching to the focused node, then drains ready tasks.
     #[track_caller]
     pub fn dispatch_action(&mut self, window: AnyWindowHandle, action: impl Action) {
         test_input::dispatch_action(self, window, action);
@@ -259,7 +260,7 @@ impl VisualTestAppContext {
     /// which does not require the window to be visible on screen.
     #[cfg(any(test, feature = "test-support"))]
     pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<crate::BgraImage> {
-        self.update_window(window, |_, window, _cx| window.render_to_image())?
+        self.update_window(window, |_, window, cx| window.capture_screenshot(cx))?
     }
 
     /// Waits 32 ms of test time and drains ready tasks, not necessarily all animations.

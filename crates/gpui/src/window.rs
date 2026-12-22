@@ -875,7 +875,7 @@ pub(crate) struct Frame {
     pub(crate) deferred_draws: SlotMap<DeferredDrawId, DeferredDraw>,
     active_deferred_draws: Vec<DeferredDrawId>,
     painted_images: Vec<ImageTileKey>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
@@ -1036,7 +1036,7 @@ impl Frame {
             active_deferred_draws: Vec::new(),
             painted_images: Vec::new(),
 
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
             debug_bounds: FxHashMap::default(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1447,21 +1447,18 @@ fn minimum_frame_interval(
     .max()
 }
 
-impl Default for InputRateTracker {
-    fn default() -> Self {
+impl InputRateTracker {
+    fn new(now: Instant) -> Self {
         Self {
             timestamps: Vec::new(),
             window: Duration::from_millis(100),
             inputs_per_second: 60,
-            sustain_until: Instant::now(),
+            sustain_until: now,
             sustain_duration: Duration::from_secs(1),
         }
     }
-}
 
-impl InputRateTracker {
-    fn record_input(&mut self) {
-        let now = Instant::now();
+    fn record_input(&mut self, now: Instant) {
         self.timestamps.push(now);
         self.prune_old_timestamps(now);
 
@@ -1471,8 +1468,8 @@ impl InputRateTracker {
         }
     }
 
-    fn is_high_rate(&self) -> bool {
-        Instant::now() < self.sustain_until
+    fn is_high_rate(&self, now: Instant) -> bool {
+        now < self.sustain_until
     }
 
     fn prune_old_timestamps(&mut self, now: Instant) {
@@ -1798,7 +1795,9 @@ impl Window {
         let needs_present = Rc::new(Cell::new(false));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
-        let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
+        let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::new(
+            cx.background_executor().now(),
+        )));
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         platform_window
@@ -2021,7 +2020,8 @@ impl Window {
 
                 // Keep presenting briefly after high-rate input to prevent display
                 // underclocking, but subject to the same power limits as redraws.
-                let high_rate_input = input_rate_tracker.borrow_mut().is_high_rate();
+                let now = cx.background_executor().now();
+                let high_rate_input = input_rate_tracker.borrow().is_high_rate(now);
                 let has_next_frame_callbacks = !next_frame_callbacks.borrow().is_empty();
                 let has_demand_besides_animation = invalidator.is_dirty()
                     || force_render
@@ -2037,8 +2037,10 @@ impl Window {
                 // it reaches the screen as soon as the platform can present it.
                 let should_throttle =
                     !request_frame_options.require_presentation && !needs_present.get();
-                let inactive_without_high_rate_input =
-                    should_throttle && !active.get() && !high_rate_input;
+                let inactive_without_high_rate_input = should_throttle
+                    && !request_frame_options.bypass_inactive_throttling
+                    && !active.get()
+                    && !high_rate_input;
                 let (thermal_state, power_mode) =
                     power_state.unwrap_or((ThermalState::Nominal, crate::PowerMode::Unknown));
                 let min_frame_interval = minimum_frame_interval(
@@ -2055,7 +2057,6 @@ impl Window {
                     .filter(|interval| !has_demand_besides_animation && !interval.is_zero());
                 let min_frame_interval = min_frame_interval.max(animation_frame_interval);
 
-                let now = Instant::now();
                 // Idle display-link ticks must neither consume a frame slot nor
                 // wake a demand-driven frame source.
                 if has_frame_demand && frame_pacer.should_defer(now, min_frame_interval) {
@@ -3018,16 +3019,26 @@ impl Window {
 
     /// Runs all callbacks scheduled via [`Self::on_next_frame`], returning how many ran.
     ///
-    /// Tests have no platform frame loop, so this simulates the delivery of the
-    /// next frame.
+    /// This only runs callbacks. Use [`crate::TestAppContext::run_frame`]
+    /// to deliver a scheduled platform frame including drawing and presentation.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn simulate_next_frame(&mut self, cx: &mut App) -> usize {
+    pub fn run_next_frame_callbacks(&mut self, cx: &mut App) -> usize {
         let callbacks = self.next_frame_callbacks.take();
         let count = callbacks.len();
         for callback in callbacks {
             callback(self, cx);
         }
         count
+    }
+
+    /// Runs queued callbacks without delivering a platform frame.
+    #[cfg(any(test, feature = "test-support"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use run_next_frame_callbacks for callbacks only, or TestAppContext::run_frame between updates for scheduled frames"
+    )]
+    pub fn simulate_next_frame(&mut self, cx: &mut App) -> usize {
+        self.run_next_frame_callbacks(cx)
     }
 
     /// Spawn the future returned by the given closure on the application thread pool.
@@ -3191,6 +3202,13 @@ impl Window {
     pub fn render_to_image(&self) -> anyhow::Result<crate::BgraImage> {
         self.platform_window
             .render_to_image(&self.rendered_frame.scene)
+    }
+
+    /// Redraws pending changes before capturing the scene of an offscreen window.
+    #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+    pub fn capture_screenshot(&mut self, cx: &mut App) -> anyhow::Result<crate::BgraImage> {
+        self.draw_if_dirty(cx);
+        self.render_to_image()
     }
 
     /// Borrows the most recently rendered frame's scene, so benchmarks can validate their
@@ -3931,32 +3949,30 @@ impl Window {
             self.rendered_frame.inspector_hitboxes.clear();
         }
 
-        let full_refresh = self.refreshing || cx.mode.skip_drawing();
+        let full_refresh = self.refreshing;
         let prev_root = self.rendered_frame.records.begin_frame();
         self.rendered_frame.active_deferred_draws.clear();
         self.freed_records.clear();
         self.rendered_frame.dispatch_tree.deactivate();
 
-        if !cx.mode.skip_drawing() {
-            self.layout_engine
-                .as_mut()
-                .unwrap()
-                .clear_if_scale_factor_changed(self.scale_factor);
-            if self.scale_factor != self.last_atlas_scale_factor && self.refreshing {
-                let scale_factor = self.scale_factor;
-                self.sprite_atlas.remove_where(&mut |key| match key {
-                    AtlasKey::Glyph(params) => params.scale_factor != scale_factor,
-                    AtlasKey::Svg(_) => true,
-                    AtlasKey::Image(_) => false,
-                });
-                self.sprite_atlas.take_glyphs_invalidated();
-                self.glyph_cache.clear();
-                self.last_atlas_scale_factor = scale_factor;
-            } else if self.sprite_atlas.take_glyphs_invalidated() {
-                self.glyph_cache.clear();
-            }
-            self.draw_roots(cx);
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .clear_if_scale_factor_changed(self.scale_factor);
+        if self.scale_factor != self.last_atlas_scale_factor && full_refresh {
+            let scale_factor = self.scale_factor;
+            self.sprite_atlas.remove_where(&mut |key| match key {
+                AtlasKey::Glyph(params) => params.scale_factor != scale_factor,
+                AtlasKey::Svg(_) => true,
+                AtlasKey::Image(_) => false,
+            });
+            self.sprite_atlas.take_glyphs_invalidated();
+            self.glyph_cache.clear();
+            self.last_atlas_scale_factor = scale_factor;
+        } else if self.sprite_atlas.take_glyphs_invalidated() {
+            self.glyph_cache.clear();
         }
+        self.draw_roots(cx);
 
         self.sweep_freed_records(prev_root);
 
@@ -3993,29 +4009,24 @@ impl Window {
         }
         self.text_system().finish_frame();
 
-        if !cx.mode.skip_drawing() {
-            #[cfg(feature = "profiler")]
-            {
-                let viewport_size = self.viewport_size;
-                let scale_factor = self.scale_factor();
-                self.debug_frame_overlay.paint(
-                    &mut self.rendered_frame.scene,
-                    viewport_size,
-                    scale_factor,
-                );
-            }
-            self.rendered_frame.scene.finish();
-        } else {
-            self.rendered_frame.scene.clear();
-            self.rendered_frame.tab_stops.clear();
+        #[cfg(feature = "profiler")]
+        {
+            let viewport_size = self.viewport_size;
+            let scale_factor = self.scale_factor();
+            self.debug_frame_overlay.paint(
+                &mut self.rendered_frame.scene,
+                viewport_size,
+                scale_factor,
+            );
         }
+        self.rendered_frame.scene.finish();
         self.rendered_frame
             .records
             .collect_painted_images(&mut self.rendered_frame.painted_images);
         self.rendered_frame
             .records
             .collect_window_control_hitboxes(&mut self.rendered_frame.window_control_hitboxes);
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
         self.rendered_frame
             .records
             .collect_debug_bounds(&mut self.rendered_frame.debug_bounds);
@@ -6665,7 +6676,9 @@ impl Window {
 
         let caused_invalidation = self.invalidator.update_count() > update_count_before;
         if caused_invalidation {
-            self.input_rate_tracker.borrow_mut().record_input();
+            self.input_rate_tracker
+                .borrow_mut()
+                .record_input(cx.background_executor().now());
         }
         #[cfg(feature = "profiler")]
         self.window_profiler.end_input(caused_invalidation);
@@ -6982,10 +6995,14 @@ impl Window {
         }
     }
 
-    fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
+    pub(crate) fn draw_if_dirty(&mut self, cx: &mut App) {
         if self.invalidator.is_dirty() {
             self.draw(cx).clear(cx);
         }
+    }
+
+    fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
+        self.draw_if_dirty(cx);
 
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
@@ -8248,8 +8265,22 @@ impl Window {
         }
     }
 
+    /// Returns the last painted bounds of an element with this debug selector.
+    /// Returns `None` when debug selectors are not recorded.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn draw_element_for_test<E: Element>(
+    pub fn debug_bounds(&self, selector: &str) -> Option<Bounds<Pixels>> {
+        cfg_select! {
+            any(test, debug_assertions) => self.rendered_frame.debug_bounds.get(selector).copied(),
+            _ => {
+                let _ = selector;
+                None
+            }
+        }
+    }
+
+    /// Paints an isolated element into the window for input and layout tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn draw_element_for_test<E: Element>(
         &mut self,
         origin: Point<Pixels>,
         space: Size<AvailableSpace>,
@@ -8294,6 +8325,7 @@ impl Window {
         self.rendered_frame
             .records
             .collect_window_control_hitboxes(&mut self.rendered_frame.window_control_hitboxes);
+        #[cfg(any(test, debug_assertions))]
         self.rendered_frame
             .records
             .collect_debug_bounds(&mut self.rendered_frame.debug_bounds);
@@ -8999,7 +9031,6 @@ mod tests {
             self, ForegroundJournalEntry, FrameSkipReason, IntervalBoundary,
         };
 
-        cx.update(|app| app.mode = crate::app::GpuiMode::Production);
         let window = cx.add_window(|_, _| EmptyView);
         let platform_window = cx.platform().expect_window(window.into());
         platform_window.simulate_active_status_change(true);
@@ -9059,8 +9090,6 @@ mod tests {
         };
         use gpui_scheduler::Instant;
 
-        // Test mode draws during effect flushing, bypassing platform frame throttling.
-        cx.update(|app| app.mode = crate::app::GpuiMode::Production);
         let (journal, _guard) =
             journal::install_test_foreground_journal(256, 4, cx.executor().into());
         let mut collector = journal.collector();
@@ -9168,7 +9197,6 @@ mod tests {
         };
         use gpui_scheduler::Instant;
 
-        cx.update(|app| app.mode = crate::app::GpuiMode::Production);
         let (journal, _guard) =
             journal::install_test_foreground_journal(256, 4, cx.executor().into());
         let mut collector = journal.collector();
@@ -9259,8 +9287,6 @@ mod tests {
             }
         }
 
-        // Test mode draws during effect flushing, bypassing platform frame throttling.
-        cx.update(|app| app.mode = crate::app::GpuiMode::Production);
         let window = cx
             .application_handle()
             .open_window(
@@ -9706,12 +9732,12 @@ mod tests {
             })
             .unwrap();
 
-        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        platform_window.simulate_scheduled_frame();
         let wakes = platform_window.frame_wake_count();
         let visual_bounds = Bounds::new(point(px(10.), px(40.)), size(px(380.), px(460.)));
         platform_window.simulate_visual_viewport_change(visual_bounds);
         assert!(platform_window.frame_wake_count() > wakes);
-        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        platform_window.simulate_scheduled_frame();
         let wakes = platform_window.frame_wake_count();
         let insets = crate::WindowInsets {
             safe_area: crate::Edges {
@@ -10319,17 +10345,47 @@ mod tests {
         );
     }
 
-    /// A frame request that arrives while next-frame callbacks are pending
-    /// must never strand them: either the frame runs them, or (when the
-    /// inactive-window frame-rate throttle defers the frame) the waker fires
-    /// so another request is delivered.
+    #[gpui::test]
+    async fn scheduled_frames_redraw_inactive_app_windows_without_advancing_time(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx
+            .update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView)))
+            .await
+            .unwrap();
+        let platform_window = cx.platform().expect_window(window.into());
+        cx.run_frame();
+        let start = cx.executor().now();
+        let draws = platform_window.draw_count();
+        window
+            .update(cx, |_, window, _| {
+                window.on_next_frame(|window, _| window.refresh());
+            })
+            .unwrap();
+        cx.run_frame();
+        assert_eq!(platform_window.draw_count(), draws + 1);
+        assert_eq!(cx.executor().now(), start);
+        cx.run_frame();
+        assert_eq!(platform_window.draw_count(), draws + 1);
+    }
+
+    /// Throttling must re-arm the frame source so pending callbacks can run
+    /// once the scheduler clock reaches the next frame deadline.
     #[gpui::test]
     fn test_pending_next_frame_callbacks_are_not_stranded(cx: &mut TestAppContext) {
-        let window = cx.add_window(|_, _| EmptyView);
+        let interval = Duration::from_secs(60);
+        let window = cx
+            .application_handle()
+            .open_window(
+                WindowOptions {
+                    inactive_frame_interval: Some(interval),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| EmptyView),
+            )
+            .unwrap();
         let test_window = cx.platform().expect_window(window.into());
-        // Establish a recent last-frame time so the inactive-window throttle
-        // can engage on the next request.
-        test_window.simulate_frame_request(RequestFrameOptions::default());
+        test_window.simulate_frame_request(Default::default());
 
         let callback_ran = Rc::new(Cell::new(false));
         window
@@ -10342,17 +10398,12 @@ mod tests {
             .unwrap();
 
         let baseline = test_window.frame_wake_count();
-        test_window.simulate_frame_request(RequestFrameOptions::default());
-        // The test window is inactive, so this request throttles to ~30fps
-        // when it lands within the throttle interval of the previous frame
-        // (the common case here, but timing-dependent): the callback is
-        // deferred and the waker must re-arm the frame source. On a slow run
-        // the request instead lands outside the interval and runs the
-        // callback directly.
-        assert!(
-            test_window.frame_wake_count() > baseline || callback_ran.get(),
-            "a frame request with pending next-frame callbacks must either run them or re-arm the frame source"
-        );
+        test_window.simulate_frame_request(Default::default());
+        assert!(!callback_ran.get());
+        assert!(test_window.frame_wake_count() > baseline);
+        cx.executor().advance_clock(interval);
+        test_window.simulate_frame_request(Default::default());
+        assert!(callback_ran.get());
     }
 
     #[gpui::test]
@@ -10452,9 +10503,6 @@ mod tests {
 
         let callback_ran = Rc::new(Cell::new(false));
         cx.update_window(window.into(), |_, window, _| {
-            // Inactive windows are frame-rate throttled, which would defer the
-            // ticks this test drives manually.
-            window.active.set(true);
             let callback_ran = callback_ran.clone();
             window.on_next_frame(move |window, _| {
                 window.on_next_frame(move |_, _| callback_ran.set(true));
@@ -10462,14 +10510,14 @@ mod tests {
         })
         .unwrap();
 
-        assert!(test_window.simulate_scheduled_frame());
+        cx.run_frame();
         assert!(!callback_ran.get());
         assert!(
             test_window.frame_scheduled(),
             "a callback queued mid-frame must schedule a follow-up before the loop parks"
         );
 
-        assert!(test_window.simulate_scheduled_frame());
+        cx.run_frame();
         assert!(callback_ran.get());
     }
 
@@ -11093,13 +11141,14 @@ mod tests {
                 window.focus(&a, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_frame();
 
         window
             .update(cx, |this, window, _| {
                 assert!(this.b.is_focused(window));
             })
             .unwrap();
+        cx.run_frame();
         assert_eq!(b_focus_count.get(), 1);
     }
 
@@ -11927,6 +11976,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn simulated_action_uses_the_current_focus_path(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| StandaloneModifierView {
+            focus_handle: cx.focus_handle(),
+            action_count: 0,
+        });
+        window
+            .update(cx, |view, window, cx| {
+                view.focus_handle = cx.focus_handle();
+                view.focus_handle.focus(window, cx);
+                cx.notify();
+            })
+            .unwrap();
+
+        cx.dispatch_action(window.into(), StandaloneModifierAction);
+        window
+            .read_with(cx, |view, _| assert_eq!(view.action_count, 1))
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn global_action_propagation(cx: &mut TestAppContext) {
         actions!(window_test, [TraceGlobalAction]);
 
@@ -12341,7 +12410,7 @@ mod tests {
                         (
                             alpha,
                             child.read(cx).renders,
-                            window.simulate_next_frame(cx),
+                            window.run_next_frame_callbacks(cx),
                         )
                     })
                     .expect("draw window");
@@ -12708,7 +12777,7 @@ mod tests {
                 }))
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(renders.get(), 1);
         cx.update(|window, _| {
             assert_eq!(window.rendered_frame.scene.quads.len(), 1);
@@ -12718,7 +12787,7 @@ mod tests {
         // Roll back a pass that reused `leaf`, then re-attach it on retry (must reuse without re-rendering).
         rollback.set(true);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(renders.get(), 1);
         cx.update(|window, _| {
             assert_eq!(window.rendered_frame.scene.quads.len(), 1);
@@ -12728,7 +12797,7 @@ mod tests {
         // Another reuse frame must not panic with stale LineLayoutIndex ranges.
         rollback.set(false);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(renders.get(), 1);
         cx.update(|window, _| {
             assert_eq!(window.rendered_frame.scene.quads.len(), 1);
@@ -12739,7 +12808,7 @@ mod tests {
         rollback.set(true);
         keep.set(false);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         cx.update(|window, _| {
             assert_eq!(window.rendered_frame.scene.quads.len(), 0);
             let _ = window.rendered_frame.oracle_snapshot();
@@ -12775,14 +12844,14 @@ mod tests {
                 }))
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
         let initial_nodes = cx.update(|window, _| window.layout_node_count());
         assert!(initial_nodes >= 8);
 
         for next_tick in 1..=3 {
             tick.set(next_tick);
             root.update(cx, |_, cx| cx.notify());
-            cx.run_until_parked();
+            cx.run_frame();
             assert_eq!(renders.get(), 1);
             assert_eq!(
                 cx.update(|window, _| window.layout_node_count()),
@@ -12795,7 +12864,7 @@ mod tests {
         for _ in 0..2 {
             tick.set(tick.get() + 1);
             root.update(cx, |_, cx| cx.notify());
-            cx.run_until_parked();
+            cx.run_frame();
         }
         assert!(cx.update(|window, _| window.layout_node_count()) < initial_nodes);
     }
@@ -12811,9 +12880,9 @@ mod tests {
                     .into_any_element()
             }))
         });
-        win_cx.run_until_parked();
+        win_cx.run_frame();
         root.update(&mut win_cx, |_, cx| cx.notify());
-        win_cx.run_until_parked();
+        win_cx.run_frame();
 
         // Focused window: render- and prepaint-time queries still see the committed frame's
         // focus chain, key context, and context-scoped keybindings.
@@ -12870,9 +12939,9 @@ mod tests {
                 }))
             }
         });
-        focused_cx.run_until_parked();
+        focused_cx.run_frame();
         focused_root.update(&mut focused_cx, |_, cx| cx.notify());
-        focused_cx.run_until_parked();
+        focused_cx.run_frame();
         assert!(saw_contains_focused.get());
         assert!(saw_context.get());
         assert!(saw_bindings.get());
@@ -12907,7 +12976,7 @@ mod tests {
                 }))
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
         cx.dispatch_action(Ping);
         assert_eq!(pings.get(), 1);
         assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
@@ -12915,18 +12984,18 @@ mod tests {
         // Hiding the ancestor must clear cached action listeners and re-upload dropped images on show.
         hidden.set(true);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         cx.dispatch_action(Ping);
         assert_eq!(pings.get(), 1);
 
         cx.update(|window, _| window.drop_image(image.clone()).unwrap());
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert!(!cx.update(|window, _| window.has_image_atlas_entry(&image)));
 
         hidden.set(false);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
     }
 
@@ -12964,18 +13033,18 @@ mod tests {
                 }))
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(inits.get(), 1);
 
         speculate.set(true);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         let focus = focus_holder.borrow().clone().unwrap();
         assert!(cx.update(|window, cx| focus.contains_focused(window, cx)));
 
         let leaf = leaf_holder.borrow().clone().unwrap();
         leaf.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(inits.get(), 1);
     }
 
@@ -13117,11 +13186,11 @@ mod tests {
                 }))
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
 
         show_second.set(false);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
 
         color.set(crate::red());
         leaf_holder
@@ -13129,7 +13198,7 @@ mod tests {
             .clone()
             .unwrap()
             .update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
             crate::red().into()
@@ -13184,7 +13253,7 @@ mod tests {
             }
         });
         cx.simulate_mouse_move(point(px(100.), px(100.)), None, crate::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_frame();
 
         // 1. Absent -> present: adding `.group("g")` on the parent invalidates `child` so it binds.
         has_group.set(true);
@@ -13193,7 +13262,7 @@ mod tests {
             .clone()
             .unwrap()
             .update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(unrelated_renders.get(), 1);
         let child_renders_after_bind = child_renders.get();
 
@@ -13203,12 +13272,12 @@ mod tests {
             .clone()
             .unwrap()
             .update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(unrelated_renders.get(), 1);
         assert_eq!(child_renders.get(), child_renders_after_bind);
 
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
             crate::blue().into()
@@ -13216,13 +13285,13 @@ mod tests {
 
         // 3. Cached -> uncached parent at identical bounds: `child` still rebinds its listener.
         cx.simulate_mouse_move(point(px(100.), px(100.)), None, crate::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_frame();
         cache_parent.set(false);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
 
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
             crate::blue().into()
@@ -13297,6 +13366,7 @@ mod tests {
         cx.background_executor()
             .advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads.len()),
             1

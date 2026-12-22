@@ -170,14 +170,14 @@ mod tests {
                     deferred_panel,
                     renders: root_renders.clone(),
                 });
-                cx.run_until_parked();
+                cx.run_frame();
                 assert_eq!(output.get(), 1);
                 let initial_renders = renders.get();
                 for _ in 0..2 {
                     window
                         .update(cx, |_, _, cx| cx.notify())
                         .expect("notify root");
-                    cx.run_until_parked();
+                    cx.run_frame();
                     assert_eq!(
                         renders.get(),
                         initial_renders,
@@ -190,7 +190,7 @@ mod tests {
                     leaf.value = 2;
                     cx.notify();
                 });
-                cx.run_until_parked();
+                cx.run_frame();
                 let context =
                     format!("deferred child {deferred_child}, deferred panel {deferred_panel}");
                 assert!(
@@ -202,7 +202,7 @@ mod tests {
                 window
                     .update(cx, |_, window, _| window.refresh())
                     .expect("refresh canvas");
-                cx.run_until_parked();
+                cx.run_frame();
                 assert_eq!(output.get(), 2, "{context}");
             }
         }
@@ -264,7 +264,7 @@ mod tests {
             let panel = cx.new(|_| PanelView);
             RootView { panel }
         });
-        cx.run_until_parked();
+        cx.run_frame();
 
         let menu_bounds = window
             .update(cx, |_, window, _| {
@@ -282,12 +282,12 @@ mod tests {
         // including both deferred draw records - is reused from the previous
         // frame.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
         // Reuse the subtree a second time, exercising ranges that were
         // themselves recorded during a reused frame.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
         // Re-render the panel itself again to prove the popovers still draw.
         window
@@ -295,7 +295,7 @@ mod tests {
                 root.panel.update(cx, |_, cx| cx.notify());
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
         window
             .update(cx, |_, window, _| {
@@ -343,7 +343,7 @@ mod tests {
             let clicks = clicks.clone();
             |_, _| MaskedOverlayView(clicks)
         });
-        cx.run_until_parked();
+        cx.run_frame();
 
         cx.simulate_click(point(px(50.), px(50.)), Modifiers::none());
         assert_eq!(clicks.get(), 0, "the visible overlay should block clicks");
@@ -575,7 +575,7 @@ mod tests {
             }
         });
         let target = point(px(40.), px(40.));
-        cx.run_until_parked();
+        cx.run_frame();
 
         cx.simulate_click(target, Modifiers::none());
         assert_eq!(clicks.get(), 0);
@@ -591,7 +591,7 @@ mod tests {
             view.block_scroll = true;
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_frame();
         cx.simulate_event(scroll_event);
         assert_eq!(scrolls.get(), 1);
     }

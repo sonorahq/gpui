@@ -356,7 +356,7 @@ mod tests {
             spring_damping_drag: None,
         });
         cx.simulate_resize(size(px(300.0), px(300.0)));
-        cx.run_until_parked();
+        cx.run_frame();
 
         let position_bounds = cx
             .debug_bounds("spring-position")

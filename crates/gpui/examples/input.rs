@@ -913,7 +913,7 @@ mod tests {
             input.content = "a".repeat(10_000).into();
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_frame();
         view.update_in(&mut cx, |input, window, cx| {
             let bounds = input.last_bounds.expect("input was painted");
             let rectangles = input.selection_bounds_for_range(0..10_000, bounds, window, cx);

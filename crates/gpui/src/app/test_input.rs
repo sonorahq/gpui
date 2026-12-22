@@ -10,6 +10,7 @@ pub(super) fn dispatch_action(
     action: impl Action,
 ) {
     cx.update_window(window, |_, window, cx| {
+        window.draw_if_dirty(cx);
         window.dispatch_action(action.boxed_clone(), cx);
     })
     .expect("failed to dispatch action to test window");

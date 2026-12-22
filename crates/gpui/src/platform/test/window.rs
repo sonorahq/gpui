@@ -59,8 +59,7 @@ pub(super) struct TestWindowState {
     appearance_change_callback: Option<Box<dyn FnMut()>>,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     frame_wake_count: Rc<Cell<usize>>,
-    frame_scheduled: bool,
-    frame_callback_pending: bool,
+    frame_scheduled: Rc<Cell<bool>>,
     next_draw_outcome: Option<DrawOutcome>,
     draw_count: usize,
     input_handler: Option<PlatformInputHandler>,
@@ -207,8 +206,7 @@ impl TestWindow {
             key_down_before_native_view_callback: None,
             request_frame_callback: None,
             frame_wake_count: Rc::new(Cell::new(0)),
-            frame_scheduled: false,
-            frame_callback_pending: false,
+            frame_scheduled: Rc::default(),
             next_draw_outcome: None,
             draw_count: 0,
             input_handler: None,
@@ -243,29 +241,46 @@ impl TestWindow {
         }
     }
 
-    /// Delivers a pending frame between updates, returning whether the callback ran.
+    /// Requests an immediate redraw and presentation even when no frame is scheduled.
+    /// Call between app updates. This does not drain tasks or advance virtual time.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn force_frame(&self) {
+        self.simulate_frame_request(RequestFrameOptions {
+            force_render: true,
+            require_presentation: true,
+            ..Default::default()
+        });
+    }
+
+    /// Deliver one pending tick, bypassing only the inactive-window interval.
+    /// Returns whether a tick was delivered, not whether the window needed a redraw.
+    /// Call between updates. This does not drain tasks or advance virtual time.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn simulate_scheduled_frame(&self) -> bool {
-        let callback = {
-            let mut state = self.0.lock();
-            if !std::mem::take(&mut state.frame_scheduled) {
-                return false;
-            }
-            state.frame_callback_pending = false;
-            state.request_frame_callback.take()
-        };
-        let Some(mut callback) = callback else {
-            self.0.lock().frame_scheduled = true;
+        self.frame_scheduled()
+            && self.simulate_frame_request(RequestFrameOptions {
+                bypass_inactive_throttling: true,
+                ..Default::default()
+            })
+    }
+
+    /// Deliver a platform tick even without a pending request. Use default
+    /// options to exercise normal frame pacing. Call between updates.
+    pub fn simulate_frame_request(&self, options: RequestFrameOptions) -> bool {
+        let mut state = self.0.lock();
+        let Some(mut callback) = state.request_frame_callback.take() else {
             return false;
         };
-
-        callback(RequestFrameOptions::default());
+        state.frame_scheduled.set(false);
+        drop(state);
+        callback(options);
         self.0.lock().request_frame_callback = Some(callback);
         true
     }
 
-    /// Returns whether a frame request is pending.
+    /// Returns whether a display tick is pending, even if no redraw is needed.
     pub fn frame_scheduled(&self) -> bool {
-        self.0.lock().frame_scheduled
+        self.0.lock().frame_scheduled.get()
     }
 
     /// Changes the window's visibility and notifies the application.
@@ -466,19 +481,6 @@ impl TestWindow {
     #[cfg(any(test, feature = "test-support"))]
     pub fn draw_count(&self) -> usize {
         self.0.lock().draw_count
-    }
-
-    /// Delivers a frame request to the window, as the platform's frame source
-    /// would.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn simulate_frame_request(&self, options: RequestFrameOptions) {
-        let mut lock = self.0.lock();
-        let Some(mut callback) = lock.request_frame_callback.take() else {
-            return;
-        };
-        drop(lock);
-        callback(options);
-        self.0.lock().request_frame_callback = Some(callback);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -850,16 +852,12 @@ impl PlatformWindow for TestWindow {
     }
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
-        // Tests can inspect wakes without delivering a frame synchronously.
-        let frame_wake_count = self.0.lock().frame_wake_count.clone();
-        #[cfg(feature = "bench-support")]
-        let window = Rc::downgrade(&self.0);
+        let state = self.0.lock();
+        let frame_wake_count = state.frame_wake_count.clone();
+        let frame_scheduled = state.frame_scheduled.clone();
         Some(Rc::new(move || {
             frame_wake_count.set(frame_wake_count.get() + 1);
-            #[cfg(feature = "bench-support")]
-            if let Some(window) = window.upgrade() {
-                TestWindow::from_state(window).schedule_frame();
-            }
+            frame_scheduled.set(true);
         }))
     }
 
@@ -868,10 +866,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn schedule_frame(&self) {
-        let mut state = self.0.lock();
-        if !state.frame_callback_pending {
-            state.frame_scheduled = true;
-        }
+        self.0.lock().frame_scheduled.set(true);
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(crate::PlatformInput) -> DispatchEventResult>) {
@@ -967,8 +962,8 @@ impl PlatformWindow for TestWindow {
         {
             return outcome;
         }
-        state.frame_callback_pending = true;
-        state.frame_scheduled = true;
+        // A successful presentation is followed by a compositor callback.
+        state.frame_scheduled.set(true);
         let device_size: Size<DevicePixels> = state.bounds.size.to_device_pixels(scale_factor);
         if let Some(renderer) = &mut state.renderer {
             renderer.render_scene(scene, device_size).warn_on_err();

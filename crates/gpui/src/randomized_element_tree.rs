@@ -3569,12 +3569,6 @@ mod tests {
     const MUTATION_COUNT: usize = 32;
     const WINDOW_SIZE: Size<Pixels> = size(px(1200.0), px(900.0));
 
-    fn explicit_frames(cx: &mut TestAppContext) {
-        // Keep the deterministic dispatcher and test platform, but don't let
-        // flush_effects draw an intermediate frame before we can inspect it.
-        cx.update(|app| app.mode = crate::app::GpuiMode::Production);
-    }
-
     #[derive(Debug, PartialEq)]
     struct SceneSnapshot {
         frame: crate::window::FrameOracleSnapshot,
@@ -4140,7 +4134,6 @@ mod tests {
         let mut reference = cx.new_app();
         let mut apps = [cx, &mut reference];
         let windows = apps.each_mut().map(|cx| {
-            explicit_frames(cx);
             let window = cx.open_window(WINDOW_SIZE, move |_, cx| {
                 RandomizedElementTree::new_with_config(config, cx)
             });

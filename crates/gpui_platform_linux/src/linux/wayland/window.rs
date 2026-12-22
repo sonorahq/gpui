@@ -977,6 +977,7 @@ impl WaylandWindowStatePtr {
             return;
         };
         request_frame_callback(RequestFrameOptions {
+            bypass_inactive_throttling: false,
             force_render,
             require_presentation,
             signal_at,

@@ -1,6 +1,8 @@
 use crate::{
-    Global, Modifiers, Platform as _, TestAppContext, Window, div, point, prelude::*, px, size,
+    Bounds, Empty, EmptyView, Global, Modifiers, MouseButton, Platform as _, TestAppContext,
+    VisualTestContext, Window, div, point, prelude::*, px, size,
 };
+use std::{cell::Cell, rc::Rc};
 
 struct Counter(usize);
 
@@ -8,6 +10,28 @@ impl Render for Counter {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div().child(format!("Count: {}", self.0))
     }
+}
+
+struct RenderCount(Rc<Cell<usize>>);
+
+impl Render for RenderCount {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.0.set(self.0.get() + 1);
+        div()
+    }
+}
+
+#[test]
+fn draining_tasks_does_not_render_a_dirty_window() {
+    let mut cx = TestAppContext::single();
+    let renders = Rc::new(Cell::new(0));
+    let (_, mut visual) = cx.add_window_view(|_, _| RenderCount(renders.clone()));
+    let before = renders.get();
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    assert_eq!(renders.get(), before);
+    assert!(visual.platform_window().simulate_scheduled_frame());
+    assert_eq!(renders.get(), before + 1);
 }
 
 #[test]
@@ -30,6 +54,171 @@ fn test_basic_usage() {
 }
 
 #[test]
+fn raw_window_helpers_keep_their_bounds_and_leave_initial_frames_pending() {
+    let mut cx = TestAppContext::single();
+    let frames = Rc::new(Cell::new(0));
+    let build_window = |window: &mut Window, _: &mut Context<Empty>| {
+        let frames = frames.clone();
+        window.on_next_frame(move |_, _| frames.set(frames.get() + 1));
+        Empty
+    };
+    let display = cx.read(|app| Bounds::maximized(None, app));
+    let sized = Bounds::new(point(px(0.), px(0.)), size(px(640.), px(480.)));
+    let maximized_window = cx.add_window(&build_window);
+    let sized_window = cx.open_window(sized.size, build_window);
+    assert_eq!(frames.get(), 0);
+    for (window, bounds) in [(maximized_window, display), (sized_window, sized)] {
+        let window = VisualTestContext::from_window(window.into(), &cx);
+        let platform_window = window.platform_window();
+        assert_eq!(crate::PlatformWindow::bounds(&platform_window), bounds);
+    }
+    cx.run_until_parked();
+    assert_eq!(frames.get(), 0);
+    let ran = Rc::new(Cell::new(false));
+    let flag = ran.clone();
+    cx.spawn(move |_| async move { flag.set(true) }).detach();
+    assert!(cx.run_frame());
+    assert_eq!(frames.get(), 2);
+    assert!(!ran.get());
+    cx.run_until_parked();
+    assert!(ran.get());
+}
+
+#[test]
+fn ticks_are_scoped_to_one_window_or_one_app_not_the_shared_scheduler() {
+    let mut cx = TestAppContext::single();
+    let mut other = cx.new_app();
+    let mut first = cx.add_empty_window();
+    let second = cx.add_empty_window();
+    let mut sibling = other.add_empty_window();
+    let delivered = Rc::new(Cell::new(0));
+    for window in [&mut first, &mut sibling] {
+        let delivered = delivered.clone();
+        window.update(|window, _| {
+            window.on_next_frame(move |_, _| delivered.set(delivered.get() + 1));
+        });
+    }
+
+    assert!(second.platform_window().simulate_scheduled_frame());
+    assert_eq!(delivered.get(), 0);
+    assert!(second.run_frame());
+    assert_eq!(delivered.get(), 1);
+    assert!(other.run_frame());
+    assert_eq!(delivered.get(), 2);
+}
+
+#[test]
+fn combined_pump_drains_tasks_around_one_tick() {
+    let mut cx = TestAppContext::single();
+    let step = Rc::new(Cell::new(0));
+    let start = cx.background_executor().now();
+    let mut visual = cx.add_empty_window();
+    cx.spawn({
+        let step = step.clone();
+        move |_| async move { step.set(1) }
+    })
+    .detach();
+    visual.update(|window, _| {
+        let step = step.clone();
+        window.on_next_frame(move |window, cx| {
+            assert_eq!(step.get(), 1);
+            let task_step = step.clone();
+            cx.spawn(async move |_| task_step.set(2)).detach();
+            window.on_next_frame(move |_, _| step.set(3));
+        });
+    });
+
+    cx.run_until_parked_with_frame();
+    assert_eq!(step.get(), 2);
+    assert_eq!(cx.background_executor().now(), start);
+    cx.run_frame();
+    assert_eq!(step.get(), 3);
+}
+
+#[test]
+fn app_and_window_updates_leave_ready_work_for_explicit_pumps() {
+    let polled = Rc::new(Cell::new(0));
+    let mut cx = TestAppContext::single();
+    cx.update(|app| {
+        let polled = polled.clone();
+        app.foreground_executor()
+            .spawn(async move { polled.set(1) })
+            .detach();
+    });
+    assert_eq!(polled.get(), 0);
+    cx.run_until_parked();
+    assert_eq!(polled.get(), 1);
+
+    let entity = cx.new(|_| ());
+    entity.update(&mut cx, |_, cx| {
+        let polled = polled.clone();
+        cx.foreground_executor()
+            .spawn(async move { polled.set(2) })
+            .detach();
+    });
+    assert_eq!(polled.get(), 1);
+    cx.run_until_parked();
+    assert_eq!(polled.get(), 2);
+
+    let window = cx.add_window(|_, _| Empty);
+    let mut cx = VisualTestContext::from_window(window.into(), &cx);
+    cx.run_until_parked();
+    window
+        .update(&mut cx, |_, _, cx| {
+            let polled = polled.clone();
+            cx.foreground_executor()
+                .spawn(async move { polled.set(3) })
+                .detach();
+        })
+        .unwrap();
+    assert_eq!(polled.get(), 2);
+    cx.run_until_parked();
+    assert_eq!(polled.get(), 3);
+}
+
+#[test]
+fn closing_a_window_unregisters_it_while_its_state_is_still_inspectable() {
+    let mut cx = TestAppContext::single();
+    let window = cx.add_window(|_, _| EmptyView);
+    cx.run_until_parked();
+    let handle = window.into();
+    let inspection = cx.platform().window(handle).unwrap();
+    window
+        .update(&mut cx, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.platform().active_window(), Some(handle));
+
+    window
+        .update(&mut cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.platform().window(handle).is_none());
+    assert_eq!(cx.platform().active_window(), None);
+    drop(inspection);
+}
+
+#[test]
+fn force_frame_redraws_an_idle_window_without_draining_tasks() {
+    let mut cx = TestAppContext::single();
+    let renders = Rc::new(Cell::new(0));
+    let handle = cx.add_window(|_, _| RenderCount(renders.clone()));
+    cx.run_frame();
+    cx.run_frame();
+    let window = cx.platform().window(handle.into()).unwrap();
+    assert!(!window.frame_scheduled());
+    let before = renders.get();
+    let ran = Rc::new(Cell::new(false));
+    let flag = ran.clone();
+    cx.spawn(move |_| async move { flag.set(true) }).detach();
+    window.force_frame();
+    assert_eq!(renders.get(), before + 1);
+    assert!(!ran.get());
+    cx.run_until_parked();
+    assert!(ran.get());
+}
+
+#[test]
 fn test_simulate_resize() {
     let mut cx = TestAppContext::single().add_empty_window();
     let size = size(px(640.), px(480.));
@@ -37,6 +226,57 @@ fn test_simulate_resize() {
     cx.simulate_resize(size);
     cx.run_until_parked();
     cx.update(|window, _| assert_eq!(window.viewport_size(), size));
+}
+
+#[test]
+fn simulated_input_hits_the_pending_frame() {
+    struct Button {
+        visible: bool,
+        pressed: bool,
+    }
+
+    impl Render for Button {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().when(self.visible, |el| {
+                el.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|button, _, _, _| {
+                        button.pressed = true;
+                    }),
+                )
+            })
+        }
+    }
+
+    let mut cx = TestAppContext::single();
+    let window = cx.add_window(|_, _| Button {
+        visible: false,
+        pressed: false,
+    });
+    let mut cx = VisualTestContext::from_window(window.into(), &cx);
+    cx.run_until_parked();
+    window
+        .update(&mut cx, |button, _, cx| {
+            button.visible = true;
+            cx.notify();
+        })
+        .unwrap();
+    cx.simulate_mouse_down(
+        point(px(10.), px(10.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    window
+        .read_with(&cx, |button, _| assert!(button.pressed))
+        .unwrap();
+}
+
+#[test]
+#[should_panic(expected = "simulated test window not found")]
+fn simulated_click_on_a_closed_window_panics() {
+    let mut cx = TestAppContext::single().add_empty_window();
+    cx.update(|window, _| window.remove_window());
+    cx.simulate_click(point(px(10.), px(10.)), Modifiers::none());
 }
 
 #[test]

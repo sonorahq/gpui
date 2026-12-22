@@ -80,7 +80,6 @@ struct Driver {
 
 impl Driver {
     fn new(cx: &mut TestAppContext) -> Self {
-        explicit_frames(cx);
         let log = Log::default();
         let window = cx.open_window(WINDOW_SIZE, |_, cx| Root {
             parent: 0,
@@ -164,7 +163,7 @@ fn first_frame_and_listener_lifetime(cx: &mut TestAppContext) {
                             .frame_scheduled()
                     );
                     app.update_window(driver.window, |_, window, cx| {
-                        assert_eq!(window.simulate_next_frame(cx), 1);
+                        assert_eq!(window.run_next_frame_callbacks(cx), 1);
                     })
                     .unwrap();
                 }
@@ -208,7 +207,6 @@ fn first_frame_and_listener_lifetime(cx: &mut TestAppContext) {
             .unwrap();
     }
     reference.quit();
-    reference.run_until_parked();
 }
 
 struct Retry(bool);

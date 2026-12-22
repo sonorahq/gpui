@@ -1671,6 +1671,7 @@ impl WindowsWindowInner {
             |(at, source)| (Some(at), source),
         );
         request_frame(RequestFrameOptions {
+            bypass_inactive_throttling: false,
             require_presentation: false,
             force_render,
             signal_at,

@@ -1060,18 +1060,11 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         }
     }
 
-    fn dispatch_pending_frames(&self, mut should_continue: impl FnMut() -> bool) -> bool {
-        let mut dispatched = false;
-        for id in self.platform.pending_frames() {
-            if !should_continue() {
-                break;
-            }
-            // An earlier callback may have closed another window in the batch.
-            if let Some(window) = self.platform.window_by_id(id) {
-                dispatched |= window.simulate_scheduled_frame();
-            }
-        }
-        dispatched
+    fn dispatch_pending_frames(&self, should_continue: impl FnMut() -> bool) -> bool {
+        self.platform
+            .dispatch_pending_frames(should_continue, |window| {
+                window.frame_scheduled() && window.simulate_frame_request(Default::default())
+            })
     }
 
     /// Adds an active window with an empty root view for benchmark setup.

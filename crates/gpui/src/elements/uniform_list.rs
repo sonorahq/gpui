@@ -1010,6 +1010,7 @@ mod test {
         // First 9 times selecting next item does not scroll
         for ix in 1..10 {
             cx.dispatch_action(SelectNext);
+            cx.run_frame();
             view.read_with(cx, |view, _| {
                 assert_eq!(view.index, ix);
                 assert_eq!(view.visible_range, 0..10);
@@ -1019,6 +1020,7 @@ mod test {
         // Now each time the list scrolls down by 1
         for ix in 10..47 {
             cx.dispatch_action(SelectNext);
+            cx.run_frame();
             view.read_with(cx, |view, _| {
                 assert_eq!(view.index, ix);
                 assert_eq!(view.visible_range, ix - 9..ix + 1);
@@ -1027,6 +1029,7 @@ mod test {
 
         // After the last item we move back to the start
         cx.dispatch_action(SelectNext);
+        cx.run_frame();
         view.read_with(cx, |view, _| {
             assert_eq!(view.index, 0);
             assert_eq!(view.visible_range, 0..10);
@@ -1034,6 +1037,7 @@ mod test {
 
         // Return to the last element
         cx.dispatch_action(SelectPrev);
+        cx.run_frame();
         view.read_with(cx, |view, _| {
             assert_eq!(view.index, 46);
             assert_eq!(view.visible_range, 37..47);
@@ -1042,6 +1046,7 @@ mod test {
         // First 9 times selecting previous does not scroll
         for ix in (37..46).rev() {
             cx.dispatch_action(SelectPrev);
+            cx.run_frame();
             view.read_with(cx, |view, _| {
                 assert_eq!(view.index, ix);
                 assert_eq!(view.visible_range, 37..47);
@@ -1051,6 +1056,7 @@ mod test {
         // Now each time the list scrolls up by 1
         for ix in (0..37).rev() {
             cx.dispatch_action(SelectPrev);
+            cx.run_frame();
             view.read_with(cx, |view, _| {
                 assert_eq!(view.index, ix);
                 assert_eq!(view.visible_range, ix..ix + 10);

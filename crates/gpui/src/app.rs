@@ -911,32 +911,6 @@ impl SystemWindowTabController {
     }
 }
 
-pub(crate) enum GpuiMode {
-    #[cfg(any(test, feature = "test-support"))]
-    Test {
-        skip_drawing: bool,
-    },
-    Production,
-}
-
-impl GpuiMode {
-    #[cfg(any(test, feature = "test-support"))]
-    fn test() -> Self {
-        GpuiMode::Test {
-            skip_drawing: false,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn skip_drawing(&self) -> bool {
-        match self {
-            #[cfg(any(test, feature = "test-support"))]
-            GpuiMode::Test { skip_drawing } => *skip_drawing,
-            GpuiMode::Production => false,
-        }
-    }
-}
-
 #[derive(Clone)]
 struct AppResources {
     foreground_executor: ForegroundExecutor,
@@ -1049,7 +1023,6 @@ pub struct App {
     pub(crate) text_rendering_mode: Rc<Cell<TextRenderingMode>>,
 
     window_update_stack: Vec<WindowUpdateEntry>,
-    pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     reduce_motion: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
@@ -1114,7 +1087,6 @@ impl App {
                 this: this.clone(),
                 platform: platform.clone(),
                 resources,
-                mode: GpuiMode::Production,
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
                 actions: Rc::new(ActionRegistry::default()),
                 pending_updates: 0,
@@ -2411,36 +2383,18 @@ impl App {
                     }
                 }
             } else {
-                #[cfg(any(test, feature = "test-support"))]
-                if matches!(self.mode, GpuiMode::Test { .. }) {
-                    for window in self
-                        .windows
-                        .values()
-                        .filter_map(|window| {
-                            let window = window.as_deref()?;
-                            window.invalidator.is_dirty().then_some(window.handle)
-                        })
-                        .collect::<Vec<_>>()
+                for window in self.windows.values_mut().flatten() {
+                    window.reap_dropped_images();
+                    if window.invalidator.is_dirty()
+                        || window.needs_present.get()
+                        || !window.next_frame_callbacks.borrow().is_empty()
                     {
-                        self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
-                            .unwrap();
+                        window.platform_window.schedule_frame();
                     }
                 }
 
-                if self.pending_effects.is_empty() {
-                    for window in self.windows.values_mut().flatten() {
-                        window.reap_dropped_images();
-                        if window.invalidator.is_dirty()
-                            || window.needs_present.get()
-                            || !window.next_frame_callbacks.borrow().is_empty()
-                        {
-                            window.platform_window.schedule_frame();
-                        }
-                    }
-
-                    self.event_arena.clear();
-                    break;
-                }
+                self.event_arena.clear();
+                break;
             }
         }
     }
@@ -4159,16 +4113,22 @@ mod test {
     fn async_app_refresh_flushes_refresh_effect(cx: &mut TestAppContext) {
         let render_count = Rc::new(Cell::new(0));
 
-        let _window = cx.add_window({
+        let window = cx.add_window({
             let render_count = render_count.clone();
             move |_, _| RenderCounter(render_count)
         });
 
-        cx.run_until_parked();
+        let platform_window = cx.platform().expect_window(window.into());
+        cx.run_frame();
+        cx.run_frame();
+        assert!(!platform_window.frame_scheduled());
         let render_count_before_refresh = render_count.get();
 
         cx.to_async().refresh();
-
+        assert!(platform_window.frame_scheduled());
+        cx.to_async().refresh();
+        assert_eq!(render_count.get(), render_count_before_refresh);
+        cx.run_frame();
         assert_eq!(render_count.get(), render_count_before_refresh + 1);
     }
 
