@@ -1094,7 +1094,7 @@ mod tests {
         }
     }
 
-    #[gpui::test]
+    #[gpui::test(seeds(0, 3085))]
     async fn test_context_runs_shutdown(cx: &mut TestAppContext) {
         cx.read(expect_shutdown);
     }

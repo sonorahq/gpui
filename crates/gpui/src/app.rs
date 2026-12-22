@@ -2778,11 +2778,16 @@ impl App {
 
     /// Clear all stored globals. Does not notify global observers.
     #[cfg(any(test, feature = "test-support"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use a fresh test application or remove individual globals with `App::remove_global`"
+    )]
     pub fn clear_globals(&mut self) {
         self.globals_by_type.drain();
     }
 
-    /// Remove the global of the given type from the app context. Does not notify global observers.
+    /// Removes the global of the given type and schedules its observers to run.
+    /// Panics if the global is not set.
     pub fn remove_global<G: Global>(&mut self) -> G {
         let global_type = TypeId::of::<G>();
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
@@ -3747,7 +3752,7 @@ mod test {
 
     #[gpui::test]
     fn entity_creation_survives_window_close_before_delivery(cx: &mut TestAppContext) {
-        struct Created;
+        struct Created(u32);
         let window = cx.add_window(|_, _| Empty);
         let observed = Rc::new(Cell::new(0));
         let _subscription = cx.read(|app| {
@@ -3760,16 +3765,17 @@ mod test {
         let mut closed = window
             .update(cx, |_, window, cx| {
                 let target = window.to_async(cx);
-                cx.new(|_| Created);
+                cx.new(|_| Created(1));
                 window.remove_window();
                 target
             })
             .unwrap();
         assert_eq!(observed.get(), 1);
         let reservation = closed.reserve_entity();
-        let entity = closed.insert_entity(reservation, |_| Created);
+        let entity = closed.insert_entity(reservation, |_| Created(2));
         assert_eq!(observed.get(), 2);
-        assert!(cx.with_window(entity.entity_id(), |_, _| ()).is_none());
+        assert_eq!(entity.read_with(&closed, |created, _| created.0), 2);
+        assert!(closed.with_window(entity.entity_id(), |_, _| ()).is_none());
     }
 
     #[cfg(target_os = "macos")]

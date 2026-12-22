@@ -8156,6 +8156,10 @@ impl Window {
     /// For testing: set the current modifier keys state.
     /// This does not generate any events.
     #[cfg(any(test, feature = "test-support"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use `VisualTestContext::simulate_modifiers_change` to deliver a modifier event"
+    )]
     pub fn set_modifiers(&mut self, modifiers: Modifiers) {
         self.modifiers = modifiers;
     }
