@@ -2373,10 +2373,9 @@ impl Window {
                     .unwrap_or(DispatchEventResult::default())
             })
         });
-        #[cfg(any(target_os = "windows", test, feature = "test-support"))]
-        {
+        platform_window.on_hit_test_window_control({
             let mut cx = cx.to_async();
-            let hit_test = Box::new(move || {
+            Box::new(move || {
                 handle
                     .update(&mut cx, |_, window, _cx| {
                         for (area, hitbox_id) in &window.rendered_frame.window_control_hitboxes {
@@ -2394,9 +2393,8 @@ impl Window {
                     })
                     .log_err()
                     .unwrap_or(None)
-            });
-            platform_window.on_hit_test_window_control(hit_test);
-        }
+            })
+        });
         platform_window.on_hit_test_native_view({
             let mut cx = cx.to_async();
             Box::new(move |position| {

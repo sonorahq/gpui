@@ -1480,6 +1480,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn window_controls(&self) -> WindowControls {
         WindowControls::default()
     }
+    /// Registers the callback that identifies the window control under the pointer.
+    fn on_hit_test_window_control(
+        &self,
+        _callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
+    ) {
+    }
     fn start_window_move(&self) {}
     fn start_window_resize(&self, _edge: ResizeEdge) {}
     fn can_start_external_drag(&self) -> bool {
@@ -1662,18 +1668,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     #[cfg(target_os = "windows")]
     fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND;
-    #[cfg(target_os = "windows")]
-    fn on_hit_test_window_control(
-        &self,
-        callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
-    );
-
-    #[cfg(all(not(target_os = "windows"), any(test, feature = "test-support")))]
-    fn on_hit_test_window_control(
-        &self,
-        _callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
-    ) {
-    }
 
     // endregion: Windows
 

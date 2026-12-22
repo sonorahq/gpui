@@ -1,5 +1,3 @@
-#[cfg(any(target_os = "windows", test, feature = "test-support"))]
-use crate::WindowControlArea;
 #[cfg(any(test, feature = "test-support"))]
 use crate::platform::test::TestDisplay;
 use crate::{
@@ -7,8 +5,8 @@ use crate::{
     DrawOutcome, GpuSpecs, HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform,
     PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler,
     PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration,
-    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowInsets,
-    WindowParams, WindowVisibility, platform::test::TestPlatform,
+    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowInsets, WindowParams, WindowVisibility, platform::test::TestPlatform,
 };
 use gpui_util::ResultExt as _;
 use parking_lot::Mutex;
@@ -35,7 +33,6 @@ pub(super) struct TestWindowState {
     renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     should_close_handler: Option<Box<dyn FnMut() -> bool>>,
     close_callback: Option<Box<dyn FnOnce()>>,
-    #[cfg(any(target_os = "windows", test, feature = "test-support"))]
     hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
     attached_native_views: Rc<Cell<usize>>,
     focused_native_view: Option<NativeViewId>,
@@ -182,7 +179,6 @@ impl TestWindow {
             previewed_file: None,
             should_close_handler: None,
             close_callback: None,
-            #[cfg(any(target_os = "windows", test, feature = "test-support"))]
             hit_test_window_control_callback: None,
             input_callback: None,
             active_status_change_callback: None,
@@ -905,7 +901,6 @@ impl PlatformWindow for TestWindow {
         self.0.lock().close_callback = Some(callback);
     }
 
-    #[cfg(any(target_os = "windows", test, feature = "test-support"))]
     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
         self.0.lock().hit_test_window_control_callback = Some(callback);
     }
