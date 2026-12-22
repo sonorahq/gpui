@@ -9654,16 +9654,15 @@ mod tests {
 
         // Opening a window targeting a specific display binds it to that display.
         let second_window = cx
-            .update(|cx| {
-                cx.open_window_sync(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(target)),
-                        display_id: Some(second_id),
-                        ..Default::default()
-                    },
-                    |_, cx| cx.new(|_| Empty),
-                )
-            })
+            .application_handle()
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(target)),
+                    display_id: Some(second_id),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| Empty),
+            )
             .unwrap();
         let opened_display = second_window
             .update(cx, |_, window, cx| window.display(cx).map(|d| d.id()))
@@ -10066,30 +10065,19 @@ mod tests {
 
     struct OpensWindowOnPaint {
         opened: Rc<Cell<bool>>,
-        synchronous: bool,
     }
 
     impl Render for OpensWindowOnPaint {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let opened = self.opened.clone();
-            let synchronous = self.synchronous;
             div()
                 .size_full()
                 .child(canvas(
                     |_, _, _| {},
                     move |_, _, _window, cx| {
                         if !opened.replace(true) {
-                            if synchronous {
-                                cx.open_window_sync(WindowOptions::default(), |_, cx| {
-                                    cx.new(|_| EmptyView)
-                                })
-                                .expect("open nested window");
-                            } else {
-                                cx.open_window(WindowOptions::default(), |_, cx| {
-                                    cx.new(|_| EmptyView)
-                                })
+                            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView))
                                 .detach_and_log_err(cx);
-                            }
                         }
                     },
                 ))
@@ -10105,10 +10093,7 @@ mod tests {
         // add_window draws once, which requests the second window mid-draw.
         let window = cx.add_window({
             let opened = opened.clone();
-            move |_, _| OpensWindowOnPaint {
-                opened,
-                synchronous: false,
-            }
+            move |_, _| OpensWindowOnPaint { opened }
         });
 
         assert!(opened.get());
@@ -10120,22 +10105,24 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn test_window_opened_during_draw_defers_arena_clear() {
-        let mut cx = TestAppContext::single();
-        let opened = Rc::new(Cell::new(false));
-        let window = cx.add_window({
-            let opened = opened.clone();
-            move |_, _| OpensWindowOnPaint {
-                opened,
-                synchronous: true,
-            }
-        });
-
-        assert!(opened.get());
-        assert_eq!(cx.windows().len(), 2);
-        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
-            .unwrap();
+    #[gpui::test]
+    fn nested_window_draw_defers_arena_clear(cx: &mut TestAppContext) {
+        let inner = cx.add_window(|_, _| EmptyView);
+        let painted = Rc::new(Cell::new(false));
+        cx.add_empty_window()
+            .draw(Point::default(), size(px(10.), px(10.)), |_, _| {
+                let marker = super::with_element_arena(|arena| arena.alloc(|| painted.clone()));
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, _, cx| {
+                        cx.update_window(inner.into(), |_, window, cx| window.draw(cx).clear(cx))
+                            .expect("draw inner window");
+                        marker.set(true);
+                    },
+                )
+            });
+        assert!(painted.get());
+        assert_eq!(Rc::strong_count(&painted), 1);
     }
 
     #[gpui::test]

@@ -1034,8 +1034,8 @@ impl PlatformInput {
 mod test {
 
     use crate::{
-        self as gpui, AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement,
-        KeyBinding, Keystroke, Modifiers, ParentElement, Render, TestAppContext, Window, div,
+        self as gpui, Context, FocusHandle, InteractiveElement, IntoElement, KeyBinding, Keystroke,
+        Modifiers, ParentElement, Render, TestAppContext, Window, div,
     };
 
     struct TestView {
@@ -1070,15 +1070,10 @@ mod test {
 
     #[gpui::test]
     fn test_on_events(cx: &mut TestAppContext) {
-        let window = cx.update(|cx| {
-            cx.open_window_sync(Default::default(), |_, cx| {
-                cx.new(|cx| TestView {
-                    saw_key_down: false,
-                    saw_action: false,
-                    focus_handle: cx.focus_handle(),
-                })
-            })
-            .unwrap()
+        let window = cx.add_window(|_, cx| TestView {
+            saw_key_down: false,
+            saw_action: false,
+            focus_handle: cx.focus_handle(),
         });
 
         cx.update(|cx| {

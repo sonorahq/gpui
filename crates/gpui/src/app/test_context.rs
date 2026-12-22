@@ -272,7 +272,9 @@ impl TestAppContext {
         V: 'static + Render,
     {
         let window = self.add_window(build_root_view);
-        let view = window.entity(self).unwrap();
+        let view = window
+            .entity(self)
+            .expect("failed to read test window root");
         let cx = VisualTestContext::from_window(window.into(), self);
         (view, cx)
     }
@@ -481,7 +483,7 @@ impl VisualTestContext {
     pub fn update<R>(&mut self, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
         self.cx
             .update_window(self.window, |_, window, cx| f(window, cx))
-            .unwrap()
+            .expect("failed to update test window")
     }
 
     /// Creates a new VisualTestContext. You would typically shadow the passed in
