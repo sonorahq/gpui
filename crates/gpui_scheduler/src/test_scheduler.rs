@@ -288,8 +288,6 @@ impl TestScheduler {
 
     /// Execute one tick of the scheduler, processing expired timers and running
     /// at most one task. Returns true if any work was done.
-    ///
-    /// This is the public interface for GPUI's TestDispatcher to drive task execution.
     pub fn tick(&self) -> bool {
         self.step_filtered(StepFilter::All)
     }

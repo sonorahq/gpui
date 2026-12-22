@@ -11,8 +11,8 @@
 use crate::{
     AnyView, AnyWindowHandle, App, AppContext, ApplicationHandle, AssetSource, BackgroundExecutor,
     Bounds, Entity, ForegroundExecutor, Pixels, PlatformHeadlessRenderer, PlatformTextSystem,
-    Render, Size, TestDispatcher, TextSystem, Window, WindowBounds, WindowHandle, WindowOptions,
-    app::test_context::start_test_app, platform::TestPlatform,
+    Render, Size, TestBackgroundExecutorExt as _, TextSystem, Window, WindowBounds, WindowHandle,
+    WindowOptions, app::test_context::start_test_app, platform::TestPlatform,
 };
 use anyhow::Result;
 use std::{rc::Rc, sync::Arc, time::Duration};
@@ -35,11 +35,6 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 /// ```
 pub struct HeadlessAppContext {
     app: ApplicationHandle,
-    /// The background executor for running async tasks.
-    pub background_executor: BackgroundExecutor,
-    /// The foreground executor for running tasks on the main thread.
-    pub foreground_executor: ForegroundExecutor,
-    dispatcher: TestDispatcher,
     platform: Rc<TestPlatform>,
 }
 
@@ -69,30 +64,16 @@ impl HeadlessAppContext {
         asset_source: Arc<dyn AssetSource>,
         renderer_factory: impl Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>> + 'static,
     ) -> Self {
-        let seed = std::env::var("SEED")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-
-        let dispatcher = TestDispatcher::new(seed);
-        let foreground_executor = dispatcher.new_session_executor();
-        let background_executor = foreground_executor.background_executor();
-
+        let scheduler = crate::test::new_scheduler(crate::test::default_seed());
         let platform = TestPlatform::with_platform(
-            foreground_executor.clone(),
+            scheduler.foreground().into(),
             platform_text_system,
             Some(Rc::new(renderer_factory)),
         );
 
         let app = start_test_app(platform.clone(), asset_source);
 
-        Self {
-            app,
-            background_executor,
-            foreground_executor,
-            dispatcher,
-            platform,
-        }
+        Self { app, platform }
     }
 
     /// Opens a window for headless rendering.
@@ -121,7 +102,7 @@ impl HeadlessAppContext {
 
     /// Runs all pending tasks until parked.
     pub fn run_until_parked(&self) {
-        self.dispatcher.run_until_parked();
+        self.background_executor().run_until_parked();
     }
 
     /// Simulates the window moving to a display with a different scale factor.
@@ -137,17 +118,17 @@ impl HeadlessAppContext {
 
     /// Advances the simulated clock.
     pub fn advance_clock(&self, duration: Duration) {
-        self.dispatcher.advance_clock(duration);
+        self.background_executor().advance_clock(duration);
     }
 
     /// Enables parking mode, allowing blocking on real I/O (e.g., async asset loading).
     pub fn allow_parking(&self) {
-        self.dispatcher.allow_parking();
+        self.background_executor().allow_parking();
     }
 
     /// Disables parking mode, returning to deterministic test execution.
     pub fn forbid_parking(&self) {
-        self.dispatcher.forbid_parking();
+        self.background_executor().forbid_parking();
     }
 
     /// Updates app state.
@@ -185,12 +166,12 @@ impl HeadlessAppContext {
 
     /// Returns the background executor.
     pub fn background_executor(&self) -> &BackgroundExecutor {
-        &self.background_executor
+        self.app.background_executor()
     }
 
     /// Returns the foreground executor.
     pub fn foreground_executor(&self) -> &ForegroundExecutor {
-        &self.foreground_executor
+        self.app.foreground_executor()
     }
 }
 

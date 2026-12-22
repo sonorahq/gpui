@@ -1,5 +1,11 @@
 use std::env;
 
+pub(crate) fn env_seed() -> Option<u64> {
+    env::var("SEED")
+        .ok()
+        .map(|seed| seed.parse().expect("invalid SEED variable as integer"))
+}
+
 /// Returns the seeds a randomized `#[gpui::test]` or `#[gpui::bench]` runs with, in
 /// order, and whether there is more than one.
 ///
@@ -21,11 +27,7 @@ pub fn calculate_seeds(
         .map(|var| var.parse().expect("invalid ITERATIONS variable"))
         .unwrap_or(iterations);
 
-    let env_seed = env::var("SEED")
-        .map(|seed| seed.parse().expect("invalid SEED variable as integer"))
-        .ok();
-
-    let iter = seeds(iterations, explicit_seeds, env_seed);
+    let iter = seeds(iterations, explicit_seeds, env_seed());
     let is_multiple_runs = iter.clone().nth(1).is_some();
     (iter, is_multiple_runs)
 }

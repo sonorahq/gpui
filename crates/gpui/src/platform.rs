@@ -214,7 +214,7 @@ impl Default for ActivationPolicy {
 pub(crate) use test::TestPlatform;
 
 #[cfg(any(test, feature = "test-support"))]
-pub use test::{TestPlatform, TestWindow, dispatcher::TestDispatcher};
+pub use test::{TestPlatform, TestWindow};
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub(crate) type HeadlessRendererFactory =

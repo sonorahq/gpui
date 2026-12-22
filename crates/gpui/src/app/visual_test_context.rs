@@ -2,11 +2,10 @@ use crate::{
     Action, AnyView, AnyWindowHandle, App, AppContext, ApplicationHandle, AssetSource,
     BackgroundExecutor, Bounds, ClipboardItem, Entity, ForegroundExecutor, Global, GlobalContext,
     InputEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Platform, Point, Render, Result, Size, Task, TestDispatcher, TextSystem,
-    VisualTestPlatform, Window, WindowBounds, WindowHandle, WindowOptions,
+    Pixels, Platform, Point, Render, Result, Size, Task, TestBackgroundExecutorExt as _,
+    TextSystem, VisualTestPlatform, Window, WindowBounds, WindowHandle, WindowOptions,
     app::test_context::start_test_app,
 };
-use anyhow::anyhow;
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
 /// A test context that uses real macOS rendering instead of mocked rendering.
@@ -21,12 +20,6 @@ use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 #[derive(Clone)]
 pub struct VisualTestAppContext {
     app: ApplicationHandle,
-    /// The background executor for running async tasks
-    pub background_executor: BackgroundExecutor,
-    /// The foreground executor for running tasks on the main thread
-    pub foreground_executor: ForegroundExecutor,
-    /// The test dispatcher for deterministic task scheduling
-    dispatcher: TestDispatcher,
     platform: Rc<dyn Platform>,
 }
 
@@ -37,11 +30,11 @@ impl VisualTestAppContext {
     }
 
     /// Creates a new `VisualTestAppContext` with real macOS platform rendering
-    /// but deterministic task scheduling via TestDispatcher.
+    /// and deterministic task scheduling.
     ///
     /// This provides:
     /// - Real Metal/compositor rendering for accurate screenshots
-    /// - Deterministic task scheduling via TestDispatcher
+    /// - Deterministic task scheduling
     /// - Controllable time via `advance_clock`
     ///
     /// Note: This uses a no-op asset source, so SVG icons won't render.
@@ -58,30 +51,12 @@ impl VisualTestAppContext {
         platform: Rc<dyn Platform>,
         asset_source: Arc<dyn AssetSource>,
     ) -> Self {
-        // Use a seeded RNG for deterministic behavior
-        let seed = std::env::var("SEED")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-
-        // Create a visual test platform that combines real Mac rendering
-        // with controllable TestDispatcher for deterministic task scheduling
-        let platform = Rc::new(VisualTestPlatform::new(platform, seed));
-
-        // Get the dispatcher and executors from the platform
-        let dispatcher = platform.dispatcher().clone();
-        let foreground_executor = platform.foreground_executor();
-        let background_executor = foreground_executor.background_executor();
-
-        let app = start_test_app(platform.clone(), asset_source);
-
-        Self {
-            app,
-            background_executor,
-            foreground_executor,
-            dispatcher,
+        let platform = Rc::new(VisualTestPlatform::new(
             platform,
-        }
+            crate::test::default_seed(),
+        ));
+        let app = start_test_app(platform.clone(), asset_source);
+        Self { app, platform }
     }
 
     /// Opens a window positioned off-screen for invisible rendering.
@@ -132,25 +107,25 @@ impl VisualTestAppContext {
 
     /// Returns the background executor.
     pub fn executor(&self) -> BackgroundExecutor {
-        self.background_executor.clone()
+        self.app.background_executor().clone()
     }
 
     /// Returns the foreground executor.
     pub fn foreground_executor(&self) -> ForegroundExecutor {
-        self.foreground_executor.clone()
+        self.app.foreground_executor().clone()
     }
 
     /// Runs all pending foreground and background tasks until there's nothing left to do.
     /// This is essential for processing async operations like tooltip timers.
     pub fn run_until_parked(&self) {
-        self.dispatcher.run_until_parked();
+        self.app.background_executor().run_until_parked();
     }
 
     /// Advances the simulated clock by the given duration and processes any tasks
     /// that become ready. This is essential for testing time-based behaviors like
     /// tooltip delays.
     pub fn advance_clock(&self, duration: Duration) {
-        self.dispatcher.advance_clock(duration);
+        self.app.background_executor().advance_clock(duration);
     }
 
     /// Updates the app state.
@@ -177,7 +152,7 @@ impl VisualTestAppContext {
         F: Future<Output = R> + 'static,
         R: 'static,
     {
-        self.foreground_executor.spawn(f)
+        self.app.foreground_executor().spawn(f)
     }
 
     /// Checks if a global of type G exists.
@@ -331,28 +306,17 @@ impl VisualTestAppContext {
         self.platform.read_from_clipboard()
     }
 
-    /// Waits for a condition to become true, with a timeout.
+    /// Polls every 10 ms of test time, including at the deadline.
     pub async fn wait_for<T: 'static>(
         &mut self,
         entity: &Entity<T>,
         predicate: impl Fn(&T) -> bool,
         timeout: Duration,
     ) -> Result<()> {
-        let start = web_time::Instant::now();
-        loop {
-            if self.read(|cx| predicate(entity.read(cx))) {
-                return Ok(());
-            }
-
-            if start.elapsed() > timeout {
-                return Err(anyhow!("Timed out waiting for condition"));
-            }
-
-            self.run_until_parked();
-            self.background_executor
-                .timer(Duration::from_millis(10))
-                .await;
-        }
+        crate::test::wait_for(self.app.background_executor(), timeout, || {
+            self.read(|cx| predicate(entity.read(cx)))
+        })
+        .await
     }
 
     /// Captures a screenshot of the specified window using direct texture capture.
@@ -364,9 +328,10 @@ impl VisualTestAppContext {
         self.update_window(window, |_, window, _cx| window.render_to_image())?
     }
 
-    /// Waits for animations to complete by waiting a couple of frames.
+    /// Waits 32 ms of test time and drains ready tasks, not necessarily all animations.
     pub async fn wait_for_animations(&self) {
-        self.background_executor
+        self.app
+            .background_executor()
             .timer(Duration::from_millis(32))
             .await;
         self.run_until_parked();

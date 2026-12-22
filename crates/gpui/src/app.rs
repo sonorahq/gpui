@@ -4306,7 +4306,7 @@ mod test {
         let arguments = vec![OsString::from("--user-data-dir"), user_data_dir];
         let restart_path = PathBuf::from("updated-app");
         let platform =
-            crate::platform::TestPlatform::new(crate::TestDispatcher::new(0).foreground_executor());
+            crate::platform::TestPlatform::new(crate::test::new_scheduler(0).foreground().into());
         let app = crate::Application::with_platform(platform.clone())
             .with_restart_arguments(arguments.clone())
             .run_embedded(|_| {});
@@ -4329,7 +4329,7 @@ mod test {
     #[test]
     fn test_restart_arguments_can_be_set_after_launch() {
         let platform =
-            crate::platform::TestPlatform::new(crate::TestDispatcher::new(0).foreground_executor());
+            crate::platform::TestPlatform::new(crate::test::new_scheduler(0).foreground().into());
         let app = crate::Application::with_platform(platform.clone())
             .with_restart_arguments(vec![OsString::from("--launch-argument")])
             .run_embedded(|_| {});

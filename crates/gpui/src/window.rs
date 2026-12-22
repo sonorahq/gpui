@@ -8842,6 +8842,7 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
 
 #[cfg(test)]
 mod tests {
+    use crate::TestBackgroundExecutorExt as _;
     use std::{
         cell::{Cell, RefCell},
         path::PathBuf,
@@ -12023,7 +12024,8 @@ mod tests {
                 Some([Keystroke::parse("shift").expect("valid keystroke")].as_slice())
             );
         });
-        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.background_executor()
+            .advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         cx.update(|window, cx| {
             assert!(!window.has_pending_keystrokes());
@@ -12072,7 +12074,7 @@ mod tests {
         };
         cx.simulate_modifiers_change(shift);
         cx.simulate_modifiers_change(Modifiers::default());
-        cx.background_executor
+        cx.background_executor()
             .advance_clock(Duration::from_millis(500));
         cx.update(|window, cx| {
             assert!(window.has_pending_keystrokes());
@@ -12084,7 +12086,8 @@ mod tests {
             assert!(!window.has_pending_keystrokes());
             assert_eq!(view.read(cx).action_count, 1);
         });
-        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.background_executor()
+            .advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         cx.update(|window, cx| {
             assert!(!window.has_pending_keystrokes());
@@ -13270,7 +13273,8 @@ mod tests {
             }))
         });
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::default());
-        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.background_executor()
+            .advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads.len()),

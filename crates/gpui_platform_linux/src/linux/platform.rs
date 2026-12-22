@@ -1798,7 +1798,7 @@ mod tests {
         use super::super::await_idle_sleep_prevention;
         use anyhow::{Result, anyhow};
         use futures::channel::oneshot;
-        use gpui::{ActivityGuard, TestAppContext};
+        use gpui::{ActivityGuard, TestAppContext, TestBackgroundExecutorExt as _};
         use std::{
             sync::{
                 Arc,
@@ -1812,7 +1812,7 @@ mod tests {
             let released = Arc::new(AtomicUsize::new(0));
             let (guard_tx, guard_rx) = oneshot::channel();
             assert!(guard_tx.send(Ok(release_guard(released.clone()))).is_ok());
-            let guard = await_idle_sleep_prevention(guard_rx, &cx.background_executor)
+            let guard = await_idle_sleep_prevention(guard_rx, cx.background_executor())
                 .await
                 .expect("acquisition should succeed");
 
@@ -1826,7 +1826,7 @@ mod tests {
             let (guard_tx, guard_rx) = oneshot::channel::<Result<ActivityGuard>>();
             assert!(guard_tx.send(Err(anyhow!("inhibition rejected"))).is_ok());
             assert_eq!(
-                await_idle_sleep_prevention(guard_rx, &cx.background_executor)
+                await_idle_sleep_prevention(guard_rx, cx.background_executor())
                     .await
                     .err()
                     .expect("acquisition should fail")
@@ -1840,7 +1840,7 @@ mod tests {
             let (guard_tx, guard_rx) = oneshot::channel::<Result<ActivityGuard>>();
             drop(guard_tx);
             assert_eq!(
-                await_idle_sleep_prevention(guard_rx, &cx.background_executor)
+                await_idle_sleep_prevention(guard_rx, cx.background_executor())
                     .await
                     .err()
                     .expect("acquisition should fail")
@@ -1853,15 +1853,17 @@ mod tests {
         async fn late_guard_after_timeout_is_released(cx: &mut TestAppContext) {
             let released = Arc::new(AtomicUsize::new(0));
             let (guard_tx, guard_rx) = oneshot::channel();
-            let task = cx.background_executor.spawn({
-                let executor = cx.background_executor.clone();
+            let task = cx.background_executor().spawn({
+                let executor = cx.executor();
                 async move { await_idle_sleep_prevention(guard_rx, &executor).await }
             });
             cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_secs(9));
+            cx.background_executor()
+                .advance_clock(Duration::from_secs(9));
             cx.run_until_parked();
             assert!(!guard_tx.is_canceled());
-            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.background_executor()
+                .advance_clock(Duration::from_secs(1));
             assert_eq!(
                 task.await
                     .err()

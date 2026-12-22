@@ -38,7 +38,6 @@ test-support = [
     "dep:env_logger",
     "dep:futures-concurrency",
     "dep:postage",
-    "dep:web-time",
 ]
 bench-support = ["headless-renderer", "profiler", "dep:criterion", "dep:bench_metrics"]
 # Preserve the published feature name while consumers migrate to `bench-support`.
@@ -129,7 +128,6 @@ spin.workspace = true
 tiny-skia-path = "0.12"
 url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
-web-time = { workspace = true, optional = true }
 heapless.workspace = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
@@ -181,7 +179,6 @@ backtrace.workspace = true
 env_logger.workspace = true
 futures-concurrency.workspace = true
 postage = { workspace = true, features = ["blocking"] }
-web-time.workspace = true
 gpui_platform = { workspace = true, features = ["font-kit", "wayland", "x11"] }
 gpui_util.workspace = true
 lyon_extra = "1.1.0"

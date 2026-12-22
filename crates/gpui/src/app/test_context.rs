@@ -4,13 +4,14 @@ use crate::{
     Element, Empty, EventEmitter, ForegroundExecutor, Global, GlobalContext, InputEvent, Keystroke,
     Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Observation, Pixels, Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size,
-    SystemNotification, SystemNotificationResponse, Task, TestDispatcher, TextSystem, Window,
-    WindowBounds, WindowContext, WindowHandle, WindowOptions, WindowVisibility,
+    SystemNotification, SystemNotificationResponse, Task, TextSystem, Window, WindowBounds,
+    WindowContext, WindowHandle, WindowOptions, WindowVisibility,
     app::GpuiMode,
     platform::{TestPlatform, TestWindow},
 };
 use anyhow::{anyhow, bail};
 use futures::{StreamExt, channel::oneshot};
+use gpui_scheduler::TestScheduler;
 
 use std::{future::Future, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
@@ -25,17 +26,76 @@ pub(super) fn start_test_app(
         .run_embedded(|cx| cx.mode = GpuiMode::test())
 }
 
+enum TestSchedule {
+    Standalone(Option<u64>),
+    Shared {
+        scheduler: Arc<TestScheduler>,
+        fn_name: Option<&'static str>,
+    },
+}
+
+/// Configures a test application with its own foreground session.
+pub struct TestAppBuilder {
+    schedule: TestSchedule,
+    text_system: Arc<dyn PlatformTextSystem>,
+}
+
+impl TestAppBuilder {
+    fn new(schedule: TestSchedule) -> Self {
+        Self {
+            schedule,
+            text_system: Arc::new(crate::NoopTextSystem),
+        }
+    }
+
+    /// Selects an independent scheduler, replacing any shared scheduler.
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.schedule = TestSchedule::Standalone(Some(seed));
+        self
+    }
+
+    /// Joins an existing scheduler in a fresh session, replacing any seed.
+    pub fn with_scheduler(mut self, scheduler: Arc<TestScheduler>) -> Self {
+        self.schedule = TestSchedule::Shared {
+            scheduler,
+            fn_name: None,
+        };
+        self
+    }
+
+    /// Replaces the default no-op text system.
+    pub fn with_text_system(mut self, text_system: Arc<dyn PlatformTextSystem>) -> Self {
+        self.text_system = text_system;
+        self
+    }
+
+    /// Starts the configured application.
+    pub fn build(self) -> TestAppContext {
+        let (scheduler, fn_name) = match self.schedule {
+            TestSchedule::Standalone(seed) => (
+                crate::test::new_scheduler(seed.unwrap_or_else(crate::test::default_seed)),
+                None,
+            ),
+            TestSchedule::Shared { scheduler, fn_name } => (scheduler, fn_name),
+        };
+        let test_platform =
+            TestPlatform::with_text_system(scheduler.foreground().into(), self.text_system);
+        let app = start_test_app(test_platform.clone(), Arc::new(()));
+        TestAppContext {
+            scheduler,
+            test_platform,
+            fn_name,
+            app,
+        }
+    }
+}
+
 /// Drives an embedded application on the deterministic test platform.
 /// `#[gpui::test]` shuts down the applications it supplies. For manually
 /// created apps, see [`Self::quit`]. Dropping a context only releases ownership.
 #[derive(Clone)]
 pub struct TestAppContext {
-    #[doc(hidden)]
-    pub background_executor: BackgroundExecutor,
-    #[doc(hidden)]
-    pub foreground_executor: ForegroundExecutor,
-    #[doc(hidden)]
-    pub dispatcher: TestDispatcher,
+    scheduler: Arc<TestScheduler>,
     test_platform: Rc<TestPlatform>,
     fn_name: Option<&'static str>,
     app: ApplicationHandle,
@@ -73,41 +133,24 @@ impl TestAppContext {
         self.test_platform.platform_info.set(platform_info);
     }
 
-    /// Creates a new `TestAppContext`. Usually you can rely on `#[gpui::test]` to do this for you.
-    pub fn build(dispatcher: TestDispatcher, fn_name: Option<&'static str>) -> Self {
-        let foreground_executor = dispatcher.new_session_executor();
-        let platform = TestPlatform::new(foreground_executor);
-        Self::build_with_platform(dispatcher, fn_name, platform)
+    /// Returns the scheduler shared by the app and its test dependencies.
+    /// Use `scheduler().foreground()` for a separate foreground session.
+    pub fn scheduler(&self) -> &Arc<TestScheduler> {
+        &self.scheduler
     }
 
-    /// Creates a test context backed by the provided platform text system.
-    pub fn build_with_text_system(
-        dispatcher: TestDispatcher,
-        fn_name: Option<&'static str>,
-        platform_text_system: Arc<dyn PlatformTextSystem>,
-    ) -> Self {
-        let foreground_executor = dispatcher.new_session_executor();
-        let platform = TestPlatform::with_text_system(foreground_executor, platform_text_system);
-        Self::build_with_platform(dispatcher, fn_name, platform)
+    /// Configures a standalone app. The seed defaults to `SEED` or zero.
+    pub fn builder() -> TestAppBuilder {
+        TestAppBuilder::new(TestSchedule::Standalone(None))
     }
 
-    fn build_with_platform(
-        dispatcher: TestDispatcher,
-        fn_name: Option<&'static str>,
-        platform: Rc<TestPlatform>,
-    ) -> Self {
-        let app = start_test_app(platform.clone(), Arc::new(()));
-        let foreground_executor = app.foreground_executor().clone();
-        let background_executor = app.background_executor().clone();
-
-        Self {
-            app,
-            background_executor,
-            foreground_executor,
-            dispatcher,
-            test_platform: platform,
-            fn_name,
-        }
+    #[doc(hidden)]
+    pub fn for_test(scheduler: &Arc<TestScheduler>, name: &'static str) -> Self {
+        TestAppBuilder::new(TestSchedule::Shared {
+            scheduler: scheduler.clone(),
+            fn_name: Some(name),
+        })
+        .build()
     }
 
     /// Disables accessibility for subsequently created test windows.
@@ -122,8 +165,7 @@ impl TestAppContext {
 
     /// Create a single TestAppContext, for non-multi-client tests
     pub fn single() -> Self {
-        let dispatcher = TestDispatcher::new(0);
-        Self::build(dispatcher, None)
+        Self::builder().build()
     }
 
     /// The name of the test function that created this `TestAppContext`
@@ -151,9 +193,17 @@ impl TestAppContext {
         self.test_platform.set_idle_sleep_prevention_fails(fails);
     }
 
-    /// returns a new `TestAppContext` re-using the same executors to interleave tasks.
+    /// Starts another app in a fresh foreground session on this scheduler.
     pub fn new_app(&self) -> TestAppContext {
-        Self::build(self.dispatcher.clone(), self.fn_name)
+        self.new_app_builder().build()
+    }
+
+    /// Configures another app on this scheduler with the default text system.
+    pub fn new_app_builder(&self) -> TestAppBuilder {
+        TestAppBuilder::new(TestSchedule::Shared {
+            scheduler: self.scheduler.clone(),
+            fn_name: self.fn_name,
+        })
     }
 
     /// Requests shutdown through the platform. Call [`Self::run_until_parked`]
@@ -170,12 +220,17 @@ impl TestAppContext {
 
     /// Returns an executor (for running tasks in the background)
     pub fn executor(&self) -> BackgroundExecutor {
-        self.background_executor.clone()
+        self.background_executor().clone()
+    }
+
+    /// Returns the application's background executor without cloning it.
+    pub fn background_executor(&self) -> &BackgroundExecutor {
+        self.app.background_executor()
     }
 
     /// Returns an executor (for running tasks on the main thread)
     pub fn foreground_executor(&self) -> &ForegroundExecutor {
-        &self.foreground_executor
+        self.app.foreground_executor()
     }
 
     /// Gives you an `&mut App` for the duration of the closure
@@ -441,7 +496,7 @@ impl TestAppContext {
         Fut: Future<Output = R> + 'static,
         R: 'static,
     {
-        self.foreground_executor.spawn(f(self.to_async()))
+        self.foreground_executor().spawn(f(self.to_async()))
     }
 
     /// Runs synchronous work on the test thread by default. If the closure must
@@ -452,7 +507,7 @@ impl TestAppContext {
         &self,
         work: impl FnOnce() -> R + Send + 'static,
     ) -> Task<R> {
-        self.background_executor.spawn_blocking(work)
+        self.background_executor().spawn_blocking(work)
     }
 
     /// true if the given global is defined
@@ -489,7 +544,7 @@ impl TestAppContext {
 
     /// Wait until there are no more pending tasks.
     pub fn run_until_parked(&self) {
-        self.dispatcher.run_until_parked();
+        self.scheduler.run();
     }
 
     /// Simulate dispatching an action to the currently focused node in the window.
@@ -503,7 +558,7 @@ impl TestAppContext {
             })
             .unwrap();
 
-        self.background_executor.run_until_parked()
+        self.run_until_parked()
     }
 
     /// Types a space-separated sequence of keystrokes, such as `"cmd-k left"`,
@@ -518,7 +573,7 @@ impl TestAppContext {
             self.dispatch_keystroke(window, keystroke);
         }
 
-        self.background_executor.run_until_parked()
+        self.run_until_parked()
     }
 
     /// simulate_input takes a string of text to type.
@@ -535,7 +590,7 @@ impl TestAppContext {
             self.dispatch_keystroke(window, keystroke);
         }
 
-        self.background_executor.run_until_parked()
+        self.run_until_parked()
     }
 
     /// dispatches a single Keystroke (see also `simulate_keystrokes` and `simulate_input`)
@@ -609,116 +664,6 @@ impl TestAppContext {
     }
 }
 
-impl<T: 'static> Entity<T> {
-    /// Block until the next event is emitted by the entity, then return it.
-    pub fn next_event<Event>(&self, cx: &mut TestAppContext) -> impl Future<Output = Event>
-    where
-        Event: Send + Clone + 'static,
-        T: EventEmitter<Event>,
-    {
-        let (tx, rx) = oneshot::channel();
-        let mut tx = Some(tx);
-        let subscription = self.update(cx, |_, cx| {
-            cx.subscribe(self, move |_, _, event, _| {
-                if let Some(tx) = tx.take() {
-                    _ = tx.send(event.clone());
-                }
-            })
-        });
-
-        async move {
-            let event = rx.await.expect("no event emitted");
-            drop(subscription);
-            event
-        }
-    }
-}
-
-impl<V: 'static> Entity<V> {
-    /// Returns a future that resolves when the view is next updated.
-    pub fn next_notification(
-        &self,
-        advance_clock_by: Duration,
-        cx: &TestAppContext,
-    ) -> impl Future<Output = ()> {
-        use postage::prelude::{Sink as _, Stream as _};
-
-        let (mut tx, mut rx) = postage::mpsc::channel(1);
-        let subscription = cx.update(|cx| {
-            cx.observe(self, move |_, _| {
-                tx.try_send(()).ok();
-            })
-        });
-
-        cx.executor().advance_clock(advance_clock_by);
-
-        async move {
-            rx.recv()
-                .await
-                .expect("entity dropped while test was waiting for its next notification");
-            drop(subscription);
-        }
-    }
-}
-
-impl<V> Entity<V> {
-    /// Returns a future that resolves when the condition becomes true.
-    pub fn condition<Evt>(
-        &self,
-        cx: &TestAppContext,
-        mut predicate: impl FnMut(&V, &App) -> bool,
-    ) -> impl Future<Output = ()>
-    where
-        Evt: 'static,
-        V: EventEmitter<Evt>,
-    {
-        use postage::prelude::{Sink as _, Stream as _};
-
-        let (tx, mut rx) = postage::mpsc::channel(1024);
-
-        let subscriptions = cx.update(|cx| {
-            (
-                cx.observe(self, {
-                    let mut tx = tx.clone();
-                    move |_, _| {
-                        tx.blocking_send(()).ok();
-                    }
-                }),
-                cx.subscribe(self, {
-                    let mut tx = tx;
-                    move |_, _: &Evt, _| {
-                        tx.blocking_send(()).ok();
-                    }
-                }),
-            )
-        });
-
-        let app = cx.application_handle().clone();
-        let handle = self.downgrade();
-
-        async move {
-            loop {
-                if app.read(|cx| {
-                    predicate(
-                        handle
-                            .upgrade()
-                            .expect("view dropped with pending condition")
-                            .read(cx),
-                        cx,
-                    )
-                }) {
-                    break;
-                }
-
-                rx.recv()
-                    .await
-                    .expect("view dropped with pending condition");
-            }
-            drop(subscriptions);
-        }
-    }
-}
-
 use derive_more::{Deref, DerefMut};
 
 use super::{Context, Entity};
@@ -758,7 +703,7 @@ impl VisualTestContext {
 
     /// Wait until there are no more pending tasks.
     pub fn run_until_parked(&self) {
-        self.cx.background_executor.run_until_parked();
+        self.cx.run_until_parked();
     }
 
     /// Dispatch the action to the currently focused node.
@@ -901,7 +846,7 @@ impl VisualTestContext {
     /// Simulates a screen reader connecting to this window.
     pub fn simulate_accessibility_activation(&mut self) {
         self.platform_window().simulate_accessibility_activation();
-        self.background_executor.run_until_parked();
+        self.run_until_parked();
     }
 
     /// Draw an element to the window. Useful for simulating events or actions
@@ -922,7 +867,7 @@ impl VisualTestContext {
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
         self.platform_window()
             .simulate_input(event.to_platform_input());
-        self.background_executor.run_until_parked();
+        self.run_until_parked();
     }
 
     /// Simulates the user blurring the window.
@@ -930,7 +875,7 @@ impl VisualTestContext {
         if Some(self.window) == self.test_platform.active_window() {
             self.test_platform.set_active_window(None)
         }
-        self.background_executor.run_until_parked();
+        self.run_until_parked();
     }
 
     /// Asks the window's close handler whether the window may close.
@@ -992,6 +937,7 @@ impl AnyWindowHandle {
 
 #[cfg(test)]
 mod tests {
+    use crate::TestBackgroundExecutorExt as _;
     use crate::{
         App, AppContext as _, EventEmitter, PathPromptOptions, SystemNotification,
         SystemNotificationAction, SystemNotificationResponse, TestAppContext,
@@ -1028,8 +974,7 @@ mod tests {
 
     #[test]
     fn application_installs_callbacks_at_launch() {
-        let platform =
-            crate::TestPlatform::new(crate::TestDispatcher::new(0).foreground_executor());
+        let platform = crate::TestPlatform::new(crate::test::new_scheduler(0).foreground().into());
         let application = crate::Application::new_inaccessible(platform.clone());
         let text_system = application.text_system();
         let reopened = Rc::new(Cell::new(0));
@@ -1062,8 +1007,7 @@ mod tests {
 
     #[test]
     fn embedded_updates_flush_at_the_outermost_scope() {
-        let platform =
-            crate::TestPlatform::new(crate::TestDispatcher::new(0).foreground_executor());
+        let platform = crate::TestPlatform::new(crate::test::new_scheduler(0).foreground().into());
         let mut handle = crate::Application::with_platform(platform).run_embedded(|_| {});
         let other = handle.clone();
         let flushed = Rc::new(Cell::new(false));
@@ -1259,6 +1203,48 @@ mod tests {
             caller
         );
         executor.forbid_parking();
+    }
+
+    #[gpui::test]
+    fn cloned_context_keeps_its_session(cx: &TestAppContext) {
+        let clone = cx.clone();
+        assert!(std::sync::Arc::ptr_eq(clone.scheduler(), cx.scheduler()));
+        assert!(std::ptr::eq(
+            clone.foreground_executor(),
+            cx.foreground_executor()
+        ));
+        assert!(std::ptr::eq(
+            clone.background_executor(),
+            cx.background_executor()
+        ));
+    }
+
+    #[gpui::test]
+    fn test_contexts_get_distinct_sessions(cx: &TestAppContext, other: &TestAppContext) {
+        let sibling = cx.new_app();
+        assert_eq!(
+            sibling.test_function_name(),
+            Some("test_contexts_get_distinct_sessions")
+        );
+        let peer = TestAppContext::builder()
+            .with_seed(5)
+            .with_scheduler(cx.scheduler().clone())
+            .build();
+        let independent = cx.new_app_builder().with_seed(5).build();
+        assert!(!std::sync::Arc::ptr_eq(
+            cx.scheduler(),
+            independent.scheduler()
+        ));
+        let mut sessions = std::collections::HashSet::new();
+        for app in [cx, other, &sibling, &peer] {
+            assert!(std::sync::Arc::ptr_eq(cx.scheduler(), app.scheduler()));
+            let executor = app.foreground_executor().as_ref();
+            assert!(std::sync::Arc::ptr_eq(
+                executor.scheduler(),
+                cx.foreground_executor().as_ref().scheduler()
+            ));
+            assert!(sessions.insert(executor.session_id()));
+        }
     }
 
     #[gpui::test]

@@ -24,14 +24,33 @@
 //!   assert!(true)
 //! }
 //! ```
-use crate::{Entity, Subscription, TestAppContext, TestDispatcher, calculate_seeds};
+mod entity;
+mod executor;
+
+pub use entity::TestEntityExt;
+pub use executor::TestBackgroundExecutorExt;
+#[cfg(not(target_family = "wasm"))]
+pub use executor::TestForegroundExecutorExt;
+#[cfg(target_os = "macos")]
+pub(crate) use executor::wait_for;
+
+use crate::{Entity, Subscription, TestAppContext, calculate_seeds};
 use futures::StreamExt as _;
+use gpui_scheduler::{TestScheduler, TestSchedulerConfig};
 use proptest::prelude::{Just, Strategy, any};
 use std::{
-    env,
     panic::{self, RefUnwindSafe, UnwindSafe},
     pin::Pin,
+    sync::Arc,
 };
+
+pub(crate) fn default_seed() -> u64 {
+    crate::seeds::env_seed().unwrap_or(0)
+}
+
+pub(crate) fn new_scheduler(seed: u64) -> Arc<TestScheduler> {
+    Arc::new(TestScheduler::new(TestSchedulerConfig::with_seed(seed)))
+}
 
 /// Strategy injected into `#[gpui::property_test]` tests to control the seed
 /// given to the scheduler. Doesn't shrink, since all scheduler seeds are
@@ -40,9 +59,9 @@ use std::{
 /// Note: this function is not intended to be used directly. Rather, it is
 /// public so that it can be used from the `property_test` macro.
 pub fn seed_strategy() -> impl Strategy<Value = u64> {
-    match std::env::var("SEED") {
-        Ok(val) => Just(val.parse().unwrap()).boxed(),
-        Err(_) => any::<u64>().no_shrink().boxed(),
+    match crate::seeds::env_seed() {
+        Some(seed) => Just(seed).boxed(),
+        None => any::<u64>().no_shrink().boxed(),
     }
 }
 
@@ -56,11 +75,7 @@ pub fn seed_strategy() -> impl Strategy<Value = u64> {
 pub fn apply_seed_to_proptest_config(
     mut config: proptest::test_runner::Config,
 ) -> proptest::test_runner::Config {
-    let seed = env::var("SEED")
-        .ok()
-        .and_then(|val| val.parse::<u64>().ok())
-        .unwrap_or(0);
-    config.rng_seed = proptest::test_runner::RngSeed::Fixed(seed);
+    config.rng_seed = proptest::test_runner::RngSeed::Fixed(default_seed());
     config
 }
 
@@ -79,13 +94,12 @@ fn init_logger() {
 /// proptest.
 pub fn run_test_once<R>(
     seed: u64,
-    test_fn: Box<dyn UnwindSafe + FnOnce(TestDispatcher) -> R>,
+    test_fn: Box<dyn UnwindSafe + FnOnce(Arc<TestScheduler>) -> R>,
 ) -> R {
     init_logger();
     let result = panic::catch_unwind(|| {
-        let dispatcher = TestDispatcher::new(seed);
-        let scheduler = dispatcher.scheduler().clone();
-        let res = test_fn(dispatcher);
+        let scheduler = new_scheduler(seed);
+        let res = test_fn(scheduler.clone());
         scheduler.end_test();
         res
     });
@@ -103,7 +117,7 @@ pub fn run_test(
     num_iterations: usize,
     explicit_seeds: &[u64],
     max_retries: usize,
-    test_fn: &mut (dyn RefUnwindSafe + Fn(TestDispatcher, u64)),
+    test_fn: &mut (dyn RefUnwindSafe + Fn(Arc<TestScheduler>, u64)),
     on_fail_fn: Option<fn()>,
 ) {
     init_logger();
@@ -116,9 +130,8 @@ pub fn run_test(
                 eprintln!("seed = {seed}");
             }
             let result = panic::catch_unwind(|| {
-                let dispatcher = TestDispatcher::new(seed);
-                let scheduler = dispatcher.scheduler().clone();
-                test_fn(dispatcher, seed);
+                let scheduler = new_scheduler(seed);
+                test_fn(scheduler.clone(), seed);
                 scheduler.end_test();
             });
 
@@ -149,7 +162,7 @@ pub fn run_test(
     }
 }
 
-/// A stream that unsubscribes from its entity when dropped.
+/// A test stream that unsubscribes from its source when dropped.
 pub struct Observation<T> {
     rx: Pin<Box<async_channel::Receiver<T>>>,
     _subscription: Subscription,

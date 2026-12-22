@@ -324,7 +324,7 @@ mod tests {
         let mut renderer = MetalRenderer::new(Default::default(), false, false).unwrap();
         renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(64)));
         let layer = renderer.layer().unwrap().retain();
-        let executor = &cx.background_executor;
+        let executor = cx.background_executor();
         let request = DrawableRequest::default();
         let prefetch = || request.prefetch(&layer, executor);
         let draw = |renderer: &MetalRenderer| request.for_draw(renderer, executor);

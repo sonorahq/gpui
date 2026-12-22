@@ -374,15 +374,15 @@ mod tests {
         // No service consumes commands until after every UI call has returned.
         let mut tasks = [
             state.send(
-                &cx.foreground_executor,
+                cx.foreground_executor(),
                 NotificationCommand::Show(notification.clone()),
             ),
             state.send(
-                &cx.foreground_executor,
+                cx.foreground_executor(),
                 NotificationCommand::Dismiss("thread".into()),
             ),
             state.send(
-                &cx.foreground_executor,
+                cx.foreground_executor(),
                 NotificationCommand::Show(notification.clone()),
             ),
         ];

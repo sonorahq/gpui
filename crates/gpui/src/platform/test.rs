@@ -1,5 +1,3 @@
-#[cfg(any(test, feature = "test-support"))]
-pub(super) mod dispatcher;
 mod display;
 mod platform;
 mod window;

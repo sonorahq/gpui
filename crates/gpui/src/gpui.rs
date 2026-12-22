@@ -93,9 +93,12 @@ pub use seeds::calculate_seeds;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
+pub use test::TestForegroundExecutorExt;
 #[cfg(any(test, feature = "test-support"))]
 pub use test::{
-    Observation, apply_seed_to_proptest_config, observe, run_test, run_test_once, seed_strategy,
+    Observation, TestBackgroundExecutorExt, TestEntityExt, apply_seed_to_proptest_config, observe,
+    run_test, run_test_once, seed_strategy,
 };
 
 /// Do not touch, here be dragons for use by gpui_macros and such.
@@ -143,7 +146,9 @@ pub use app::{
     CountingAllocator, MetricReport, bench_platform,
 };
 #[cfg(any(test, feature = "test-support"))]
-pub use app::{HeadlessAppContext, TestApp, TestAppContext, TestAppWindow, VisualTestContext};
+pub use app::{
+    HeadlessAppContext, TestApp, TestAppBuilder, TestAppContext, TestAppWindow, VisualTestContext,
+};
 pub use asset_cache::{Asset, AssetLogger, Resource, hash};
 pub use assets::{
     AnyImageCache, AssetSource, BgraImage, DefaultImageDecoder, Image, ImageAssetLoader,
@@ -287,7 +292,7 @@ pub use platform::{OwnedMenu, OwnedMenuItem, OwnedOsMenu};
 #[doc(inline)]
 pub use platform::{RunnableVariant, TimerResolutionGuard};
 #[cfg(any(test, feature = "test-support"))]
-pub use platform::{TestDispatcher, TestPlatform, TestWindow};
+pub use platform::{TestPlatform, TestWindow};
 pub use profiler::{
     ActionStatistics, ActionTiming, ActiveTiming, GLOBAL_THREAD_TIMINGS, GlobalThreadTimings,
     GuardedTaskTimings, ProfilingCollector, SerializedLocation, SerializedTaskTiming,

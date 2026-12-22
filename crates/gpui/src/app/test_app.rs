@@ -28,8 +28,8 @@ use crate::{
     AnyWindowHandle, App, AppContext, ApplicationHandle, AsyncApp, BackgroundExecutor, Bounds,
     ClipboardItem, Context, Entity, ForegroundExecutor, Global, GlobalContext, InputEvent,
     Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform,
-    PlatformTextSystem, Point, Render, Size, Task, TestDispatcher, TextSystem, Window,
-    WindowBounds, WindowHandle, WindowOptions, app::test_context::start_test_app,
+    PlatformTextSystem, Point, Render, Size, Task, TestBackgroundExecutorExt as _, TextSystem,
+    Window, WindowBounds, WindowHandle, WindowOptions, app::test_context::start_test_app,
     platform::TestPlatform,
 };
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
@@ -43,7 +43,7 @@ pub struct TestApp {
 impl TestApp {
     /// Create a new test application.
     pub fn new() -> Self {
-        Self::with_seed(0)
+        Self::with_seed(crate::test::default_seed())
     }
 
     /// Create a new test application with a specific random seed.
@@ -53,7 +53,7 @@ impl TestApp {
 
     /// Create a new test application with a custom text system for real font shaping.
     pub fn with_text_system(text_system: Arc<dyn PlatformTextSystem>) -> Self {
-        Self::build(0, Some(text_system), Arc::new(()))
+        Self::build(crate::test::default_seed(), Some(text_system), Arc::new(()))
     }
 
     /// Create a new test application with a custom text system and asset source.
@@ -61,7 +61,7 @@ impl TestApp {
         text_system: Arc<dyn PlatformTextSystem>,
         asset_source: Arc<dyn crate::AssetSource>,
     ) -> Self {
-        Self::build(0, Some(text_system), asset_source)
+        Self::build(crate::test::default_seed(), Some(text_system), asset_source)
     }
 
     fn build(
@@ -69,8 +69,7 @@ impl TestApp {
         platform_text_system: Option<Arc<dyn PlatformTextSystem>>,
         asset_source: Arc<dyn crate::AssetSource>,
     ) -> Self {
-        let dispatcher = TestDispatcher::new(seed);
-        let foreground_executor = dispatcher.new_session_executor();
+        let foreground_executor = crate::test::new_scheduler(seed).foreground().into();
         let platform = match platform_text_system {
             Some(ts) => TestPlatform::with_text_system(foreground_executor, ts),
             None => TestPlatform::new(foreground_executor),

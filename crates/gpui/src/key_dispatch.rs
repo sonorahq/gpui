@@ -812,6 +812,7 @@ impl DispatchNode {
 
 #[cfg(test)]
 mod tests {
+    use crate::TestBackgroundExecutorExt as _;
     use crate::window::PENDING_INPUT_TIMEOUT;
     use crate::{
         AppContext, Element, ElementId, GlobalElementId, InspectorElementId, Keystroke, LayoutId,

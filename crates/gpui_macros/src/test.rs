@@ -133,9 +133,9 @@ impl TestHarness {
     pub(crate) fn context(&mut self, test_name: &Ident, ix: usize, kind: ContextKind) -> Tokens {
         let cx = format_ident!("cx_{ix}");
         self.setup.extend(quote! {
-            let mut #cx = ::gpui::TestAppContext::build(
-                dispatcher.clone(),
-                Some(stringify!(#test_name)),
+            let mut #cx = ::gpui::TestAppContext::for_test(
+                &scheduler,
+                stringify!(#test_name),
             );
             let _entity_refcounts = #cx.read(::gpui::App::ref_counts_drop_handle);
         });
@@ -149,7 +149,7 @@ impl TestHarness {
         };
         self.teardown.extend(quote! {
             #cx.run_until_parked();
-            #cx.executor().forbid_parking();
+            ::gpui::TestBackgroundExecutorExt::forbid_parking(#cx.background_executor());
             #cx.quit();
             #cx.run_until_parked();
             drop(#cx);
@@ -177,11 +177,13 @@ impl TestHarness {
         let needs_executor = needs_executor || asyncness.is_some();
         let executor = needs_executor.then(|| {
             quote! {
-                let foreground_executor = dispatcher.new_session_executor();
+                let foreground_executor = ::gpui::ForegroundExecutor::from(scheduler.foreground());
             }
         });
         let call = match asyncness {
-            Some(_) => quote!(foreground_executor.block_test(#call)),
+            Some(_) => {
+                quote!(::gpui::TestForegroundExecutorExt::block_test(&foreground_executor, #call))
+            }
             None => call,
         };
         let call = borrowed_apps
@@ -199,8 +201,8 @@ impl TestHarness {
             #binding #call;
             #drop_executor
             #teardown
-            dispatcher.drain_tasks();
-            drop(dispatcher);
+            scheduler.drain_tasks();
+            drop(scheduler);
             #result
         }
     }
@@ -266,7 +268,7 @@ fn generate_test_function(
                 #num_iterations,
                 &[#seeds],
                 #max_retries,
-                &mut |dispatcher, _seed| { #body },
+                &mut |scheduler, _seed| { #body },
                 #on_failure_fn_name,
             );
         }
