@@ -486,7 +486,7 @@ mod tests {
                 .read(App::svg_renderer)
                 .render_single_frame(svg.as_bytes(), 1.)
                 .unwrap();
-            let window = cx.add_empty_window();
+            let mut window = cx.add_empty_window();
             window.simulate_scale_factor_change(1.);
             window.update(|window, cx| {
                 window.replace_root(cx, |_, _| SvgImageView {
@@ -522,7 +522,7 @@ mod tests {
     #[gpui::test]
     fn large_svg_raster_caps_pixels_without_changing_layout(cx: &mut TestAppContext) {
         let image = test_svg_image(cx);
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.simulate_scale_factor_change(4.);
         window.update(|window, cx| {
             window.replace_root(cx, |_, _| SvgImageView {
@@ -548,7 +548,7 @@ mod tests {
     #[gpui::test]
     fn thin_svg_image_still_paints_when_capped(cx: &mut TestAppContext) {
         let image = test_svg_image(cx);
-        let (_, window) = cx.add_window_view(|_, _| SvgImageView {
+        let (_, mut window) = cx.add_window_view(|_, _| SvgImageView {
             image: image.clone(),
             sizes: vec![size(px(1.), px(10_000.))],
         });
@@ -567,7 +567,7 @@ mod tests {
             .map(|width| size(px(width as f32), px(width as f32)))
             .collect();
         for scale in [1., 2.] {
-            let (_, window) = cx.add_window_view(|_, _| SvgImageView {
+            let (_, mut window) = cx.add_window_view(|_, _| SvgImageView {
                 image: image.clone(),
                 sizes: sizes.clone(),
             });
@@ -600,7 +600,7 @@ mod tests {
     #[gpui::test]
     fn dropping_svg_image_drops_its_painted_rasters(cx: &mut TestAppContext) {
         let image = test_svg_image(cx);
-        let (view, window) = cx.add_window_view(|_, _| SvgImageView {
+        let (view, mut window) = cx.add_window_view(|_, _| SvgImageView {
             image: image.clone(),
             sizes: vec![size(px(40.), px(40.))],
         });
@@ -622,7 +622,7 @@ mod tests {
     #[gpui::test]
     fn clipped_svg_image_is_cropped_at_its_snapped_edges(cx: &mut TestAppContext) {
         let image = test_svg_image(cx);
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let snap = |bounds: Bounds<Pixels>, scale_factor: f32| {
             [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]
                 .map(|edge| crate::util::round_to_device_pixel(edge.0, scale_factor) as i32)
@@ -700,7 +700,7 @@ mod tests {
 
     #[gpui::test]
     fn image_object_fit_cover_crops_to_element_bounds(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let image = test_image_with_size(200, 100);
         window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
             img(ImageSource::Render(image.clone()))
@@ -755,7 +755,7 @@ mod tests {
 
     #[gpui::test]
     fn image_crop_narrower_than_half_a_texel_keeps_one_texel(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.draw(point(px(0.), px(0.)), size(px(2.), px(32.)), |_, _| {
             img(ImageSource::Render(test_image_with_size(1, 4)))
                 .size_full()
@@ -779,7 +779,7 @@ mod tests {
 
     #[gpui::test]
     fn image_crop_at_far_edge_stays_inside_source_tile(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let image = test_image_with_size(4, 4);
         window.draw(point(px(0.), px(0.)), size(px(16.), px(16.)), |_, _| {
             canvas(
@@ -823,7 +823,7 @@ mod tests {
 
     #[gpui::test]
     fn explicit_aspect_ratio_sizes_the_auto_axis(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let image = test_image_with_size(40, 80);
         for element in [
             img(ImageSource::Render(image.clone())).w(relative(0.5)),
@@ -856,7 +856,7 @@ mod tests {
 
     #[gpui::test]
     fn explicit_aspect_ratio_is_not_overridden_by_intrinsic_ratio(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
 
         // A portrait image in a square container
         window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
@@ -894,7 +894,7 @@ mod tests {
 
     #[gpui::test]
     fn image_object_fit_cover_clamps_corner_radii_to_visible_bounds(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
             img(ImageSource::Render(test_image_with_size(200, 100)))
                 .size_full()
@@ -972,7 +972,7 @@ mod tests {
 
     #[gpui::test]
     fn stale_frame_index_is_clamped_when_image_changes(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
 
         // Assert that a cached frame_index from a previous multi-frame image
         // does not cause an out-of-bounds panic when the image is replaced

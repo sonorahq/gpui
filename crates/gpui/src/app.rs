@@ -95,7 +95,7 @@ mod visual_test_context;
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 
 pub use cell::AppAccessError;
-pub use cell::{AppCell, AppRef, AppRefMut};
+pub(crate) use cell::AppCell;
 
 /// Configuration and platform resources for an application. [`Self::run`] or
 /// [`Self::run_embedded`] consumes this configuration to construct the [`App`].
@@ -1077,19 +1077,6 @@ pub(crate) struct WindowUpdateEntry {
 }
 
 impl App {
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-    pub(crate) fn new_app(
-        platform: Rc<dyn Platform>,
-        asset_source: Arc<dyn AssetSource>,
-        http_client: Arc<dyn HttpClient>,
-    ) -> Rc<AppCell> {
-        Self::from_config(
-            Application::with_platform(platform)
-                .with_shared_assets(asset_source)
-                .with_http_client(http_client),
-        )
-    }
-
     fn from_config(application: Application) -> Rc<AppCell> {
         let Application {
             platform,
@@ -1650,6 +1637,16 @@ impl App {
             .keys()
             .flat_map(|window_id| self.window_handles.get(&window_id).copied())
             .collect()
+    }
+
+    #[cfg(feature = "bench-support")]
+    fn window_needs_present(&self, handle: AnyWindowHandle) -> bool {
+        let window = self
+            .windows
+            .get(handle.window_id())
+            .and_then(Option::as_deref)
+            .expect("renderer session window must remain open");
+        window.invalidator.is_dirty() || window.needs_present.get()
     }
 
     /// Returns the window handles ordered by their appearance on screen, front to back.
@@ -2292,6 +2289,11 @@ impl App {
         &self.file_system
     }
 
+    #[cfg(test)]
+    fn set_file_system(&mut self, file_system: Arc<dyn FileSystem>) {
+        self.file_system = file_system;
+    }
+
     /// The raster decoder used for this application's image assets.
     pub fn image_decoder(&self) -> &Arc<dyn crate::ImageDecoder> {
         &self.image_decoder
@@ -2303,6 +2305,18 @@ impl App {
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     pub fn set_image_decoder(&mut self, decoder: Arc<dyn crate::ImageDecoder>) {
         self.image_decoder = decoder;
+    }
+
+    /// Disables accessibility for subsequently created test windows.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn disable_accessibility(&mut self) {
+        self.accessibility_force_disabled = true;
+    }
+
+    /// Names this application for test diagnostics.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_name(&mut self, name: &'static str) {
+        self.name = Some(name);
     }
 
     /// Returns the HTTP client for the application.
@@ -2710,6 +2724,12 @@ impl App {
     /// Accessor for the application's asset source, which is provided when constructing the `App`.
     pub fn asset_source(&self) -> &Arc<dyn AssetSource> {
         &self.asset_source
+    }
+
+    #[cfg(feature = "bench-support")]
+    fn set_asset_source(&mut self, source: Arc<dyn AssetSource>) {
+        self.svg_renderer = SvgRenderer::new(source.clone(), self.text_system().clone());
+        self.asset_source = source;
     }
 
     /// Accessor for the text system.
@@ -3953,9 +3973,7 @@ mod test {
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
         let completed = Rc::new(Cell::new(false));
-        let handle = super::ApplicationHandle {
-            cell: cx.app.clone(),
-        };
+        let handle = cx.application_handle().clone();
         let window = cx.add_window(|_, _| Empty);
         let async_window = window
             .update(cx, |_, window, app| window.to_async(app))
@@ -4008,6 +4026,7 @@ mod test {
             .detach();
         });
         cx.quit();
+        cx.run_until_parked();
         assert!(completed.get());
         assert!(cx.windows().is_empty());
     }
@@ -4081,9 +4100,7 @@ mod test {
     fn app_borrow_diagnostics(cx: &mut TestAppContext) {
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
-        let app = super::ApplicationHandle {
-            cell: cx.app.clone(),
-        };
+        let app = cx.application_handle();
         let async_app = app.to_async();
         let first_line = line!() + 1;
         app.read(|_| {

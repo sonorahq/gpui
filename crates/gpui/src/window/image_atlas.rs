@@ -435,7 +435,7 @@ mod tests {
     #[gpui::test]
     fn image_crop_skips_empty_source_tile(cx: &mut TestAppContext) {
         let image = make_test_render_image(1, 4, 4);
-        let (_, cx) = cx.add_window_view(|window, _| {
+        let (_, mut cx) = cx.add_window_view(|window, _| {
             let params = crate::RenderImageParams {
                 image_id: image.id,
                 frame_index: 0,
@@ -470,7 +470,7 @@ mod tests {
         let animation_id = animation.id;
         let active_frame = Rc::new(Cell::new(0usize));
 
-        let (view, cx) = cx.add_window_view(|window, _| {
+        let (view, ref mut cx) = cx.add_window_view(|window, _| {
             window.set_max_inactive_image_atlas_bytes(2048);
             AtlasTestView {
                 image: Some(animation.clone()),
@@ -503,7 +503,7 @@ mod tests {
         let animation_id = animation.id;
         let active_frame = Rc::new(Cell::new(0usize));
 
-        let (view, cx) = cx.add_window_view(|window, _| {
+        let (view, ref mut cx) = cx.add_window_view(|window, _| {
             window.set_max_inactive_image_atlas_bytes(4096);
             AtlasTestView {
                 image: Some(animation.clone()),
@@ -530,7 +530,7 @@ mod tests {
         let image_c = make_test_render_image(1, 16, 16);
         let frame_index = Rc::new(Cell::new(0usize));
 
-        let (view, cx) = cx.add_window_view(|window, _| {
+        let (view, ref mut cx) = cx.add_window_view(|window, _| {
             window.set_max_inactive_image_atlas_bytes(1024);
             AtlasTestView {
                 image: Some(image_a.clone()),
@@ -562,7 +562,7 @@ mod tests {
 
     #[gpui::test]
     fn test_fully_clipped_images_skip_atlas_and_paint_recording(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| {
+        let (_, mut cx) = cx.add_window_view(|_, _| {
             PaintTestView(Rc::new(|window| {
                 let mask = ContentMask {
                     bounds: Bounds::new(point(px(0.), px(0.)), size(px(16.), px(16.))),
@@ -617,7 +617,7 @@ mod tests {
         let image_id = image.id;
         let frame_index = Rc::new(Cell::new(0usize));
 
-        let (view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+        let (view, ref mut cx) = cx.add_window_view(|_, _| AtlasTestView {
             image: Some(image.clone()),
             frame_index: frame_index.clone(),
             cached_child: None,
@@ -641,7 +641,7 @@ mod tests {
     #[gpui::test]
     fn test_drop_image_survives_repaint_until_inactive(cx: &mut TestAppContext) {
         let image = make_test_render_image(1, 8, 8);
-        let (view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+        let (view, ref mut cx) = cx.add_window_view(|_, _| AtlasTestView {
             image: Some(image.clone()),
             frame_index: Default::default(),
             cached_child: None,
@@ -676,7 +676,7 @@ mod tests {
         let frame_index = Rc::new(Cell::new(0usize));
         let child_render_count = Rc::new(Cell::new(0usize));
 
-        let (view, cx) = cx.add_window_view(|_, cx| {
+        let (view, ref mut cx) = cx.add_window_view(|_, cx| {
             let cached_child = cx.new(|_| CachedImageChild {
                 image: Some(image.clone()),
                 render_count: child_render_count.clone(),
@@ -715,7 +715,7 @@ mod tests {
         let image_id = image.id;
         let frame_index = Rc::new(Cell::new(0usize));
 
-        let (_view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+        let (_view, mut cx) = cx.add_window_view(|_, _| AtlasTestView {
             image: Some(image.clone()),
             frame_index: frame_index.clone(),
             cached_child: None,
@@ -807,7 +807,7 @@ mod tests {
     #[gpui::test]
     fn exact_svg_crop_stays_inside_the_fractional_image_edge(cx: &mut TestAppContext) {
         let image = test_svg_image(cx);
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.simulate_scale_factor_change(1.25);
         let full = Bounds::new(Point::default(), size(px(10.8), px(8.)));
         let view = window.update(|window, cx| {
@@ -848,7 +848,7 @@ mod tests {
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect x="65" width="35" height="100"/></svg>"#,
             1.,
         ).unwrap();
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.simulate_scale_factor_change(1.);
         let full = Bounds::new(point(px(-1.), px(-9999.)), size(px(2.), px(10000.)));
         let atlas = Rc::new(ImageUploadAtlas::default());
@@ -882,7 +882,7 @@ mod tests {
             ((5120, 5120), (6144, 6144), (4096, 4096)),
             ((1, 10000), (1, 12000), (1, 8192)),
         ] {
-            let window = cx.add_empty_window();
+            let mut window = cx.add_empty_window();
             window.simulate_scale_factor_change(1.);
             let full = Bounds::new(Point::default(), size(px(w as f32), px(h as f32)));
             let view = window.update(|window, cx| {
@@ -917,7 +917,7 @@ mod tests {
     #[gpui::test]
     fn svg_image_respects_atlas_limit(cx: &mut TestAppContext) {
         let image = test_svg_image(cx);
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.simulate_scale_factor_change(1.);
         let atlas = Rc::new(ImageUploadAtlas {
             limit: Some(DevicePixels(32)),
@@ -989,7 +989,7 @@ mod tests {
                 ).size_full()
             }
         }
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.simulate_scale_factor_change(1.);
         let atlas = Rc::new(ImageUploadAtlas {
             limit: Some(DevicePixels(64)),
@@ -1096,7 +1096,7 @@ mod tests {
         }
 
         let image = test_svg_image(cx);
-        let (root, cx) = cx.add_window_view(|_, _| MaskedImage(image.clone(), true));
+        let (root, ref mut cx) = cx.add_window_view(|_, _| MaskedImage(image.clone(), true));
         cx.update(|window, _| {
             window.set_max_inactive_image_atlas_bytes(0);
             assert!(!window.has_image_atlas_entry(&image));
@@ -1122,7 +1122,7 @@ mod tests {
             frame_index: 0,
         };
         let atlas = Rc::new(FixedTextureBytesAtlas::new(0));
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.update(|window, cx| {
             window.sprite_atlas = atlas.clone();
             window.replace_root(cx, |_, _| AtlasTestView {

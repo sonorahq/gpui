@@ -350,7 +350,7 @@ mod tests {
 
     #[gpui::test]
     fn clicking_spring_position_changes_the_target(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| AnimationExample {
+        let (view, mut cx) = cx.add_window_view(|_, _| AnimationExample {
             spring_phase: 0,
             spring_damping: 14.0,
             spring_damping_drag: None,

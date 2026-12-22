@@ -1425,7 +1425,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_hit_tests_aligned_text(cx: &mut crate::TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let origin = point(px(13.), px(23.));
         for align in [TextAlign::Center, TextAlign::Right] {
             let text = StyledText::new("AB");
@@ -1471,7 +1471,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_excludes_lines_past_the_clamp(cx: &mut crate::TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         for (ellipsis, expected) in [(false, "α\nβ"), (true, "α\nβ…")] {
             let text = StyledText::new("α\nβ\nγ");
             let layout = text.layout().clone();
@@ -1495,7 +1495,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_clamps_nowrap_text_with_end_ellipsis(cx: &mut crate::TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         for (text, max_lines, width, expected) in [
             ("a\nb", 1, 160., "a…"),
             ("a\r\nb", 1, 160., "a…"),
@@ -1530,7 +1530,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_preserves_run_styles_when_clamping_nowrap_text(cx: &mut crate::TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let red = crate::red();
         let blue = crate::blue();
         let mut first = TextStyle::default().to_run("α\nβ".len());
@@ -1556,7 +1556,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_maps_byte_offsets_across_hard_lines(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let origin = point(px(13.), px(23.));
         for source in ["AB\nWXYZ", "é\n\n β \n"] {
             let text = StyledText::new(source);
@@ -1689,7 +1689,7 @@ mod tests {
 
     // Keep the sequence in one update so only explicit draws can repaint the links.
     fn with_links(cx: &mut TestAppContext, test: impl FnOnce(LinkView, &mut Window, &mut App)) {
-        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+        let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
             source: "first and second",
             ranges: vec![0..5, 10..16],
             ..Default::default()
@@ -1736,18 +1736,18 @@ mod tests {
     fn interactive_text_click_spans_wrapped_and_hard_lines(cx: &mut TestAppContext) {
         let source = "é start middle\nβend";
         let start = "é ".len();
-        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+        let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
             source,
             ranges: vec![0.."é".len(), start..source.len()],
             ..Default::default()
         });
-        let before = view.read_with(cx, |links, _| links.clone());
+        let before = view.read_with(&cx, |links, _| links.clone());
         let middle = source.find("dd").unwrap();
         assert_eq!(before.at(start).y, before.at(middle).y);
         cx.simulate_mouse_down(before.at(start), MouseButton::Left, Default::default());
         cx.simulate_resize(size(px(80.), px(200.)));
         cx.run_until_parked();
-        let after = view.read_with(cx, |links, _| links.clone());
+        let after = view.read_with(&cx, |links, _| links.clone());
         let end = source.find("end").unwrap();
         assert!(after.at(start).y < after.at(middle).y);
         assert!(after.at(middle).y < after.at(end).y);
@@ -1830,7 +1830,7 @@ mod tests {
 
     #[crate::test]
     fn text_measurement_depends_only_on_its_inputs(cx: &mut crate::TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         cx.update(|window, cx| {
             let text = SharedString::from("Several words that wrap in a narrow parent");
             let narrow = Size {

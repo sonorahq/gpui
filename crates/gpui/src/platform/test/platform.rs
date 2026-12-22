@@ -33,6 +33,7 @@ use std::{
 pub struct TestPlatform {
     pub(crate) platform_info: Cell<crate::PlatformInfo>,
     foreground_executor: ForegroundExecutor,
+    quit_callback: super::QuitCallback,
 
     windows: RefCell<BTreeMap<WindowId, Weak<Mutex<TestWindowState>>>>,
     active_window: Cell<Option<AnyWindowHandle>>,
@@ -207,6 +208,7 @@ impl TestPlatform {
                 },
             }),
             foreground_executor,
+            quit_callback: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             prompts: Default::default(),
             active_cursor: Default::default(),
@@ -540,7 +542,9 @@ impl Platform for TestPlatform {
         on_finish_launching();
     }
 
-    fn quit(&self) {}
+    fn quit(&self) {
+        self.quit_callback.request(&self.foreground_executor);
+    }
 
     fn restart(&self, path: Option<PathBuf>, arguments: Vec<std::ffi::OsString>) {
         if let Some(tx) = self.expect_restart.take() {
@@ -712,7 +716,9 @@ impl Platform for TestPlatform {
         unimplemented!()
     }
 
-    fn on_quit(&self, _callback: Box<dyn FnMut() -> bool>) {}
+    fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
+        self.quit_callback.set(callback);
+    }
 
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {
         self.reopen_callback.set(Some(callback));

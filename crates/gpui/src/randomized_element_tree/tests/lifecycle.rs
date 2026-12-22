@@ -208,6 +208,7 @@ fn first_frame_and_listener_lifetime(cx: &mut TestAppContext) {
             .unwrap();
     }
     reference.quit();
+    reference.run_until_parked();
 }
 
 struct Retry(bool);

@@ -476,7 +476,7 @@ mod test {
     use super::*;
     #[cfg(not(target_family = "wasm"))]
     use crate::TestAppContext;
-    use crate::{App, TestDispatcher, platform::TestPlatform};
+    use crate::{Application, ApplicationHandle, TestDispatcher, platform::TestPlatform};
     use std::{cell::RefCell, rc::Rc};
 
     static_assertions::assert_not_impl_any!(ForegroundExecutor: Send, Sync);
@@ -525,15 +525,12 @@ mod test {
 
     /// Helper to create test infrastructure.
     /// Returns (dispatcher, background_executor, app).
-    fn create_test_app() -> (TestDispatcher, BackgroundExecutor, Rc<crate::AppCell>) {
+    fn create_test_app() -> (TestDispatcher, BackgroundExecutor, ApplicationHandle) {
         let dispatcher = TestDispatcher::new(0);
         let foreground_executor = dispatcher.foreground_executor();
         let platform = TestPlatform::new(foreground_executor);
-        let asset_source = Arc::new(());
-        let http_client = http_client::FakeHttpClient::with_404_response();
-
-        let app = App::new_app(platform, asset_source, http_client);
-        let background_executor = app.borrow().background_executor().clone();
+        let app = Application::with_platform(platform).run_embedded(|_| {});
+        let background_executor = app.background_executor().clone();
         (dispatcher, background_executor, app)
     }
 
@@ -627,7 +624,6 @@ mod test {
     #[test]
     fn app_executors_use_the_test_scheduler_and_dispatcher_session() {
         let (dispatcher, background, app) = create_test_app();
-        let app = app.borrow();
         let foreground = app.foreground_executor();
         let scheduler: Arc<dyn Scheduler> = dispatcher.scheduler().clone();
         assert!(Arc::ptr_eq(background.inner.scheduler(), &scheduler));
@@ -664,7 +660,7 @@ mod test {
     #[test]
     fn sanity_test_tasks_run() {
         let (dispatcher, _background_executor, app) = create_test_app();
-        let foreground_executor = app.borrow().foreground_executor().clone();
+        let foreground_executor = app.foreground_executor().clone();
 
         let task_ran = Rc::new(RefCell::new(false));
 

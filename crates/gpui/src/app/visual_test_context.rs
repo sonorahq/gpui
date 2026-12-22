@@ -1,9 +1,10 @@
 use crate::{
-    Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor,
-    Bounds, ClipboardItem, Entity, ForegroundExecutor, Global, InputEvent, Keystroke, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform, Point, Render,
-    Result, Size, Task, TestDispatcher, TextSystem, VisualTestPlatform, Window, WindowBounds,
-    WindowHandle, WindowOptions, app::GpuiMode,
+    Action, AnyView, AnyWindowHandle, App, AppContext, ApplicationHandle, AssetSource,
+    BackgroundExecutor, Bounds, ClipboardItem, Entity, ForegroundExecutor, Global, GlobalContext,
+    InputEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Platform, Point, Render, Result, Size, Task, TestDispatcher, TextSystem,
+    VisualTestPlatform, Window, WindowBounds, WindowHandle, WindowOptions,
+    app::test_context::start_test_app,
 };
 use anyhow::anyhow;
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
@@ -19,8 +20,7 @@ use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 /// [`Window::render_to_image`], not from the compositor, so they don't need the window on screen.
 #[derive(Clone)]
 pub struct VisualTestAppContext {
-    /// The underlying app cell
-    pub app: Rc<AppCell>,
+    app: ApplicationHandle,
     /// The background executor for running async tasks
     pub background_executor: BackgroundExecutor,
     /// The foreground executor for running tasks on the main thread
@@ -28,10 +28,14 @@ pub struct VisualTestAppContext {
     /// The test dispatcher for deterministic task scheduling
     dispatcher: TestDispatcher,
     platform: Rc<dyn Platform>,
-    text_system: Arc<TextSystem>,
 }
 
 impl VisualTestAppContext {
+    /// The embedded application driven by this context.
+    pub fn application_handle(&self) -> &ApplicationHandle {
+        &self.app
+    }
+
     /// Creates a new `VisualTestAppContext` with real macOS platform rendering
     /// but deterministic task scheduling via TestDispatcher.
     ///
@@ -69,12 +73,7 @@ impl VisualTestAppContext {
         let foreground_executor = platform.foreground_executor();
         let background_executor = foreground_executor.background_executor();
 
-        let text_system = Arc::new(TextSystem::new(platform.text_system()));
-
-        let http_client = http_client::FakeHttpClient::with_404_response();
-
-        let app = App::new_app(platform.clone(), asset_source, http_client);
-        app.borrow_mut().mode = GpuiMode::test();
+        let app = start_test_app(platform.clone(), asset_source);
 
         Self {
             app,
@@ -82,7 +81,6 @@ impl VisualTestAppContext {
             foreground_executor,
             dispatcher,
             platform,
-            text_system,
         }
     }
 
@@ -107,8 +105,7 @@ impl VisualTestAppContext {
             size,
         };
 
-        let mut cx = self.app.borrow_mut();
-        cx.open_window_sync(
+        self.app.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 focus: false,
@@ -130,7 +127,7 @@ impl VisualTestAppContext {
 
     /// Returns the text system used by this context.
     pub fn text_system(&self) -> &Arc<TextSystem> {
-        &self.text_system
+        self.app.text_system()
     }
 
     /// Returns the background executor.
@@ -163,8 +160,7 @@ impl VisualTestAppContext {
 
     /// Reads from the app state.
     pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
-        let app = self.app.borrow();
-        f(&app)
+        self.app.read(f)
     }
 
     /// Updates a window.
@@ -172,8 +168,7 @@ impl VisualTestAppContext {
     where
         F: FnOnce(AnyView, &mut Window, &mut App) -> T,
     {
-        let mut lock = self.app.borrow_mut();
-        lock.update_window(window, f)
+        self.app.update_window(window, f)
     }
 
     /// Spawns a task on the foreground executor.
@@ -187,38 +182,29 @@ impl VisualTestAppContext {
 
     /// Checks if a global of type G exists.
     pub fn has_global<G: Global>(&self) -> bool {
-        let app = self.app.borrow();
-        app.has_global::<G>()
+        self.read(App::has_global::<G>)
     }
 
     /// Reads a global value.
     pub fn read_global<G: Global, R>(&self, f: impl FnOnce(&G, &App) -> R) -> R {
-        let app = self.app.borrow();
-        f(app.global::<G>(), &app)
+        self.app.read_global(f)
     }
 
     /// Sets a global value.
     pub fn set_global<G: Global>(&mut self, global: G) {
-        let mut app = self.app.borrow_mut();
-        app.set_global(global);
+        self.update(|cx| cx.set_global(global));
     }
 
     /// Updates a global value.
     pub fn update_global<G: Global, R>(&mut self, f: impl FnOnce(&mut G, &mut App) -> R) -> R {
-        let mut lock = self.app.borrow_mut();
-        lock.update(|cx| {
-            let mut global = cx.lease_global::<G>();
-            let result = f(&mut global, cx);
-            cx.end_global_lease(global);
-            result
-        })
+        self.update(|cx| cx.update_global(f))
     }
 
     /// Simulates a sequence of keystrokes on the given window.
     ///
     /// Keystrokes are specified as a space-separated string, e.g., "cmd-p escape".
     pub fn simulate_keystrokes(&mut self, window: AnyWindowHandle, keystrokes: &str) {
-        let os = self.app.borrow().platform_info().os;
+        let os = self.read(|cx| cx.platform_info().os);
         for keystroke_text in keystrokes.split_whitespace() {
             let keystroke = Keystroke::parse_with_os(keystroke_text, os)
                 .unwrap_or_else(|_| panic!("Invalid keystroke: {}", keystroke_text));
@@ -354,11 +340,8 @@ impl VisualTestAppContext {
     ) -> Result<()> {
         let start = web_time::Instant::now();
         loop {
-            {
-                let app = self.app.borrow();
-                if predicate(entity.read(&app)) {
-                    return Ok(());
-                }
+            if self.read(|cx| predicate(entity.read(cx))) {
+                return Ok(());
             }
 
             if start.elapsed() > timeout {

@@ -25,26 +25,19 @@
 //! ```
 
 use crate::{
-    AnyWindowHandle, App, AppCell, AppContext, AsyncApp, BackgroundExecutor, Bounds, ClipboardItem,
-    Context, Entity, ForegroundExecutor, Global, GlobalContext, InputEvent, Keystroke, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point,
-    Render, Size, Task, TestDispatcher, TextSystem, Window, WindowBounds, WindowHandle,
-    WindowOptions, app::GpuiMode, platform::TestPlatform,
+    AnyWindowHandle, App, AppContext, ApplicationHandle, AsyncApp, BackgroundExecutor, Bounds,
+    ClipboardItem, Context, Entity, ForegroundExecutor, Global, GlobalContext, InputEvent,
+    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform,
+    PlatformTextSystem, Point, Render, Size, Task, TestDispatcher, TextSystem, Window,
+    WindowBounds, WindowHandle, WindowOptions, app::test_context::start_test_app,
+    platform::TestPlatform,
 };
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
-/// A test application context with a clean API.
-///
-/// Unlike `TestAppContext`, `TestApp` automatically flushes effects after
-/// each update and provides simpler window management.
+/// A standalone test application that drains ready tasks after updates.
 pub struct TestApp {
-    app: Rc<AppCell>,
+    app: ApplicationHandle,
     platform: Rc<TestPlatform>,
-    background_executor: BackgroundExecutor,
-    foreground_executor: ForegroundExecutor,
-    #[allow(dead_code)]
-    dispatcher: TestDispatcher,
-    text_system: Arc<TextSystem>,
 }
 
 impl TestApp {
@@ -78,44 +71,26 @@ impl TestApp {
     ) -> Self {
         let dispatcher = TestDispatcher::new(seed);
         let foreground_executor = dispatcher.new_session_executor();
-        let background_executor = foreground_executor.background_executor();
-        let platform = match platform_text_system.clone() {
-            Some(ts) => TestPlatform::with_text_system(foreground_executor.clone(), ts),
-            None => TestPlatform::new(foreground_executor.clone()),
+        let platform = match platform_text_system {
+            Some(ts) => TestPlatform::with_text_system(foreground_executor, ts),
+            None => TestPlatform::new(foreground_executor),
         };
-        let http_client = http_client::FakeHttpClient::with_404_response();
-        let text_system = Arc::new(TextSystem::new(
-            platform_text_system.unwrap_or_else(|| platform.text_system.clone()),
-        ));
+        let app = start_test_app(platform.clone(), asset_source);
 
-        let app = App::new_app(platform.clone(), asset_source, http_client);
-        app.borrow_mut().mode = GpuiMode::test();
-
-        Self {
-            app,
-            platform,
-            background_executor,
-            foreground_executor,
-            dispatcher,
-            text_system,
-        }
+        Self { app, platform }
     }
 
     /// Run a closure with mutable access to the App context.
     /// Automatically runs until parked after the closure completes.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
-        let result = {
-            let mut app = self.app.borrow_mut();
-            app.update(f)
-        };
+        let result = self.app.update(f);
         self.run_until_parked();
         result
     }
 
     /// Run a closure with read-only access to the App context.
     pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
-        let app = self.app.borrow();
-        f(&app)
+        self.app.read(f)
     }
 
     /// Create a new entity in the app.
@@ -150,23 +125,13 @@ impl TestApp {
         build_view: impl FnOnce(&mut Window, &mut Context<V>) -> V,
     ) -> TestAppWindow<V> {
         let bounds = self.read(|cx| Bounds::maximized(None, cx));
-        let handle = self.update(|cx| {
-            cx.open_window_sync(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |window, cx| cx.new(|cx| build_view(window, cx)),
-            )
-            .unwrap()
-        });
-
-        TestAppWindow {
-            handle,
-            app: self.app.clone(),
-            platform: self.platform.clone(),
-            background_executor: self.background_executor.clone(),
-        }
+        self.open_window_with_options(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            build_view,
+        )
     }
 
     /// Open a test window with specific options.
@@ -175,27 +140,27 @@ impl TestApp {
         options: WindowOptions,
         build_view: impl FnOnce(&mut Window, &mut Context<V>) -> V,
     ) -> TestAppWindow<V> {
-        let handle = self.update(|cx| {
-            cx.open_window_sync(options, |window, cx| cx.new(|cx| build_view(window, cx)))
-                .unwrap()
-        });
+        let handle = self
+            .app
+            .open_window(options, |window, cx| cx.new(|cx| build_view(window, cx)))
+            .unwrap();
+        self.run_until_parked();
 
         TestAppWindow {
             handle,
             app: self.app.clone(),
             platform: self.platform.clone(),
-            background_executor: self.background_executor.clone(),
         }
     }
 
     /// Run pending tasks until there's nothing left to do.
     pub fn run_until_parked(&self) {
-        self.background_executor.run_until_parked();
+        self.background_executor().run_until_parked();
     }
 
     /// Advance the simulated clock by the given duration.
     pub fn advance_clock(&self, duration: Duration) {
-        self.background_executor.advance_clock(duration);
+        self.background_executor().advance_clock(duration);
     }
 
     /// Spawn a future on the foreground executor.
@@ -204,7 +169,7 @@ impl TestApp {
         Fut: Future<Output = R> + 'static,
         R: 'static,
     {
-        self.foreground_executor.spawn(f(self.to_async()))
+        self.foreground_executor().spawn(f(self.to_async()))
     }
 
     /// Spawn a future on the background executor.
@@ -212,27 +177,27 @@ impl TestApp {
     where
         R: Send + 'static,
     {
-        self.background_executor.spawn(future)
+        self.background_executor().spawn(future)
     }
 
     /// Get an async handle to the app.
     pub fn to_async(&self) -> AsyncApp {
-        self.app.resources.to_async(Rc::downgrade(&self.app))
+        self.app.to_async()
     }
 
     /// Get the background executor.
     pub fn background_executor(&self) -> &BackgroundExecutor {
-        &self.background_executor
+        self.app.background_executor()
     }
 
     /// Get the foreground executor.
     pub fn foreground_executor(&self) -> &ForegroundExecutor {
-        &self.foreground_executor
+        self.app.foreground_executor()
     }
 
     /// Get the text system.
     pub fn text_system(&self) -> &Arc<TextSystem> {
-        &self.text_system
+        self.app.text_system()
     }
 
     /// Check if a global of the given type exists.
@@ -315,9 +280,8 @@ impl Default for TestApp {
 /// A test window with inspection and simulation capabilities.
 pub struct TestAppWindow<V> {
     handle: WindowHandle<V>,
-    app: Rc<AppCell>,
+    app: ApplicationHandle,
     platform: Rc<TestPlatform>,
-    background_executor: BackgroundExecutor,
 }
 
 impl<V: 'static + Render> TestAppWindow<V> {
@@ -328,67 +292,43 @@ impl<V: 'static + Render> TestAppWindow<V> {
 
     /// Get the root view entity.
     pub fn root(&self) -> Entity<V> {
-        let mut app = self.app.borrow_mut();
-        let any_handle: AnyWindowHandle = self.handle.into();
-        app.update_window(any_handle, |root_view, _, _| {
-            root_view.downcast::<V>().expect("root view type mismatch")
-        })
-        .expect("window not found")
+        self.handle
+            .entity(&self.app)
+            .expect("window or root view not found")
     }
 
     /// Update the root view.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut V, &mut Window, &mut Context<V>) -> R) -> R {
-        let result = {
-            let mut app = self.app.borrow_mut();
-            let any_handle: AnyWindowHandle = self.handle.into();
-            app.update_window(any_handle, |root_view, window, cx| {
-                let view = root_view.downcast::<V>().expect("root view type mismatch");
-                view.update(cx, |view, cx| f(view, window, cx))
-            })
-            .expect("window not found")
-        };
-        self.background_executor.run_until_parked();
+        let result = self
+            .handle
+            .update(&mut self.app, f)
+            .expect("window or root view not found");
+        self.app.background_executor().run_until_parked();
         result
     }
 
     /// Read the root view.
     pub fn read<R>(&self, f: impl FnOnce(&V, &App) -> R) -> R {
-        let app = self.app.borrow();
-        let view = self
-            .app
-            .borrow()
-            .windows
-            .get(self.handle.window_id())
-            .and_then(|w| w.as_ref())
-            .and_then(|w| w.root.clone())
-            .and_then(|r| r.downcast::<V>().ok())
-            .expect("window or root view not found");
-        f(view.read(&app), &app)
+        self.handle
+            .read_with(&self.app, f)
+            .expect("window or root view not found")
     }
 
     /// Get the window title.
     pub fn title(&self) -> Option<String> {
-        let app = self.app.borrow();
-        app.read_window(&self.handle, |_, _cx| {
-            // TODO: expose title through Window API
-            None
-        })
-        .unwrap()
+        self.platform.expect_window(self.handle.into()).title()
     }
 
     /// Simulate a keystroke.
     pub fn simulate_keystroke(&mut self, keystroke: &str) {
-        let os = self.app.borrow().platform_info().os;
+        let os = self.app.read(|app| app.platform_info().os);
         let keystroke = Keystroke::parse_with_os(keystroke, os).unwrap();
-        {
-            let mut app = self.app.borrow_mut();
-            let any_handle: AnyWindowHandle = self.handle.into();
-            app.update_window(any_handle, |_, window, cx| {
+        self.app
+            .update_window(self.handle.into(), |_, window, cx| {
                 window.dispatch_keystroke(keystroke, cx);
             })
             .unwrap();
-        }
-        self.background_executor.run_until_parked();
+        self.app.background_executor().run_until_parked();
     }
 
     /// Simulate multiple keystrokes (space-separated).
@@ -457,7 +397,7 @@ impl<V: 'static + Render> TestAppWindow<V> {
         self.platform
             .expect_window(self.handle.into())
             .simulate_input(event.to_platform_input());
-        self.background_executor.run_until_parked();
+        self.app.background_executor().run_until_parked();
     }
 
     /// Simulate resizing the window.
@@ -465,7 +405,7 @@ impl<V: 'static + Render> TestAppWindow<V> {
         if let Some(window) = self.platform.window(self.handle.into()) {
             window.simulate_resize(size);
         }
-        self.background_executor.run_until_parked();
+        self.app.background_executor().run_until_parked();
     }
 
     /// Simulate the window moving to a display with a different scale factor.
@@ -473,17 +413,16 @@ impl<V: 'static + Render> TestAppWindow<V> {
         if let Some(window) = self.platform.window(self.handle.into()) {
             window.simulate_scale_factor_change(scale_factor);
         }
-        self.background_executor.run_until_parked();
+        self.app.background_executor().run_until_parked();
     }
 
     /// Force a redraw of the window.
     pub fn draw(&mut self) {
-        let mut app = self.app.borrow_mut();
-        let any_handle: AnyWindowHandle = self.handle.into();
-        app.update_window(any_handle, |_, window, cx| {
-            window.draw(cx).clear(cx);
-        })
-        .unwrap();
+        self.app
+            .update_window(self.handle.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
     }
 }
 
@@ -493,7 +432,6 @@ impl<V> Clone for TestAppWindow<V> {
             handle: self.handle,
             app: self.app.clone(),
             platform: self.platform.clone(),
-            background_executor: self.background_executor.clone(),
         }
     }
 }

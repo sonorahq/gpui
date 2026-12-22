@@ -8970,13 +8970,12 @@ mod tests {
     fn test_native_close_defers_app_access(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);
         let platform_window = cx.platform().expect_window(window.into());
-        {
-            let app = cx.app.borrow_mut();
+        cx.update(|app| {
             platform_window.simulate_close();
             assert!(app.windows.contains_key(window.window_id()));
-        }
+        });
         cx.run_until_parked();
-        assert!(!cx.app.borrow().windows.contains_key(window.window_id()));
+        assert!(!cx.windows().contains(&window.into()));
     }
 
     #[cfg(feature = "profiler")]
@@ -8987,7 +8986,7 @@ mod tests {
             self, ForegroundJournalEntry, FrameSkipReason, IntervalBoundary,
         };
 
-        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        cx.update(|app| app.mode = crate::app::GpuiMode::Production);
         let window = cx.add_window(|_, _| EmptyView);
         let platform_window = cx.platform().expect_window(window.into());
         platform_window.simulate_active_status_change(true);
@@ -9048,16 +9047,15 @@ mod tests {
         use gpui_scheduler::Instant;
 
         // Test mode draws during effect flushing, bypassing platform frame throttling.
-        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        cx.update(|app| app.mode = crate::app::GpuiMode::Production);
         let (journal, _guard) =
             journal::install_test_foreground_journal(256, 4, cx.executor().into());
         let mut collector = journal.collector();
         for (initially_dirty, schedule_callback) in [(true, false), (false, true)] {
             // Keep the throttle closed without depending on short wall-clock deadlines.
             let window = cx
-                .app
-                .borrow_mut()
-                .open_window_sync(
+                .application_handle()
+                .open_window(
                     WindowOptions {
                         inactive_frame_interval: Some(Duration::from_secs(3600)),
                         ..Default::default()
@@ -9157,7 +9155,7 @@ mod tests {
         };
         use gpui_scheduler::Instant;
 
-        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        cx.update(|app| app.mode = crate::app::GpuiMode::Production);
         let (journal, _guard) =
             journal::install_test_foreground_journal(256, 4, cx.executor().into());
         let mut collector = journal.collector();
@@ -9169,9 +9167,8 @@ mod tests {
             ..Default::default()
         };
         let window = cx
-            .app
-            .borrow_mut()
-            .open_window_sync(options, |_, cx| cx.new(|_| EmptyView))
+            .application_handle()
+            .open_window(options, |_, cx| cx.new(|_| EmptyView))
             .expect("open inactive test window");
         let platform_window = cx.platform().expect_window(window.into());
         let window_id = window.window_id();
@@ -9250,11 +9247,10 @@ mod tests {
         }
 
         // Test mode draws during effect flushing, bypassing platform frame throttling.
-        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        cx.update(|app| app.mode = crate::app::GpuiMode::Production);
         let window = cx
-            .app
-            .borrow_mut()
-            .open_window_sync(
+            .application_handle()
+            .open_window(
                 WindowOptions {
                     // Keep the throttle closed without depending on short
                     // wall-clock deadlines.
@@ -10524,7 +10520,7 @@ mod tests {
 
     #[gpui::test]
     fn a11y_root_node_covers_the_window(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| crate::EmptyView);
+        let (_, mut cx) = cx.add_window_view(|_, _| crate::EmptyView);
         cx.simulate_accessibility_activation();
 
         for window_size in [size(px(400.), px(300.)), size(px(250.), px(500.))] {
@@ -12005,7 +12001,7 @@ mod tests {
                 Some("StandaloneModifier"),
             )]);
         });
-        let (view, cx) = cx.add_window_view(|window, cx| {
+        let (view, mut cx) = cx.add_window_view(|window, cx| {
             let focus_handle = cx.focus_handle();
             window.focus(&focus_handle, cx);
             window.activate_window();
@@ -12060,7 +12056,7 @@ mod tests {
                 Some("StandaloneModifier"),
             )]);
         });
-        let (view, cx) = cx.add_window_view(|window, cx| {
+        let (view, mut cx) = cx.add_window_view(|window, cx| {
             let focus_handle = cx.focus_handle();
             window.focus(&focus_handle, cx);
             window.activate_window();
@@ -12668,7 +12664,7 @@ mod tests {
         let renders = Rc::new(Cell::new(0));
         let rollback = Rc::new(Cell::new(false));
         let keep = Rc::new(Cell::new(true));
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let (renders, rollback, keep) = (renders.clone(), rollback.clone(), keep.clone());
             move |_, cx| {
                 let leaf = fn_view(cx, move |_, _| {
@@ -12731,7 +12727,7 @@ mod tests {
         let renders = Rc::new(Cell::new(0));
         let show_panel = Rc::new(Cell::new(true));
         let tick = Rc::new(Cell::new(0usize));
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let (renders, show_panel, tick) = (renders.clone(), show_panel.clone(), tick.clone());
             move |_, cx| {
                 let panel = fn_view(cx, move |_, _| {
@@ -12782,7 +12778,7 @@ mod tests {
 
     #[gpui::test]
     fn dispatch_queries_during_render_and_prepaint_see_committed_frame(cx: &mut TestAppContext) {
-        let (root, win_cx) = cx.add_window_view(|_, _| {
+        let (root, mut win_cx) = cx.add_window_view(|_, _| {
             FnView(Box::new(|window, _| {
                 let _ = window.context_stack();
                 div()
@@ -12792,7 +12788,7 @@ mod tests {
             }))
         });
         win_cx.run_until_parked();
-        root.update(win_cx, |_, cx| cx.notify());
+        root.update(&mut win_cx, |_, cx| cx.notify());
         win_cx.run_until_parked();
 
         // Focused window: render- and prepaint-time queries still see the committed frame's
@@ -12808,7 +12804,7 @@ mod tests {
         let saw_contains_focused = Rc::new(Cell::new(false));
         let saw_context = Rc::new(Cell::new(false));
         let saw_bindings = Rc::new(Cell::new(false));
-        let (focused_root, focused_cx) = cx.add_window_view({
+        let (focused_root, mut focused_cx) = cx.add_window_view({
             let (saw_contains, saw_context, saw_bindings) = (
                 saw_contains_focused.clone(),
                 saw_context.clone(),
@@ -12851,7 +12847,7 @@ mod tests {
             }
         });
         focused_cx.run_until_parked();
-        focused_root.update(focused_cx, |_, cx| cx.notify());
+        focused_root.update(&mut focused_cx, |_, cx| cx.notify());
         focused_cx.run_until_parked();
         assert!(saw_contains_focused.get());
         assert!(saw_context.get());
@@ -12864,7 +12860,7 @@ mod tests {
         let image = std::sync::Arc::new(crate::RenderImage::for_test(1, 8, 8));
         let pings = Rc::new(Cell::new(0));
         let hidden = Rc::new(Cell::new(false));
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let (image, pings, hidden) = (image.clone(), pings.clone(), hidden.clone());
             move |window, cx| {
                 let focus = cx.focus_handle();
@@ -12916,7 +12912,7 @@ mod tests {
         let speculate = Rc::new(Cell::new(false));
         let focus_holder: Rc<RefCell<Option<FocusHandle>>> = Rc::default();
         let leaf_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let (inits, speculate) = (inits.clone(), speculate.clone());
             let (focus_holder, leaf_holder) = (focus_holder.clone(), leaf_holder.clone());
             move |window, cx| {
@@ -13076,7 +13072,7 @@ mod tests {
         let color = Rc::new(Cell::new(crate::blue()));
         let show_second = Rc::new(Cell::new(true));
         let leaf_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let (color, show_second, leaf_holder) =
                 (color.clone(), show_second.clone(), leaf_holder.clone());
             move |_, cx| {
@@ -13123,7 +13119,7 @@ mod tests {
         let has_group = Rc::new(Cell::new(false));
         let cache_parent = Rc::new(Cell::new(true));
         let parent_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let (child_renders, unrelated_renders, has_group, cache_parent, parent_holder) = (
                 child_renders.clone(),
                 unrelated_renders.clone(),
@@ -13212,7 +13208,7 @@ mod tests {
     #[gpui::test]
     fn cached_view_preserves_a11y_nodes_when_active(cx: &mut TestAppContext) {
         let parent_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
-        let (_, cx) = cx.add_window_view({
+        let (_, ref mut cx) = cx.add_window_view({
             let parent_holder = parent_holder.clone();
             move |_, cx| {
                 let child = fn_view(cx, |_, _| {
@@ -13256,7 +13252,7 @@ mod tests {
 
     #[gpui::test]
     fn deferred_draw_inside_tooltip_does_not_panic(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| {
+        let (_, mut cx) = cx.add_window_view(|_, _| {
             FnView(Box::new(|_, _| {
                 div()
                     .id("hover-target")

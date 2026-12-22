@@ -908,13 +908,13 @@ mod tests {
 
     #[gpui::test]
     fn long_single_line_selection_uses_one_geometry_fragment(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| input("", cx));
-        view.update(cx, |input, cx| {
+        let (view, mut cx) = cx.add_window_view(|_, cx| input("", cx));
+        view.update(&mut cx, |input, cx| {
             input.content = "a".repeat(10_000).into();
             cx.notify();
         });
         cx.run_until_parked();
-        view.update_in(cx, |input, window, cx| {
+        view.update_in(&mut cx, |input, window, cx| {
             let bounds = input.last_bounds.expect("input was painted");
             let rectangles = input.selection_bounds_for_range(0..10_000, bounds, window, cx);
             assert_eq!(rectangles.len(), 1);

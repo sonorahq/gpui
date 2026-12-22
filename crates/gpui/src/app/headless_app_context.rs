@@ -9,10 +9,10 @@
 //! and screenshot capture via [`HeadlessAppContext::capture_screenshot`].
 
 use crate::{
-    AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor, Bounds,
-    Entity, ForegroundExecutor, Pixels, PlatformHeadlessRenderer, PlatformTextSystem, Render, Size,
-    TestDispatcher, TextSystem, Window, WindowBounds, WindowHandle, WindowOptions, app::GpuiMode,
-    platform::TestPlatform,
+    AnyView, AnyWindowHandle, App, AppContext, ApplicationHandle, AssetSource, BackgroundExecutor,
+    Bounds, Entity, ForegroundExecutor, Pixels, PlatformHeadlessRenderer, PlatformTextSystem,
+    Render, Size, TestDispatcher, TextSystem, Window, WindowBounds, WindowHandle, WindowOptions,
+    app::test_context::start_test_app, platform::TestPlatform,
 };
 use anyhow::Result;
 use std::{rc::Rc, sync::Arc, time::Duration};
@@ -34,18 +34,21 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 /// );
 /// ```
 pub struct HeadlessAppContext {
-    /// The underlying app cell.
-    pub app: Rc<AppCell>,
+    app: ApplicationHandle,
     /// The background executor for running async tasks.
     pub background_executor: BackgroundExecutor,
     /// The foreground executor for running tasks on the main thread.
     pub foreground_executor: ForegroundExecutor,
     dispatcher: TestDispatcher,
     platform: Rc<TestPlatform>,
-    text_system: Arc<TextSystem>,
 }
 
 impl HeadlessAppContext {
+    /// The embedded application driven by this context.
+    pub fn application_handle(&self) -> &ApplicationHandle {
+        &self.app
+    }
+
     /// Creates a new headless app context with the given text system.
     pub fn new(platform_text_system: Arc<dyn PlatformTextSystem>) -> Self {
         Self::with_platform(platform_text_system, Arc::new(()), || Ok(None))
@@ -77,14 +80,11 @@ impl HeadlessAppContext {
 
         let platform = TestPlatform::with_platform(
             foreground_executor.clone(),
-            platform_text_system.clone(),
+            platform_text_system,
             Some(Rc::new(renderer_factory)),
         );
 
-        let text_system = Arc::new(TextSystem::new(platform_text_system));
-        let http_client = http_client::FakeHttpClient::with_404_response();
-        let app = App::new_app(platform.clone(), asset_source, http_client);
-        app.borrow_mut().mode = GpuiMode::test();
+        let app = start_test_app(platform.clone(), asset_source);
 
         Self {
             app,
@@ -92,7 +92,6 @@ impl HeadlessAppContext {
             foreground_executor,
             dispatcher,
             platform,
-            text_system,
         }
     }
 
@@ -109,8 +108,7 @@ impl HeadlessAppContext {
             size,
         };
 
-        let mut cx = self.app.borrow_mut();
-        cx.open_window_sync(
+        self.app.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 focus: false,
@@ -157,14 +155,18 @@ impl HeadlessAppContext {
         self.app.update(f)
     }
 
+    /// Reads app state without starting an update.
+    pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
+        self.app.read(f)
+    }
+
     /// Updates a window and calls draw to render.
     pub fn update_window<R>(
         &mut self,
         window: AnyWindowHandle,
         f: impl FnOnce(AnyView, &mut Window, &mut App) -> R,
     ) -> Result<R> {
-        let mut app = self.app.borrow_mut();
-        app.update_window(window, f)
+        self.app.update_window(window, f)
     }
 
     /// Captures a screenshot from a window.
@@ -172,13 +174,13 @@ impl HeadlessAppContext {
     /// Requires that the context was created with a renderer factory that
     /// returns `Some` via [`HeadlessAppContext::with_platform`].
     pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<crate::BgraImage> {
-        let mut app = self.app.borrow_mut();
-        app.update_window(window, |_, window, _| window.render_to_image())?
+        self.app
+            .update_window(window, |_, window, _| window.render_to_image())?
     }
 
     /// Returns the text system.
     pub fn text_system(&self) -> &Arc<TextSystem> {
-        &self.text_system
+        self.app.text_system()
     }
 
     /// Returns the background executor.
@@ -189,14 +191,6 @@ impl HeadlessAppContext {
     /// Returns the foreground executor.
     pub fn foreground_executor(&self) -> &ForegroundExecutor {
         &self.foreground_executor
-    }
-}
-
-impl Drop for HeadlessAppContext {
-    fn drop(&mut self) {
-        // Shut down the app so windows are closed and entity handles are
-        // released before the LeakDetector runs.
-        self.app.borrow_mut().shutdown();
     }
 }
 

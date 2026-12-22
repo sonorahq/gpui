@@ -29,6 +29,7 @@ use std::{
 pub struct VisualTestPlatform {
     dispatcher: TestDispatcher,
     foreground_executor: ForegroundExecutor,
+    quit_callback: super::test::QuitCallback,
     platform: Rc<dyn Platform>,
     clipboard: Mutex<Option<ClipboardItem>>,
     find_pasteboard: Mutex<Option<ClipboardItem>>,
@@ -45,6 +46,7 @@ impl VisualTestPlatform {
         Self {
             dispatcher,
             foreground_executor,
+            quit_callback: Default::default(),
             platform,
             clipboard: Mutex::new(None),
             find_pasteboard: Mutex::new(None),
@@ -70,11 +72,13 @@ impl Platform for VisualTestPlatform {
         self.platform.text_system()
     }
 
-    fn run(&self, _on_finish_launching: Box<dyn 'static + FnOnce()>) {
-        panic!("VisualTestPlatform::run should not be called in tests")
+    fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
+        on_finish_launching();
     }
 
-    fn quit(&self) {}
+    fn quit(&self) {
+        self.quit_callback.request(&self.foreground_executor);
+    }
 
     fn restart(&self, _binary_path: Option<PathBuf>, _arguments: Vec<std::ffi::OsString>) {}
 
@@ -161,7 +165,9 @@ impl Platform for VisualTestPlatform {
         self.platform.open_with_system(path)
     }
 
-    fn on_quit(&self, _callback: Box<dyn FnMut() -> bool>) {}
+    fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
+        self.quit_callback.set(callback);
+    }
 
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {}
 

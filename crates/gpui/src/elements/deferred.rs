@@ -339,7 +339,7 @@ mod tests {
     #[gpui::test]
     fn test_deferred_content_mask_clips_hitboxes(cx: &mut TestAppContext) {
         let clicks = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let clicks = clicks.clone();
             |_, _| MaskedOverlayView(clicks)
         });
@@ -417,7 +417,7 @@ mod tests {
         ) in cases
         {
             let clicks = Rc::new(Cell::new(0));
-            let (_, cx) = cx.add_window_view({
+            let (_, mut cx) = cx.add_window_view({
                 let clicks = clicks.clone();
                 move |_, _| View {
                     clicks,
@@ -496,7 +496,7 @@ mod tests {
 
         let clicks = Rc::new(Cell::new(0));
         let renders = Rc::new(Cell::new(0));
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let clicks = clicks.clone();
             let renders = renders.clone();
             move |_, cx| {
@@ -565,7 +565,7 @@ mod tests {
 
         let clicks = Rc::new(Cell::new(0));
         let scrolls = Rc::new(Cell::new(0));
-        let (view, cx) = cx.add_window_view({
+        let (view, ref mut cx) = cx.add_window_view({
             let clicks = clicks.clone();
             let scrolls = scrolls.clone();
             move |_, _| View {

@@ -120,6 +120,7 @@ pub(crate) fn test(args: TokenStream, function: TokenStream) -> TokenStream {
 pub(crate) struct TestHarness {
     setup: Tokens,
     teardown: Tokens,
+    borrowed_apps: Vec<(Ident, Ident)>,
     needs_executor: bool,
 }
 
@@ -136,15 +137,13 @@ impl TestHarness {
                 dispatcher.clone(),
                 Some(stringify!(#test_name)),
             );
-            let _entity_refcounts = #cx.app.borrow().ref_counts_drop_handle();
+            let _entity_refcounts = #cx.read(::gpui::App::ref_counts_drop_handle);
         });
         let argument = match kind {
             ContextKind::App => {
-                let lock = format_ident!("cx_{ix}_lock");
-                self.setup
-                    .extend(quote!(let mut #lock = #cx.app.borrow_mut();));
-                self.teardown.extend(quote!(drop(#lock);));
-                quote!(&mut #lock)
+                let app = format_ident!("app_{ix}");
+                self.borrowed_apps.push((cx.clone(), app.clone()));
+                quote!(#app)
             }
             ContextKind::TestApp => quote!(&mut #cx),
         };
@@ -172,6 +171,7 @@ impl TestHarness {
         let Self {
             setup,
             teardown,
+            borrowed_apps,
             needs_executor,
         } = self;
         let needs_executor = needs_executor || asyncness.is_some();
@@ -184,6 +184,10 @@ impl TestHarness {
             Some(_) => quote!(foreground_executor.block_test(#call)),
             None => call,
         };
+        let call = borrowed_apps
+            .into_iter()
+            .rev()
+            .fold(call, |call, (cx, app)| quote!(#cx.update(|#app| #call)));
         let binding = result.as_ref().map(|name| quote!(let #name =));
         let drop_executor = needs_executor.then(|| quote!(drop(foreground_executor);));
 

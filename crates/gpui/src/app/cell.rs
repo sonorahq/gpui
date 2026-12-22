@@ -1,7 +1,8 @@
 use crate::App;
 use std::{
-    cell::{Cell, Ref, RefCell, RefMut},
+    cell::{Cell, RefCell},
     fmt,
+    mem::DropGuard,
     panic::Location,
     rc::Rc,
 };
@@ -9,8 +10,7 @@ use std::{
 use super::AppResources;
 
 /// External access to the application. Only shutdown manages its own effects.
-#[doc(hidden)]
-pub struct AppCell {
+pub(crate) struct AppCell {
     app: RefCell<App>,
     pub(super) resources: AppResources,
     borrow_origin: Cell<Option<BorrowOrigin>>,
@@ -79,18 +79,6 @@ impl AppCell {
 
     #[track_caller]
     pub(crate) fn try_read<R>(&self, read: impl FnOnce(&App) -> R) -> Result<R, AppAccessError> {
-        let app = self.try_borrow()?;
-        Ok(read(&app))
-    }
-
-    #[doc(hidden)]
-    #[track_caller]
-    pub fn borrow(&self) -> AppRef<'_> {
-        self.try_borrow().unwrap()
-    }
-
-    #[track_caller]
-    fn try_borrow(&self) -> Result<AppRef<'_>, AppAccessError> {
         self.check_available()?;
         let attempted = (Location::caller(), "shared");
         let starts_borrow_group = self.app.try_borrow_mut().is_ok();
@@ -104,8 +92,8 @@ impl AppCell {
         if starts_borrow_group {
             self.borrow_origin.set(Some(attempted));
         }
-        trace_borrow("borrowed");
-        Ok(AppRef(app))
+        let _trace = trace_borrow();
+        Ok(read(&app))
     }
 
     #[track_caller]
@@ -140,27 +128,9 @@ impl AppCell {
 
     #[track_caller]
     fn try_with_mut<R>(&self, f: impl FnOnce(&mut App) -> R) -> Result<R, AppAccessError> {
-        let mut app = self.try_borrow_exclusive()?;
-        Ok(f(&mut app))
-    }
-
-    #[doc(hidden)]
-    #[track_caller]
-    pub fn borrow_mut(&self) -> AppRefMut<'_> {
-        self.try_borrow_exclusive().unwrap()
-    }
-
-    #[doc(hidden)]
-    #[track_caller]
-    pub fn try_borrow_mut(&self) -> anyhow::Result<AppRefMut<'_>> {
-        Ok(self.try_borrow_exclusive()?)
-    }
-
-    #[track_caller]
-    fn try_borrow_exclusive(&self) -> Result<AppRefMut<'_>, AppAccessError> {
         self.check_available()?;
         let attempted = (Location::caller(), "mutable");
-        let app = self
+        let mut app = self
             .app
             .try_borrow_mut()
             .map_err(|_| AppAccessError::Borrowed {
@@ -168,8 +138,8 @@ impl AppCell {
                 origin: self.borrow_origin.get(),
             })?;
         self.borrow_origin.set(Some(attempted));
-        trace_borrow("borrowed");
-        Ok(AppRefMut(app))
+        let _trace = trace_borrow();
+        Ok(f(&mut app))
     }
 
     fn check_available(&self) -> Result<(), AppAccessError> {
@@ -180,28 +150,11 @@ impl AppCell {
     }
 }
 
-#[doc(hidden)]
-#[derive(derive_more::Deref)]
-pub struct AppRef<'a>(Ref<'a, App>);
-
-impl Drop for AppRef<'_> {
-    fn drop(&mut self) {
-        trace_borrow("dropped borrow from");
-    }
-}
-
-#[doc(hidden)]
-#[derive(derive_more::Deref, derive_more::DerefMut)]
-pub struct AppRefMut<'a>(RefMut<'a, App>);
-
-impl Drop for AppRefMut<'_> {
-    fn drop(&mut self) {
-        trace_borrow("dropped borrow from");
-    }
-}
-
-fn trace_borrow(event: &str) {
-    if option_env!("TRACK_THREAD_BORROWS").is_some() {
-        eprintln!("{event} {:?}", std::thread::current().id());
-    }
+fn trace_borrow() -> Option<impl Drop> {
+    option_env!("TRACK_THREAD_BORROWS")?;
+    let thread_id = std::thread::current().id();
+    eprintln!("borrowed {thread_id:?}");
+    Some(DropGuard::new(thread_id, |thread_id| {
+        eprintln!("dropped borrow from {thread_id:?}");
+    }))
 }
