@@ -15,9 +15,9 @@ use hdrhistogram::Histogram;
 use crate::{
     AnyWindowHandle, App, AppContext, Application, ApplicationHandle, AssetSource,
     BackgroundExecutor, Bounds, Context, Empty, Entity, ForegroundExecutor, GpuStats,
-    GpuStatsUnsupported, Pixels, PlatformHeadlessRenderer, PlatformTextSystem, Render, Size, Task,
+    GpuStatsUnsupported, HeadlessRendererFactory, Pixels, PlatformTextSystem, Render, Size, Task,
     ThreadedDispatcher, Window, WindowBounds, WindowContext, WindowOptions,
-    platform::{HeadlessRendererFactory, TestPlatform},
+    platform::{HeadlessRendererFn, TestPlatform},
     profiler::{
         self, FrameEvent, FrameTimingCollector,
         journal::{ForegroundEvent, ForegroundJournalCollector, ForegroundJournalEntry},
@@ -30,7 +30,7 @@ use crate::{
 #[derive(Clone)]
 pub struct BenchPlatform {
     text_system: Arc<dyn PlatformTextSystem>,
-    headless_renderer_factory: Option<Rc<HeadlessRendererFactory>>,
+    headless_renderer_factory: Option<Rc<HeadlessRendererFn>>,
     dispatcher: Arc<ThreadedDispatcher>,
 }
 
@@ -50,13 +50,9 @@ pub struct BenchPlatform {
 /// `gpui_platform::current_headless_renderer`. When present, scenes drawn by
 /// benchmarks are rasterized through the real sprite atlas and submitted to
 /// the GPU on present, so quad/sprite regressions show up in measurements.
-/// When `None`, presenting discards the scene. Currently only macOS provides
-/// a headless renderer (Metal), so GPU submission is excluded from benchmark
-/// measurements on other platforms.
+/// When no renderer is available, presenting discards the scene.
 pub fn bench_platform(
-    headless_renderer_factory: Option<
-        Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>,
-    >,
+    headless_renderer_factory: Option<HeadlessRendererFactory>,
     text_system: Arc<dyn PlatformTextSystem>,
 ) -> BenchPlatform {
     thread_local! {
@@ -632,7 +628,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         report: BenchReport,
     ) -> Self {
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
-        let platform = TestPlatform::with_platform(
+        let platform = TestPlatform::with_resources(
             foreground_executor,
             text_system,
             headless_renderer_factory,
@@ -1269,6 +1265,7 @@ mod tests {
     use std::{rc::Rc, sync::Arc};
 
     use super::*;
+    use crate::PlatformHeadlessRenderer;
     use crate::profiler::TraceTestGuard;
     use crate::profiler::journal::install_test_foreground_journal;
 

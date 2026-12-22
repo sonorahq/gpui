@@ -950,7 +950,9 @@ mod tests {
             tall: test_image_with_size(11, 16),
         });
         for scale_factor in [1., 1.25, 1.5, 1.75, 2., 2.5, 3.] {
-            cx.simulate_window_scale_factor_change(window.into(), scale_factor);
+            cx.platform()
+                .expect_window(window.into())
+                .simulate_scale_factor_change(scale_factor);
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let sprites = &window.rendered_frame.scene.polychrome_sprites;

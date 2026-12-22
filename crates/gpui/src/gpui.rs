@@ -146,9 +146,7 @@ pub use app::{
     CountingAllocator, MetricReport, bench_platform,
 };
 #[cfg(any(test, feature = "test-support"))]
-pub use app::{
-    HeadlessAppContext, TestApp, TestAppBuilder, TestAppContext, TestAppWindow, VisualTestContext,
-};
+pub use app::{TestAppBuilder, TestAppContext, VisualTestContext};
 pub use asset_cache::{Asset, AssetLogger, Resource, hash};
 pub use assets::{
     AnyImageCache, AssetSource, BgraImage, DefaultImageDecoder, Image, ImageAssetLoader,
@@ -251,6 +249,8 @@ pub use path::{
 };
 #[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 pub use platform::ActivationPolicy;
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+pub use platform::HeadlessRendererFactory;
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use platform::PlatformHeadlessRenderer;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]

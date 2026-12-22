@@ -1,12 +1,11 @@
 use crate::{
-    Action, AnyView, AnyWindowHandle, App, AppContext, ApplicationHandle, AssetSource,
-    BackgroundExecutor, Bounds, ClipboardItem, Entity, ForegroundExecutor, Global, GlobalContext,
-    InputEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Platform, Point, Render, Result, Size, Task, TestBackgroundExecutorExt as _,
-    TextSystem, VisualTestPlatform, Window, WindowBounds, WindowHandle, WindowOptions,
-    app::test_context::start_test_app,
+    Action, AnyWindowHandle, App, AppContext, ApplicationHandle, AssetSource, Bounds, Entity,
+    Global, GlobalContext, InputEvent, Keystroke, Modifiers, MouseButton, Pixels, Platform, Point,
+    Render, Result, Size, TestBackgroundExecutorExt as _, VisualTestPlatform, Window, WindowBounds,
+    WindowHandle, WindowOptions,
+    app::{test_context::start_test_app, test_input},
 };
-use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
+use std::{rc::Rc, sync::Arc, time::Duration};
 
 /// A test context that uses real macOS rendering instead of mocked rendering.
 /// This is used for visual tests that need to capture actual screenshots.
@@ -20,13 +19,18 @@ use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 #[derive(Clone)]
 pub struct VisualTestAppContext {
     app: ApplicationHandle,
-    platform: Rc<dyn Platform>,
+    platform: Rc<VisualTestPlatform>,
 }
 
 impl VisualTestAppContext {
     /// The embedded application driven by this context.
     pub fn application_handle(&self) -> &ApplicationHandle {
         &self.app
+    }
+
+    /// The native platform wrapper driving this application.
+    pub fn platform(&self) -> &VisualTestPlatform {
+        &self.platform
     }
 
     /// Creates a new `VisualTestAppContext` with real macOS platform rendering
@@ -100,21 +104,6 @@ impl VisualTestAppContext {
         self.open_offscreen_window(size(px(1280.0), px(800.0)), build_root)
     }
 
-    /// Returns the text system used by this context.
-    pub fn text_system(&self) -> &Arc<TextSystem> {
-        self.app.text_system()
-    }
-
-    /// Returns the background executor.
-    pub fn executor(&self) -> BackgroundExecutor {
-        self.app.background_executor().clone()
-    }
-
-    /// Returns the foreground executor.
-    pub fn foreground_executor(&self) -> ForegroundExecutor {
-        self.app.foreground_executor().clone()
-    }
-
     /// Runs all pending foreground and background tasks until there's nothing left to do.
     /// This is essential for processing async operations like tooltip timers.
     pub fn run_until_parked(&self) {
@@ -138,31 +127,9 @@ impl VisualTestAppContext {
         self.app.read(f)
     }
 
-    /// Updates a window.
-    pub fn update_window<T, F>(&mut self, window: AnyWindowHandle, f: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        self.app.update_window(window, f)
-    }
-
-    /// Spawns a task on the foreground executor.
-    pub fn spawn<F, R>(&self, f: F) -> Task<R>
-    where
-        F: Future<Output = R> + 'static,
-        R: 'static,
-    {
-        self.app.foreground_executor().spawn(f)
-    }
-
     /// Checks if a global of type G exists.
     pub fn has_global<G: Global>(&self) -> bool {
         self.read(App::has_global::<G>)
-    }
-
-    /// Reads a global value.
-    pub fn read_global<G: Global, R>(&self, f: impl FnOnce(&G, &App) -> R) -> R {
-        self.app.read_global(f)
     }
 
     /// Sets a global value.
@@ -177,40 +144,36 @@ impl VisualTestAppContext {
 
     /// Simulates a sequence of keystrokes on the given window.
     ///
-    /// Keystrokes are specified as a space-separated string, e.g., "cmd-p escape".
+    /// Keystrokes are separated by whitespace, e.g., "cmd-p escape".
+    #[track_caller]
     pub fn simulate_keystrokes(&mut self, window: AnyWindowHandle, keystrokes: &str) {
         let os = self.read(|cx| cx.platform_info().os);
-        for keystroke_text in keystrokes.split_whitespace() {
-            let keystroke = Keystroke::parse_with_os(keystroke_text, os)
-                .unwrap_or_else(|_| panic!("Invalid keystroke: {}", keystroke_text));
-            self.dispatch_keystroke(window, keystroke);
+        for source in keystrokes.split_whitespace() {
+            self.dispatch_keystroke(window, test_input::parse_keystroke(source, os));
         }
         self.run_until_parked();
     }
 
     /// Dispatches a single keystroke to a window.
+    #[track_caller]
     pub fn dispatch_keystroke(&mut self, window: AnyWindowHandle, keystroke: Keystroke) {
         self.update_window(window, |_, window, cx| {
             window.dispatch_keystroke(keystroke, cx);
         })
-        .ok();
+        .expect("failed to dispatch keystroke to test window");
     }
 
     /// Simulates typing text input on the given window.
+    #[track_caller]
     pub fn simulate_input(&mut self, window: AnyWindowHandle, input: &str) {
-        for char in input.chars() {
-            let key = char.to_string();
-            let keystroke = Keystroke {
-                modifiers: Modifiers::default(),
-                key: key.clone(),
-                key_char: Some(key),
-            };
+        for keystroke in test_input::text(input) {
             self.dispatch_keystroke(window, keystroke);
         }
         self.run_until_parked();
     }
 
     /// Simulates a mouse move event.
+    #[track_caller]
     pub fn simulate_mouse_move(
         &mut self,
         window: AnyWindowHandle,
@@ -220,15 +183,12 @@ impl VisualTestAppContext {
     ) {
         self.simulate_event(
             window,
-            MouseMoveEvent {
-                position,
-                modifiers,
-                pressed_button: button.into(),
-            },
+            test_input::mouse_move(position, button.into(), modifiers),
         );
     }
 
     /// Simulates a mouse down event.
+    #[track_caller]
     pub fn simulate_mouse_down(
         &mut self,
         window: AnyWindowHandle,
@@ -236,19 +196,11 @@ impl VisualTestAppContext {
         button: MouseButton,
         modifiers: Modifiers,
     ) {
-        self.simulate_event(
-            window,
-            MouseDownEvent {
-                position,
-                modifiers,
-                button,
-                click_count: 1,
-                first_mouse: false,
-            },
-        );
+        self.simulate_event(window, test_input::mouse_down(position, button, modifiers));
     }
 
     /// Simulates a mouse up event.
+    #[track_caller]
     pub fn simulate_mouse_up(
         &mut self,
         window: AnyWindowHandle,
@@ -256,18 +208,11 @@ impl VisualTestAppContext {
         button: MouseButton,
         modifiers: Modifiers,
     ) {
-        self.simulate_event(
-            window,
-            MouseUpEvent {
-                position,
-                modifiers,
-                button,
-                click_count: 1,
-            },
-        );
+        self.simulate_event(window, test_input::mouse_up(position, button, modifiers));
     }
 
     /// Simulates a click (mouse down followed by mouse up).
+    #[track_caller]
     pub fn simulate_click(
         &mut self,
         window: AnyWindowHandle,
@@ -279,31 +224,20 @@ impl VisualTestAppContext {
     }
 
     /// Simulates an input event on the given window.
+    #[track_caller]
     pub fn simulate_event<E: InputEvent>(&mut self, window: AnyWindowHandle, event: E) {
         self.update_window(window, |_, window, cx| {
             window.dispatch_event(event.to_platform_input(), cx);
         })
-        .ok();
+        .expect("failed to dispatch input event to test window");
         self.run_until_parked();
     }
 
     /// Dispatches an action to the given window.
+    #[track_caller]
     pub fn dispatch_action(&mut self, window: AnyWindowHandle, action: impl Action) {
-        self.update_window(window, |_, window, cx| {
-            window.dispatch_action(action.boxed_clone(), cx);
-        })
-        .ok();
+        test_input::dispatch_action(self, window, action);
         self.run_until_parked();
-    }
-
-    /// Writes to the clipboard.
-    pub fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.platform.write_to_clipboard(item);
-    }
-
-    /// Reads from the clipboard.
-    pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.platform.read_from_clipboard()
     }
 
     /// Polls every 10 ms of test time, including at the deadline.
@@ -344,5 +278,27 @@ impl AppContext for VisualTestAppContext {
     }
     fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
         self.app.update(update)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VisualTestAppContext;
+    use crate::{AppContext as _, Empty, Modifiers, platform::TestPlatform, point, px};
+
+    #[test]
+    #[should_panic(expected = "failed to dispatch input event to test window: window not found")]
+    fn visual_click_on_a_closed_window_panics_but_screenshot_returns_an_error() {
+        let mut cx = VisualTestAppContext::new(TestPlatform::new(
+            crate::test::new_scheduler(0).foreground().into(),
+        ));
+        let window = cx
+            .open_offscreen_window_default(|_, app| app.new(|_| Empty))
+            .expect("open visual test window")
+            .into();
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .expect("close visual test window");
+        assert!(cx.capture_screenshot(window).is_err());
+        cx.simulate_click(window, point(px(10.), px(10.)), Modifiers::none());
     }
 }

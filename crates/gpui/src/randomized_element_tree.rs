@@ -4340,7 +4340,10 @@ mod tests {
                         root.update(cx, |tree, cx| tree.apply_mutation(mutation, cx));
                     }
                     60..68 => root.update(cx, |tree, cx| tree.churn_element_ids(cx)),
-                    68..76 => cx.simulate_window_resize(*window, window_size),
+                    68..76 => cx
+                        .platform()
+                        .expect_window(*window)
+                        .simulate_resize(window_size),
                     76..82 => cx
                         .update_window(*window, |_, window, _| window.set_rem_size(rem_size))
                         .expect("window should remain open"),

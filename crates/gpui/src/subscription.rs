@@ -335,7 +335,7 @@ impl std::fmt::Debug for Subscription {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Global, TestApp};
+    use crate::{Global, TestAppContext};
 
     fn nested_subscription(
         insert: impl Fn(Box<dyn FnMut()>) -> Subscription,
@@ -497,7 +497,7 @@ mod tests {
         struct TestGlobal;
         impl Global for TestGlobal {}
 
-        let mut app = TestApp::new();
+        let mut app = TestAppContext::single();
         app.set_global(TestGlobal);
 
         let observer_a_count = Rc::new(Cell::new(0usize));
@@ -548,7 +548,7 @@ mod tests {
         struct TestGlobal;
         impl Global for TestGlobal {}
 
-        let mut app = TestApp::new();
+        let mut app = TestAppContext::single();
         app.set_global(TestGlobal);
 
         let observer_b_count = Rc::new(Cell::new(0usize));
@@ -588,7 +588,7 @@ mod tests {
         struct TestGlobal;
         impl Global for TestGlobal {}
 
-        let mut app = TestApp::new();
+        let mut app = TestAppContext::single();
         app.set_global(TestGlobal);
 
         let count = Rc::new(Cell::new(0usize));
@@ -617,7 +617,7 @@ mod tests {
         struct TestGlobal;
         impl Global for TestGlobal {}
 
-        let mut app = TestApp::new();
+        let mut app = TestAppContext::single();
         app.set_global(TestGlobal);
 
         let count = Rc::new(Cell::new(0usize));

@@ -37,12 +37,8 @@ use gpui_util::{
     collections::{FxHashMap, FxHashSet, TypeIdHashMap, TypeIdHashSet},
     debug_panic,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use headless_app_context::*;
 use http_client::{HttpClient, Url};
 use smallvec::SmallVec;
-#[cfg(any(test, feature = "test-support"))]
-pub use test_app::*;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_context::*;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
@@ -81,12 +77,14 @@ mod cell;
 mod context;
 mod drag;
 mod entity_map;
-#[cfg(any(test, feature = "test-support"))]
-mod headless_app_context;
-#[cfg(any(test, feature = "test-support"))]
-mod test_app;
+#[cfg(test)]
+mod test_app_context_tests;
 #[cfg(any(test, feature = "test-support"))]
 mod test_context;
+#[cfg(any(test, feature = "test-support"))]
+mod test_input;
+#[cfg(any(test, feature = "test-support"))]
+mod test_rendering;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
 mod visual_test_context;
 
@@ -2290,7 +2288,7 @@ impl App {
     }
 
     #[cfg(test)]
-    fn set_file_system(&mut self, file_system: Arc<dyn FileSystem>) {
+    pub(crate) fn set_file_system(&mut self, file_system: Arc<dyn FileSystem>) {
         self.file_system = file_system;
     }
 
@@ -4310,8 +4308,7 @@ mod test {
         let app = crate::Application::with_platform(platform.clone())
             .with_restart_arguments(arguments.clone())
             .run_embedded(|_| {});
-        let (tx, mut restart) = futures::channel::oneshot::channel();
-        platform.expect_restart.borrow_mut().replace(tx);
+        let mut restart = platform.expect_restart();
 
         app.update(|cx| {
             cx.set_restart_path(restart_path.clone());
@@ -4334,8 +4331,7 @@ mod test {
             .with_restart_arguments(vec![OsString::from("--launch-argument")])
             .run_embedded(|_| {});
         let arguments = vec![OsString::from("myapp://open-after-restart")];
-        let (tx, mut restart) = futures::channel::oneshot::channel();
-        platform.expect_restart.borrow_mut().replace(tx);
+        let mut restart = platform.expect_restart();
 
         app.update(|cx| {
             cx.set_restart_arguments(arguments.clone());

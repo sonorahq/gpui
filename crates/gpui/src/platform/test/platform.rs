@@ -4,12 +4,12 @@ use crate::{
     PromptButton, SharedString, SystemNotification, SystemNotificationResponse, Task,
     WindowAppearance, WindowId, WindowParams,
     platform::{
-        HeadlessRendererFactory,
+        HeadlessRendererFn,
         test::{TestDisplay, TestWindow, window::TestWindowState},
     },
 };
 #[cfg(any(test, feature = "test-support"))]
-use crate::{DisplayId, NoopTextSystem, PathPromptOptions};
+use crate::{DisplayId, PathPromptOptions};
 use anyhow::Result;
 use futures::channel::oneshot;
 use parking_lot::Mutex;
@@ -31,7 +31,7 @@ use std::{
 
 /// In-memory windowing backend for GPUI tests and benchmarks.
 pub struct TestPlatform {
-    pub(crate) platform_info: Cell<crate::PlatformInfo>,
+    platform_info: Cell<crate::PlatformInfo>,
     foreground_executor: ForegroundExecutor,
     quit_callback: super::QuitCallback,
 
@@ -49,17 +49,16 @@ pub struct TestPlatform {
     #[cfg(target_os = "macos")]
     current_find_pasteboard_item: Mutex<Option<ClipboardItem>>,
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) prompts: RefCell<TestPrompts>,
-    pub(crate) opened_url: RefCell<Option<String>>,
-    pub(crate) opened_path: RefCell<Option<PathBuf>>,
-    pub(crate) system_notifications: RefCell<TestSystemNotifications>,
-    pub(crate) text_system: Arc<dyn PlatformTextSystem>,
-    pub(crate) expect_restart:
-        RefCell<Option<oneshot::Sender<(Option<PathBuf>, Vec<std::ffi::OsString>)>>>,
+    prompts: RefCell<TestPrompts>,
+    opened_url: RefCell<Option<String>>,
+    opened_path: RefCell<Option<PathBuf>>,
+    system_notifications: RefCell<TestSystemNotifications>,
+    text_system: Arc<dyn PlatformTextSystem>,
+    expect_restart: RefCell<Option<oneshot::Sender<(Option<PathBuf>, Vec<std::ffi::OsString>)>>>,
     idle_sleep_prevention_count: Arc<AtomicUsize>,
     idle_sleep_prevention_delay: Cell<Duration>,
     idle_sleep_prevention_fails: Cell<bool>,
-    headless_renderer_factory: Option<Rc<HeadlessRendererFactory>>,
+    headless_renderer_factory: Option<Rc<HeadlessRendererFn>>,
     weak: Weak<Self>,
     pub(crate) reopen_callback: Cell<Option<Box<dyn FnMut()>>>,
     pub(crate) app_lifecycle_callback: RefCell<Option<Box<dyn FnMut(AppLifecyclePhase)>>>,
@@ -75,17 +74,17 @@ struct TestPrompt {
 }
 
 #[derive(Default)]
-pub(crate) struct TestSystemNotifications {
-    pub(crate) app_identity: Option<(SharedString, SharedString)>,
-    pub(crate) shown: Vec<SystemNotification>,
-    pub(crate) delivered: Vec<SystemNotification>,
-    pub(crate) dismissed: Vec<SharedString>,
+struct TestSystemNotifications {
+    app_identity: Option<(SharedString, SharedString)>,
+    shown: Vec<SystemNotification>,
+    delivered: Vec<SystemNotification>,
+    dismissed: Vec<SharedString>,
     response_callback: Option<Box<dyn FnMut(SystemNotificationResponse)>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
-pub(crate) struct TestPrompts {
+struct TestPrompts {
     multiple_choice: VecDeque<TestPrompt>,
     new_path: VecDeque<(PathBuf, oneshot::Sender<Result<Option<PathBuf>>>)>,
     paths: VecDeque<(
@@ -95,6 +94,24 @@ pub(crate) struct TestPrompts {
 }
 
 impl TestPlatform {
+    /// Sets the runtime platform identity reported to the application.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_platform_info(&self, info: crate::PlatformInfo) {
+        self.platform_info.set(info);
+    }
+
+    /// Returns the last URL the application asked the platform to open.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn opened_url(&self) -> Option<String> {
+        self.opened_url.borrow().clone()
+    }
+
+    /// Returns the last path the application opened with the system.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn opened_path(&self) -> Option<PathBuf> {
+        self.opened_path.borrow().clone()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn restore_cursor_visibility(&self) {
         self.cursor_visible.set(true);
@@ -105,21 +122,14 @@ impl TestPlatform {
         *self.active_cursor.lock()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn new(foreground_executor: ForegroundExecutor) -> Rc<Self> {
-        Self::with_platform(foreground_executor, Arc::new(NoopTextSystem), None)
+        Self::with_resources(foreground_executor, Arc::new(crate::NoopTextSystem), None)
     }
 
+    /// Simulates connecting a display and notifies the application.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn with_text_system(
-        foreground_executor: ForegroundExecutor,
-        text_system: Arc<dyn PlatformTextSystem>,
-    ) -> Rc<Self> {
-        Self::with_platform(foreground_executor, text_system, None)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn simulate_display_added(
+    pub fn simulate_display_added(
         &self,
         display_id: DisplayId,
         refresh_interval: Option<Duration>,
@@ -141,16 +151,18 @@ impl TestPlatform {
         self.displays.borrow_mut().push(display);
     }
 
+    /// Simulates disconnecting a display and notifies the application.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn simulate_display_removed(&self, display_id: DisplayId) {
+    pub fn simulate_display_removed(&self, display_id: DisplayId) {
         self.displays
             .borrow_mut()
             .retain(|display| display.id() != display_id);
         self.report_displays_changed();
     }
 
+    /// Simulates a connected display changing its refresh interval.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn simulate_display_refresh_interval_change(
+    pub fn simulate_display_refresh_interval_change(
         &self,
         display_id: DisplayId,
         refresh_interval: Option<Duration>,
@@ -174,10 +186,10 @@ impl TestPlatform {
         }
     }
 
-    pub(crate) fn with_platform(
+    pub(crate) fn with_resources(
         foreground_executor: ForegroundExecutor,
         text_system: Arc<dyn PlatformTextSystem>,
-        headless_renderer_factory: Option<Rc<HeadlessRendererFactory>>,
+        headless_renderer_factory: Option<Rc<HeadlessRendererFn>>,
     ) -> Rc<Self> {
         Rc::new_cyclic(|weak| TestPlatform {
             platform_info: Cell::new(crate::PlatformInfo {
@@ -239,8 +251,19 @@ impl TestPlatform {
         })
     }
 
+    /// Receives the executable path and arguments from the next restart request.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn simulate_new_path_selection(
+    pub fn expect_restart(&self) -> oneshot::Receiver<(Option<PathBuf>, Vec<std::ffi::OsString>)> {
+        let (tx, rx) = oneshot::channel();
+        self.expect_restart.borrow_mut().replace(tx);
+        rx
+    }
+
+    /// Answers the oldest pending save dialog. Return `None` to cancel.
+    ///
+    /// Panics if there is no pending save dialog.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulate_new_path_selection(
         &self,
         select_path: impl FnOnce(&std::path::Path) -> Option<std::path::PathBuf>,
     ) {
@@ -253,8 +276,12 @@ impl TestPlatform {
         tx.send(Ok(select_path(&path))).ok();
     }
 
+    /// Answers the oldest pending open dialog. Return `None` to cancel.
+    ///
+    /// Panics if there is no pending open dialog or if the selection contains
+    /// multiple paths when the dialog only allows one.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn simulate_path_prompt_response(
+    pub fn simulate_path_prompt_response(
         &self,
         select_paths: impl FnOnce(&PathPromptOptions) -> Option<Vec<std::path::PathBuf>>,
     ) {
@@ -277,14 +304,18 @@ impl TestPlatform {
         tx.send(Ok(selection)).ok();
     }
 
+    /// Returns whether an open dialog is pending.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn did_prompt_for_paths(&self) -> bool {
+    pub fn did_prompt_for_paths(&self) -> bool {
         !self.prompts.borrow().paths.is_empty()
     }
 
+    /// Simulates clicking a button by its label in the oldest pending alert.
+    ///
+    /// Panics if there is no pending alert or if none of its buttons has that label.
     #[cfg(any(test, feature = "test-support"))]
     #[track_caller]
-    pub(crate) fn simulate_prompt_answer(&self, response: &str) {
+    pub fn simulate_prompt_answer(&self, response: &str) {
         let prompt = self
             .prompts
             .borrow_mut()
@@ -300,13 +331,16 @@ impl TestPlatform {
         prompt.tx.send(ix).ok();
     }
 
+    /// Returns whether an alert dialog is pending.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn has_pending_prompt(&self) -> bool {
+    pub fn has_pending_prompt(&self) -> bool {
         !self.prompts.borrow().multiple_choice.is_empty()
     }
 
+    /// Returns the oldest pending alert's message and detail, or `None` if no
+    /// alert is pending. An alert without detail returns an empty detail string.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn pending_prompt(&self) -> Option<(String, String)> {
+    pub fn pending_prompt(&self) -> Option<(String, String)> {
         let prompts = self.prompts.borrow();
         let prompt = prompts.multiple_choice.front()?;
         Some((
@@ -429,51 +463,57 @@ impl TestPlatform {
             .detach();
     }
 
+    /// Returns whether a save dialog is pending.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn did_prompt_for_new_path(&self) -> bool {
+    pub fn did_prompt_for_new_path(&self) -> bool {
         !self.prompts.borrow().new_path.is_empty()
     }
 
+    /// Returns the number of active idle sleep prevention tokens.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn active_idle_sleep_preventions(&self) -> usize {
+    pub fn active_idle_sleep_preventions(&self) -> usize {
         self.idle_sleep_prevention_count.load(Ordering::SeqCst)
     }
 
+    /// Sets the delay for subsequent idle sleep prevention acquisitions.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_idle_sleep_prevention_delay(&self, delay: Duration) {
+    pub fn set_idle_sleep_prevention_delay(&self, delay: Duration) {
         self.idle_sleep_prevention_delay.set(delay);
     }
 
+    /// Sets whether subsequent idle sleep prevention acquisitions fail.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_idle_sleep_prevention_fails(&self, fails: bool) {
+    pub fn set_idle_sleep_prevention_fails(&self, fails: bool) {
         self.idle_sleep_prevention_fails.set(fails);
     }
 
+    /// Returns the application identity configured for system notifications.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn app_identity(&self) -> Option<(SharedString, SharedString)> {
+    pub fn app_identity(&self) -> Option<(SharedString, SharedString)> {
         self.system_notifications.borrow().app_identity.clone()
     }
 
+    /// Returns all system notifications shown during this test, in order.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn shown_system_notifications(&self) -> Vec<SystemNotification> {
+    pub fn shown_system_notifications(&self) -> Vec<SystemNotification> {
         self.system_notifications.borrow().shown.clone()
     }
 
+    /// Returns the system notifications currently delivered by the test platform.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn delivered_system_notifications(&self) -> Vec<SystemNotification> {
+    pub fn delivered_system_notifications(&self) -> Vec<SystemNotification> {
         self.system_notifications.borrow().delivered.clone()
     }
 
+    /// Returns the tags of all system notifications dismissed during this test, in order.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn dismissed_system_notifications(&self) -> Vec<SharedString> {
+    pub fn dismissed_system_notifications(&self) -> Vec<SharedString> {
         self.system_notifications.borrow().dismissed.clone()
     }
 
+    /// Simulates the user activating a system notification.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn simulate_system_notification_response(
-        &self,
-        response: SystemNotificationResponse,
-    ) {
+    pub fn simulate_system_notification_response(&self, response: SystemNotificationResponse) {
         let callback = self
             .system_notifications
             .borrow_mut()

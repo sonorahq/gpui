@@ -335,7 +335,7 @@ mod tests {
     #[crate::test]
     fn path_assets_use_the_app_file_system(cx: &mut TestAppContext) {
         let files = Arc::new(VirtualFiles::default());
-        cx.set_file_system(files.clone());
+        cx.update(|app| app.set_file_system(files.clone()));
         let image = Resource::from(PathBuf::from("virtual/image.svg"));
         let icon = "virtual/icon.svg".into();
         let denied = Resource::from(
@@ -389,7 +389,7 @@ mod tests {
             }
         }
 
-        cx.set_file_system(Arc::new(VirtualFiles::default()));
+        cx.update(|app| app.set_file_system(Arc::new(VirtualFiles::default())));
         let (_, mut window) = cx.add_window_view(|_, _| LinkedImage);
         window.update(|window, _| {
             let sprite = window.rendered_frame.scene.polychrome_sprites[0];

@@ -260,8 +260,8 @@ mod remote {
         }
     }
 
-    #[test]
-    fn headless_decoder_handles_resources_and_declared_formats() {
+    #[crate::test]
+    fn decoder_handles_resources_and_declared_formats(cx: &mut TestAppContext) {
         use crate::{ImageDecoder, ImageFormat, ImageFrame};
 
         struct Decoder([ImageFormat; 1]);
@@ -298,7 +298,6 @@ mod remote {
             }
         }
 
-        let mut cx = crate::HeadlessAppContext::new(Arc::new(crate::NoopTextSystem::new()));
         let resource = Resource::Uri(test_uri());
         let format = ImageFormat::from_mime_type("image/x-custom").unwrap();
         let image = Arc::new(Image::from_bytes(format.clone(), b"custom".to_vec()));
@@ -340,9 +339,9 @@ mod remote {
             }
         }
 
-        cx.set_image_decoder(Arc::new(Reject));
         let source = Resource::Uri(test_uri());
         cx.update(|cx| {
+            cx.set_image_decoder(Arc::new(Reject));
             cx.set_http_client(client_with_response(200, None, || {
                 AsyncBody::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#)
             }));
@@ -371,9 +370,9 @@ mod remote {
             }
         }
 
-        cx.set_file_system(Arc::new(NoReads));
         let source = Resource::Uri(test_uri());
         cx.update(|cx| {
+            cx.set_file_system(Arc::new(NoReads));
             cx.set_http_client(client_with_response(200, None, || {
                 AsyncBody::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="local.png" width="10" height="10"/></svg>"#)
             }));

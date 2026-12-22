@@ -217,8 +217,12 @@ pub(crate) use test::TestPlatform;
 pub use test::{TestPlatform, TestWindow};
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-pub(crate) type HeadlessRendererFactory =
+pub(crate) type HeadlessRendererFn =
     dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>;
+
+/// Creates an optional renderer for each simulated window as it opens.
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+pub type HeadlessRendererFactory = Box<HeadlessRendererFn>;
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;

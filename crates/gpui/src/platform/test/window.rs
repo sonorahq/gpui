@@ -482,7 +482,7 @@ impl TestWindow {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn simulate_input(&mut self, event: PlatformInput) -> bool {
+    pub(crate) fn simulate_input(&self, event: PlatformInput) -> bool {
         let mut lock = self.0.lock();
         if let PlatformInput::MouseMove(_) = &event
             && let Some(platform) = lock.platform.upgrade()
