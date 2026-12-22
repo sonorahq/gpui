@@ -5,7 +5,7 @@ mod derive_action;
 mod derive_app_context;
 mod derive_into_element;
 mod derive_render;
-mod derive_visual_context;
+mod derive_window_context;
 mod property_test;
 mod register_action;
 mod styles;
@@ -76,8 +76,8 @@ pub fn derive_render(input: TokenStream) -> TokenStream {
     derive_render::derive_render(input)
 }
 
-/// #[derive(AppContext)] is used to create a context out of anything that holds a `&mut App`
-/// Note that a `#[app]` attribute is required to identify the variable holding the &mut App.
+/// Derives `AppContext`, `Borrow<App>` and `BorrowMut<App>` for a context
+/// holding a `&mut App`. Mark the field with `#[app]`.
 ///
 /// Failure to add the attribute causes a compile error:
 ///
@@ -94,8 +94,7 @@ pub fn derive_app_context(input: TokenStream) -> TokenStream {
     derive_app_context::derive_app_context(input)
 }
 
-/// #[derive(VisualContext)] is used to create a visual context out of anything that holds a `&mut Window` and
-/// implements `AppContext`
+/// Derives `WindowContext` for an `AppContext` holding a `&mut Window`.
 /// Note that a `#[app]` and a `#[window]` attribute are required to identify the variables holding the &mut App,
 /// and &mut Window respectively.
 ///
@@ -104,7 +103,7 @@ pub fn derive_app_context(input: TokenStream) -> TokenStream {
 /// ```compile_fail
 /// # #[macro_use] extern crate gpui_macros;
 /// # #[macro_use] extern crate gpui;
-/// #[derive(VisualContext)]
+/// #[derive(WindowContext)]
 /// struct MyContext<'a, 'b> {
 ///     #[app]
 ///     app: &'a mut gpui::App,
@@ -115,16 +114,23 @@ pub fn derive_app_context(input: TokenStream) -> TokenStream {
 /// ```compile_fail
 /// # #[macro_use] extern crate gpui_macros;
 /// # #[macro_use] extern crate gpui;
-/// #[derive(VisualContext)]
+/// #[derive(WindowContext)]
 /// struct MyContext<'a, 'b> {
 ///     app: &'a mut gpui::App,
 ///     #[window]
 ///     window: &'b mut gpui::Window
 /// }
 /// ```
+#[proc_macro_derive(WindowContext, attributes(window, app))]
+pub fn derive_window_context(input: TokenStream) -> TokenStream {
+    derive_window_context::derive_window_context(input)
+}
+
+/// Deprecated alias for `WindowContext`.
+#[deprecated(since = "0.4.0", note = "use `WindowContext` instead")]
 #[proc_macro_derive(VisualContext, attributes(window, app))]
 pub fn derive_visual_context(input: TokenStream) -> TokenStream {
-    derive_visual_context::derive_visual_context(input)
+    derive_window_context::derive_window_context(input)
 }
 
 /// Used by GPUI to generate the style helpers.

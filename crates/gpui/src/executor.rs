@@ -664,7 +664,7 @@ mod test {
     #[test]
     fn sanity_test_tasks_run() {
         let (dispatcher, _background_executor, app) = create_test_app();
-        let foreground_executor = app.borrow().foreground_executor.clone();
+        let foreground_executor = app.borrow().foreground_executor().clone();
 
         let task_ran = Rc::new(RefCell::new(false));
 

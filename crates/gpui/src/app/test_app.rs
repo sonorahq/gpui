@@ -25,11 +25,11 @@
 //! ```
 
 use crate::{
-    AnyWindowHandle, App, AppCell, AppContext, AsyncApp, BackgroundExecutor, BorrowAppContext,
-    Bounds, ClipboardItem, Context, Entity, ForegroundExecutor, Global, InputEvent, Keystroke,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform,
-    PlatformTextSystem, Point, Render, Size, Task, TestDispatcher, TextSystem, Window,
-    WindowBounds, WindowHandle, WindowOptions, app::GpuiMode, platform::TestPlatform,
+    AnyWindowHandle, App, AppCell, AppContext, AsyncApp, BackgroundExecutor, Bounds, ClipboardItem,
+    Context, Entity, ForegroundExecutor, Global, GlobalContext, InputEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point,
+    Render, Size, Task, TestDispatcher, TextSystem, Window, WindowBounds, WindowHandle,
+    WindowOptions, app::GpuiMode, platform::TestPlatform,
 };
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
@@ -217,11 +217,7 @@ impl TestApp {
 
     /// Get an async handle to the app.
     pub fn to_async(&self) -> AsyncApp {
-        AsyncApp {
-            app: Rc::downgrade(&self.app),
-            background_executor: self.background_executor.clone(),
-            foreground_executor: self.foreground_executor.clone(),
-        }
+        self.app.resources.to_async(Rc::downgrade(&self.app))
     }
 
     /// Get the background executor.

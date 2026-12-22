@@ -8379,19 +8379,13 @@ impl<V: 'static + Render> WindowHandle<V> {
         }
     }
 
-    /// Get the root view out of this window.
-    ///
-    /// This will fail if the window is closed or if the root view's type does not match `V`.
+    /// Compatibility alias for [`Self::entity`]. Prefer `entity` for new code.
     #[cfg(any(test, feature = "test-support"))]
     pub fn root<C>(&self, cx: &mut C) -> Result<Entity<V>>
     where
         C: AppContext,
     {
-        cx.update_window(self.any_handle, |root_view, _, _| {
-            root_view
-                .downcast::<V>()
-                .map_err(|_| anyhow!("the type of the window's root view has changed"))
-        })?
+        self.entity(cx)
     }
 
     /// Updates the root view of this window.
@@ -8415,28 +8409,18 @@ impl<V: 'static + Render> WindowHandle<V> {
         })?
     }
 
-    /// Read the root view out of this window.
+    /// Borrows the window's root view without starting an update.
     ///
-    /// This will fail if the window is closed or if the root view's type does not match `V`.
+    /// Returns an error if the window is closed, is already being updated,
+    /// or does not have a root view of type `V`.
     pub fn read<'a>(&self, cx: &'a App) -> Result<&'a V> {
-        let x = cx
-            .windows
-            .get(self.id)
-            .and_then(|window| {
-                window
-                    .as_deref()
-                    .and_then(|window| window.root.clone())
-                    .map(|root_view| root_view.downcast::<V>())
-            })
-            .context("window not found")?
-            .map_err(|_| anyhow!("the type of the window's root view has changed"))?;
-
-        Ok(x.read(cx))
+        Ok(cx.window_root(self)?.read(cx))
     }
 
-    /// Read the root view out of this window, with a callback
+    /// Reads the window's root view with a callback, without starting an update.
     ///
-    /// This will fail if the window is closed or if the root view's type does not match `V`.
+    /// Returns an error if the window is closed, is already being updated,
+    /// or does not have a root view of type `V`.
     pub fn read_with<C, R>(&self, cx: &C, read_with: impl FnOnce(&V, &App) -> R) -> Result<R>
     where
         C: AppContext,
@@ -8444,9 +8428,10 @@ impl<V: 'static + Render> WindowHandle<V> {
         cx.read_window(self, |root_view, cx| read_with(root_view.read(cx), cx))
     }
 
-    /// Read the root view pointer off of this window.
+    /// Gets the window's root entity without starting an update.
     ///
-    /// This will fail if the window is closed or if the root view's type does not match `V`.
+    /// Returns an error if the window is closed, is already being updated,
+    /// or does not have a root view of type `V`.
     pub fn entity<C>(&self, cx: &C) -> Result<Entity<V>>
     where
         C: AppContext,
@@ -13459,5 +13444,86 @@ mod inspector_tests {
             assert_eq!(window.rendered_frame.inspector_hitboxes.capacity(), 0);
         })
         .expect("closed inspector has no bookkeeping and no style overrides");
+    }
+}
+
+#[cfg(test)]
+mod window_handle_root_tests {
+    use crate::{
+        App, AppAccessError, AppContext as _, Context, Empty, Render, TestAppContext, Window,
+        WindowHandle,
+    };
+
+    struct Root(u32);
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl crate::IntoElement {
+            Empty
+        }
+    }
+
+    fn assert_root_lookup_fails<V: Render + 'static>(handle: WindowHandle<V>, cx: &mut App) {
+        assert!(handle.read(cx).is_err());
+        assert!(handle.entity(cx).is_err());
+        assert!(
+            handle
+                .read_with(cx, |_, _| panic!("unexpected root read"))
+                .is_err()
+        );
+        assert!(handle.root(cx).is_err());
+    }
+
+    #[gpui::test]
+    fn root_reads_without_updating(cx: &mut TestAppContext) {
+        let handle = cx.add_window(|_, _| Root(42));
+        let mut async_cx = cx.to_async();
+        cx.read(|cx| {
+            let entity = handle.entity(&async_cx).unwrap();
+            assert_eq!(handle.root(&mut async_cx).unwrap(), entity);
+            assert!(std::ptr::eq(handle.read(cx).unwrap(), entity.read(cx)));
+            assert_eq!(handle.read_with(&async_cx, |root, _| root.0).unwrap(), 42);
+        });
+        cx.update(|_| {
+            let error = handle.root(&mut async_cx).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<AppAccessError>(),
+                Some(AppAccessError::Borrowed { .. })
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn root_reads_fail_while_window_is_on_stack(cx: &mut TestAppContext) {
+        let handle = cx.add_window(|_, _| Root(42));
+        cx.update_window(handle.into(), |_, _, cx| {
+            assert_root_lookup_fails(handle, cx)
+        })
+        .unwrap();
+        assert_eq!(handle.read_with(cx, |root, _| root.0).unwrap(), 42);
+    }
+
+    #[gpui::test]
+    fn root_reads_fail_after_window_closes(cx: &mut TestAppContext) {
+        let handle = cx.add_window(|_, _| Root(42));
+        let _other = cx.add_window(|_, _| Empty);
+        cx.update_window(handle.into(), |_, window, _| window.remove_window())
+            .unwrap();
+        cx.update(|cx| assert_root_lookup_fails(handle, cx));
+    }
+
+    #[gpui::test]
+    fn root_reads_use_the_current_root_type(cx: &mut TestAppContext) {
+        let handle = cx.add_window(|_, _| Empty);
+        let root = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.replace_root(cx, |_, _| Root(42))
+            })
+            .unwrap();
+        cx.update(|cx| {
+            assert_root_lookup_fails(handle, cx);
+            let handle = WindowHandle::<Root>::new(handle.window_id());
+            assert_eq!(handle.entity(cx).unwrap(), root);
+            assert_eq!(handle.read(cx).unwrap().0, 42);
+        });
     }
 }

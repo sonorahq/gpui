@@ -1,4 +1,4 @@
-use crate::{App, BorrowAppContext};
+use crate::{App, GlobalContext};
 
 /// A marker trait for types that can be stored in GPUI's global state.
 ///
@@ -47,20 +47,20 @@ pub trait UpdateGlobal {
     /// This method provides the closure with mutable access to the context and the global simultaneously.
     fn update_global<C, F, R>(cx: &mut C, update: F) -> R
     where
-        C: BorrowAppContext,
+        C: GlobalContext,
         F: FnOnce(&mut Self, &mut C) -> R;
 
     /// Set the global instance of the implementing type.
     fn set_global<C>(cx: &mut C, global: Self)
     where
-        C: BorrowAppContext;
+        C: GlobalContext;
 }
 
 impl<T: Global> UpdateGlobal for T {
     #[track_caller]
     fn update_global<C, F, R>(cx: &mut C, update: F) -> R
     where
-        C: BorrowAppContext,
+        C: GlobalContext,
         F: FnOnce(&mut Self, &mut C) -> R,
     {
         cx.update_global(update)
@@ -68,7 +68,7 @@ impl<T: Global> UpdateGlobal for T {
 
     fn set_global<C>(cx: &mut C, global: Self)
     where
-        C: BorrowAppContext,
+        C: GlobalContext,
     {
         cx.set_global(global)
     }

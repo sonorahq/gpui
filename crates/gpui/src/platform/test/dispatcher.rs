@@ -14,14 +14,7 @@ pub struct TestDispatcher {
 
 impl TestDispatcher {
     pub fn new(seed: u64) -> Self {
-        let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig {
-            seed,
-            randomize_order: true,
-            allow_parking: false,
-            capture_pending_traces: std::env::var("PENDING_TRACES")
-                .map_or(false, |var| var == "1" || var == "true"),
-            timeout_ticks: 0..=1000,
-        }));
+        let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::with_seed(seed)));
         Self::from_scheduler(scheduler)
     }
 

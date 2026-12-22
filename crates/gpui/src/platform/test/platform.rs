@@ -60,6 +60,7 @@ pub struct TestPlatform {
     idle_sleep_prevention_fails: Cell<bool>,
     headless_renderer_factory: Option<Rc<HeadlessRendererFactory>>,
     weak: Weak<Self>,
+    pub(crate) reopen_callback: Cell<Option<Box<dyn FnMut()>>>,
     pub(crate) app_lifecycle_callback: RefCell<Option<Box<dyn FnMut(AppLifecyclePhase)>>>,
     pub(crate) memory_warning_callback: RefCell<Option<Box<dyn FnMut()>>>,
 }
@@ -230,6 +231,7 @@ impl TestPlatform {
             system_notifications: Default::default(),
             text_system,
             headless_renderer_factory,
+            reopen_callback: Default::default(),
             app_lifecycle_callback: Default::default(),
             memory_warning_callback: Default::default(),
         })
@@ -534,8 +536,8 @@ impl Platform for TestPlatform {
         }
     }
 
-    fn run(&self, _on_finish_launching: Box<dyn FnOnce()>) {
-        unimplemented!()
+    fn run(&self, on_finish_launching: Box<dyn FnOnce()>) {
+        on_finish_launching();
     }
 
     fn quit(&self) {}
@@ -712,8 +714,8 @@ impl Platform for TestPlatform {
 
     fn on_quit(&self, _callback: Box<dyn FnMut() -> bool>) {}
 
-    fn on_reopen(&self, _callback: Box<dyn FnMut()>) {
-        unimplemented!()
+    fn on_reopen(&self, callback: Box<dyn FnMut()>) {
+        self.reopen_callback.set(Some(callback));
     }
 
     fn on_app_lifecycle(&self, callback: Box<dyn FnMut(AppLifecyclePhase)>) {

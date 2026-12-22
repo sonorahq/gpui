@@ -1,6 +1,5 @@
 use std::{
     cell::{OnceCell, RefCell},
-    future::Future,
     rc::Rc,
     sync::{
         Arc,
@@ -14,12 +13,10 @@ pub use bench_metrics::{BenchMeasurement, CountingAllocator, MetricReport};
 use hdrhistogram::Histogram;
 
 use crate::{
-    AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor, Bounds,
-    Context, Empty, Entity, EntityId, Focusable, ForegroundExecutor, Global, GpuStats,
-    GpuStatsUnsupported, Pixels, PlatformHeadlessRenderer, PlatformTextSystem, Render, Reservation,
-    Size, SvgRenderer, Task, ThreadedDispatcher, VisualContext, Window, WindowBounds, WindowHandle,
-    WindowOptions,
-    app::GpuiBorrow,
+    AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor, Bounds, Context,
+    Empty, Entity, ForegroundExecutor, GpuStats, GpuStatsUnsupported, Pixels,
+    PlatformHeadlessRenderer, PlatformTextSystem, Render, Size, SvgRenderer, Task,
+    ThreadedDispatcher, Window, WindowBounds, WindowContext, WindowOptions,
     platform::{HeadlessRendererFactory, TestPlatform},
     profiler::{
         self, FrameEvent, FrameTimingCollector,
@@ -697,7 +694,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     pub fn set_asset_source(&mut self, asset_source: impl AssetSource) {
         let asset_source: Arc<dyn AssetSource> = Arc::new(asset_source);
         let mut app = self.app.borrow_mut();
-        app.svg_renderer = SvgRenderer::new(asset_source.clone(), app.text_system.clone());
+        app.svg_renderer = SvgRenderer::new(asset_source.clone(), app.text_system().clone());
         app.asset_source = asset_source;
     }
 
@@ -1178,91 +1175,12 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
 }
 
 impl AppContext for BenchAppContext<'_, '_> {
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        let mut app = self.app.borrow_mut();
-        app.new(build_entity)
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.read(read)
     }
 
-    fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
-        let mut app = self.app.borrow_mut();
-        app.reserve_entity()
-    }
-
-    fn insert_entity<T: 'static>(
-        &mut self,
-        reservation: Reservation<T>,
-        build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Entity<T> {
-        let mut app = self.app.borrow_mut();
-        app.insert_entity(reservation, build_entity)
-    }
-
-    fn update_entity<T: 'static, R>(
-        &mut self,
-        handle: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> R {
-        let mut app = self.app.borrow_mut();
-        app.update_entity(handle, update)
-    }
-
-    fn as_mut<'b, T>(&'b mut self, _: &Entity<T>) -> GpuiBorrow<'b, T>
-    where
-        T: 'static,
-    {
-        panic!("Cannot use as_mut with BenchAppContext. Call update() instead.")
-    }
-
-    fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
-    where
-        T: 'static,
-    {
-        let app = self.app.borrow();
-        app.read_entity(handle, read)
-    }
-
-    fn update_window<T, F>(&mut self, window: AnyWindowHandle, update: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        let mut app = self.app.borrow_mut();
-        app.update_window(window, update)
-    }
-
-    fn with_window<R>(
-        &mut self,
-        entity_id: EntityId,
-        update: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R> {
-        let mut app = self.app.borrow_mut();
-        app.with_window(entity_id, update)
-    }
-
-    fn read_window<T, R>(
-        &self,
-        window: &WindowHandle<T>,
-        read: impl FnOnce(Entity<T>, &App) -> R,
-    ) -> Result<R>
-    where
-        T: 'static,
-    {
-        let app = self.app.borrow();
-        app.read_window(window, read)
-    }
-
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
-    where
-        R: Send + 'static,
-    {
-        self.background_executor.spawn(future)
-    }
-
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
-    where
-        G: Global,
-    {
-        let app = self.app.borrow();
-        app.read_global(callback)
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.update(update)
     }
 }
 
@@ -1320,92 +1238,20 @@ impl<'a, 'measurement> BenchWindowContext<'a, 'measurement> {
 }
 
 impl AppContext for BenchWindowContext<'_, '_> {
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        self.window
-            .update(&mut self.cx, |_, _, cx| cx.new(build_entity))
-            .expect("benchmark window was unexpectedly closed")
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.cx.read(read)
     }
 
-    fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
-        self.cx.reserve_entity()
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.cx.update(update)
     }
 
-    fn insert_entity<T: 'static>(
-        &mut self,
-        reservation: Reservation<T>,
-        build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Entity<T> {
-        self.window
-            .update(&mut self.cx, |_, _, cx| {
-                cx.insert_entity(reservation, build_entity)
-            })
-            .expect("benchmark window was unexpectedly closed")
-    }
-
-    fn update_entity<T: 'static, R>(
-        &mut self,
-        handle: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> R {
-        self.cx.update_entity(handle, update)
-    }
-
-    fn as_mut<'b, T>(&'b mut self, handle: &Entity<T>) -> GpuiBorrow<'b, T>
-    where
-        T: 'static,
-    {
-        self.cx.as_mut(handle)
-    }
-
-    fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
-    where
-        T: 'static,
-    {
-        self.cx.read_entity(handle, read)
-    }
-
-    fn update_window<T, F>(&mut self, window: AnyWindowHandle, update: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        self.cx.update_window(window, update)
-    }
-
-    fn with_window<R>(
-        &mut self,
-        entity_id: EntityId,
-        update: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R> {
-        self.cx.with_window(entity_id, update)
-    }
-
-    fn read_window<T, R>(
-        &self,
-        window: &WindowHandle<T>,
-        read: impl FnOnce(Entity<T>, &App) -> R,
-    ) -> Result<R>
-    where
-        T: 'static,
-    {
-        self.cx.read_window(window, read)
-    }
-
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
-    where
-        R: Send + 'static,
-    {
-        self.cx.background_spawn(future)
-    }
-
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
-    where
-        G: Global,
-    {
-        self.cx.read_global(callback)
+    fn update_for_entity_creation<R>(&mut self, create: impl FnOnce(&mut App) -> R) -> R {
+        self.update(|_, cx| create(cx))
     }
 }
 
-impl VisualContext for BenchWindowContext<'_, '_> {
+impl WindowContext for BenchWindowContext<'_, '_> {
     type Result<T> = Result<T>;
 
     fn window_handle(&self) -> AnyWindowHandle {
@@ -1419,8 +1265,6 @@ impl VisualContext for BenchWindowContext<'_, '_> {
     ) -> Result<R> {
         let entity = entity.clone();
         self.cx
-            .app
-            .borrow_mut()
             .with_window(entity.entity_id(), |window, app| {
                 entity.update(app, |entity, cx| update(entity, window, cx))
             })
@@ -1429,34 +1273,12 @@ impl VisualContext for BenchWindowContext<'_, '_> {
             })
     }
 
-    fn new_window_entity<T: 'static>(
+    fn update_context_window<R>(
         &mut self,
-        build_entity: impl FnOnce(&mut Window, &mut Context<T>) -> T,
-    ) -> Result<Entity<T>> {
-        self.window.update(&mut self.cx, |_, window, cx| {
-            cx.new(|cx| build_entity(window, cx))
-        })
-    }
-
-    fn replace_root_view<V>(
-        &mut self,
-        build_view: impl FnOnce(&mut Window, &mut Context<V>) -> V,
-    ) -> Result<Entity<V>>
-    where
-        V: 'static + Render,
-    {
-        self.window.update(&mut self.cx, |_, window, cx| {
-            window.replace_root(cx, build_view)
-        })
-    }
-
-    fn focus<V>(&mut self, entity: &Entity<V>) -> Result<()>
-    where
-        V: Focusable,
-    {
-        self.window.update(&mut self.cx, |_, window, cx| {
-            entity.read(cx).focus_handle(cx).focus(window, cx)
-        })
+        update: impl FnOnce(&mut Window, &mut App) -> R,
+    ) -> Result<R> {
+        self.window
+            .update(&mut self.cx, |_, window, cx| update(window, cx))
     }
 }
 

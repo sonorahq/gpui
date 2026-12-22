@@ -1,11 +1,11 @@
 use crate::{
-    Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AsyncApp, AvailableSpace,
-    BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, Decorations, DisplayId,
-    Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global, InputEvent, Keystroke,
-    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Observation, Pixels, Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size,
-    SystemNotification, SystemNotificationResponse, Task, TestDispatcher, TextSystem,
-    VisualContext, Window, WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
+    Action, AnyWindowHandle, App, AppCell, AppContext, AsyncApp, AvailableSpace,
+    BackgroundExecutor, Bounds, Capslock, ClipboardItem, Decorations, DisplayId, Element, Empty,
+    EventEmitter, ForegroundExecutor, Global, GlobalContext, InputEvent, Keystroke, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Observation,
+    Pixels, Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size,
+    SystemNotification, SystemNotificationResponse, Task, TestDispatcher, TextSystem, Window,
+    WindowBounds, WindowContext, WindowHandle, WindowOptions, WindowVisibility,
     app::GpuiMode,
     platform::{TestPlatform, TestWindow},
 };
@@ -35,91 +35,12 @@ pub struct TestAppContext {
 }
 
 impl AppContext for TestAppContext {
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        let mut app = self.app.borrow_mut();
-        app.new(build_entity)
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.read(read)
     }
 
-    fn reserve_entity<T: 'static>(&mut self) -> crate::Reservation<T> {
-        let mut app = self.app.borrow_mut();
-        app.reserve_entity()
-    }
-
-    fn insert_entity<T: 'static>(
-        &mut self,
-        reservation: crate::Reservation<T>,
-        build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Entity<T> {
-        let mut app = self.app.borrow_mut();
-        app.insert_entity(reservation, build_entity)
-    }
-
-    fn update_entity<T: 'static, R>(
-        &mut self,
-        handle: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> R {
-        let mut app = self.app.borrow_mut();
-        app.update_entity(handle, update)
-    }
-
-    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> super::GpuiBorrow<'a, T>
-    where
-        T: 'static,
-    {
-        panic!("Cannot use as_mut with a test app context. Try calling update() first")
-    }
-
-    fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
-    where
-        T: 'static,
-    {
-        let app = self.app.borrow();
-        app.read_entity(handle, read)
-    }
-
-    fn update_window<T, F>(&mut self, window: AnyWindowHandle, f: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        let mut lock = self.app.borrow_mut();
-        lock.update_window(window, f)
-    }
-
-    fn with_window<R>(
-        &mut self,
-        entity_id: EntityId,
-        f: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R> {
-        let mut lock = self.app.borrow_mut();
-        lock.with_window(entity_id, f)
-    }
-
-    fn read_window<T, R>(
-        &self,
-        window: &WindowHandle<T>,
-        read: impl FnOnce(Entity<T>, &App) -> R,
-    ) -> Result<R>
-    where
-        T: 'static,
-    {
-        let app = self.app.borrow();
-        app.read_window(window, read)
-    }
-
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
-    where
-        R: Send + 'static,
-    {
-        self.background_executor.spawn(future)
-    }
-
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
-    where
-        G: Global,
-    {
-        let app = self.app.borrow();
-        app.read_global(callback)
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.update(update)
     }
 }
 
@@ -261,14 +182,12 @@ impl TestAppContext {
 
     /// Gives you an `&mut App` for the duration of the closure
     pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
-        let mut cx = self.app.borrow_mut();
-        cx.update(f)
+        self.app.update(f)
     }
 
     /// Gives you an `&App` for the duration of the closure
     pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
-        let cx = self.app.borrow();
-        f(&cx)
+        self.app.read(f)
     }
 
     /// Adds a new window. The Window will always be backed by a `TestWindow` which
@@ -607,11 +526,7 @@ impl TestAppContext {
     /// Returns an `AsyncApp` which can be used to run tasks that expect to be on a background
     /// thread on the current thread in tests.
     pub fn to_async(&self) -> AsyncApp {
-        AsyncApp {
-            app: Rc::downgrade(&self.app),
-            background_executor: self.background_executor.clone(),
-            foreground_executor: self.foreground_executor.clone(),
-        }
+        self.app.resources.to_async(Rc::downgrade(&self.app))
     }
 
     /// Wait until there are no more pending tasks.
@@ -1083,111 +998,28 @@ impl VisualTestContext {
 }
 
 impl AppContext for VisualTestContext {
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        self.window
-            .update(&mut self.cx, |_, _, cx| cx.new(build_entity))
-            .expect("window was unexpectedly closed")
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.cx.read(read)
     }
 
-    fn reserve_entity<T: 'static>(&mut self) -> crate::Reservation<T> {
-        self.cx.reserve_entity()
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.cx.update(update)
     }
 
-    fn insert_entity<T: 'static>(
-        &mut self,
-        reservation: crate::Reservation<T>,
-        build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Entity<T> {
-        self.window
-            .update(&mut self.cx, |_, _, cx| {
-                cx.insert_entity(reservation, build_entity)
-            })
-            .expect("window was unexpectedly closed")
-    }
-
-    fn update_entity<T, R>(
-        &mut self,
-        handle: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> R
-    where
-        T: 'static,
-    {
-        self.cx.update_entity(handle, update)
-    }
-
-    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> super::GpuiBorrow<'a, T>
-    where
-        T: 'static,
-    {
-        self.cx.as_mut(handle)
-    }
-
-    fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
-    where
-        T: 'static,
-    {
-        self.cx.read_entity(handle, read)
-    }
-
-    fn update_window<T, F>(&mut self, window: AnyWindowHandle, f: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        self.cx.update_window(window, f)
-    }
-
-    fn with_window<R>(
-        &mut self,
-        entity_id: EntityId,
-        f: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R> {
-        self.cx.with_window(entity_id, f)
-    }
-
-    fn read_window<T, R>(
-        &self,
-        window: &WindowHandle<T>,
-        read: impl FnOnce(Entity<T>, &App) -> R,
-    ) -> Result<R>
-    where
-        T: 'static,
-    {
-        self.cx.read_window(window, read)
-    }
-
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
-    where
-        R: Send + 'static,
-    {
-        self.cx.background_spawn(future)
-    }
-
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
-    where
-        G: Global,
-    {
-        self.cx.read_global(callback)
+    fn update_for_entity_creation<R>(&mut self, create: impl FnOnce(&mut App) -> R) -> R {
+        self.update(|_, cx| create(cx))
     }
 }
 
-impl VisualContext for VisualTestContext {
+impl WindowContext for VisualTestContext {
     type Result<T> = T;
 
-    /// Get the underlying window handle underlying this context.
     fn window_handle(&self) -> AnyWindowHandle {
         self.window
     }
 
-    fn new_window_entity<T: 'static>(
-        &mut self,
-        build_entity: impl FnOnce(&mut Window, &mut Context<T>) -> T,
-    ) -> Entity<T> {
-        self.window
-            .update(&mut self.cx, |_, window, cx| {
-                cx.new(|cx| build_entity(window, cx))
-            })
-            .expect("window was unexpectedly closed")
+    fn update_context_window<R>(&mut self, update: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+        self.update(update)
     }
 
     fn update_window_entity<V: 'static, R>(
@@ -1197,34 +1029,10 @@ impl VisualContext for VisualTestContext {
     ) -> R {
         let view = view.clone();
         self.cx
-            .app
-            .borrow_mut()
             .with_window(view.entity_id(), |window, app| {
                 view.update(app, |v, cx| update(v, window, cx))
             })
             .expect("entity has no current window; use `update` instead of `update_in`")
-    }
-
-    fn replace_root_view<V>(
-        &mut self,
-        build_view: impl FnOnce(&mut Window, &mut Context<V>) -> V,
-    ) -> Entity<V>
-    where
-        V: 'static + Render,
-    {
-        self.window
-            .update(&mut self.cx, |_, window, cx| {
-                window.replace_root(cx, build_view)
-            })
-            .expect("window was unexpectedly closed")
-    }
-
-    fn focus<V: crate::Focusable>(&mut self, view: &Entity<V>) {
-        self.window
-            .update(&mut self.cx, |_, window, cx| {
-                view.read(cx).focus_handle(cx).focus(window, cx)
-            })
-            .expect("window was unexpectedly closed")
     }
 }
 
@@ -1254,6 +1062,93 @@ mod tests {
 
     struct StreamEmitter;
     impl EventEmitter<u32> for StreamEmitter {}
+
+    #[gpui::test]
+    fn display_change_flushes_effects(cx: &mut TestAppContext) {
+        let flushed = Rc::new(Cell::new(false));
+        let _subscription = cx.read(|cx| {
+            let flushed = flushed.clone();
+            cx.observe_displays(move |_, cx| {
+                let flushed = flushed.clone();
+                cx.defer(move |_| flushed.set(true));
+            })
+        });
+        cx.simulate_display_added(crate::DisplayId::new(2), None);
+        assert!(flushed.get());
+    }
+
+    #[gpui::test]
+    fn async_subscribe_flushes_effects(cx: &mut TestAppContext) {
+        let source = cx.new(|_| StreamEmitter);
+        let _subscription = cx.to_async().subscribe(&source, |_, _: &u32, _| {});
+        cx.read(|cx| assert!(cx.pending_effects.is_empty()));
+    }
+
+    #[test]
+    fn application_installs_callbacks_at_launch() {
+        let platform =
+            crate::TestPlatform::new(crate::TestDispatcher::new(0).foreground_executor());
+        let application = crate::Application::new_inaccessible(platform.clone());
+        let text_system = application.text_system();
+        let reopened = Rc::new(Cell::new(0));
+        application.on_reopen(|_| panic!("replaced callback"));
+        application.on_reopen({
+            let reopened = reopened.clone();
+            move |cx| {
+                let reopened = reopened.clone();
+                cx.defer(move |_| reopened.set(reopened.get() + 1));
+            }
+        });
+        assert!(platform.app_lifecycle_callback.borrow().is_none());
+        assert!(platform.reopen_callback.take().is_none());
+        let launched = Rc::new(Cell::new(false));
+        let flag = launched.clone();
+        let handle = application.run_embedded(move |cx| {
+            assert!(std::sync::Arc::ptr_eq(&text_system, cx.text_system()));
+            assert!(cx.accessibility_force_disabled);
+            cx.defer(move |_| flag.set(true));
+        });
+        assert!(launched.get());
+        assert!(platform.app_lifecycle_callback.borrow().is_some());
+        let mut reopen = platform.reopen_callback.take().unwrap();
+        reopen();
+        assert_eq!(reopened.get(), 1);
+        drop(handle);
+        reopen();
+        assert_eq!(reopened.get(), 1);
+    }
+
+    #[test]
+    fn embedded_updates_flush_at_the_outermost_scope() {
+        let platform =
+            crate::TestPlatform::new(crate::TestDispatcher::new(0).foreground_executor());
+        let mut handle = crate::Application::with_platform(platform).run_embedded(|_| {});
+        let other = handle.clone();
+        let flushed = Rc::new(Cell::new(false));
+        handle.update_app(|cx| {
+            let flag = flushed.clone();
+            cx.update_app(|cx| cx.defer(move |_| flag.set(true)));
+            assert!(!flushed.get());
+            let error = other
+                .open_window::<crate::Empty>(Default::default(), |_, _| {
+                    panic!("nested window creation should not run the builder")
+                })
+                .unwrap_err();
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(crate::AppAccessError::Borrowed { .. })
+            ));
+        });
+        assert!(flushed.get());
+        let mut built = false;
+        handle
+            .open_window(Default::default(), |_, cx| {
+                built = true;
+                cx.new(|_| crate::Empty)
+            })
+            .unwrap();
+        assert!(built);
+    }
 
     #[gpui::test]
     fn test_window_lookup_during_update(cx: &mut TestAppContext) {
@@ -1660,7 +1555,7 @@ mod tests {
                 actions: Vec::new(),
             });
             cx.on_system_notification_response(|response, cx| {
-                cx.dismiss_system_notification(&response.tag).detach();
+                cx.defer(move |cx| cx.dismiss_system_notification(&response.tag).detach());
             });
         });
 
