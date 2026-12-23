@@ -370,7 +370,8 @@ macro_rules! text_measurement_methods {
             self.read_metrics(font_id, |metrics| metrics.ascent(font_size))
         }
 
-        /// Returns the recommended distance below the baseline.
+        /// Returns the recommended distance below the baseline. Negative, like
+        /// [`FontMetrics::descent`].
         pub fn descent(&self, font_id: FontId, font_size: Pixels) -> Pixels {
             self.read_metrics(font_id, |metrics| metrics.descent(font_size))
         }
@@ -1479,6 +1480,7 @@ pub struct FontMetrics {
     pub ascent: f32,
 
     /// The vertical distance from the baseline of the font to the bottom of the glyph covers.
+    /// Negative, as it lies below the baseline.
     pub descent: f32,
 
     /// The recommended additional space to add between lines of type.
@@ -1545,7 +1547,9 @@ impl FontMetrics {
     /// Returns the recommended baseline offset for the given font size and line height.
     pub fn baseline_offset(&self, font_size: Pixels, line_height: Pixels) -> Pixels {
         let ascent = self.ascent(font_size);
-        let descent = self.descent(font_size);
+        // `descent` is negative here, unlike `LineLayout::descent`, which text painting uses to
+        // center the glyphs.
+        let descent = -self.descent(font_size);
         let padding_top = (line_height - ascent - descent) / 2.;
         padding_top + ascent
     }
@@ -1928,5 +1932,34 @@ mod raster_bounds_tests {
 
         text_system.add_fonts(Vec::new()).unwrap();
         assert!(text_system.raster_bounds.read().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod baseline_offset_tests {
+    use super::*;
+    use crate::NoopTextSystem;
+
+    #[test]
+    fn baseline_offset_centers_glyphs_in_line_height() {
+        let platform = Arc::new(NoopTextSystem::new());
+        let text_system = TextSystem::new(platform.clone());
+        let font_id = text_system.resolve_font(&font(".ZedSans"));
+        let font_size = px(10.);
+        let line_height = px(20.);
+
+        // NoopTextSystem: ascent 1025 and descent -275 per 1000 units.
+        let ascent = text_system.ascent(font_id, font_size);
+        let descent = text_system.descent(font_id, font_size);
+        assert_eq!((ascent, descent), (px(10.25), px(-2.75)));
+
+        let baseline = text_system.baseline_offset(font_id, font_size, line_height);
+        assert_eq!(baseline, px(13.75));
+        // The same space above the ascent as below the descent.
+        assert_eq!(baseline - ascent, line_height - baseline + descent);
+
+        // Text is painted on the baseline of its layout.
+        let layout = platform.layout_line("a", font_size, &[FontRun { font_id, len: 1 }]);
+        assert_eq!(layout.baseline_offset(line_height), baseline);
     }
 }

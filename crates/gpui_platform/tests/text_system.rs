@@ -1720,6 +1720,30 @@ fn fallback_glyphs_do_not_change_line_ascent_or_descent() -> Result<()> {
     Ok(())
 }
 
+/// Font metrics report a negative descent and line layouts a positive one, so the baseline offset
+/// computed from either has to agree.
+#[test]
+fn font_metrics_baseline_offset_matches_the_line_layout() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(COLOR_FONT)])?;
+    let font_id = text_system.font_id(&font("GpuiTestColor"))?;
+    let font_size = px(20.);
+    let line_height = px(30.);
+
+    let metrics = text_system.font_metrics(font_id);
+    assert!((metrics.descent(font_size) - px(-4.)).abs() < px(0.01));
+
+    let layout = text_system.layout_line("Am", font_size, &[FontRun { font_id, len: 2 }]);
+    assert_ascent_and_descent(&layout, (px(16.), px(4.)), "GpuiTestColor");
+    let painted = (line_height - layout.ascent - layout.descent) / 2. + layout.ascent;
+    let offset = metrics.baseline_offset(font_size, line_height);
+    assert!(
+        (offset - painted).abs() < px(0.01),
+        "expected {painted:?}, got {offset:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn features_and_fallbacks_select_their_own_font_id() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
