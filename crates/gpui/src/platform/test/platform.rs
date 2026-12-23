@@ -1,23 +1,19 @@
 use crate::{
     ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
     ForegroundExecutor, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
-    PromptButton, SharedString, SystemNotification, SystemNotificationResponse, Task,
-    WindowAppearance, WindowId, WindowParams,
+    SharedString, SystemNotification, SystemNotificationResponse, Task, WindowAppearance, WindowId,
+    WindowParams,
     platform::{
         HeadlessRendererFn,
         test::{TestDisplay, TestWindow, window::TestWindowState},
     },
 };
-#[cfg(any(test, feature = "test-support"))]
-use crate::{DisplayId, PathPromptOptions};
 use anyhow::Result;
 use futures::channel::oneshot;
 use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;
 #[cfg(target_os = "windows")]
 use smallvec::SmallVec;
-#[cfg(any(test, feature = "test-support"))]
-use std::collections::VecDeque;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -29,6 +25,11 @@ use std::{
     },
     time::Duration,
 };
+
+#[cfg(any(test, feature = "test-support"))]
+mod simulation;
+#[cfg(any(test, feature = "test-support"))]
+use simulation::TestPrompts;
 
 /// In-memory windowing backend for GPUI tests and benchmarks.
 pub struct TestPlatform {
@@ -66,14 +67,6 @@ pub struct TestPlatform {
     pub(crate) memory_warning_callback: RefCell<Option<Box<dyn FnMut()>>>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
-struct TestPrompt {
-    msg: String,
-    detail: Option<String>,
-    answers: Vec<String>,
-    tx: oneshot::Sender<usize>,
-}
-
 #[derive(Default)]
 struct TestSystemNotifications {
     app_identity: Option<(SharedString, SharedString)>,
@@ -83,114 +76,10 @@ struct TestSystemNotifications {
     response_callback: Option<Box<dyn FnMut(SystemNotificationResponse)>>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Default)]
-struct TestPrompts {
-    multiple_choice: VecDeque<TestPrompt>,
-    new_path: VecDeque<(PathBuf, oneshot::Sender<Result<Option<PathBuf>>>)>,
-    paths: VecDeque<(
-        PathPromptOptions,
-        oneshot::Sender<Result<Option<Vec<PathBuf>>>>,
-    )>,
-}
-
 impl TestPlatform {
-    /// Sets the runtime platform identity reported to the application.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_platform_info(&self, info: crate::PlatformInfo) {
-        self.platform_info.set(info);
-    }
-
-    /// Returns the last URL the application asked the platform to open.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn opened_url(&self) -> Option<String> {
-        self.opened_url.borrow().clone()
-    }
-
-    /// Returns the last path the application asked to reveal in the file manager.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn revealed_path(&self) -> Option<PathBuf> {
-        self.revealed_path.borrow().clone()
-    }
-
-    /// Returns the last path the application opened with the system.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn opened_path(&self) -> Option<PathBuf> {
-        self.opened_path.borrow().clone()
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(super) fn restore_cursor_visibility(&self) {
-        self.cursor_visible.set(true);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cursor_style(&self) -> CursorStyle {
-        *self.active_cursor.lock()
-    }
-
     #[cfg(test)]
     pub(crate) fn new(foreground_executor: ForegroundExecutor) -> Rc<Self> {
         Self::with_resources(foreground_executor, Arc::new(crate::NoopTextSystem), None)
-    }
-
-    /// Simulates connecting a display and notifies the application.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn simulate_display_added(
-        &self,
-        display_id: DisplayId,
-        refresh_interval: Option<Duration>,
-    ) {
-        self.connect_display(display_id, refresh_interval);
-        self.report_displays_changed();
-    }
-
-    /// Adds a display without telling App yet, as when the platform's
-    /// notifications about a window arrive before those about displays.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn connect_display(
-        &self,
-        display_id: DisplayId,
-        refresh_interval: Option<Duration>,
-    ) {
-        let mut display = TestDisplay::with_id(display_id);
-        display.refresh_interval = refresh_interval;
-        self.displays.borrow_mut().push(display);
-    }
-
-    /// Simulates disconnecting a display and notifies the application.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn simulate_display_removed(&self, display_id: DisplayId) {
-        self.displays
-            .borrow_mut()
-            .retain(|display| display.id() != display_id);
-        self.report_displays_changed();
-    }
-
-    /// Simulates a connected display changing its refresh interval.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn simulate_display_refresh_interval_change(
-        &self,
-        display_id: DisplayId,
-        refresh_interval: Option<Duration>,
-    ) {
-        for display in self.displays.borrow_mut().iter_mut() {
-            if display.id() == display_id {
-                display.refresh_interval = refresh_interval;
-            }
-        }
-        self.report_displays_changed();
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    fn report_displays_changed(&self) {
-        let callback = self.displays_changed_callback.borrow_mut().take();
-        if let Some(mut callback) = callback {
-            callback();
-            self.displays_changed_callback
-                .borrow_mut()
-                .get_or_insert(callback);
-        }
     }
 
     pub(crate) fn with_resources(
@@ -257,127 +146,6 @@ impl TestPlatform {
         })
     }
 
-    /// Receives the executable path and arguments from the next restart request.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn expect_restart(&self) -> oneshot::Receiver<(Option<PathBuf>, Vec<std::ffi::OsString>)> {
-        let (tx, rx) = oneshot::channel();
-        self.expect_restart.borrow_mut().replace(tx);
-        rx
-    }
-
-    /// Answers the oldest pending save dialog. Return `None` to cancel.
-    ///
-    /// Panics if there is no pending save dialog.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn simulate_new_path_selection(
-        &self,
-        select_path: impl FnOnce(&std::path::Path) -> Option<std::path::PathBuf>,
-    ) {
-        let (path, tx) = self
-            .prompts
-            .borrow_mut()
-            .new_path
-            .pop_front()
-            .expect("no pending new path prompt");
-        tx.send(Ok(select_path(&path))).ok();
-    }
-
-    /// Answers the oldest pending open dialog. Return `None` to cancel.
-    ///
-    /// Panics if there is no pending open dialog or if the selection contains
-    /// multiple paths when the dialog only allows one.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn simulate_path_prompt_response(
-        &self,
-        select_paths: impl FnOnce(&PathPromptOptions) -> Option<Vec<std::path::PathBuf>>,
-    ) {
-        let (options, tx) = self
-            .prompts
-            .borrow_mut()
-            .paths
-            .pop_front()
-            .expect("no pending paths prompt");
-        let selection = select_paths(&options);
-        if let Some(paths) = &selection
-            && !options.multiple
-            && paths.len() > 1
-        {
-            panic!(
-                "selected {} paths for a prompt that does not allow multiple selection",
-                paths.len()
-            );
-        }
-        tx.send(Ok(selection)).ok();
-    }
-
-    /// Returns whether an open dialog is pending.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn did_prompt_for_paths(&self) -> bool {
-        !self.prompts.borrow().paths.is_empty()
-    }
-
-    /// Simulates clicking a button by its label in the oldest pending alert.
-    ///
-    /// Panics if there is no pending alert or if none of its buttons has that label.
-    #[cfg(any(test, feature = "test-support"))]
-    #[track_caller]
-    pub fn simulate_prompt_answer(&self, response: &str) {
-        let prompt = self
-            .prompts
-            .borrow_mut()
-            .multiple_choice
-            .pop_front()
-            .expect("no pending multiple choice prompt");
-        let Some(ix) = prompt.answers.iter().position(|a| a == response) else {
-            panic!(
-                "PROMPT: {}\n{:?}\n{:?}\nCannot respond with {}",
-                prompt.msg, prompt.detail, prompt.answers, response
-            )
-        };
-        prompt.tx.send(ix).ok();
-    }
-
-    /// Returns whether an alert dialog is pending.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn has_pending_prompt(&self) -> bool {
-        !self.prompts.borrow().multiple_choice.is_empty()
-    }
-
-    /// Returns the oldest pending alert's message and detail, or `None` if no
-    /// alert is pending. An alert without detail returns an empty detail string.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn pending_prompt(&self) -> Option<(String, String)> {
-        let prompts = self.prompts.borrow();
-        let prompt = prompts.multiple_choice.front()?;
-        Some((
-            prompt.msg.clone(),
-            prompt.detail.clone().unwrap_or_default(),
-        ))
-    }
-
-    /// Queues the prompt so a test can later inspect or answer it through
-    /// [`Self::pending_prompt`] and [`Self::simulate_prompt_answer`].
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn prompt(
-        &self,
-        msg: &str,
-        detail: Option<&str>,
-        answers: &[PromptButton],
-    ) -> oneshot::Receiver<usize> {
-        let (tx, rx) = oneshot::channel();
-        let answers: Vec<String> = answers.iter().map(|s| s.label().to_string()).collect();
-        self.prompts
-            .borrow_mut()
-            .multiple_choice
-            .push_back(TestPrompt {
-                msg: msg.to_string(),
-                detail: detail.map(|s| s.to_string()),
-                answers,
-                tx,
-            });
-        rx
-    }
-
     /// Benchmarks have no API to answer a prompt, so this doesn't retain it
     /// for later inspection; dropping the sender immediately cancels the
     /// returned receiver instead of leaving it pending indefinitely.
@@ -386,7 +154,7 @@ impl TestPlatform {
         &self,
         _msg: &str,
         _detail: Option<&str>,
-        _answers: &[PromptButton],
+        _answers: &[crate::PromptButton],
     ) -> oneshot::Receiver<usize> {
         oneshot::channel().1
     }
@@ -485,71 +253,6 @@ impl TestPlatform {
                 }
             })
             .detach();
-    }
-
-    /// Returns whether a save dialog is pending.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn did_prompt_for_new_path(&self) -> bool {
-        !self.prompts.borrow().new_path.is_empty()
-    }
-
-    /// Returns the number of active idle sleep prevention tokens.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn active_idle_sleep_preventions(&self) -> usize {
-        self.idle_sleep_prevention_count.load(Ordering::SeqCst)
-    }
-
-    /// Sets the delay for subsequent idle sleep prevention acquisitions.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_idle_sleep_prevention_delay(&self, delay: Duration) {
-        self.idle_sleep_prevention_delay.set(delay);
-    }
-
-    /// Sets whether subsequent idle sleep prevention acquisitions fail.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_idle_sleep_prevention_fails(&self, fails: bool) {
-        self.idle_sleep_prevention_fails.set(fails);
-    }
-
-    /// Returns the application identity configured for system notifications.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn app_identity(&self) -> Option<(SharedString, SharedString)> {
-        self.system_notifications.borrow().app_identity.clone()
-    }
-
-    /// Returns all system notifications shown during this test, in order.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn shown_system_notifications(&self) -> Vec<SystemNotification> {
-        self.system_notifications.borrow().shown.clone()
-    }
-
-    /// Returns the system notifications currently delivered by the test platform.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn delivered_system_notifications(&self) -> Vec<SystemNotification> {
-        self.system_notifications.borrow().delivered.clone()
-    }
-
-    /// Returns the tags of all system notifications dismissed during this test, in order.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn dismissed_system_notifications(&self) -> Vec<SharedString> {
-        self.system_notifications.borrow().dismissed.clone()
-    }
-
-    /// Simulates the user activating a system notification.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn simulate_system_notification_response(&self, response: SystemNotificationResponse) {
-        let callback = self
-            .system_notifications
-            .borrow_mut()
-            .response_callback
-            .take();
-        if let Some(mut callback) = callback {
-            callback(response);
-            self.system_notifications
-                .borrow_mut()
-                .response_callback
-                .get_or_insert(callback);
-        }
     }
 }
 
