@@ -1,11 +1,15 @@
 [package]
 name = "gpui_renderer_d3d11"
-version = "0.3.0"
+version.workspace = true
 edition.workspace = true
-publish = true
+publish.workspace = true
 license = "Apache-2.0"
 description = "A Direct3D 11 renderer for GPUI"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "direct3d", "d3d11", "rendering"]
+categories = ["rendering", "os::windows-apis"]
+readme = "README.md"
 
 [lints]
 workspace = true
@@ -15,17 +19,18 @@ path = "src/gpui_renderer_d3d11.rs"
 doctest = false
 
 [features]
-test-support = ["gpui/test-support", "dep:image"]
+bench-support = ["gpui/bench-support", "headless-renderer"]
+test-support = ["gpui/test-support", "headless-renderer"]
+# A renderer that draws scenes into an offscreen texture and reads them back.
+headless-renderer = ["gpui/headless-renderer"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
 anyhow.workspace = true
 etagere.workspace = true
 gpui.workspace = true
 gpui_util.workspace = true
-image = { workspace = true, optional = true }
 itertools.workspace = true
 log.workspace = true
-parking_lot.workspace = true
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
@@ -34,8 +39,12 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dxgi_Common",
 ] }
 
-[target.'cfg(target_os = "windows")'.dev-dependencies]
-image.workspace = true
-
 [target.'cfg(target_os = "windows")'.build-dependencies]
 find-msvc-tools.workspace = true
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+image = { workspace = true, features = ["png"] }
+
+[package.metadata.docs.rs]
+targets = ["x86_64-pc-windows-msvc"]

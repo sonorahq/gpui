@@ -47,11 +47,11 @@ mod tests {
         Entity<Editor>,
         Entity<String>,
         Entity<String>,
-        &mut gpui::VisualTestContext,
+        gpui::VisualTestContext,
     ) {
         bind_keys(cx);
 
-        let (harness, cx) = cx.add_window_view(|window, cx| {
+        let (harness, mut cx) = cx.add_window_view(|window, cx| {
             let a_value = cx.new(|_| String::new());
             let b_value = cx.new(|_| String::new());
             let a = cx.new(|cx| Editor::over(a_value, window, cx));
@@ -75,7 +75,7 @@ mod tests {
 
     #[gpui::test]
     fn typing_updates_the_shared_string(cx: &mut TestAppContext) {
-        let (editor, a_value, _b_value, cx) = setup(cx);
+        let (editor, a_value, _b_value, mut cx) = setup(cx);
 
         cx.simulate_input("hello");
 
@@ -85,7 +85,7 @@ mod tests {
 
     #[gpui::test]
     fn sibling_inputs_are_isolated(cx: &mut TestAppContext) {
-        let (_editor, a_value, b_value, cx) = setup(cx);
+        let (_editor, a_value, b_value, mut cx) = setup(cx);
 
         cx.simulate_input("x");
 
@@ -97,7 +97,7 @@ mod tests {
 
     #[gpui::test]
     fn external_writes_clamp_the_cursor(cx: &mut TestAppContext) {
-        let (editor, a_value, _b_value, cx) = setup(cx);
+        let (editor, a_value, _b_value, mut cx) = setup(cx);
 
         cx.simulate_input("hello");
         cx.read_entity(&editor, |editor, _| assert_eq!(editor.cursor, 5));
@@ -120,7 +120,7 @@ mod tests {
 
     #[gpui::test]
     fn arrows_move_the_cursor(cx: &mut TestAppContext) {
-        let (editor, _a_value, _b_value, cx) = setup(cx);
+        let (editor, _a_value, _b_value, mut cx) = setup(cx);
 
         cx.simulate_input("abc");
         cx.read_entity(&editor, |editor, _| assert_eq!(editor.cursor, 3));

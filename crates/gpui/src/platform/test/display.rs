@@ -11,14 +11,16 @@ pub(crate) struct TestDisplay {
 }
 
 impl TestDisplay {
-    pub fn new() -> Self {
-        Self::with_id(DisplayId(1))
+    pub(super) fn new() -> Self {
+        Self::with_id(DisplayId::new(1))
     }
 
-    pub fn with_id(id: DisplayId) -> Self {
+    pub(super) fn with_id(id: DisplayId) -> Self {
         TestDisplay {
             id,
-            uuid: uuid::Uuid::new_v4(),
+            // Derive a stable UUID from `id` so removing and re-adding the same
+            // simulated display preserves its identity across tests.
+            uuid: uuid::Uuid::from_u64_pair(0x6770_7569_6469_7370, u64::from(id)),
             bounds: Bounds::from_corners(Point::default(), Point::new(px(1920.), px(1080.))),
             refresh_interval: Some(Duration::from_secs(1) / 60),
         }

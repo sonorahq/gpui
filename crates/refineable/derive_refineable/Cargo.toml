@@ -1,11 +1,15 @@
 [package]
 name = "gpui_derive_refineable"
-version = "0.3.0"
+version.workspace = true
 edition.workspace = true
-publish = true
+publish.workspace = true
 license = "Apache-2.0"
 repository.workspace = true
-description = "A derive macro for creating refinement types in Rust"
+homepage.workspace = true
+keywords = ["gpui", "derive", "proc-macro"]
+categories = ["development-tools::procedural-macro-helpers"]
+readme = "README.md"
+description = "Derive macro implementation for gpui_refineable"
 
 
 [lints]
@@ -16,7 +20,6 @@ path = "src/derive_refineable.rs"
 proc-macro = true
 doctest = false
 test = false
-name = "derive_refineable"
 
 [dependencies]
 proc-macro2.workspace = true

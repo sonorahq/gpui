@@ -1,23 +1,28 @@
-use crate::{Instant, Priority, RunnableMeta, Scheduler, SessionId, Timer};
-use async_task::Runnable;
+use crate::{
+    DedicatedOptions, Instant, LocalDispatch, Priority, RunnableMeta, Scheduler, SessionId,
+    SystemTime, ThreadPriority, Timer,
+};
+use async_task::{Runnable, WeakWaker};
+use indexmap::IndexMap;
 use std::{
-    any::Any,
     future::Future,
     marker::PhantomData,
-    mem::ManuallyDrop,
+    mem::{self, ManuallyDrop},
     panic::Location,
     pin::Pin,
     rc::Rc,
     sync::Arc,
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
     thread::{self, ThreadId},
     time::Duration,
 };
 
+type LocalDestination = dyn Fn(Runnable<RunnableMeta>, LocalDispatch) + Send + Sync;
+
 /// A `!Send` executor pinned to a single session. Tasks spawned on it run in
 /// order on whichever thread drains the dispatch destination supplied at
 /// construction time — typically the main thread for the default session, or
-/// a dedicated OS thread for sessions created by `spawn_dedicated_thread`.
+/// a dedicated OS thread for sessions created by [`DedicatedExecutor::start_thread`].
 #[derive(Clone)]
 pub struct LocalExecutor {
     session_id: SessionId,
@@ -25,19 +30,40 @@ pub struct LocalExecutor {
     // Spawned tasks' schedule callbacks each hold an `Arc` clone of this
     // closure, so the destination it captures stays alive as long as work
     // could still land on it.
-    dispatch: Arc<dyn Fn(Runnable<RunnableMeta>) + Send + Sync>,
+    dispatch: Arc<LocalDestination>,
     not_send: PhantomData<Rc<()>>,
 }
 
 impl LocalExecutor {
+    /// Routes local tasks through the scheduler's queue for an existing session.
+    ///
+    /// Panics if `scheduler` is a `TestScheduler` that was created on another
+    /// thread, because it couldn't run or drop the tasks.
+    #[track_caller]
+    pub fn for_session(scheduler: Arc<dyn Scheduler>, session_id: SessionId) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(test) = scheduler.as_test() {
+            test.assert_can_create_local_executor();
+        }
+        let weak = Arc::downgrade(&scheduler);
+        let thread = thread::current().id();
+        Self {
+            session_id,
+            scheduler,
+            dispatch: Arc::new(move |runnable, policy| match weak.upgrade() {
+                Some(scheduler) => scheduler.schedule_local(session_id, runnable, policy),
+                None => discard_local(runnable, thread),
+            }),
+            not_send: PhantomData,
+        }
+    }
+
     /// Constructs a local executor that runs spawned tasks by sending their
     /// runnables through `dispatch`. The `scheduler` is retained for access to
     /// clocks, timers, and other scheduler-level services.
     ///
-    /// For the common case of routing runnables through
-    /// `Scheduler::schedule_local`, callers pass a closure that does exactly
-    /// that. `spawn_dedicated_thread` instead passes a closure that sends to
-    /// the dedicated thread's channel.
+    /// Prefer [`Self::for_session`] unless the destination is custom, such as
+    /// the channel of a dedicated thread.
     pub fn new(
         session_id: SessionId,
         scheduler: Arc<dyn Scheduler>,
@@ -46,7 +72,7 @@ impl LocalExecutor {
         Self {
             session_id,
             scheduler,
-            dispatch: Arc::new(dispatch),
+            dispatch: Arc::new(move |runnable, _policy| dispatch(runnable)),
             not_send: PhantomData,
         }
     }
@@ -67,9 +93,9 @@ impl LocalExecutor {
         &self.scheduler
     }
 
-    /// Whether this executor runs on a [`TestScheduler`](crate::TestScheduler).
+    /// Whether this executor runs on a `TestScheduler`.
     pub fn is_test(&self) -> bool {
-        self.scheduler.as_test().is_some()
+        self.scheduler.is_test()
     }
 
     #[track_caller]
@@ -78,18 +104,24 @@ impl LocalExecutor {
         F: Future + 'static,
         F::Output: 'static,
     {
-        let schedule = self.schedule();
-        let location = Location::caller();
-        let (runnable, task) = spawn_local_with_source_location(
-            future,
-            schedule,
-            RunnableMeta {
-                location,
-                spawned: crate::SpawnTime(Instant::now()),
-            },
-        );
-        runnable.schedule();
-        Task(TaskState::Spawned(task))
+        let dispatch = self.dispatch.clone();
+        self.spawn_with_dispatch(future, move |runnable| {
+            dispatch(runnable, LocalDispatch::Normal)
+        })
+    }
+
+    /// Request idle polls on this executor's queue. Custom destinations created
+    /// with [`Self::new`] deliver them as ordinary local work.
+    #[track_caller]
+    pub fn spawn_when_idle<F>(&self, timeout: Option<Duration>, future: F) -> Task<F::Output>
+    where
+        F: Future + 'static,
+        F::Output: 'static,
+    {
+        let dispatch = self.dispatch.clone();
+        self.spawn_with_dispatch(future, move |runnable| {
+            dispatch(runnable, LocalDispatch::WhenIdle { timeout })
+        })
     }
 
     /// Like [`Self::spawn`], but routes the task's runnables through the
@@ -106,15 +138,16 @@ impl LocalExecutor {
         F: Future + 'static,
         F::Output: 'static,
     {
-        let location = Location::caller();
-        let (runnable, task) = spawn_local_with_source_location(
-            future,
-            dispatch,
-            RunnableMeta {
-                location,
-                spawned: crate::SpawnTime(Instant::now()),
-            },
-        );
+        let metadata = RunnableMeta::new_with_callers_location();
+        let future = thread_bound(future, metadata.location);
+        // SAFETY: The future checks thread affinity at poll and drop. The
+        // schedule closure and metadata are Send + Sync, all values are
+        // 'static, and the task handle is Send only for Send outputs.
+        let (runnable, task) = unsafe {
+            async_task::Builder::new()
+                .metadata(metadata)
+                .spawn_unchecked(move |_| future, dispatch)
+        };
         runnable.schedule();
         Task(TaskState::Spawned(task))
     }
@@ -165,9 +198,10 @@ impl LocalExecutor {
         }
     }
 
+    /// Starts a timer now. A zero duration is immediately ready.
     #[track_caller]
     pub fn timer(&self, duration: Duration) -> Timer {
-        self.scheduler.timer(duration)
+        Timer::after(self.scheduler.as_ref(), duration)
     }
 
     pub fn now(&self) -> Instant {
@@ -187,17 +221,14 @@ impl LocalExecutor {
     where
         F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
         Fut: Future + 'static,
-        Fut::Output: Send + Sync + 'static,
+        Fut::Output: Send + 'static,
     {
-        self.scheduler
-            .clone()
-            .spawn_dedicated(box_dedicated(f))
-            .downcast::<Fut::Output>()
+        self.dedicated().spawn(f)
     }
 
-    fn schedule(&self) -> impl Fn(Runnable<RunnableMeta>) + Send + Sync + 'static {
-        let dispatch = self.dispatch.clone();
-        move |runnable| dispatch(runnable)
+    /// Returns a builder for dedicated work, which can name the thread it runs on.
+    pub fn dedicated(&self) -> DedicatedBuilder {
+        DedicatedBuilder::new(self.scheduler.clone())
     }
 }
 
@@ -207,7 +238,7 @@ impl LocalExecutor {
 #[derive(Clone)]
 pub struct SendLocalExecutor {
     _scheduler: Arc<dyn Scheduler>,
-    dispatch: Arc<dyn Fn(Runnable<RunnableMeta>) + Send + Sync>,
+    dispatch: Arc<LocalDestination>,
 }
 
 impl SendLocalExecutor {
@@ -225,31 +256,90 @@ impl SendLocalExecutor {
                 location,
                 spawned: crate::SpawnTime(Instant::now()),
             })
-            .spawn(move |_| future, move |runnable| dispatch(runnable));
+            .spawn(
+                move |_| future,
+                move |runnable| dispatch(runnable, LocalDispatch::Normal),
+            );
         runnable.schedule();
         Task(TaskState::Spawned(task))
     }
 }
 
-/// Boxes the user-supplied dedicated closure into the type-erased shape
-/// expected by [`Scheduler::spawn_dedicated`]. The user's `Fut::Output` is
-/// boxed as `Box<dyn Any + Send + Sync>` on the dedicated side and downcast
-/// back to `Fut::Output` by [`Task::downcast`] in the wrapper.
-fn box_dedicated<F, Fut>(
-    f: F,
-) -> Box<
-    dyn FnOnce(LocalExecutor) -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
-        + Send
-        + 'static,
->
-where
-    F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
-    Fut: Future + 'static,
-    Fut::Output: Send + Sync + 'static,
-{
-    Box::new(move |executor| {
-        Box::pin(async move { Box::new(f(executor).await) as Box<dyn Any + Send + Sync> })
-    })
+/// Configures dedicated work before spawning it, like [`std::thread::Builder`].
+///
+/// Returned by [`LocalExecutor::dedicated`] and [`BackgroundExecutor::dedicated`].
+/// [`spawn`](Self::spawn) behaves like `spawn_dedicated` on those executors.
+#[must_use = "dedicated work only starts when `spawn` or `executor` is called"]
+pub struct DedicatedBuilder {
+    scheduler: Arc<dyn Scheduler>,
+    options: DedicatedOptions,
+}
+
+impl DedicatedBuilder {
+    fn new(scheduler: Arc<dyn Scheduler>) -> Self {
+        Self {
+            scheduler,
+            options: DedicatedOptions::default(),
+        }
+    }
+
+    /// Names the thread the work runs on, as shown in debuggers, profilers and
+    /// crash reports. Schedulers that don't create a thread, such as
+    /// `TestScheduler`, ignore the name.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.options.name = Some(name.into());
+        self
+    }
+
+    /// Sets the scheduling priority of the dedicated thread.
+    ///
+    /// Prefer [`ThreadPriority`]. For compatibility, [`Priority::High`] and
+    /// [`Priority::Low`] map to [`ThreadPriority::UserInteractive`] and
+    /// [`ThreadPriority::Utility`], respectively.
+    pub fn priority(mut self, priority: impl Into<ThreadPriority>) -> Self {
+        self.options.priority = priority.into();
+        self
+    }
+
+    /// Starts a long-lived [`DedicatedExecutor`] with these options.
+    ///
+    /// Under `TestScheduler` the session runs on the deterministic test loop
+    /// and thread options such as name and priority are ignored.
+    #[track_caller]
+    pub fn executor(self) -> DedicatedExecutor {
+        self.scheduler.start_dedicated_session(self.options)
+    }
+
+    /// Spawns `f` on a fresh session pinned to its own [`LocalExecutor`]. See
+    /// [`BackgroundExecutor::spawn_dedicated`].
+    #[track_caller]
+    pub fn spawn<F, Fut>(self, f: F) -> Task<Fut::Output>
+    where
+        F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
+        Fut: Future + 'static,
+        Fut::Output: Send + 'static,
+    {
+        let executor = self.scheduler.clone().start_dedicated_session(self.options);
+        // A simulated session lives in the scheduler's own queue. Retaining
+        // the scheduler there would form a cycle before the first poll.
+        let weak = Arc::downgrade(&self.scheduler);
+        let scheduler = (!self.scheduler.is_test()).then_some(self.scheduler);
+        // The task outlives this executor, so submit it without tracking it.
+        let session = &executor.session;
+        let session_id = session.session_id;
+        let location = Location::caller();
+        let dispatch = session.dispatch.clone();
+        let (runnable, task) = session.prepare(async move {
+            let scheduler = scheduler
+                .or_else(|| weak.upgrade())
+                .expect("test scheduler is polling its queue");
+            let local =
+                LocalExecutor::new(session_id, scheduler, move |runnable| dispatch(runnable));
+            thread_bound(f(local), location).await
+        });
+        runnable.schedule();
+        Task(TaskState::Spawned(task))
+    }
 }
 
 #[derive(Clone)]
@@ -277,65 +367,91 @@ impl BackgroundExecutor {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let schedule = self.schedule_with_priority(priority);
-        let location = Location::caller();
+        #[allow(deprecated)]
+        if priority == Priority::RealtimeAudio {
+            return self.spawn_realtime(future);
+        }
+        self.spawn_with_dispatch(future, move |scheduler, runnable| {
+            scheduler.schedule_background_with_priority(runnable, priority);
+        })
+    }
+
+    /// Runs synchronous work through [`Scheduler::schedule_blocking`].
+    /// Dropping the task cannot interrupt a closure that has started.
+    ///
+    /// `TestScheduler` queues the closure on its own thread by default.
+    /// A synchronous wait for another task or timer on that scheduler can deadlock.
+    /// Await dependencies first, or opt into `TestScheduler::allow_blocking_threads`
+    /// in native tests that require concurrency.
+    #[track_caller]
+    pub fn spawn_blocking<R: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> R + Send + 'static,
+    ) -> Task<R> {
+        self.spawn_with_dispatch(async move { work() }, |scheduler, runnable| {
+            scheduler.schedule_blocking(runnable);
+        })
+    }
+
+    #[track_caller]
+    fn spawn_with_dispatch<F>(
+        &self,
+        future: F,
+        dispatch: impl Fn(&dyn Scheduler, Runnable<RunnableMeta>) + Send + Sync + 'static,
+    ) -> Task<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let scheduler = Arc::downgrade(&self.scheduler);
+        let schedule = move |runnable| {
+            if let Some(scheduler) = scheduler.upgrade() {
+                dispatch(scheduler.as_ref(), runnable);
+            }
+        };
         let (runnable, task) = async_task::Builder::new()
-            .metadata(RunnableMeta {
-                location,
-                spawned: crate::SpawnTime(Instant::now()),
-            })
+            .metadata(RunnableMeta::new_with_callers_location())
             .spawn(move |_| future, schedule);
         runnable.schedule();
         Task(TaskState::Spawned(task))
     }
 
     /// Spawns a future on a dedicated realtime thread for audio processing.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use spawn_dedicated_with_priority(ThreadPriority::High, ...) instead"
+    )]
     #[track_caller]
     pub fn spawn_realtime<F>(&self, future: F) -> Task<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let location = Location::caller();
-        let (tx, rx) = flume::bounded::<async_task::Runnable<RunnableMeta>>(1);
-
-        self.scheduler.spawn_realtime(Box::new(move || {
-            while let Ok(runnable) = rx.recv() {
-                runnable.run();
-            }
-        }));
-
-        let (runnable, task) = async_task::Builder::new()
-            .metadata(RunnableMeta {
-                location,
-                spawned: crate::SpawnTime(Instant::now()),
-            })
-            .spawn(
-                move |_| future,
-                move |runnable| {
-                    let _ = tx.send(runnable);
-                },
-            );
-        runnable.schedule();
-        Task(TaskState::Spawned(task))
+        self.spawn_dedicated_with_priority(ThreadPriority::High, move |_| future)
     }
 
+    /// Starts a timer now. A zero duration is immediately ready.
     #[track_caller]
     pub fn timer(&self, duration: Duration) -> Timer {
-        self.scheduler.timer(duration)
+        Timer::after(self.scheduler.as_ref(), duration)
     }
 
     pub fn now(&self) -> Instant {
         self.scheduler.clock().now()
     }
 
+    /// Returns UTC wall-clock time, using the virtual clock in tests.
+    pub fn utc_now(&self) -> SystemTime {
+        self.scheduler.clock().utc_now()
+    }
+
     pub fn scheduler(&self) -> &Arc<dyn Scheduler> {
         &self.scheduler
     }
 
-    /// Whether this executor runs on a [`TestScheduler`](crate::TestScheduler).
+    /// Whether this executor runs on a `TestScheduler`.
     pub fn is_test(&self) -> bool {
-        self.scheduler.as_test().is_some()
+        self.scheduler.is_test()
     }
 
     /// Spawn a closure on a fresh session pinned to its own [`LocalExecutor`].
@@ -351,24 +467,30 @@ impl BackgroundExecutor {
     where
         F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
         Fut: Future + 'static,
-        Fut::Output: Send + Sync + 'static,
+        Fut::Output: Send + 'static,
     {
-        self.scheduler
-            .clone()
-            .spawn_dedicated(box_dedicated(f))
-            .downcast::<Fut::Output>()
+        self.dedicated().spawn(f)
     }
 
-    fn schedule_with_priority(
+    /// Like [`Self::spawn_dedicated`], requesting an OS scheduling priority.
+    /// The test scheduler runs the session deterministically and ignores priority.
+    #[track_caller]
+    pub fn spawn_dedicated_with_priority<F, Fut>(
         &self,
-        priority: Priority,
-    ) -> impl Fn(Runnable<RunnableMeta>) + Send + Sync + 'static {
-        let scheduler = Arc::downgrade(&self.scheduler);
-        move |runnable| {
-            if let Some(scheduler) = scheduler.upgrade() {
-                scheduler.schedule_background_with_priority(runnable, priority);
-            }
-        }
+        priority: ThreadPriority,
+        f: F,
+    ) -> Task<Fut::Output>
+    where
+        F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
+        Fut: Future + 'static,
+        Fut::Output: Send + 'static,
+    {
+        self.dedicated().priority(priority).spawn(f)
+    }
+
+    /// Returns a builder for dedicated work, which can name the thread it runs on.
+    pub fn dedicated(&self) -> DedicatedBuilder {
+        DedicatedBuilder::new(self.scheduler.clone())
     }
 }
 
@@ -378,13 +500,59 @@ impl BackgroundExecutor {
 /// Use this when tasks rely on thread-local state being coherent across
 /// spawns, or when the per-thread setup cost of the work is high enough that
 /// it should be paid once. Creating the session costs a thread (on the web, a
-/// worker — expensive); each spawn afterwards is just a channel send.
+/// worker — expensive); later spawns share its queue.
 ///
-/// Dropping the handle cancels the session: queued and future spawns resolve
-/// to cancelled tasks.
+/// Dropping this handle cancels all unfinished tasks spawned on it, including
+/// detached ones. Their futures are dropped on the session's thread, after the
+/// current poll if one is running. The drop doesn't wait for that.
 pub struct DedicatedExecutor {
-    sender: flume::Sender<Runnable<RunnableMeta>>,
-    _session: Task<()>,
+    session: DedicatedSession,
+    tasks: CancelOnDrop,
+}
+
+/// The queue of a dedicated session. Unlike [`DedicatedExecutor`], it doesn't
+/// cancel anything when dropped: each live future keeps the queue available.
+struct DedicatedSession {
+    session_id: SessionId,
+    dispatch: Arc<dyn Fn(Runnable<RunnableMeta>) + Send + Sync>,
+    panic_target: PanicTarget,
+}
+
+enum PanicTarget {
+    Awaiter,
+    #[cfg(any(test, feature = "test-support"))]
+    TestScheduler,
+}
+
+// The browser's main thread can't park while the session's worker holds the lock.
+cfg_select! {
+    target_family = "wasm" => {
+        use spin::Mutex;
+    }
+    _ => {
+        use parking_lot::Mutex;
+    }
+}
+
+/// Unfinished tasks. Finished tasks remove themselves. Only hold the lock for
+/// changes to the map, never to wake or drop a task.
+#[derive(Default)]
+struct LiveTasks {
+    next_id: u64,
+    /// Iterates in a reproducible order, so that cancelling is deterministic in tests.
+    tasks: IndexMap<u64, WeakWaker>,
+}
+
+struct CancelOnDrop(Arc<Mutex<LiveTasks>>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        // Cancelling schedules the task, so don't hold the lock meanwhile.
+        let tasks = mem::take(&mut self.0.lock().tasks);
+        for task in tasks.into_values() {
+            task.cancel();
+        }
+    }
 }
 
 impl DedicatedExecutor {
@@ -393,40 +561,141 @@ impl DedicatedExecutor {
     /// deterministic test loop; no real thread is created.
     #[track_caller]
     pub fn new(executor: &BackgroundExecutor) -> Self {
-        let (sender, receiver) = flume::unbounded::<Runnable<RunnableMeta>>();
-        let session = executor.spawn_dedicated(move |_executor| async move {
-            while let Ok(runnable) = receiver.recv_async().await {
-                runnable.run();
-            }
-        });
+        executor.dedicated().executor()
+    }
+
+    /// Builds a handle for a custom session queue. `dispatch` must enqueue
+    /// without blocking, even from the session thread or a wake callback.
+    /// Never run or drop the runnable inline. Keep draining the queue until
+    /// the last copy of the dispatch closure is released.
+    pub fn from_dispatch(
+        session_id: SessionId,
+        dispatch: impl Fn(Runnable<RunnableMeta>) + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_panic_target(session_id, dispatch, PanicTarget::Awaiter)
+    }
+
+    fn with_panic_target(
+        session_id: SessionId,
+        dispatch: impl Fn(Runnable<RunnableMeta>) + Send + Sync + 'static,
+        panic_target: PanicTarget,
+    ) -> Self {
         Self {
-            sender,
-            _session: session,
+            session: DedicatedSession {
+                session_id,
+                dispatch: Arc::new(dispatch),
+                panic_target,
+            },
+            tasks: CancelOnDrop(Arc::default()),
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn simulated(
+        session_id: SessionId,
+        dispatch: impl Fn(Runnable<RunnableMeta>) + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_panic_target(session_id, dispatch, PanicTarget::TestScheduler)
+    }
+
+    /// Starts a thread-backed session with an ID allocated by `scheduler`.
+    /// The caller can submit work immediately, before the thread starts.
+    pub fn start_thread(
+        scheduler: Arc<dyn Scheduler>,
+        session_id: SessionId,
+        options: DedicatedOptions,
+    ) -> Self {
+        use futures::{StreamExt, channel::mpsc, executor::block_on};
+        let DedicatedOptions { name, priority } = options;
+        let name = name.unwrap_or_else(|| format!("spawn_dedicated session {session_id:?}"));
+        // Dropping the receiver drains queued runnables, including when a
+        // backend discards the worker body before it can start.
+        let (sender, mut receiver) = mpsc::unbounded::<Runnable<RunnableMeta>>();
+        scheduler.spawn_dedicated_thread(
+            name,
+            priority,
+            Box::new(move || {
+                while let Some(runnable) = block_on(receiver.next()) {
+                    runnable.run();
+                }
+            }),
+        );
+        Self::from_dispatch(session_id, move |runnable| {
+            let _ = sender.unbounded_send(runnable);
+        })
     }
 
     /// Spawns a future onto the dedicated session's thread.
     ///
     /// The returned task has the usual semantics: dropping it cancels the
     /// future, `.await`ing it yields the output, `.detach()`ing it lets it
-    /// run to completion on its own.
+    /// run without the handle for as long as this executor exists. Awaiting a
+    /// task that was cancelled by dropping the executor panics. Use
+    /// [`Task::fallible`] to handle that. Worker panics propagate to the task's
+    /// awaiter. Under `TestScheduler`, panics unwind the scheduler itself so
+    /// assertions in detached tasks fail the test.
     #[track_caller]
     pub fn spawn<F>(&self, future: F) -> Task<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let sender = self.sender.clone();
-        let (runnable, task) = async_task::Builder::new()
-            .metadata(RunnableMeta::new_with_callers_location())
-            .spawn(
-                move |_| future,
-                move |runnable| {
-                    let _ = sender.send(runnable);
-                },
-            );
+        let id = {
+            let mut tasks = self.tasks.0.lock();
+            tasks.next_id += 1;
+            tasks.next_id
+        };
+        let untrack = mem::DropGuard::new(self.tasks.0.clone(), move |tasks| {
+            tasks.lock().tasks.swap_remove(&id);
+        });
+        let (runnable, task) = self.session.prepare(async move {
+            let _untrack = untrack;
+            future.await
+        });
+        self.tasks.0.lock().tasks.insert(id, runnable.weak_waker());
         runnable.schedule();
         Task(TaskState::Spawned(task))
+    }
+}
+
+impl DedicatedSession {
+    /// Creates a task that runs on this session once its runnable is scheduled.
+    #[track_caller]
+    fn prepare<F>(
+        &self,
+        future: F,
+    ) -> (
+        Runnable<RunnableMeta>,
+        async_task::Task<F::Output, RunnableMeta>,
+    )
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        // Stale wakers and completed handles retain the scheduling closure,
+        // so only the future should hold a strong reference to the queue.
+        let destination = self.dispatch.clone();
+        let dispatch = Arc::downgrade(&destination);
+        let schedule = move |runnable| {
+            let dispatch = dispatch
+                .upgrade()
+                .expect("a scheduled future owns its queue");
+            dispatch(runnable);
+        };
+        async_task::Builder::new()
+            .metadata(RunnableMeta::new_with_callers_location())
+            .propagate_panic(match self.panic_target {
+                PanicTarget::Awaiter => true,
+                #[cfg(any(test, feature = "test-support"))]
+                PanicTarget::TestScheduler => false,
+            })
+            .spawn(
+                move |_| async move {
+                    let _destination = destination;
+                    future.await
+                },
+                schedule,
+            )
     }
 }
 
@@ -445,151 +714,12 @@ enum TaskState<T> {
 
     /// A task that is currently running.
     Spawned(async_task::Task<T, RunnableMeta>),
-
-    /// A typed view of a [`Task<Box<dyn Any + Send + Sync>>`] obtained via
-    /// [`Task::downcast`]. The inner task drives the actual work; the
-    /// downcast layer just unwraps the `Box<dyn Any + Send + Sync>` on poll.
-    Downcast {
-        inner: Box<Task<Box<dyn Any + Send + Sync>>>,
-        marker: PhantomData<fn() -> T>,
-    },
-
-    /// A task whose real handle is delivered later by another thread (see
-    /// [`Task::rendezvous`]). Once delivered, polling replaces this state
-    /// with the delivered task's state.
-    Rendezvous(RendezvousReceiver<T>),
-}
-
-/// State shared between the two halves of a [`Task::rendezvous`] pair.
-enum RendezvousState<T> {
-    /// No task delivered yet; holds the consumer's waker if it polled.
-    Pending(Option<Waker>),
-    /// The producer delivered before the consumer consumed the task.
-    Delivered(Task<T>),
-    /// The consumer was dropped before delivery; delivery cancels the task.
-    Cancelled,
-    /// The consumer was detached before delivery; delivery detaches the task.
-    Detached,
-    /// The consumer took the delivered task.
-    Taken,
-}
-
-pub(crate) struct RendezvousReceiver<T> {
-    shared: Arc<parking_lot::Mutex<RendezvousState<T>>>,
-}
-
-impl<T> RendezvousReceiver<T> {
-    fn poll_take(&self, cx: &mut Context) -> Poll<Task<T>> {
-        let mut state = self.shared.lock();
-        match std::mem::replace(&mut *state, RendezvousState::Taken) {
-            RendezvousState::Delivered(task) => Poll::Ready(task),
-            RendezvousState::Pending(_) => {
-                *state = RendezvousState::Pending(Some(cx.waker().clone()));
-                Poll::Pending
-            }
-            RendezvousState::Cancelled | RendezvousState::Detached | RendezvousState::Taken => {
-                unreachable!("a rendezvous task was polled after its receiver was consumed")
-            }
-        }
-    }
-
-    fn is_ready(&self) -> bool {
-        match &*self.shared.lock() {
-            RendezvousState::Delivered(task) => task.is_ready(),
-            _ => false,
-        }
-    }
-
-    fn detach(self) {
-        let mut state = self.shared.lock();
-        match std::mem::replace(&mut *state, RendezvousState::Detached) {
-            RendezvousState::Delivered(task) => {
-                *state = RendezvousState::Taken;
-                drop(state);
-                task.detach();
-            }
-            // The producer applies the detached disposition on delivery.
-            RendezvousState::Pending(_) => {}
-            RendezvousState::Cancelled | RendezvousState::Detached | RendezvousState::Taken => {
-                unreachable!("a rendezvous task was detached after its receiver was consumed")
-            }
-        }
-    }
-}
-
-impl<T> Drop for RendezvousReceiver<T> {
-    fn drop(&mut self) {
-        let mut state = self.shared.lock();
-        match &*state {
-            RendezvousState::Pending(_) => *state = RendezvousState::Cancelled,
-            RendezvousState::Delivered(_) => {
-                let delivered = std::mem::replace(&mut *state, RendezvousState::Cancelled);
-                drop(state);
-                drop(delivered);
-            }
-            // `Taken`, `Detached`, and `Cancelled` record dispositions that
-            // this drop must not overwrite: the receiver is also dropped as a
-            // normal side effect of taking or detaching.
-            _ => {}
-        }
-    }
-}
-
-pub(crate) struct RendezvousSender<T> {
-    shared: Arc<parking_lot::Mutex<RendezvousState<T>>>,
-}
-
-impl<T> RendezvousSender<T> {
-    /// Hands the real task to the rendezvous, applying the consumer's
-    /// disposition if it was dropped or detached before delivery.
-    pub(crate) fn deliver(self, task: Task<T>) {
-        let mut state = self.shared.lock();
-        match std::mem::replace(&mut *state, RendezvousState::Delivered(task)) {
-            RendezvousState::Pending(waker) => {
-                drop(state);
-                if let Some(waker) = waker {
-                    waker.wake();
-                }
-            }
-            RendezvousState::Cancelled => {
-                let delivered = std::mem::replace(&mut *state, RendezvousState::Cancelled);
-                drop(state);
-                drop(delivered);
-            }
-            RendezvousState::Detached => {
-                let RendezvousState::Delivered(task) =
-                    std::mem::replace(&mut *state, RendezvousState::Detached)
-                else {
-                    unreachable!("the delivered task was just stored");
-                };
-                drop(state);
-                task.detach();
-            }
-            RendezvousState::Delivered(_) | RendezvousState::Taken => {
-                unreachable!("a rendezvous task was delivered twice")
-            }
-        }
-    }
 }
 
 impl<T> Task<T> {
     /// Creates a new task that will resolve with the value
     pub fn ready(val: T) -> Self {
         Task(TaskState::Ready(Some(val)))
-    }
-
-    /// Creates a task whose real handle arrives later through the returned
-    /// sender, typically from another thread. Until delivery the task is
-    /// pending; afterwards it behaves exactly like the delivered task.
-    /// Dropping or detaching the task before delivery is honored on delivery.
-    pub(crate) fn rendezvous() -> (Self, RendezvousSender<T>) {
-        let shared = Arc::new(parking_lot::Mutex::new(RendezvousState::Pending(None)));
-        (
-            Task(TaskState::Rendezvous(RendezvousReceiver {
-                shared: shared.clone(),
-            })),
-            RendezvousSender { shared },
-        )
     }
 
     /// Creates a Task from an async_task::Task
@@ -601,8 +731,6 @@ impl<T> Task<T> {
         match &self.0 {
             TaskState::Ready(_) => true,
             TaskState::Spawned(task) => task.is_finished(),
-            TaskState::Downcast { inner, .. } => inner.is_ready(),
-            TaskState::Rendezvous(receiver) => receiver.is_ready(),
         }
     }
 
@@ -611,8 +739,6 @@ impl<T> Task<T> {
         match self {
             Task(TaskState::Ready(_)) => {}
             Task(TaskState::Spawned(task)) => task.detach(),
-            Task(TaskState::Downcast { inner, .. }) => inner.detach(),
-            Task(TaskState::Rendezvous(receiver)) => receiver.detach(),
         }
     }
 
@@ -621,28 +747,6 @@ impl<T> Task<T> {
         FallibleTask(match self.0 {
             TaskState::Ready(val) => FallibleTaskState::Ready(val),
             TaskState::Spawned(task) => FallibleTaskState::Spawned(task.fallible()),
-            TaskState::Downcast { inner, .. } => FallibleTaskState::Downcast {
-                inner: Box::new(inner.fallible()),
-                marker: PhantomData,
-            },
-            TaskState::Rendezvous(receiver) => FallibleTaskState::Rendezvous(receiver),
-        })
-    }
-}
-
-impl Task<Box<dyn Any + Send + Sync>> {
-    /// Reinterprets the boxed output as a concrete `T` via downcast on
-    /// completion. Used by [`LocalExecutor::spawn_dedicated`] and
-    /// [`BackgroundExecutor::spawn_dedicated`] to recover the user closure's
-    /// `Fut::Output` from the dyn-safe [`Scheduler::spawn_dedicated`].
-    ///
-    /// Panics on poll if the inner output is not in fact a `T` -- a logic
-    /// error in whatever produced the inner task, since the downcast type is
-    /// chosen by the caller of `downcast`.
-    pub fn downcast<T: Send + Sync + 'static>(self) -> Task<T> {
-        Task(TaskState::Downcast {
-            inner: Box::new(self),
-            marker: PhantomData,
         })
     }
 }
@@ -652,10 +756,6 @@ impl<T> std::fmt::Debug for Task<T> {
         match &self.0 {
             TaskState::Ready(_) => f.debug_tuple("Task::Ready").finish(),
             TaskState::Spawned(task) => f.debug_tuple("Task::Spawned").field(task).finish(),
-            TaskState::Downcast { inner, .. } => {
-                f.debug_tuple("Task::Downcast").field(inner).finish()
-            }
-            TaskState::Rendezvous(_) => f.debug_tuple("Task::Rendezvous").finish(),
         }
     }
 }
@@ -670,15 +770,6 @@ enum FallibleTaskState<T> {
 
     /// A task that is currently running (wraps async_task::FallibleTask).
     Spawned(async_task::FallibleTask<T, RunnableMeta>),
-
-    /// Mirror of [`TaskState::Downcast`] for fallible tasks.
-    Downcast {
-        inner: Box<FallibleTask<Box<dyn Any + Send + Sync>>>,
-        marker: PhantomData<fn() -> T>,
-    },
-
-    /// Mirror of [`TaskState::Rendezvous`] for fallible tasks.
-    Rendezvous(RendezvousReceiver<T>),
 }
 
 impl<T> FallibleTask<T> {
@@ -692,40 +783,19 @@ impl<T> FallibleTask<T> {
         match self.0 {
             FallibleTaskState::Ready(_) => {}
             FallibleTaskState::Spawned(task) => task.detach(),
-            FallibleTaskState::Downcast { inner, .. } => inner.detach(),
-            FallibleTaskState::Rendezvous(receiver) => receiver.detach(),
         }
     }
 }
 
-impl<T: 'static> Future for FallibleTask<T> {
+impl<T> Unpin for FallibleTask<T> {}
+
+impl<T> Future for FallibleTask<T> {
     type Output = Option<T>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
-        loop {
-            match &mut this.0 {
-                FallibleTaskState::Ready(val) => return Poll::Ready(val.take()),
-                FallibleTaskState::Spawned(task) => return Pin::new(task).poll(cx),
-                FallibleTaskState::Downcast { inner, .. } => {
-                    return match Pin::new(inner.as_mut()).poll(cx) {
-                        Poll::Ready(Some(boxed_any)) => Poll::Ready(Some(
-                            *boxed_any
-                                .downcast::<T>()
-                                .expect("FallibleTask::poll: downcast type mismatch"),
-                        )),
-                        Poll::Ready(None) => Poll::Ready(None),
-                        Poll::Pending => Poll::Pending,
-                    };
-                }
-                FallibleTaskState::Rendezvous(receiver) => match receiver.poll_take(cx) {
-                    Poll::Ready(task) => {
-                        this.0 = task.fallible().0;
-                        continue;
-                    }
-                    Poll::Pending => return Poll::Pending,
-                },
-            }
+        match &mut self.get_mut().0 {
+            FallibleTaskState::Ready(val) => Poll::Ready(val.take()),
+            FallibleTaskState::Spawned(task) => Pin::new(task).poll(cx),
         }
     }
 }
@@ -737,61 +807,40 @@ impl<T> std::fmt::Debug for FallibleTask<T> {
             FallibleTaskState::Spawned(task) => {
                 f.debug_tuple("FallibleTask::Spawned").field(task).finish()
             }
-            FallibleTaskState::Downcast { inner, .. } => f
-                .debug_tuple("FallibleTask::Downcast")
-                .field(inner)
-                .finish(),
-            FallibleTaskState::Rendezvous(_) => f.debug_tuple("FallibleTask::Rendezvous").finish(),
         }
     }
 }
 
-impl<T: 'static> Future for Task<T> {
+impl<T> Unpin for Task<T> {}
+
+impl<T> Future for Task<T> {
     type Output = T;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
-        loop {
-            match &mut this.0 {
-                TaskState::Ready(val) => return Poll::Ready(val.take().unwrap()),
-                TaskState::Spawned(task) => return Pin::new(task).poll(cx),
-                TaskState::Downcast { inner, .. } => {
-                    return match Pin::new(inner.as_mut()).poll(cx) {
-                        Poll::Ready(boxed_any) => Poll::Ready(
-                            *boxed_any
-                                .downcast::<T>()
-                                .expect("Task::poll: downcast type mismatch"),
-                        ),
-                        Poll::Pending => Poll::Pending,
-                    };
-                }
-                TaskState::Rendezvous(receiver) => match receiver.poll_take(cx) {
-                    Poll::Ready(task) => {
-                        this.0 = task.0;
-                        continue;
-                    }
-                    Poll::Pending => return Poll::Pending,
-                },
-            }
+        match &mut self.get_mut().0 {
+            TaskState::Ready(val) => Poll::Ready(val.take().unwrap()),
+            TaskState::Spawned(task) => Pin::new(task).poll(cx),
         }
     }
 }
 
-/// Variant of `async_task::spawn_local` that includes the source location of the spawn in panics.
-#[track_caller]
-fn spawn_local_with_source_location<Fut, S>(
+/// Discards a runnable that can no longer run on `thread`, its session's thread.
+///
+/// Its future may be thread-bound, and dropping such a future elsewhere aborts
+/// the process. A late wake can end up here on any thread, so leak it there.
+pub(crate) fn discard_local(runnable: Runnable<RunnableMeta>, thread: ThreadId) {
+    if thread::current().id() == thread {
+        drop(runnable);
+    } else {
+        std::mem::forget(runnable);
+    }
+}
+
+/// Binds a future to its construction thread, including inside a worker's first poll.
+fn thread_bound<Fut: Future>(
     future: Fut,
-    schedule: S,
-    metadata: RunnableMeta,
-) -> (
-    async_task::Runnable<RunnableMeta>,
-    async_task::Task<Fut::Output, RunnableMeta>,
-)
-where
-    Fut: Future + 'static,
-    Fut::Output: 'static,
-    S: async_task::Schedule<RunnableMeta> + Send + Sync + 'static,
-{
+    location: &'static Location<'static>,
+) -> impl Future<Output = Fut::Output> + Send {
     #[inline]
     fn thread_id() -> ThreadId {
         std::thread_local! {
@@ -806,6 +855,11 @@ where
         inner: ManuallyDrop<F>,
         location: &'static Location<'static>,
     }
+
+    // SAFETY: The private wrapper never exposes the inner future. Poll and
+    // Drop check the creating thread before accessing it, and ManuallyDrop
+    // prevents an off-thread destructor even if the check panics.
+    unsafe impl<F> Send for Checked<F> {}
 
     impl<F> Drop for Checked<F> {
         fn drop(&mut self) {
@@ -843,17 +897,29 @@ where
         }
     }
 
-    let location = metadata.location;
-
-    let future = move |_| Checked {
+    Checked {
         id: thread_id(),
         inner: ManuallyDrop::new(future),
         location,
-    };
+    }
+}
 
-    let builder = async_task::Builder::new().metadata(metadata);
-    // SAFETY: `Checked` enforces the invariants required by `spawn_unchecked`:
-    // the non-`Send` future is only polled and dropped on the thread that
-    // spawned it.
-    unsafe { builder.spawn_unchecked(future, schedule) }
+#[cfg(test)]
+mod tests {
+    use crate::TestRuntime;
+
+    #[test]
+    fn finished_dedicated_tasks_are_no_longer_tracked() {
+        let runtime = TestRuntime::new(Default::default());
+        let scheduler = runtime.scheduler();
+        let dedicated = scheduler.background().dedicated().executor();
+        let live = || dedicated.tasks.0.lock().tasks.len();
+        let cancelled = dedicated.spawn(std::future::pending::<()>());
+        dedicated.spawn(async {}).detach();
+        let _parked = dedicated.spawn(std::future::pending::<()>());
+        assert_eq!(live(), 3);
+        drop(cancelled);
+        scheduler.run();
+        assert_eq!(live(), 1);
+    }
 }

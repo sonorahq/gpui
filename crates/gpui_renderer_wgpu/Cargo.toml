@@ -1,11 +1,15 @@
 [package]
 name = "gpui_renderer_wgpu"
-version = "0.3.0"
+version.workspace = true
 edition.workspace = true
-publish = true
+publish.workspace = true
 license = "Apache-2.0"
 description = "A wgpu renderer for GPUI"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "wgpu", "gpu", "rendering"]
+categories = ["rendering"]
+readme = "README.md"
 
 [lints]
 workspace = true
@@ -16,28 +20,28 @@ doctest = false
 
 [features]
 default = []
-bench-support = ["gpui/bench-support", "dep:image"]
+bench-support = ["gpui/bench-support", "headless-renderer"]
 font-kit = ["dep:font-kit"]
-test-support = ["gpui/test-support", "dep:image"]
+test-support = ["gpui/test-support", "headless-renderer"]
+# A renderer that draws scenes into an offscreen texture and reads them back.
+headless-renderer = ["gpui/headless-renderer"]
 
 [dependencies]
 gpui.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true
-cosmic-text = "0.19.0"
+cosmic-text = { version = "0.19.0", features = ["peniko"] }
 etagere.workspace = true
 itertools.workspace = true
-image = { workspace = true, optional = true }
 log.workspace = true
 parking_lot.workspace = true
 profiling.workspace = true
 raw-window-handle.workspace = true
-skrifa.workspace = true
 smallvec.workspace = true
 swash.workspace = true
 tiny-skia.workspace = true
-ttf-parser = "0.25"
 unicode-bidi.workspace = true
+unicode-script.workspace = true
 unicode-segmentation.workspace = true
 gpui_util.workspace = true
 web-time.workspace = true
@@ -60,10 +64,12 @@ wgpu = { workspace = true, features = ["webgl"] }
 
 [dev-dependencies]
 criterion.workspace = true
-gpui = { path = "../../crates/gpui", default-features = false , package = "gpui", features = ["bench-support"] }
-image.workspace = true
+gpui = { workspace = true, features = ["bench-support"] }
+image = { workspace = true, features = ["png"] }
 # Validate shaders with the same Naga revision that wgpu uses at runtime.
 naga = { workspace = true, features = ["wgsl-in"] }
+# The no-op backend tests adapter selection without a GPU or a window.
+wgpu = { workspace = true, features = ["noop"] }
 
 [[bench]]
 name = "layout_line"

@@ -34,9 +34,9 @@
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::InspectorElementPath;
 use crate::{
-    A11ySubtreeBuilder, App, ArenaBox, AvailableSpace, Bounds, Context, DispatchNodeId, ElementId,
-    FocusHandle, InspectorElementId, LayoutId, Pixels, Point, Size, Style, Window,
-    util::FluentBuilder, window::with_element_arena,
+    A11ySubtreeBuilder, App, AvailableSpace, Bounds, Context, ElementId, FocusHandle,
+    InspectorElementId, LayoutId, Pixels, Point, Size, Style, Window, arena::ArenaBox,
+    key_dispatch::DispatchNodeId, util::FluentBuilder, window::with_element_arena,
 };
 use gpui_util::collections::FxHasher;
 use std::{
@@ -248,6 +248,20 @@ impl PathHash {
         id.hash(&mut hasher);
         Self(hasher.finish())
     }
+
+    /// Distinguishes layout scopes at different record nesting depths (e.g., a cached
+    /// view's outer placeholder box in its parent vs. its inner root element).
+    #[inline]
+    pub(crate) fn mix_depth(self, depth: usize) -> Self {
+        if depth == 0 {
+            self
+        } else {
+            Self(
+                self.0
+                    .wrapping_add((depth as u64).wrapping_mul(0x9e3779b97f4a7c15)),
+            )
+        }
+    }
 }
 
 impl GlobalElementId {
@@ -263,11 +277,6 @@ impl GlobalElementId {
             ids: Arc::from(ids),
             hash,
         }
-    }
-
-    /// Whether another clone of this id is still alive.
-    pub(crate) fn is_shared(&self) -> bool {
-        Arc::strong_count(&self.ids) > 1
     }
 
     pub(crate) fn accesskit_node_id(&self) -> accesskit::NodeId {
@@ -291,7 +300,8 @@ impl std::ops::Deref for GlobalElementId {
 
 impl PartialEq for GlobalElementId {
     fn eq(&self, other: &Self) -> bool {
-        self.hash == other.hash && (Arc::ptr_eq(&self.ids, &other.ids) || self.ids == other.ids)
+        let Self { ids, hash } = self;
+        *hash == other.hash && (Arc::ptr_eq(ids, &other.ids) || *ids == other.ids)
     }
 }
 
@@ -299,7 +309,8 @@ impl Eq for GlobalElementId {}
 
 impl std::hash::Hash for GlobalElementId {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash.0);
+        let Self { ids: _, hash } = self;
+        state.write_u64(hash.0);
     }
 }
 
@@ -421,7 +432,10 @@ impl<E: Element> Drawable<E> {
                 };
                 layout_id
             }
-            _ => panic!("must call request_layout only once"),
+            ElementDrawPhase::RequestLayout { .. }
+            | ElementDrawPhase::LayoutComputed { .. }
+            | ElementDrawPhase::Prepaint { .. }
+            | ElementDrawPhase::Painted => panic!("must call request_layout only once"),
         }
     }
 
@@ -453,13 +467,10 @@ impl<E: Element> Drawable<E> {
                         if let Some(role) = self.element.a11y_role() {
                             let node_id = global_id.accesskit_node_id();
                             let mut node = accesskit::Node::new(role);
-                            node.set_bounds(crate::window::a11y::device_rect(
-                                bounds,
-                                window.scale_factor(),
-                            ));
+                            let scale = window.scale_factor();
+                            node.set_bounds(a11y_device_rect(bounds, scale));
                             self.element.write_a11y_info(&mut node);
-                            window.a11y.node_bounds.insert(node_id, bounds);
-                            pushed_a11y_node = window.a11y.nodes.push(node_id, node, Some(bounds));
+                            pushed_a11y_node = window.a11y.push_node(node_id, node, bounds);
                             #[cfg(debug_assertions)]
                             if pushed_a11y_node {
                                 let view = window
@@ -482,16 +493,16 @@ impl<E: Element> Drawable<E> {
                     }
                 }
 
-                let node_id = window.next_frame.dispatch_tree.push_node();
-                let mut prepaint = self.element.prepaint(
-                    global_id.as_ref(),
-                    inspector_id.as_ref(),
-                    bounds,
-                    &mut request_layout,
-                    window,
-                    cx,
-                );
-                window.next_frame.dispatch_tree.pop_node();
+                let (node_id, mut prepaint) = window.prepaint_dispatch_node(layout_id, |window| {
+                    self.element.prepaint(
+                        global_id.as_ref(),
+                        inspector_id.as_ref(),
+                        bounds,
+                        &mut request_layout,
+                        window,
+                        cx,
+                    )
+                });
 
                 if pushed_a11y_node {
                     if let Some(global_id) = global_id.as_ref() {
@@ -533,7 +544,9 @@ impl<E: Element> Drawable<E> {
                     prepaint,
                 };
             }
-            _ => panic!("must call request_layout before prepaint"),
+            ElementDrawPhase::Start
+            | ElementDrawPhase::Prepaint { .. }
+            | ElementDrawPhase::Painted => panic!("must call request_layout before prepaint"),
         }
     }
 
@@ -557,17 +570,18 @@ impl<E: Element> Drawable<E> {
                     debug_assert_eq!(&**global_id.as_ref().unwrap(), &*window.element_id_stack);
                 }
 
-                window.next_frame.dispatch_tree.set_active_node(node_id);
-                window.with_gliding(gliding, bounds.origin, |window| {
-                    self.element.paint(
-                        global_id.as_ref(),
-                        inspector_id.as_ref(),
-                        bounds,
-                        &mut request_layout,
-                        &mut prepaint,
-                        window,
-                        cx,
-                    )
+                window.paint_dispatch_node(node_id, |window| {
+                    window.with_gliding(gliding, bounds.origin, |window| {
+                        self.element.paint(
+                            global_id.as_ref(),
+                            inspector_id.as_ref(),
+                            bounds,
+                            &mut request_layout,
+                            &mut prepaint,
+                            window,
+                            cx,
+                        );
+                    });
                 });
 
                 if global_id.is_some() {
@@ -577,7 +591,10 @@ impl<E: Element> Drawable<E> {
                 self.phase = ElementDrawPhase::Painted;
                 (request_layout, prepaint)
             }
-            _ => panic!("must call prepaint before paint"),
+            ElementDrawPhase::Start
+            | ElementDrawPhase::RequestLayout { .. }
+            | ElementDrawPhase::LayoutComputed { .. }
+            | ElementDrawPhase::Painted => panic!("must call prepaint before paint"),
         }
     }
 
@@ -627,7 +644,9 @@ impl<E: Element> Drawable<E> {
                 };
                 layout_id
             }
-            _ => panic!("cannot measure after painting"),
+            ElementDrawPhase::Start
+            | ElementDrawPhase::Prepaint { .. }
+            | ElementDrawPhase::Painted => panic!("cannot measure after painting"),
         };
 
         window.layout_bounds(layout_id).size
@@ -669,6 +688,66 @@ where
     }
 }
 
+/// Out-of-line element data lives in the frame arena during draws and on the
+/// heap when constructed outside a draw.
+pub(crate) enum ElementBox<T: ?Sized> {
+    Arena(ArenaBox<T>),
+    Heap(Box<T>),
+}
+
+impl<T: 'static> ElementBox<T> {
+    /// The initializer runs with the arena borrowed, so it must not build other elements.
+    #[inline]
+    pub(crate) fn new_with(init: impl FnOnce() -> T) -> Self {
+        if !crate::window::draw_in_progress() {
+            return Self::Heap(Box::new(init()));
+        }
+        with_element_arena(|arena| {
+            if arena.fits_in_chunk::<T>() {
+                Self::Arena(arena.alloc(init))
+            } else {
+                Self::Heap(Box::new(init()))
+            }
+        })
+    }
+}
+
+/// Coerce the concrete value to a trait object after allocating it. The two
+/// arms use different unsizing operations (`ArenaBox::map` vs `Box` coercion).
+macro_rules! element_box {
+    ($value:expr, $target:ty) => {{
+        use $crate::element::ElementBox;
+        let value = $value;
+        match ElementBox::new_with(|| value) {
+            ElementBox::Arena(value) => ElementBox::Arena(value.map::<$target>(|value| value)),
+            ElementBox::Heap(value) => ElementBox::Heap(value),
+        }
+    }};
+}
+pub(crate) use element_box;
+
+impl<T: ?Sized> std::ops::Deref for ElementBox<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        match self {
+            Self::Arena(value) => value,
+            Self::Heap(value) => value,
+        }
+    }
+}
+
+impl<T: ?Sized> std::ops::DerefMut for ElementBox<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        match self {
+            Self::Arena(value) => value,
+            Self::Heap(value) => value,
+        }
+    }
+}
+
 /// A dynamically typed element that can be used to store any element type.
 pub struct AnyElement(ArenaBox<dyn ElementObject>);
 
@@ -702,15 +781,7 @@ impl AnyElement {
     /// Prepares the element to be painted by storing its bounds, giving it a chance to draw hitboxes and
     /// request autoscroll before the final paint pass is confirmed.
     pub fn prepaint(&mut self, window: &mut Window, cx: &mut App) -> Option<FocusHandle> {
-        let focus_assigned = window.next_frame.focus.is_some();
-
-        self.0.prepaint(window, cx);
-
-        if !focus_assigned && let Some(focus_id) = window.next_frame.focus {
-            return FocusHandle::for_id(focus_id, &cx.focus_handles);
-        }
-
-        None
+        window.prepaint_and_find_focus(cx, |window, cx| self.0.prepaint(window, cx))
     }
 
     /// Paints the element stored in this `AnyElement`.
@@ -868,7 +939,7 @@ impl Element for Empty {
 #[inline(never)]
 fn prepare_element_id(element_id: ElementId, window: &mut Window) -> GlobalElementId {
     window.element_id_stack.push(element_id);
-    window.current_global_id()
+    window.element_id_stack.global_id()
 }
 
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -882,6 +953,19 @@ fn prepare_inspector_id(
         source_location: source,
     };
     window.build_inspector_element_id(path)
+}
+
+/// Converts logical bounds to device-pixel accessibility edges, rounding each edge.
+/// Some accessibility bridges truncate node bounds to whole pixels, so an edge a hair
+/// under a device pixel would otherwise land one pixel short.
+fn a11y_device_rect(bounds: Bounds<Pixels>, scale: f32) -> accesskit::Rect {
+    let edge = |value: f32| crate::util::round_to_device_pixel(value, scale) as f64;
+    accesskit::Rect {
+        x0: edge(bounds.origin.x.0),
+        y0: edge(bounds.origin.y.0),
+        x1: edge(bounds.origin.x.0 + bounds.size.width.0),
+        y1: edge(bounds.origin.y.0 + bounds.size.height.0),
+    }
 }
 
 #[cfg(test)]
@@ -1011,5 +1095,91 @@ mod global_element_id_tests {
             cached.as_nanos() as f64 / n as f64,
             build.as_nanos() as f64 / n as f64,
         );
+    }
+}
+
+#[cfg(test)]
+mod a11y_rect_tests {
+    use super::*;
+    use crate::{
+        Context, InteractiveElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+        TestAppContext, div, point, px, size,
+    };
+
+    #[test]
+    fn edge_a_hair_under_a_device_pixel_rounds_to_it() {
+        let scale = 2.625_f32;
+        // The nearest f32 to 1038 / 2.625 multiplies back to exactly 1038; one step down does not.
+        let x = f32::from_bits((1038.0_f32 / scale).to_bits() - 1);
+        assert!(
+            x * scale < 1038.0,
+            "the test value must multiply to below 1038 in f32"
+        );
+
+        let rect = a11y_device_rect(
+            Bounds {
+                origin: point(px(x), px(0.)),
+                size: size(px(10.), px(10.)),
+            },
+            scale,
+        );
+        assert_eq!(rect.x0, 1038.0);
+    }
+
+    #[test]
+    fn ordinary_bounds_scale_to_device_pixels() {
+        let rect = a11y_device_rect(
+            Bounds {
+                origin: point(px(10.), px(20.)),
+                size: size(px(100.), px(50.)),
+            },
+            2.,
+        );
+        assert_eq!((rect.x0, rect.y0, rect.x1, rect.y1), (20., 40., 220., 140.));
+    }
+
+    /// A button placed and sized at `logical`. When `logical` times the scale lands a hair
+    /// under a device pixel in f32, the left, right and bottom edges do too.
+    struct HairUnderEdges {
+        logical: f32,
+    }
+
+    impl Render for HairUnderEdges {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .id("edge")
+                    .role(accesskit::Role::Button)
+                    .ml(px(self.logical))
+                    .w(px(self.logical))
+                    .h(px(self.logical)),
+            )
+        }
+    }
+
+    #[crate::test]
+    fn a11y_node_edges_round_to_device_pixels(cx: &mut TestAppContext) {
+        // 786 / 2.625 is one of the device pixels whose nearest f32 multiplies back below it.
+        let logical = 786.0_f32 / 2.625;
+        let (_, mut cx) = cx.add_window_view(|_, _| HairUnderEdges { logical });
+        cx.simulate_scale_factor_change(2.625);
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+
+            let update = window.last_a11y_tree_update().unwrap();
+            let (_, node) = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == accesskit::Role::Button)
+                .unwrap();
+            let rect = node.bounds().unwrap();
+            // Left edge 786, right edge 2 * 786, top 0, bottom 786, in device pixels.
+            assert_eq!(
+                (rect.x0, rect.y0, rect.x1, rect.y1),
+                (786., 0., 1572., 786.)
+            );
+        });
     }
 }

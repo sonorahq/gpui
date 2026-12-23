@@ -17,7 +17,7 @@ const SIDE: f32 = 64.;
 type Verdict = Result<(), String>;
 
 /// One scene the renderers must draw alike and what a few of its pixels must look like.
-pub struct Case {
+pub(super) struct Case {
     /// The case's name, which is also the name of its PNG.
     pub name: String,
     /// The size of the frame the scene is drawn into.
@@ -43,7 +43,7 @@ impl Case {
 }
 
 /// Every case, in a fixed order.
-pub fn cases() -> Vec<Case> {
+pub(super) fn cases() -> Vec<Case> {
     let mut cases = Vec::new();
     for blur in [3., 12.] {
         for depth in [0, 1, 2] {
@@ -80,15 +80,26 @@ pub fn cases() -> Vec<Case> {
     cases
 }
 
+/// `image` with its channels in the order the checks read them.
+pub(super) fn rgba(image: gpui::BgraImage) -> image::RgbaImage {
+    let (width, height) = (image.size().width.0 as u32, image.size().height.0 as u32);
+    let bytes = image
+        .pixels()
+        .iter()
+        .flat_map(|&[b, g, r, a]| [r, g, b, a])
+        .collect();
+    image::RgbaImage::from_raw(width, height, bytes).expect("four bytes for every pixel")
+}
+
 /// Draws every case with `render`, writes its PNG when `GPUI_RENDER_FIXTURE_OUT` is set and
 /// checks it. `suffix` is appended to each PNG's name so a backend can write several variants.
 /// `known_failures` names the cases the backend is known to draw wrong. Those must still fail
 /// their check, so fixing the backend shows up as an error until the name is removed. Every case
 /// is drawn even after one fails, and the error lists them all.
-pub fn run(
+pub(super) fn run(
     suffix: &str,
     known_failures: &[&str],
-    mut render: impl FnMut(&Scene, Size<DevicePixels>) -> anyhow::Result<image::RgbaImage>,
+    mut render: impl FnMut(&Scene, Size<DevicePixels>) -> anyhow::Result<gpui::BgraImage>,
 ) -> anyhow::Result<()> {
     let out = std::env::var_os("GPUI_RENDER_FIXTURE_OUT").map(std::path::PathBuf::from);
     if let Some(out) = &out {
@@ -97,7 +108,7 @@ pub fn run(
     let mut failures = Vec::new();
     for case in cases() {
         let image = match render(&case.scene, case.size) {
-            Ok(image) => image,
+            Ok(image) => rgba(image),
             Err(error) => {
                 failures.push(format!("{}: {error:#}", case.name));
                 continue;

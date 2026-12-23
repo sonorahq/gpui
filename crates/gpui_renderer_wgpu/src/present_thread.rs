@@ -40,7 +40,7 @@ impl PresentThread {
     /// adapter, when `GPUI_PRESENT_THREAD=0` turns it off, or when the thread cannot start. A GL
     /// context is bound to the thread that presents, so a software GL adapter keeps presenting
     /// in place.
-    pub fn for_adapter(adapter: &wgpu::AdapterInfo) -> Option<Self> {
+    pub(crate) fn for_adapter(adapter: &wgpu::AdapterInfo) -> Option<Self> {
         if adapter.device_type != wgpu::DeviceType::Cpu
             || adapter.backend != wgpu::Backend::Vulkan
             || std::env::var_os(ENV_VAR).is_some_and(|value| value == "0")
@@ -73,7 +73,7 @@ impl PresentThread {
 
     /// Hands `frame` to the thread and returns at once. The previous frame must have been
     /// finished. Gives the frame back when the thread is gone, for the caller to present.
-    pub fn present(
+    pub(crate) fn present(
         &mut self,
         queue: &wgpu::Queue,
         frame: wgpu::SurfaceTexture,
@@ -100,7 +100,7 @@ impl PresentThread {
 
     /// Blocks until the frame in flight, if any, has been presented. A panic the present raised
     /// on the thread is raised again here, where a present made in place would have raised it.
-    pub fn finish(&mut self) {
+    pub(crate) fn finish(&mut self) {
         if !std::mem::take(&mut self.in_flight) {
             return;
         }

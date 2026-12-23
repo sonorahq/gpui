@@ -45,8 +45,7 @@ pub struct KeybindingKeystroke {
     display_key: String,
 }
 
-/// Error type for `Keystroke::parse`. This is used instead of `anyhow::Error` so that Zed can use
-/// markdown to display it.
+/// Error returned by [`Keystroke::parse`] for an invalid keystroke.
 #[derive(Debug)]
 pub struct InvalidKeystrokeError {
     /// The invalid keystroke.

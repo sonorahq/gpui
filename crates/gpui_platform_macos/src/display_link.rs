@@ -246,7 +246,7 @@ fn subscribe(
     };
 
     if let Some(mut link) = link_to_start {
-        if let Err(error) = unsafe { link.start() } {
+        if let Err(error) = link.start() {
             let mut registry = lock_registry();
             if let Some(entry) = registry.displays.get_mut(&display_id) {
                 entry.running = false;
@@ -288,21 +288,21 @@ fn unsubscribe(display_id: CGDirectDisplayID, subscriber_id: SubscriberId) {
     if let Some(mut link) = link_to_stop {
         // A final output callback can still fire after this returns; it finds
         // no subscribers for this display and does nothing.
-        unsafe { link.stop().log_err() };
+        link.stop().log_err();
     }
 }
 
 /// A per-window source of frame requests, paced by the display the window is
 /// on. The wrapped dispatch source coalesces vsync ticks from the display's
 /// io thread and invokes `callback(data)` on the main queue.
-pub struct WindowFrameSource {
+pub(crate) struct WindowFrameSource {
     frame_requests: DispatchRetained<DispatchSource>,
     registration: Option<(CGDirectDisplayID, SubscriberId)>,
     signal: Arc<PlatformFrameSignal>,
 }
 
 impl WindowFrameSource {
-    pub fn new(data: *mut c_void, callback: extern "C" fn(*mut c_void)) -> Self {
+    pub(crate) fn new(data: *mut c_void, callback: extern "C" fn(*mut c_void)) -> Self {
         let frame_requests = unsafe {
             let frame_requests = DispatchSource::new(
                 &raw const _dispatch_source_type_data_add as *mut _,
@@ -324,7 +324,7 @@ impl WindowFrameSource {
         }
     }
 
-    pub fn start(&mut self, display_id: CGDirectDisplayID) -> Result<()> {
+    pub(crate) fn start(&mut self, display_id: CGDirectDisplayID) -> Result<()> {
         self.stop();
         let subscriber_id =
             subscribe(display_id, self.frame_requests.clone(), self.signal.clone())?;
@@ -332,7 +332,7 @@ impl WindowFrameSource {
         Ok(())
     }
 
-    pub fn debug_state(&self) -> serde_json::Value {
+    pub(crate) fn debug_state(&self) -> serde_json::Value {
         serde_json::json!({
             "kind": "CVDisplayLink",
             "attached": self.registration.is_some(),
@@ -340,11 +340,11 @@ impl WindowFrameSource {
         })
     }
 
-    pub fn take_signal(&self) -> Option<(Instant, FrameRequestSource)> {
+    pub(crate) fn take_signal(&self) -> Option<(Instant, FrameRequestSource)> {
         self.signal.take()
     }
 
-    pub fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) {
         if let Some((display_id, subscriber_id)) = self.registration.take() {
             unsubscribe(display_id, subscriber_id);
         }
@@ -364,60 +364,6 @@ impl Drop for WindowFrameSource {
     }
 }
 
-/// Runs `callback(data)` on the main queue whenever a [`FrameWaker`] asks, from any thread.
-/// Requests that arrive before the main queue gets to them run the callback once.
-pub struct FrameDoneSource(DispatchRetained<DispatchSource>);
-
-impl FrameDoneSource {
-    pub fn new(data: *mut c_void, callback: extern "C" fn(*mut c_void)) -> Self {
-        let source = unsafe {
-            let source = DispatchSource::new(
-                &raw const _dispatch_source_type_data_add as *mut _,
-                0,
-                0,
-                Some(DispatchQueue::main()),
-            );
-            source.set_context(data);
-            source.set_event_handler_f(callback);
-            // Destroying a suspended dispatch source is undefined behavior.
-            source.resume();
-            source
-        };
-        Self(source)
-    }
-
-    /// Stops the callback for good, before its context goes away.
-    pub fn cancel(&self) {
-        self.0.cancel();
-    }
-
-    /// Returns a handle that runs the callback from any thread. Asking after this source is
-    /// cancelled does nothing.
-    pub fn waker(&self) -> FrameWaker {
-        FrameWaker(self.0.clone())
-    }
-}
-
-impl Drop for FrameDoneSource {
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
-
-/// Asks a [`FrameDoneSource`] to run its callback on the main queue, from any thread.
-pub struct FrameWaker(DispatchRetained<DispatchSource>);
-
-// SAFETY: dispatch sources are thread safe, and `dispatch_source_merge_data` may be called from
-// any thread. A cancelled source drops the merge.
-unsafe impl Send for FrameWaker {}
-unsafe impl Sync for FrameWaker {}
-
-impl FrameWaker {
-    pub fn wake(&self) {
-        self.0.merge_data(1);
-    }
-}
-
 mod sys {
     //! Derived from display-link crate under the following license:
     //! <https://github.com/BrainiumLLC/display-link/blob/master/LICENSE-MIT>
@@ -433,10 +379,10 @@ mod sys {
     };
 
     #[derive(Debug)]
-    pub enum CVDisplayLink {}
+    pub(super) enum CVDisplayLink {}
 
     foreign_type! {
-        pub unsafe type DisplayLink {
+        pub(super) unsafe type DisplayLink {
             type CType = CVDisplayLink;
             fn drop = CVDisplayLinkRelease;
             fn clone = CVDisplayLinkRetain;
@@ -454,63 +400,63 @@ mod sys {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    pub(crate) struct CVTimeStamp {
-        pub version: u32,
-        pub video_time_scale: i32,
-        pub video_time: i64,
-        pub host_time: u64,
-        pub rate_scalar: f64,
-        pub video_refresh_period: i64,
-        pub smpte_time: CVSMPTETime,
-        pub flags: u64,
-        pub reserved: u64,
+    pub(super) struct CVTimeStamp {
+        pub(super) version: u32,
+        pub(super) video_time_scale: i32,
+        pub(super) video_time: i64,
+        pub(super) host_time: u64,
+        pub(super) rate_scalar: f64,
+        pub(super) video_refresh_period: i64,
+        pub(super) smpte_time: CVSMPTETime,
+        pub(super) flags: u64,
+        pub(super) reserved: u64,
     }
 
-    pub type CVTimeStampFlags = u64;
+    type CVTimeStampFlags = u64;
 
-    pub const kCVTimeStampVideoTimeValid: CVTimeStampFlags = 1 << 0;
-    pub const kCVTimeStampHostTimeValid: CVTimeStampFlags = 1 << 1;
-    pub const kCVTimeStampSMPTETimeValid: CVTimeStampFlags = 1 << 2;
-    pub const kCVTimeStampVideoRefreshPeriodValid: CVTimeStampFlags = 1 << 3;
-    pub const kCVTimeStampRateScalarValid: CVTimeStampFlags = 1 << 4;
-    pub const kCVTimeStampTopField: CVTimeStampFlags = 1 << 16;
-    pub const kCVTimeStampBottomField: CVTimeStampFlags = 1 << 17;
-    pub const kCVTimeStampVideoHostTimeValid: CVTimeStampFlags =
+    const kCVTimeStampVideoTimeValid: CVTimeStampFlags = 1 << 0;
+    pub(super) const kCVTimeStampHostTimeValid: CVTimeStampFlags = 1 << 1;
+    const kCVTimeStampSMPTETimeValid: CVTimeStampFlags = 1 << 2;
+    const kCVTimeStampVideoRefreshPeriodValid: CVTimeStampFlags = 1 << 3;
+    const kCVTimeStampRateScalarValid: CVTimeStampFlags = 1 << 4;
+    const kCVTimeStampTopField: CVTimeStampFlags = 1 << 16;
+    const kCVTimeStampBottomField: CVTimeStampFlags = 1 << 17;
+    const kCVTimeStampVideoHostTimeValid: CVTimeStampFlags =
         kCVTimeStampVideoTimeValid | kCVTimeStampHostTimeValid;
-    pub const kCVTimeStampIsInterlaced: CVTimeStampFlags =
+    const kCVTimeStampIsInterlaced: CVTimeStampFlags =
         kCVTimeStampTopField | kCVTimeStampBottomField;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    pub(crate) struct CVSMPTETime {
-        pub subframes: i16,
-        pub subframe_divisor: i16,
-        pub counter: u32,
-        pub time_type: u32,
-        pub flags: u32,
-        pub hours: i16,
-        pub minutes: i16,
-        pub seconds: i16,
-        pub frames: i16,
+    pub(super) struct CVSMPTETime {
+        subframes: i16,
+        subframe_divisor: i16,
+        counter: u32,
+        time_type: u32,
+        flags: u32,
+        hours: i16,
+        minutes: i16,
+        seconds: i16,
+        frames: i16,
     }
 
-    pub type CVSMPTETimeType = u32;
+    type CVSMPTETimeType = u32;
 
-    pub const kCVSMPTETimeType24: CVSMPTETimeType = 0;
-    pub const kCVSMPTETimeType25: CVSMPTETimeType = 1;
-    pub const kCVSMPTETimeType30Drop: CVSMPTETimeType = 2;
-    pub const kCVSMPTETimeType30: CVSMPTETimeType = 3;
-    pub const kCVSMPTETimeType2997: CVSMPTETimeType = 4;
-    pub const kCVSMPTETimeType2997Drop: CVSMPTETimeType = 5;
-    pub const kCVSMPTETimeType60: CVSMPTETimeType = 6;
-    pub const kCVSMPTETimeType5994: CVSMPTETimeType = 7;
+    const kCVSMPTETimeType24: CVSMPTETimeType = 0;
+    const kCVSMPTETimeType25: CVSMPTETimeType = 1;
+    const kCVSMPTETimeType30Drop: CVSMPTETimeType = 2;
+    const kCVSMPTETimeType30: CVSMPTETimeType = 3;
+    const kCVSMPTETimeType2997: CVSMPTETimeType = 4;
+    const kCVSMPTETimeType2997Drop: CVSMPTETimeType = 5;
+    const kCVSMPTETimeType60: CVSMPTETimeType = 6;
+    const kCVSMPTETimeType5994: CVSMPTETimeType = 7;
 
-    pub type CVSMPTETimeFlags = u32;
+    type CVSMPTETimeFlags = u32;
 
-    pub const kCVSMPTETimeValid: CVSMPTETimeFlags = 1 << 0;
-    pub const kCVSMPTETimeRunning: CVSMPTETimeFlags = 1 << 1;
+    const kCVSMPTETimeValid: CVSMPTETimeFlags = 1 << 0;
+    const kCVSMPTETimeRunning: CVSMPTETimeFlags = 1 << 1;
 
-    pub type CVDisplayLinkOutputCallback = unsafe extern "C" fn(
+    pub(super) type CVDisplayLinkOutputCallback = unsafe extern "C" fn(
         display_link_out: *mut CVDisplayLink,
         // A pointer to the current timestamp. This represents the timestamp when the callback is called.
         current_time: *const CVTimeStamp,
@@ -528,27 +474,33 @@ mod sys {
     #[link(name = "CoreVideo", kind = "framework")]
     #[allow(improper_ctypes, unknown_lints, clippy::duplicated_attributes)]
     unsafe extern "C" {
-        pub fn CVDisplayLinkCreateWithActiveCGDisplays(
+        fn CVDisplayLinkCreateWithActiveCGDisplays(
             display_link_out: *mut *mut CVDisplayLink,
         ) -> i32;
-        pub fn CVDisplayLinkSetCurrentCGDisplay(
+        fn CVDisplayLinkSetCurrentCGDisplay(
             display_link: &mut DisplayLinkRef,
             display_id: u32,
         ) -> i32;
-        pub fn CVDisplayLinkSetOutputCallback(
+        fn CVDisplayLinkSetOutputCallback(
             display_link: &mut DisplayLinkRef,
             callback: CVDisplayLinkOutputCallback,
             user_info: *mut c_void,
         ) -> i32;
-        pub fn CVDisplayLinkStart(display_link: &mut DisplayLinkRef) -> i32;
-        pub fn CVDisplayLinkStop(display_link: &mut DisplayLinkRef) -> i32;
-        pub fn CVDisplayLinkRelease(display_link: *mut CVDisplayLink);
-        pub fn CVDisplayLinkRetain(display_link: *mut CVDisplayLink) -> *mut CVDisplayLink;
+        fn CVDisplayLinkStart(display_link: &mut DisplayLinkRef) -> i32;
+        fn CVDisplayLinkStop(display_link: &mut DisplayLinkRef) -> i32;
+        fn CVDisplayLinkRelease(display_link: *mut CVDisplayLink);
+        fn CVDisplayLinkRetain(display_link: *mut CVDisplayLink) -> *mut CVDisplayLink;
     }
 
     impl DisplayLink {
         /// Apple docs: [CVDisplayLinkCreateWithCGDisplay](https://developer.apple.com/documentation/corevideo/1456981-cvdisplaylinkcreatewithcgdisplay?language=objc)
-        pub unsafe fn new(
+        ///
+        /// # Safety
+        ///
+        /// `callback` runs on a Core Video thread with `user_info` every time the link
+        /// fires once started, so `user_info` must stay valid for `callback` to use from
+        /// that thread until the link is stopped and released.
+        pub(super) unsafe fn new(
             display_id: CGDirectDisplayID,
             callback: CVDisplayLinkOutputCallback,
             user_info: *mut c_void,
@@ -578,7 +530,9 @@ mod sys {
 
     impl DisplayLinkRef {
         /// Apple docs: [CVDisplayLinkStart](https://developer.apple.com/documentation/corevideo/1457193-cvdisplaylinkstart?language=objc)
-        pub unsafe fn start(&mut self) -> Result<()> {
+        pub(super) fn start(&mut self) -> Result<()> {
+            // SAFETY: `self` is a live display link, and `DisplayLink::new` requires its
+            // callback's `user_info` to stay valid while the link runs.
             unsafe {
                 let code = CVDisplayLinkStart(self);
                 anyhow::ensure!(code == 0, "could not start display link, code: {}", code);
@@ -587,7 +541,8 @@ mod sys {
         }
 
         /// Apple docs: [CVDisplayLinkStop](https://developer.apple.com/documentation/corevideo/1457281-cvdisplaylinkstop?language=objc)
-        pub unsafe fn stop(&mut self) -> Result<()> {
+        pub(super) fn stop(&mut self) -> Result<()> {
+            // SAFETY: `self` is a live display link.
             unsafe {
                 let code = CVDisplayLinkStop(self);
                 anyhow::ensure!(code == 0, "could not stop display link, code: {}", code);

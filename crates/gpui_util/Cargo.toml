@@ -1,11 +1,15 @@
 [package]
 name = "gpui_util"
-version = "0.3.0"
-publish = true
+version.workspace = true
+publish.workspace = true
 edition.workspace = true
 license = "Apache-2.0"
-description = "Utilities shared by GPUI crates"
+description = "Common utilities and extension traits for GPUI"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "utilities"]
+categories = ["rust-patterns"]
+readme = "README.md"
 
 [lib]
 doctest = false

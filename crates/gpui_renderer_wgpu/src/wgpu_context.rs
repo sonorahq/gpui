@@ -190,10 +190,7 @@ impl WgpuContext {
         ))
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        any(test, feature = "bench-support", feature = "test-support")
-    ))]
+    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
     pub(crate) fn new_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
         // Creating a device takes tens of milliseconds, and benchmarks create a headless
         // renderer for every window they open, so the process shares one device until it
@@ -212,10 +209,7 @@ impl WgpuContext {
         Ok(created)
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        any(test, feature = "bench-support", feature = "test-support")
-    ))]
+    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
     fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
         let instance = Self::instance(None);
         let device_id_filter = Self::device_id_filter();
@@ -278,10 +272,7 @@ impl WgpuContext {
         ))
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        any(test, feature = "bench-support", feature = "test-support")
-    ))]
+    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
     /// Both candidates are 8-bit RGBA-ordered or BGRA-ordered formats: headless readback
     /// copies rows as 4 bytes per pixel and only swizzles, so no other formats may be added
     /// here without updating it.
@@ -289,8 +280,8 @@ impl WgpuContext {
         let required_usages =
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
         [
-            wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
         ]
         .into_iter()
         .find(|format| {
@@ -302,7 +293,7 @@ impl WgpuContext {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn from_native_adapter_and_device(
+    pub(crate) fn from_native_adapter_and_device(
         instance: wgpu::Instance,
         adapter: wgpu::Adapter,
         device: wgpu::Device,
@@ -501,13 +492,88 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+        Self::instance_with_backends(display, wgpu::Backends::VULKAN | wgpu::Backends::GL)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn instance_with_backends(
+        display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
+        backends: wgpu::Backends,
+    ) -> wgpu::Instance {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            backends,
             flags: wgpu::InstanceFlags::default(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display,
         })
+    }
+
+    /// Creates a context for a window's surface, loading as few graphics drivers as it can.
+    ///
+    /// Creating a `VULKAN | GL` instance (see [`WgpuContext::instance`]) maps every installed
+    /// Vulkan driver, and the GL backend loads EGL and Mesa's software stack, tens of MB that
+    /// a machine with a hardware Vulkan GPU never uses. So this first tries an instance that
+    /// has the Vulkan backend only, and keeps it when adapter selection on it settles on the
+    /// adapter that selection on a `VULKAN | GL` instance would have picked:
+    ///
+    /// - `GPUI_DEVICE_ID` isn't set, because it can name an adapter only the GL backend lists.
+    /// - The adapter is a discrete, integrated or "other" GPU. [`Self::sort_adapters`] ranks
+    ///   those ahead of or level with a GL adapter, but ranks a virtual GPU behind GL's "other".
+    /// - The adapter is the compositor's GPU, when the compositor's GPU is known. GL adapters
+    ///   report no device ID, so they never match it.
+    ///
+    /// Otherwise it drops that instance and creates the `VULKAN | GL` one. `create_surface`
+    /// creates the window's surface on the instance it is given, since a surface can only be
+    /// used with the instance that created it.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn new_with_surface<W>(
+        window: &W,
+        create_surface: impl Fn(&wgpu::Instance) -> anyhow::Result<wgpu::Surface<'static>>,
+        config: &WgpuSurfaceConfig,
+        compositor_gpu: Option<CompositorGpuHint>,
+        reject_software: bool,
+    ) -> anyhow::Result<(wgpu::Surface<'static>, Self)>
+    where
+        W: raw_window_handle::HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+    {
+        if Self::device_id_filter().is_none() {
+            let vulkan = Self::instance_with_backends(
+                Some(Box::new(window.clone())),
+                wgpu::Backends::VULKAN,
+            );
+            let attempt = create_surface(&vulkan).and_then(|surface| {
+                let context =
+                    Self::new_rejecting_software(vulkan.clone(), &surface, config, compositor_gpu)?;
+                Ok((surface, context))
+            });
+            match attempt {
+                Ok((surface, context))
+                    if vulkan_choice_is_final(
+                        &context.adapter.get_info(),
+                        compositor_gpu.as_ref(),
+                    ) =>
+                {
+                    return Ok((surface, context));
+                }
+                Ok((_, context)) => log::info!(
+                    "Vulkan adapter {:?} might not be the best one, trying every backend",
+                    context.adapter.get_info().name
+                ),
+                Err(error) => {
+                    log::info!("No hardware Vulkan adapter ({error:#}), trying every backend")
+                }
+            }
+        }
+
+        let instance = Self::instance(Some(Box::new(window.clone())));
+        let surface = create_surface(&instance)?;
+        let context = if reject_software {
+            Self::new_rejecting_software(instance, &surface, config, compositor_gpu)?
+        } else {
+            Self::new(instance, &surface, config, compositor_gpu)?
+        };
+        Ok((surface, context))
     }
 
     pub fn check_compatible_with_surface(&self, surface: &wgpu::Surface<'_>) -> anyhow::Result<()> {
@@ -545,11 +611,7 @@ impl WgpuContext {
         bool,
         TextureFormat,
     )> {
-        let mut adapters: Vec<_> = instance.enumerate_adapters(wgpu::Backends::all()).await;
-
-        if adapters.is_empty() {
-            anyhow::bail!("No GPU adapters found");
-        }
+        let mut adapters = Self::enumerate_adapters(instance).await?;
 
         if let Some(device_id) = device_id_filter {
             log::info!("GPUI_DEVICE_ID filter: {:#06x}", device_id);
@@ -571,6 +633,10 @@ impl WgpuContext {
             );
         }
 
+        // Applications often run without a logger, so the error has to say why each adapter
+        // was rejected.
+        let mut rejections = String::new();
+
         // Test each adapter by creating a device and configuring the surface
         for adapter in adapters {
             let info = adapter.get_info();
@@ -581,6 +647,10 @@ impl WgpuContext {
                     info.name,
                     info.backend
                 );
+                rejections.push_str(&format!(
+                    "\n- {} ({:?}): skipped because it is a software renderer",
+                    info.name, info.backend
+                ));
                 continue;
             }
 
@@ -608,11 +678,34 @@ impl WgpuContext {
                         info.backend,
                         e
                     );
+                    // wgpu's validation errors span several lines and end with a newline.
+                    let reason = format!("{e:#}");
+                    rejections.push_str(&format!(
+                        "\n- {} ({:?}): {}",
+                        info.name,
+                        info.backend,
+                        reason.trim_end()
+                    ));
                 }
             }
         }
 
-        anyhow::bail!("No GPU adapter found that can configure the display surface")
+        anyhow::bail!("No GPU adapter found that can configure the display surface:{rejections}")
+    }
+
+    /// Lists the instance's adapters. If there are none, the error says why for each backend.
+    #[cfg(not(target_family = "wasm"))]
+    async fn enumerate_adapters(instance: &wgpu::Instance) -> anyhow::Result<Vec<wgpu::Adapter>> {
+        let mut adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
+        if adapters.is_empty() {
+            // Enumeration doesn't say why it found nothing, but a failed request does.
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions::default())
+                .await
+                .map_err(|error| anyhow::anyhow!("No GPU adapters found: {error}"))?;
+            adapters.push(adapter);
+        }
+        Ok(adapters)
     }
 
     /// Sort adapters into a single priority order. Tiers (from highest to lowest):
@@ -759,10 +852,7 @@ impl WgpuContext {
         if adapter.get_info().backend != wgpu::Backend::Gl {
             return false;
         }
-        !adapter
-            .get_downlevel_capabilities()
-            .flags
-            .contains(wgpu::DownlevelFlags::VERTEX_STORAGE | wgpu::DownlevelFlags::FRAGMENT_STORAGE)
+        !gl_supports_instance_buffers(adapter.get_downlevel_capabilities().flags)
     }
 
     pub fn supports_dual_source_blending(&self) -> bool {
@@ -785,6 +875,16 @@ impl WgpuContext {
     }
 }
 
+fn gl_supports_instance_buffers(flags: wgpu::DownlevelFlags) -> bool {
+    // The path shaders bind arrays of 56-byte tiles and 40-byte curves. Even
+    // with storage in both stages, some GL adapters reject those binding sizes.
+    flags.contains(
+        wgpu::DownlevelFlags::VERTEX_STORAGE
+            | wgpu::DownlevelFlags::FRAGMENT_STORAGE
+            | wgpu::DownlevelFlags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED,
+    )
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
     let mut id = id.trim();
@@ -802,9 +902,43 @@ fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
     u32::from_str_radix(id, 16).context("parsing PCI ID as hex")
 }
 
+/// Whether `info`, the adapter chosen from a Vulkan-only instance, is also the one the
+/// selection in [`WgpuContext::sort_adapters`] would choose from a `VULKAN | GL` instance.
+#[cfg(not(target_family = "wasm"))]
+fn vulkan_choice_is_final(
+    info: &wgpu::AdapterInfo,
+    compositor_gpu: Option<&CompositorGpuHint>,
+) -> bool {
+    let outranks_gl = matches!(
+        info.device_type,
+        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Other
+    );
+    let is_compositor_gpu = compositor_gpu.is_none_or(|hint| {
+        info.device != 0 && info.vendor == hint.vendor_id && info.device == hint.device_id
+    });
+    outranks_gl && is_compositor_gpu
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DeviceErrorState, parse_pci_id};
+    use super::{
+        CompositorGpuHint, DeviceErrorState, WgpuContext, gl_supports_instance_buffers,
+        parse_pci_id, vulkan_choice_is_final,
+    };
+    use crate::WgpuSurfaceConfig;
+    use gpui::{DevicePixels, size};
+    use raw_window_handle::{RawDisplayHandle, RawWindowHandle, WebDisplayHandle, WebWindowHandle};
+
+    #[test]
+    fn gl_requires_texture_instances_for_16_byte_only_bindings() {
+        use wgpu::DownlevelFlags as Flags;
+
+        let storage = Flags::VERTEX_STORAGE | Flags::FRAGMENT_STORAGE;
+        assert!(!gl_supports_instance_buffers(storage));
+        assert!(gl_supports_instance_buffers(
+            storage | Flags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED
+        ));
+    }
 
     #[test]
     fn device_errors_are_observed_independently() {
@@ -845,6 +979,117 @@ mod tests {
             Some("replacement")
         );
         assert_eq!(replacement.observe_error(&mut generation), None);
+    }
+
+    fn adapter_info(device_type: wgpu::DeviceType, vendor: u32, device: u32) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: String::new(),
+            vendor,
+            device,
+            device_type,
+            device_pci_bus_id: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            backend: wgpu::Backend::Vulkan,
+            subgroup_min_size: 0,
+            subgroup_max_size: 0,
+            transient_saves_memory: None,
+            limit_bucket: None,
+        }
+    }
+
+    #[test]
+    fn vulkan_choice_is_final_only_when_gl_cannot_outrank_it() {
+        let hint = CompositorGpuHint {
+            vendor_id: 0x1002,
+            device_id: 0x15bf,
+        };
+        let integrated = adapter_info(wgpu::DeviceType::IntegratedGpu, 0x1002, 0x15bf);
+        assert!(vulkan_choice_is_final(&integrated, None));
+        assert!(vulkan_choice_is_final(&integrated, Some(&hint)));
+
+        // Another GPU than the compositor's: the hint ranks the compositor's GPU first.
+        let other_gpu = adapter_info(wgpu::DeviceType::DiscreteGpu, 0x10de, 0x2684);
+        assert!(vulkan_choice_is_final(&other_gpu, None));
+        assert!(!vulkan_choice_is_final(&other_gpu, Some(&hint)));
+
+        // GL reports no device ID, so a virtual GPU behind GL's "other" type loses to it.
+        let virtual_gpu = adapter_info(wgpu::DeviceType::VirtualGpu, 0x1af4, 0x1050);
+        assert!(!vulkan_choice_is_final(&virtual_gpu, None));
+    }
+
+    /// An instance with only wgpu's no-op backend. When enabled, the backend lists one software
+    /// adapter, which can't present to any surface.
+    fn noop_instance(enable: bool) -> wgpu::Instance {
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            flags: wgpu::InstanceFlags::default(),
+            backend_options: wgpu::BackendOptions {
+                noop: wgpu::NoopBackendOptions {
+                    enable,
+                    device_type: Some(wgpu::DeviceType::Cpu),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            display: None,
+        })
+    }
+
+    fn noop_surface(instance: &wgpu::Instance) -> wgpu::Surface<'static> {
+        // SAFETY: The instance only has the no-op backend, which never reads the handles.
+        unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: Some(RawDisplayHandle::Web(WebDisplayHandle::new())),
+                raw_window_handle: RawWindowHandle::Web(WebWindowHandle::new(0)),
+            })
+        }
+        .unwrap()
+    }
+
+    const SURFACE_CONFIG: WgpuSurfaceConfig = WgpuSurfaceConfig {
+        size: size(DevicePixels(1), DevicePixels(1)),
+        transparent: false,
+        preferred_present_mode: None,
+    };
+
+    #[test]
+    fn selection_error_says_why_each_adapter_failed() {
+        let instance = noop_instance(true);
+        let surface = noop_surface(&instance);
+        let error = WgpuContext::new(instance, &surface, &SURFACE_CONFIG, None)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "No GPU adapter found that can configure the display surface:\n\
+             - noop wgpu backend (Noop): no compatible surface formats"
+        );
+    }
+
+    #[test]
+    fn selection_error_lists_skipped_software_adapters() {
+        let instance = noop_instance(true);
+        let surface = noop_surface(&instance);
+        let error = WgpuContext::new_rejecting_software(instance, &surface, &SURFACE_CONFIG, None)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "No GPU adapter found that can configure the display surface:\n\
+             - noop wgpu backend (Noop): skipped because it is a software renderer"
+        );
+    }
+
+    #[test]
+    fn selection_error_says_why_backends_have_no_adapters() {
+        let error = gpui::block_on(WgpuContext::enumerate_adapters(&noop_instance(false)))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.starts_with("No GPU adapters found: "), "{error}");
+        assert!(error.contains("noop not explicitly enabled"), "{error}");
     }
 
     #[test]

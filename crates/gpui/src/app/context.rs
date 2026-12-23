@@ -1,9 +1,8 @@
 use crate::{
-    AnyView, AnyWindowHandle, AppContext, AsyncApp, DispatchPhase, Effect, EntityId, EventEmitter,
-    FocusHandle, FocusOutEvent, Focusable, Global, Priority, Reservation, Subscription, Task,
-    WeakEntity, WeakFocusHandle, Window, WindowHandle, WindowVisibility,
+    AppContext, AsyncApp, DispatchPhase, EntityId, EventEmitter, FocusHandle, FocusOutEvent,
+    Focusable, Global, Priority, Subscription, Task, WeakEntity, Window, WindowVisibility,
+    app::Effect,
 };
-use anyhow::Result;
 use futures::FutureExt;
 use gpui_util::Deferred;
 use std::{
@@ -11,7 +10,6 @@ use std::{
     borrow::{Borrow, BorrowMut},
     future::Future,
     ops,
-    sync::Arc,
 };
 
 use super::{App, AsyncWindowContext, Entity, KeystrokeEvent};
@@ -69,10 +67,12 @@ impl<'a, T: 'static> Context<'a, T> {
         T: 'static,
         W: 'static,
     {
+        let observed = entity.downgrade();
         let observer = self.weak_entity();
-        self.app.observe_internal(entity, move |entity, cx| {
-            invoke_observer(&observer, entity, cx, &mut on_notify)
-        })
+        self.new_observer(
+            entity.entity_id(),
+            Box::new(move |cx| invoke_observer(&observer, &observed, cx, &mut on_notify)),
+        )
     }
 
     /// Observe changes to ourselves
@@ -100,11 +100,18 @@ impl<'a, T: 'static> Context<'a, T> {
         T2: 'static + EventEmitter<Evt>,
         Evt: 'static,
     {
+        let emitter = entity.downgrade();
         let subscriber = self.weak_entity();
-        self.app
-            .subscribe_internal(entity, move |entity, event, cx| {
-                invoke_subscriber(&subscriber, entity, event, cx, &mut on_event)
-            })
+        self.new_subscription(
+            entity.entity_id(),
+            (
+                TypeId::of::<Evt>(),
+                Box::new(move |event, cx| {
+                    let event: &Evt = event.downcast_ref().expect("invalid event type");
+                    invoke_subscriber(&subscriber, &emitter, event, cx, &mut on_event)
+                }),
+            ),
+        )
     }
 
     /// Subscribe to an event type from ourself
@@ -229,7 +236,11 @@ impl<'a, T: 'static> Context<'a, T> {
         R: 'static,
     {
         let this = self.weak_entity();
-        self.app.spawn(async move |cx| f(this, cx).await)
+        let mut cx = self.app.prepare_spawn();
+        self.app
+            .resources
+            .foreground_executor
+            .spawn_boxed(async move { f(this, &mut cx).await }.boxed_local())
     }
 
     /// Convenience method for accessing view state in an event callback.
@@ -242,7 +253,7 @@ impl<'a, T: 'static> Context<'a, T> {
         &self,
         listener: impl Fn(&mut T, &E, &mut Window, &mut Context<T>) + 'static,
     ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
-        let view = self.entity().downgrade();
+        let view = self.weak_entity();
         move |event: &E, window: &mut Window, cx: &mut App| {
             invoke_listener(&view, window, cx, &|view, window, cx| {
                 listener(view, event, window, cx);
@@ -527,9 +538,7 @@ impl<'a, T: 'static> Context<'a, T> {
         let (subscription, activate) =
             window.new_focus_listener(Box::new(move |event, window, cx| {
                 view.update(cx, |view, cx| {
-                    if event.previous_focus_path.last() != Some(&focus_id)
-                        && event.current_focus_path.last() == Some(&focus_id)
-                    {
+                    if event.gained_focus(focus_id) {
                         listener(view, window, cx)
                     }
                 })
@@ -576,9 +585,7 @@ impl<'a, T: 'static> Context<'a, T> {
         let (subscription, activate) =
             window.new_focus_listener(Box::new(move |event, window, cx| {
                 view.update(cx, |view, cx| {
-                    if event.previous_focus_path.last() == Some(&focus_id)
-                        && event.current_focus_path.last() != Some(&focus_id)
-                    {
+                    if event.lost_focus(focus_id) {
                         listener(view, window, cx)
                     }
                 })
@@ -599,12 +606,10 @@ impl<'a, T: 'static> Context<'a, T> {
     ) -> Subscription {
         let view = self.weak_entity();
         let (subscription, activate) =
-            window
-                .focus_lost_listeners
-                .insert_pending(Box::new(move |window, cx| {
-                    view.update(cx, |view, cx| listener(view, window, cx))
-                        .is_ok()
-                }));
+            window.new_focus_lost_listener(Box::new(move |window, cx| {
+                view.update(cx, |view, cx| listener(view, window, cx))
+                    .is_ok()
+            }));
         self.defer(|_| activate());
         subscription
     }
@@ -622,15 +627,7 @@ impl<'a, T: 'static> Context<'a, T> {
         let (subscription, activate) =
             window.new_focus_listener(Box::new(move |event, window, cx| {
                 view.update(cx, |view, cx| {
-                    if let Some(blurred_id) = event.previous_focus_path.last().copied()
-                        && event.is_focus_out(focus_id)
-                    {
-                        let event = FocusOutEvent {
-                            blurred: WeakFocusHandle {
-                                id: blurred_id,
-                                handles: Arc::downgrade(&cx.focus_handles),
-                            },
-                        };
+                    if let Some(event) = event.focus_out(focus_id, cx) {
                         listener(view, event, window, cx)
                     }
                 })
@@ -755,92 +752,13 @@ impl<T> Context<'_, T> {
 
 impl<T> AppContext for Context<'_, T> {
     #[inline]
-    fn new<U: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<U>) -> U) -> Entity<U> {
-        self.app.new(build_entity)
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        read(self.app)
     }
 
     #[inline]
-    fn reserve_entity<U: 'static>(&mut self) -> Reservation<U> {
-        self.app.reserve_entity()
-    }
-
-    #[inline]
-    fn insert_entity<U: 'static>(
-        &mut self,
-        reservation: Reservation<U>,
-        build_entity: impl FnOnce(&mut Context<U>) -> U,
-    ) -> Entity<U> {
-        self.app.insert_entity(reservation, build_entity)
-    }
-
-    #[inline]
-    fn update_entity<U: 'static, R>(
-        &mut self,
-        handle: &Entity<U>,
-        update: impl FnOnce(&mut U, &mut Context<U>) -> R,
-    ) -> R {
-        self.app.update_entity(handle, update)
-    }
-
-    #[inline]
-    fn as_mut<'a, E>(&'a mut self, handle: &Entity<E>) -> super::GpuiBorrow<'a, E>
-    where
-        E: 'static,
-    {
-        self.app.as_mut(handle)
-    }
-
-    #[inline]
-    fn read_entity<U, R>(&self, handle: &Entity<U>, read: impl FnOnce(&U, &App) -> R) -> R
-    where
-        U: 'static,
-    {
-        self.app.read_entity(handle, read)
-    }
-
-    #[inline]
-    fn update_window<R, F>(&mut self, window: AnyWindowHandle, update: F) -> Result<R>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> R,
-    {
-        self.app.update_window(window, update)
-    }
-
-    #[inline]
-    fn with_window<R>(
-        &mut self,
-        entity_id: EntityId,
-        f: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R> {
-        self.app.with_window(entity_id, f)
-    }
-
-    #[inline]
-    fn read_window<U, R>(
-        &self,
-        window: &WindowHandle<U>,
-        read: impl FnOnce(Entity<U>, &App) -> R,
-    ) -> Result<R>
-    where
-        U: 'static,
-    {
-        self.app.read_window(window, read)
-    }
-
-    #[inline]
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
-    where
-        R: Send + 'static,
-    {
-        self.app.background_executor.spawn(future)
-    }
-
-    #[inline]
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
-    where
-        G: Global,
-    {
-        self.app.read_global(callback)
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.app.update(update)
     }
 }
 
@@ -859,34 +777,38 @@ impl<T> BorrowMut<App> for Context<'_, T> {
 #[inline(never)]
 fn invoke_observer<T: 'static, W: 'static>(
     observer: &WeakEntity<T>,
-    observed: Entity<W>,
+    observed: &WeakEntity<W>,
     cx: &mut App,
     on_notify: &mut dyn FnMut(&mut T, Entity<W>, &mut Context<T>),
 ) -> bool {
-    if let Some(observer) = observer.upgrade() {
-        observer.update(cx, |observer, cx| on_notify(observer, observed, cx));
-        true
-    } else {
-        false
-    }
+    let Some(observed) = observed.upgrade() else {
+        return false;
+    };
+    let Some(observer) = observer.upgrade() else {
+        return false;
+    };
+    observer.update(cx, |observer, cx| on_notify(observer, observed, cx));
+    true
 }
 
 #[inline(never)]
 fn invoke_subscriber<T: 'static, Emitter: 'static, Event: 'static>(
     subscriber: &WeakEntity<T>,
-    emitter: Entity<Emitter>,
+    emitter: &WeakEntity<Emitter>,
     event: &Event,
     cx: &mut App,
     on_event: &mut dyn FnMut(&mut T, Entity<Emitter>, &Event, &mut Context<T>),
 ) -> bool {
-    if let Some(subscriber) = subscriber.upgrade() {
-        subscriber.update(cx, |subscriber, cx| {
-            on_event(subscriber, emitter, event, cx)
-        });
-        true
-    } else {
-        false
-    }
+    let Some(emitter) = emitter.upgrade() else {
+        return false;
+    };
+    let Some(subscriber) = subscriber.upgrade() else {
+        return false;
+    };
+    subscriber.update(cx, |subscriber, cx| {
+        on_event(subscriber, emitter, event, cx)
+    });
+    true
 }
 
 #[inline(never)]

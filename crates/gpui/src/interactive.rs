@@ -1,6 +1,5 @@
 use crate::{
-    BackGestureEvent, Bounds, Capslock, Context, Empty, IntoElement, Keystroke, LongPressEvent,
-    Modifiers, Pixels, Point, Render, TouchDragEvent, Window, point, px, seal::Sealed,
+    Bounds, Capslock, Instant, Keystroke, Modifiers, Pixels, Point, Size, point, px, seal::Sealed,
 };
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
@@ -99,6 +98,100 @@ pub enum TouchPhase {
     Cancelled,
 }
 
+/// A direct touch drag claimed by an element before touch input becomes a tap,
+/// long press, or scrolling gesture.
+#[derive(Clone, Debug)]
+pub struct TouchDragEvent {
+    /// The phase of the touch drag.
+    pub phase: TouchPhase,
+    /// The position where the touch started.
+    pub start_position: Point<Pixels>,
+    /// The touch's current position.
+    pub position: Point<Pixels>,
+}
+
+impl Sealed for TouchDragEvent {}
+impl InputEvent for TouchDragEvent {
+    fn to_platform_input(self) -> PlatformInput {
+        PlatformInput::TouchDrag(self)
+    }
+}
+impl GestureEvent for TouchDragEvent {}
+impl MouseEvent for TouchDragEvent {}
+
+/// A back-navigation gesture, such as the iOS swipe from the leading screen
+/// edge.
+///
+/// Elements receive it through
+/// [`InteractiveElement::on_back_gesture`](crate::InteractiveElement::on_back_gesture).
+/// The innermost element under [`Self::start_position`] claims the whole
+/// gesture when it starts; the platform cancels the gesture if no element does.
+/// Every phase is delivered at the start position, so the claiming element
+/// should stay in place while it animates its contents.
+#[derive(Clone, Debug, Default)]
+pub struct BackGestureEvent {
+    /// The phase of the gesture.
+    pub phase: BackGesturePhase,
+    /// Where the gesture started.
+    pub start_position: Point<Pixels>,
+    /// How far the gesture has travelled toward going back, from 0 to 1.
+    pub progress: f32,
+}
+
+/// The phase of a [`BackGestureEvent`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackGesturePhase {
+    /// The gesture began. Claiming it here routes the remaining phases to the
+    /// same element.
+    #[default]
+    Started,
+    /// The gesture moved; [`BackGestureEvent::progress`] changed.
+    Progressed,
+    /// The gesture ended and the platform decided to go back.
+    Committed,
+    /// The gesture ended without going back.
+    Cancelled,
+}
+
+impl Sealed for BackGestureEvent {}
+impl InputEvent for BackGestureEvent {
+    fn to_platform_input(self) -> PlatformInput {
+        PlatformInput::BackGesture(self)
+    }
+}
+impl GestureEvent for BackGestureEvent {}
+impl MouseEvent for BackGestureEvent {}
+
+/// A phased long-press gesture recognized from a touch.
+#[derive(Clone, Debug)]
+pub struct LongPressEvent {
+    /// The phase of the long press.
+    pub phase: TouchPhase,
+    /// The position where the touch started.
+    pub start_position: Point<Pixels>,
+    /// The touch's current position.
+    pub position: Point<Pixels>,
+}
+
+impl Default for LongPressEvent {
+    fn default() -> Self {
+        Self {
+            phase: TouchPhase::Started,
+            start_position: Point::default(),
+            position: Point::default(),
+        }
+    }
+}
+
+impl Sealed for LongPressEvent {}
+impl InputEvent for LongPressEvent {
+    fn to_platform_input(self) -> PlatformInput {
+        PlatformInput::LongPress(self)
+    }
+}
+impl GestureEvent for LongPressEvent {}
+impl MouseEvent for LongPressEvent {}
+
 /// Identifies one touch (finger or stylus contact) for its lifetime, from
 /// [`TouchPhase::Started`] through [`TouchPhase::Ended`] or
 /// [`TouchPhase::Cancelled`].
@@ -134,6 +227,22 @@ pub struct TouchEvent {
     pub predicted_position: Option<Point<Pixels>>,
     /// Normalized touch force in `0.0..=1.0`, if the hardware reports it.
     pub force: Option<f32>,
+    /// When the hardware sampled this contact, if the platform reports it;
+    /// `None` means the moment the event is dispatched.
+    ///
+    /// Release velocity is estimated from these times. A platform that
+    /// drains its input queue between frames hands over the samples that
+    /// queued during a slow frame all at once: stamped on arrival, samples
+    /// taken a frame apart look simultaneous, and a release flings much
+    /// faster than the finger moved.
+    ///
+    /// A platform whose clock is not [`Instant::now`] converts by age: the
+    /// sample's age on the platform clock, taken off [`Instant::now`]. A
+    /// timestamp later than dispatch time is treated as dispatch time, and
+    /// one earlier than the touch's previous sample as that sample's time.
+    /// Set it on every event of a touch or on none: dispatch times and
+    /// sample times do not mix.
+    pub timestamp: Option<Instant>,
 }
 
 impl Sealed for TouchEvent {}
@@ -175,7 +284,7 @@ impl MouseDownEvent {
     pub fn is_focusing(&self) -> bool {
         match self.button {
             MouseButton::Left => true,
-            _ => false,
+            MouseButton::Right | MouseButton::Middle | MouseButton::Navigate(_) => false,
         }
     }
 }
@@ -210,7 +319,7 @@ impl MouseUpEvent {
     pub fn is_focusing(&self) -> bool {
         match self.button {
             MouseButton::Left => true,
-            _ => false,
+            MouseButton::Right | MouseButton::Middle | MouseButton::Navigate(_) => false,
         }
     }
 }
@@ -547,7 +656,7 @@ pub struct ScrollEvent {
 }
 
 /// The former name of [`ScrollEvent`].
-#[deprecated(note = "renamed to `ScrollEvent`")]
+#[deprecated(since = "0.3.0", note = "renamed to `ScrollEvent`")]
 pub type ScrollWheelEvent = ScrollEvent;
 
 /// The kind of input that produced a [`ScrollEvent`].
@@ -586,6 +695,8 @@ pub enum ScrollDelta {
     Pixels(Point<Pixels>),
     /// An inexact scroll delta in lines.
     Lines(Point<f32>),
+    /// An inexact scroll delta in viewport pages.
+    Pages(Point<f32>),
 }
 
 impl Default for ScrollDelta {
@@ -637,22 +748,29 @@ impl ScrollDelta {
         match self {
             ScrollDelta::Pixels(_) => true,
             ScrollDelta::Lines(_) => false,
+            ScrollDelta::Pages(_) => false,
         }
     }
 
     /// Converts this scroll event into exact pixels.
-    pub fn pixel_delta(&self, line_height: Pixels) -> Point<Pixels> {
+    /// Page deltas use `viewport_size` for the page width and height.
+    pub fn pixel_delta(&self, line_height: Pixels, viewport_size: Size<Pixels>) -> Point<Pixels> {
         match self {
             ScrollDelta::Pixels(delta) => *delta,
             ScrollDelta::Lines(delta) => point(line_height * delta.x, line_height * delta.y),
+            ScrollDelta::Pages(delta) => point(
+                viewport_size.width * delta.x,
+                viewport_size.height * delta.y,
+            ),
         }
     }
 
-    /// Combines two scroll deltas into one.
-    /// If the signs of the deltas are the same (both positive or both negative),
-    /// the deltas are added together. If the signs are opposite, the second delta
-    /// (other) is used, effectively overriding the first delta. A zero component
-    /// has no direction, so it never overrides the other delta.
+    /// Adds same-sign deltas per axis, keeping only the newer value on a sign change.
+    /// If the units differ, returns `other`.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use `pixel_delta` and apply each scroll event individually instead"
+    )]
     pub fn coalesce(self, other: ScrollDelta) -> ScrollDelta {
         match (self, other) {
             (ScrollDelta::Pixels(a), ScrollDelta::Pixels(b)) => ScrollDelta::Pixels(point(
@@ -664,7 +782,25 @@ impl ScrollDelta {
                 ScrollDelta::Lines(point(coalesce_axis(a.x, b.x), coalesce_axis(a.y, b.y)))
             }
 
-            _ => other,
+            (ScrollDelta::Pages(a), ScrollDelta::Pages(b)) => {
+                let x = if a.x.signum() == b.x.signum() {
+                    a.x + b.x
+                } else {
+                    b.x
+                };
+
+                let y = if a.y.signum() == b.y.signum() {
+                    a.y + b.y
+                } else {
+                    b.y
+                };
+
+                ScrollDelta::Pages(point(x, y))
+            }
+
+            (ScrollDelta::Pixels(_), ScrollDelta::Lines(_) | ScrollDelta::Pages(_))
+            | (ScrollDelta::Lines(_), ScrollDelta::Pixels(_) | ScrollDelta::Pages(_))
+            | (ScrollDelta::Pages(_), ScrollDelta::Pixels(_) | ScrollDelta::Lines(_)) => other,
         }
     }
 }
@@ -733,20 +869,33 @@ pub struct FileDragPaths(SmallVec<[(PathBuf, bool); 2]>);
 
 impl FileDragPaths {
     /// Creates a native file-drag payload from paths paired with whether each path is a directory.
+    ///
+    /// Relative paths are resolved against the current working directory, because the
+    /// application receiving the drop would resolve them against its own. Paths that can't be
+    /// resolved, such as empty ones, are left out.
     pub fn new(entries: impl IntoIterator<Item = (PathBuf, bool)>) -> Self {
-        Self(entries.into_iter().collect())
+        Self(
+            entries
+                .into_iter()
+                .filter_map(|(path, is_directory)| {
+                    if path.is_absolute() {
+                        return Some((path, is_directory));
+                    }
+                    match std::path::absolute(&path) {
+                        Ok(path) => Some((path, is_directory)),
+                        Err(error) => {
+                            log::warn!("left out file drag path {path:?}: {error}");
+                            None
+                        }
+                    }
+                })
+                .collect(),
+        )
     }
 
-    /// The dragged paths, each paired with whether it is a directory.
+    /// The dragged paths, each paired with whether it is a directory. Every path is absolute.
     pub fn entries(&self) -> &[(PathBuf, bool)] {
         &self.0
-    }
-}
-
-impl Render for ExternalPaths {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        // the platform will render icons for the dragged files
-        Empty
     }
 }
 
@@ -887,7 +1036,20 @@ impl PlatformInput {
     pub fn touch_event(&self) -> Option<&TouchEvent> {
         match self {
             PlatformInput::Touch(event) => Some(event),
-            _ => None,
+            PlatformInput::KeyDown(_)
+            | PlatformInput::KeyUp(_)
+            | PlatformInput::ModifiersChanged(_)
+            | PlatformInput::MouseDown(_)
+            | PlatformInput::MouseUp(_)
+            | PlatformInput::MousePressure(_)
+            | PlatformInput::MouseMove(_)
+            | PlatformInput::MouseExited(_)
+            | PlatformInput::Scroll(_)
+            | PlatformInput::Pinch(_)
+            | PlatformInput::LongPress(_)
+            | PlatformInput::TouchDrag(_)
+            | PlatformInput::BackGesture(_)
+            | PlatformInput::FileDrop(_) => None,
         }
     }
 }
@@ -896,9 +1058,8 @@ impl PlatformInput {
 mod test {
 
     use crate::{
-        self as gpui, AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement,
-        KeyBinding, Keystroke, Modifiers, ParentElement, Render, ScrollDelta, TestAppContext,
-        Window, div, point, px,
+        self as gpui, Context, FocusHandle, InteractiveElement, IntoElement, KeyBinding, Keystroke,
+        Modifiers, ParentElement, Render, ScrollDelta, TestAppContext, Window, div, point, px,
     };
 
     struct TestView {
@@ -932,45 +1093,45 @@ mod test {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_scroll_delta_coalesce_zero_component_has_no_direction() {
         let line_height = px(1.);
         let down = ScrollDelta::Lines(point(0., -3.));
         let right = ScrollDelta::Lines(point(1., 0.));
         assert_eq!(
-            down.coalesce(right).pixel_delta(line_height),
+            down.coalesce(right)
+                .pixel_delta(line_height, Default::default()),
             point(px(1.), px(-3.))
         );
 
         let up = ScrollDelta::Pixels(point(px(-0.), px(30.)));
         let left = ScrollDelta::Pixels(point(px(-20.), px(-0.)));
         assert_eq!(
-            up.coalesce(left).pixel_delta(line_height),
+            up.coalesce(left)
+                .pixel_delta(line_height, Default::default()),
             point(px(-20.), px(30.))
         );
 
         assert_eq!(
-            down.coalesce(down).pixel_delta(line_height),
+            down.coalesce(down)
+                .pixel_delta(line_height, Default::default()),
             point(px(0.), px(-6.))
         );
 
         let up = ScrollDelta::Lines(point(0., 3.));
         assert_eq!(
-            down.coalesce(up).pixel_delta(line_height),
+            down.coalesce(up)
+                .pixel_delta(line_height, Default::default()),
             point(px(0.), px(3.))
         );
     }
 
     #[gpui::test]
     fn test_on_events(cx: &mut TestAppContext) {
-        let window = cx.update(|cx| {
-            cx.open_window_sync(Default::default(), |_, cx| {
-                cx.new(|cx| TestView {
-                    saw_key_down: false,
-                    saw_action: false,
-                    focus_handle: cx.focus_handle(),
-                })
-            })
-            .unwrap()
+        let window = cx.add_window(|_, cx| TestView {
+            saw_key_down: false,
+            saw_action: false,
+            focus_handle: cx.focus_handle(),
         });
 
         cx.update(|cx| {
@@ -999,7 +1160,7 @@ mod test {
     fn test_multi_modifier_gesture_does_not_dispatch_standalone_modifier_binding(
         cx: &mut TestAppContext,
     ) {
-        let (test_view, cx) = cx.add_window_view(|_, cx| TestView {
+        let (test_view, ref mut cx) = cx.add_window_view(|_, cx| TestView {
             saw_key_down: false,
             saw_action: false,
             focus_handle: cx.focus_handle(),
@@ -1010,7 +1171,9 @@ mod test {
         });
         test_view.update_in(cx, |test_view, window, cx| {
             window.focus(&test_view.focus_handle, cx);
+            window.activate_window();
         });
+        cx.run_until_parked();
 
         cx.simulate_modifiers_change(Modifiers::alt());
         cx.simulate_modifiers_change(Modifiers::alt() | Modifiers::shift());

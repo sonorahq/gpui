@@ -11,6 +11,7 @@ macos:
       - any-glob-to-any-file:
           - crates/gpui_platform_macos/**
           - crates/gpui_platform_apple/**
+          - crates/gpui_renderer_metal/**
 
 linux:
   - changed-files:
@@ -38,11 +39,11 @@ rendering:
   - changed-files:
       - any-glob-to-any-file:
           - crates/gpui/src/scene.rs
+          - crates/gpui/src/scene/**
           - crates/gpui/src/shader.rs
           - crates/gpui/src/shader/**
           - crates/gpui_renderer_wgpu/**
-          - crates/gpui_platform_apple/src/metal_*.rs
-          - crates/gpui_platform_apple/src/shaders.metal
+          - crates/gpui_renderer_metal/**
           - crates/gpui_renderer_d3d11/src/directx_*.rs
           - crates/gpui_renderer_d3d11/src/*.hlsl
 

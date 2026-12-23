@@ -147,7 +147,7 @@ mod tests {
         let observer = ProcessInfoObserver::with_center(
             center.clone(),
             name,
-            &cx.foreground_executor,
+            cx.foreground_executor(),
             Box::new({
                 let calls = calls.clone();
                 move || calls.set(calls.get() + 1)
@@ -158,7 +158,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(calls.get(), 1);
 
-        cx.background_executor
+        cx.background_executor()
             .spawn({
                 let center = center.clone();
                 let name = name.to_string();

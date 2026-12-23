@@ -33,63 +33,28 @@ impl Render for HelloWorld {
                 div()
                     .flex()
                     .gap_2()
+                    .child(div().bg(gpui::red()).styled(block_styles))
+                    .child(div().bg(gpui::green()).styled(block_styles))
+                    .child(div().bg(gpui::blue()).styled(block_styles))
+                    .child(div().bg(gpui::yellow()).styled(block_styles))
+                    .child(div().bg(gpui::black()).styled(block_styles))
                     .child(
                         div()
-                            .size_8()
-                            .bg(gpui::red())
-                            .border_1()
-                            .border_dashed()
-                            .rounded_md()
-                            .border_color(gpui::white()),
-                    )
-                    .child(
-                        div()
-                            .size_8()
-                            .bg(gpui::green())
-                            .border_1()
-                            .border_dashed()
-                            .rounded_md()
-                            .border_color(gpui::white()),
-                    )
-                    .child(
-                        div()
-                            .size_8()
-                            .bg(gpui::blue())
-                            .border_1()
-                            .border_dashed()
-                            .rounded_md()
-                            .border_color(gpui::white()),
-                    )
-                    .child(
-                        div()
-                            .size_8()
-                            .bg(gpui::yellow())
-                            .border_1()
-                            .border_dashed()
-                            .rounded_md()
-                            .border_color(gpui::white()),
-                    )
-                    .child(
-                        div()
-                            .size_8()
-                            .bg(gpui::black())
-                            .border_1()
-                            .border_dashed()
-                            .rounded_md()
-                            .rounded_md()
-                            .border_color(gpui::white()),
-                    )
-                    .child(
-                        div()
-                            .size_8()
                             .bg(gpui::white())
-                            .border_1()
-                            .border_dashed()
-                            .rounded_md()
+                            .styled(block_styles)
                             .border_color(gpui::black()),
                     ),
             )
     }
+}
+
+fn block_styles<T: Styled>(styled: T) -> T {
+    styled
+        .size_8()
+        .border_1()
+        .border_dashed()
+        .rounded_md()
+        .border_color(gpui::white())
 }
 
 fn run_example() {

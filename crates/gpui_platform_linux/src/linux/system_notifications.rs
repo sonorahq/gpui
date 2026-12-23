@@ -8,7 +8,8 @@ use std::rc::Rc;
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui::{
-    ForegroundExecutor, SharedString, SystemNotification, SystemNotificationResponse, Task,
+    BackgroundExecutor, ForegroundExecutor, SharedString, SystemNotification,
+    SystemNotificationResponse, Task,
 };
 
 /// The XDG action key invoked when the user activates the notification body
@@ -35,30 +36,24 @@ impl SystemNotificationState {
         }
     }
 
-    pub(crate) fn show(&self, app_name: Option<&str>, notification: SystemNotification) {
-        let mut builder = notify_rust::Notification::new();
-        if let Some(app_name) = app_name {
-            builder.appname(app_name);
-        }
-        builder
-            .summary(&notification.title)
-            .body(&notification.body)
-            .action(DEFAULT_ACTION, DEFAULT_ACTION);
-        let mut action_ids = FxHashMap::default();
-        for (index, action) in notification.actions.iter().enumerate() {
-            let transport_id = format!("gpui-action-{index}");
-            builder.action(&transport_id, &action.label);
-            action_ids.insert(transport_id, action.id.clone());
-        }
-        let built = builder.finalize();
+    pub(crate) fn show(
+        &self,
+        executor: &BackgroundExecutor,
+        app_id: Option<&str>,
+        app_name: Option<&str>,
+        notification: SystemNotification,
+    ) {
+        let (built, action_ids) = build_notification(app_id, app_name, &notification);
 
         let sender = self.response_sender.clone();
-        let tag = notification.tag.clone();
+        let tag = notification.tag;
         // `show` connects to the session bus and `wait_for_action` blocks
         // until the notification closes, so both run off the UI thread.
-        let spawn_result = std::thread::Builder::new()
-            .name("system-notification".to_string())
-            .spawn(move || match built.show() {
+        executor
+            .dedicated()
+            .name("system-notification")
+            .spawn(move |_| async move {
+                match built.show() {
                 Ok(handle) => handle.wait_for_action(|action| {
                     let action_id = match action {
                         // Sent by `notify-rust` when the notification closes
@@ -80,10 +75,9 @@ impl SystemNotificationState {
                         .ok();
                 }),
                 Err(error) => log::warn!("failed to show system notification: {error}"),
-            });
-        if let Err(error) = spawn_result {
-            log::warn!("failed to spawn system notification thread: {error}");
-        }
+                }
+            })
+            .detach();
     }
 
     pub(crate) fn dismiss(&self, _tag: &str) {
@@ -118,6 +112,31 @@ impl SystemNotificationState {
     }
 }
 
+fn build_notification(
+    app_id: Option<&str>,
+    app_name: Option<&str>,
+    notification: &SystemNotification,
+) -> (notify_rust::Notification, FxHashMap<String, SharedString>) {
+    let mut builder = notify_rust::Notification::new();
+    if let Some(app_id) = app_id.filter(|id| !id.is_empty()) {
+        builder.hint(notify_rust::Hint::DesktopEntry(app_id.to_string()));
+    }
+    if let Some(app_name) = app_name.filter(|name| !name.is_empty()) {
+        builder.appname(app_name);
+    }
+    builder
+        .summary(&notification.title)
+        .body(&notification.body)
+        .action(DEFAULT_ACTION, DEFAULT_ACTION);
+    let mut action_ids = FxHashMap::default();
+    for (index, action) in notification.actions.iter().enumerate() {
+        let transport_id = format!("gpui-action-{index}");
+        builder.action(&transport_id, &action.label);
+        action_ids.insert(transport_id, action.id.clone());
+    }
+    (builder.finalize(), action_ids)
+}
+
 fn response_action_id(
     transport_id: &str,
     action_ids: &FxHashMap<String, SharedString>,
@@ -150,5 +169,39 @@ mod tests {
             Some(Some("__closed".into()))
         );
         assert_eq!(response_action_id("unknown", &action_ids), None);
+    }
+
+    #[test]
+    fn desktop_entry_hint_is_set_from_app_id() {
+        let notification = SystemNotification {
+            tag: "test-tag".into(),
+            title: "Title".into(),
+            body: "Body".into(),
+            actions: Vec::new(),
+        };
+
+        let (built, _) = build_notification(Some("dev.zed.Zed"), Some("Zed"), &notification);
+        assert!(
+            built
+                .hints
+                .contains(&notify_rust::Hint::DesktopEntry("dev.zed.Zed".to_string()))
+        );
+        assert_eq!(built.appname, "Zed");
+
+        let (without_id, _) = build_notification(None, Some("Zed"), &notification);
+        assert!(
+            !without_id
+                .hints
+                .iter()
+                .any(|hint| matches!(hint, notify_rust::Hint::DesktopEntry(_)))
+        );
+
+        let (empty_id, _) = build_notification(Some(""), Some("Zed"), &notification);
+        assert!(
+            !empty_id
+                .hints
+                .iter()
+                .any(|hint| matches!(hint, notify_rust::Hint::DesktopEntry(_)))
+        );
     }
 }

@@ -25,9 +25,7 @@
 //! }
 //!```
 //!
-//! The keybindings themselves are managed independently by calling cx.bind_keys().
-//! (Though mostly when developing Zed itself, you just need to add a new line to
-//!  assets/keymaps/default-{platform}.json).
+//! Register the keybindings separately with `cx.bind_keys()`.
 //!
 //! ```ignore
 //! cx.bind_keys([
@@ -41,8 +39,8 @@
 //!
 //! In real apps, it is a little more complicated than this, because typically you have
 //! several nested views that each register keyboard handlers. In this case action matching
-//! bubbles up from the bottom. For example in Zed, the Workspace is the top-level view, which contains Pane's, which contain Editors. If there are conflicting keybindings defined
-//! then the Editor's bindings take precedence over the Pane's bindings, which take precedence over the Workspace.
+//! bubbles up from the bottom. For example, if a workspace contains a pane with a focused
+//! editor, the editor's bindings take precedence over the pane's, then the workspace's.
 //!
 //! In GPUI, keybindings are not limited to just single keystrokes, you can define
 //! sequences by separating the keys with a space:
@@ -50,16 +48,14 @@
 //!  KeyBinding::new("cmd-k left", pane::SplitLeft, Some("Pane"))
 
 use crate::{
-    Action, ActionRegistry, App, DispatchPhase, EntityId, FocusId, KeyBinding, KeyContext, Keymap,
-    Keystroke, ModifiersChangedEvent, Window,
+    Action, App, DispatchPhase, EntityId, FocusId, KeyBinding, KeyContext, Keymap, Keystroke,
+    ModifiersChangedEvent, Window, action::ActionRegistry,
 };
 use gpui_util::collections::FxHashMap;
 use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
     cell::RefCell,
-    mem,
-    ops::Range,
     rc::Rc,
 };
 
@@ -73,72 +69,37 @@ pub(crate) struct DispatchTree {
     pub(crate) context_stack: Vec<KeyContext>,
     view_stack: Vec<EntityId>,
     nodes: Vec<DispatchNode>,
-    focusable_node_ids: FxHashMap<FocusId, DispatchNodeId>,
-    view_node_ids: FxHashMap<EntityId, DispatchNodeId>,
+    /// Root dispatch node of the last committed frame.
+    root_node: Option<DispatchNodeId>,
+    /// Nodes freed by dropped frame records, reused before growing `nodes`.
+    free_nodes: Vec<usize>,
+    focusable_node_ids: FxHashMap<FocusId, SmallVec<[DispatchNodeId; 1]>>,
+    view_node_ids: FxHashMap<EntityId, SmallVec<[DispatchNodeId; 1]>>,
+    /// Focus, view, and reparent updates recorded during the in-progress frame and
+    /// published at end-of-frame sweep so prepaint queries see the committed tree.
+    pending_updates: Vec<PendingDispatchUpdate>,
     keymap: Rc<RefCell<Keymap>>,
     action_registry: Rc<ActionRegistry>,
 }
 
+enum PendingDispatchUpdate {
+    Focus(FocusId, DispatchNodeId),
+    View(EntityId, DispatchNodeId),
+    Reparent {
+        node: DispatchNodeId,
+        parent: Option<DispatchNodeId>,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct DispatchNode {
-    pub key_listeners: Vec<KeyListener>,
-    pub action_listeners: Vec<DispatchActionListener>,
-    pub modifiers_changed_listeners: Vec<ModifiersChangedListener>,
-    pub context: Option<KeyContext>,
-    pub focus_id: Option<FocusId>,
+    pub(crate) key_listeners: Vec<KeyListener>,
+    pub(crate) action_listeners: Vec<DispatchActionListener>,
+    pub(crate) modifiers_changed_listeners: Vec<ModifiersChangedListener>,
+    pub(crate) context: Option<KeyContext>,
+    focus_id: Option<FocusId>,
     view_id: Option<EntityId>,
     parent: Option<DispatchNodeId>,
-}
-
-pub(crate) struct ReusedSubtree {
-    old_range: Range<usize>,
-    new_range: Range<usize>,
-    contains_focus: bool,
-}
-
-impl ReusedSubtree {
-    pub fn refresh_node_id(&self, node_id: DispatchNodeId) -> DispatchNodeId {
-        debug_assert!(
-            self.old_range.contains(&node_id.0),
-            "node {} was not part of the reused subtree {:?}",
-            node_id.0,
-            self.old_range
-        );
-        DispatchNodeId((node_id.0 - self.old_range.start) + self.new_range.start)
-    }
-
-    pub fn contains_focus(&self) -> bool {
-        self.contains_focus
-    }
-}
-
-/// Nodes of the last frame moved into this one a run at a time, with fresh nodes added between
-/// the runs. A node a run leaves open stays the parent of whatever comes next, fresh or moved,
-/// as it would have in a subtree moved whole.
-#[derive(Default)]
-pub(crate) struct SplicedReuse {
-    /// The moved nodes still open, by their ids in the last frame.
-    open: Vec<DispatchNodeId>,
-    /// Each run by its ids in the last frame, and where it starts in this one.
-    runs: SmallVec<[(Range<usize>, usize); 4]>,
-    contains_focus: bool,
-}
-
-impl SplicedReuse {
-    /// The id in this frame of a node of the last frame that one of the runs moved.
-    pub fn refresh_node_id(&self, node_id: DispatchNodeId) -> DispatchNodeId {
-        let (old, new) = self
-            .runs
-            .iter()
-            .rev()
-            .find(|(old, _)| old.contains(&node_id.0))
-            .expect("a node refreshed after its run was moved");
-        DispatchNodeId(node_id.0 - old.start + new)
-    }
-
-    pub fn contains_focus(&self) -> bool {
-        self.contains_focus
-    }
 }
 
 #[derive(Default, Debug)]
@@ -165,46 +126,212 @@ pub(crate) struct DispatchActionListener {
     pub(crate) listener: Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Window, &mut App)>,
 }
 
+/// Structural identity for cross-window comparisons. Raw focus and view IDs
+/// belong to a particular window, not to the generated UI.
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+pub(crate) struct DispatchSnapshot {
+    parent: Option<usize>,
+    view: bool,
+    focusable: bool,
+    context: Option<KeyContext>,
+    keys: usize,
+    modifiers: usize,
+    actions: SmallVec<[TypeId; 1]>,
+}
+
 impl DispatchTree {
-    pub fn new(keymap: Rc<RefCell<Keymap>>, action_registry: Rc<ActionRegistry>) -> Self {
+    /// Snapshots every live dispatch node in canonical pre-order DFS order built from
+    /// `live_nodes` (from `FrameRecords::live_dispatch_nodes`, which preserves sibling
+    /// prepaint order within each parent) so cross-window oracle comparisons don't depend
+    /// on free-list slot numbering, while verifying that no live node is leaked or orphaned.
+    #[cfg(test)]
+    pub(crate) fn snapshot_live_nodes(
+        &self,
+        live_nodes: &[DispatchNodeId],
+    ) -> (Vec<DispatchSnapshot>, FxHashMap<DispatchNodeId, usize>) {
+        let mut is_free = vec![false; self.nodes.len()];
+        for &ix in &self.free_nodes {
+            assert!(!is_free[ix], "duplicate free dispatch node {ix}");
+            is_free[ix] = true;
+        }
+        for (&id, nodes) in &self.focusable_node_ids {
+            assert!(!nodes.is_empty(), "empty focus lookup entry");
+            for &node in nodes {
+                assert!(!is_free[node.0], "focus points to freed node {}", node.0);
+                assert_eq!(self.node(node).focus_id, Some(id), "stale focus lookup");
+            }
+        }
+        for (&id, nodes) in &self.view_node_ids {
+            assert!(!nodes.is_empty(), "empty view lookup entry");
+            for &node in nodes {
+                assert!(!is_free[node.0], "view points to freed node {}", node.0);
+                assert_eq!(self.node(node).view_id, Some(id), "stale view lookup");
+            }
+        }
+
+        let live_count = is_free.iter().filter(|&&free| !free).count();
+        assert_eq!(
+            live_nodes.len(),
+            live_count,
+            "live dispatch node count mismatch (records={} vs live={live_count})",
+            live_nodes.len()
+        );
+        if live_count == 0 {
+            return (Vec::new(), FxHashMap::default());
+        }
+
+        let mut seen = vec![false; self.nodes.len()];
+        let mut roots = Vec::new();
+        let mut children: Vec<SmallVec<[DispatchNodeId; 4]>> =
+            vec![SmallVec::new(); self.nodes.len()];
+        for &node_id in live_nodes {
+            assert!(
+                !is_free[node_id.0],
+                "record dispatch node {} is freed",
+                node_id.0
+            );
+            assert!(
+                !seen[node_id.0],
+                "duplicate dispatch node {} across records",
+                node_id.0
+            );
+            seen[node_id.0] = true;
+            if let Some(parent) = self.nodes[node_id.0].parent {
+                assert!(
+                    !is_free[parent.0],
+                    "live dispatch node {} has freed parent {}",
+                    node_id.0, parent.0
+                );
+                children[parent.0].push(node_id);
+            } else {
+                roots.push(node_id);
+            }
+        }
+        assert_eq!(
+            roots.first().copied(),
+            self.root_node,
+            "first root dispatch node mismatch"
+        );
+
+        let mut order = Vec::with_capacity(live_count);
+        let mut stack: Vec<DispatchNodeId> = roots.into_iter().rev().collect();
+        while let Some(node_id) = stack.pop() {
+            order.push(node_id);
+            for &child in children[node_id.0].iter().rev() {
+                stack.push(child);
+            }
+        }
+        assert_eq!(
+            order.len(),
+            live_count,
+            "orphaned or cyclic dispatch nodes (reachable={} vs live={live_count})",
+            order.len()
+        );
+
+        let mut indices = FxHashMap::default();
+        indices.reserve(live_count);
+        for (canonical_ix, &node_id) in order.iter().enumerate() {
+            indices.insert(node_id, canonical_ix);
+        }
+
+        let mut snapshots = Vec::with_capacity(live_count);
+        for &node_id in &order {
+            let node = &self.nodes[node_id.0];
+            if let Some(id) = node.focus_id {
+                assert!(
+                    self.focusable_node_ids
+                        .get(&id)
+                        .is_some_and(|nodes| nodes.contains(&node_id)),
+                    "missing focus at {}",
+                    node_id.0
+                );
+            }
+            if let Some(id) = node.view_id {
+                assert!(
+                    self.view_node_ids
+                        .get(&id)
+                        .is_some_and(|nodes| nodes.contains(&node_id)),
+                    "missing view at {}",
+                    node_id.0
+                );
+            }
+            let parent = node.parent.map(|parent| {
+                *indices
+                    .get(&parent)
+                    .expect("live dispatch node has parent outside live frame order")
+            });
+            snapshots.push(DispatchSnapshot {
+                parent,
+                view: node.view_id.is_some(),
+                focusable: node.focus_id.is_some(),
+                context: node.context.clone(),
+                keys: node.key_listeners.len(),
+                modifiers: node.modifiers_changed_listeners.len(),
+                actions: node
+                    .action_listeners
+                    .iter()
+                    .map(|listener| listener.action_type)
+                    .collect(),
+            });
+        }
+        (snapshots, indices)
+    }
+
+    pub(crate) fn new(keymap: Rc<RefCell<Keymap>>, action_registry: Rc<ActionRegistry>) -> Self {
         Self {
             node_stack: Vec::new(),
             context_stack: Vec::new(),
             view_stack: Vec::new(),
             nodes: Vec::new(),
+            root_node: None,
+            free_nodes: Vec::new(),
             focusable_node_ids: FxHashMap::default(),
             view_node_ids: FxHashMap::default(),
+            pending_updates: Vec::new(),
             keymap,
             action_registry,
         }
     }
 
-    pub fn clear(&mut self) {
+    /// Clears the active traversal stacks before starting a new frame while keeping
+    /// the previously committed `root_node` and lookup maps intact for prepaint queries.
+    pub(crate) fn deactivate(&mut self) {
         self.node_stack.clear();
         self.context_stack.clear();
         self.view_stack.clear();
-        self.nodes.clear();
-        self.focusable_node_ids.clear();
-        self.view_node_ids.clear();
+        self.pending_updates.clear();
     }
 
-    pub fn len(&self) -> usize {
-        self.nodes.len()
+    pub(crate) fn pending_updates_len(&self) -> usize {
+        self.pending_updates.len()
     }
 
-    pub fn push_node(&mut self) -> DispatchNodeId {
+    pub(crate) fn truncate_pending_updates(&mut self, len: usize) {
+        self.pending_updates.truncate(len);
+    }
+
+    fn allocate_node(&mut self, parent: Option<DispatchNodeId>) -> DispatchNodeId {
+        if let Some(index) = self.free_nodes.pop() {
+            self.nodes[index].parent = parent;
+            DispatchNodeId(index)
+        } else {
+            self.nodes.push(DispatchNode {
+                parent,
+                ..Default::default()
+            });
+            DispatchNodeId(self.nodes.len() - 1)
+        }
+    }
+
+    pub(crate) fn push_node(&mut self) -> DispatchNodeId {
         let parent = self.node_stack.last().copied();
-        let node_id = DispatchNodeId(self.nodes.len());
-
-        self.nodes.push(DispatchNode {
-            parent,
-            ..Default::default()
-        });
+        let node_id = self.allocate_node(parent);
         self.node_stack.push(node_id);
         node_id
     }
 
-    pub fn set_active_node(&mut self, node_id: DispatchNodeId) {
+    pub(crate) fn set_active_node(&mut self, node_id: DispatchNodeId) {
         let next_node_parent = self.nodes[node_id.0].parent;
         while self.node_stack.last().copied() != next_node_parent && !self.node_stack.is_empty() {
             self.pop_node();
@@ -224,6 +351,10 @@ impl DispatchTree {
 
             let mut current_node_id = Some(node_id);
             while let Some(node_id) = current_node_id {
+                if self.node_stack.len() > self.nodes.len() {
+                    debug_assert!(false, "dispatch node {node_id:?} is under itself");
+                    break;
+                }
                 let node = &self.nodes[node_id.0];
                 if let Some(context) = node.context.clone() {
                     self.context_stack.push(context);
@@ -241,27 +372,29 @@ impl DispatchTree {
         }
     }
 
-    pub fn set_key_context(&mut self, context: KeyContext) {
+    pub(crate) fn set_key_context(&mut self, context: KeyContext) {
         self.active_node().context = Some(context.clone());
         self.context_stack.push(context);
     }
 
-    pub fn set_focus_id(&mut self, focus_id: FocusId) {
+    pub(crate) fn set_focus_id(&mut self, focus_id: FocusId) {
         let node_id = *self.node_stack.last().unwrap();
         self.nodes[node_id.0].focus_id = Some(focus_id);
-        self.focusable_node_ids.insert(focus_id, node_id);
+        self.pending_updates
+            .push(PendingDispatchUpdate::Focus(focus_id, node_id));
     }
 
-    pub fn set_view_id(&mut self, view_id: EntityId) {
+    pub(crate) fn set_view_id(&mut self, view_id: EntityId) {
         if self.view_stack.last().copied() != Some(view_id) {
             let node_id = *self.node_stack.last().unwrap();
             self.nodes[node_id.0].view_id = Some(view_id);
-            self.view_node_ids.insert(view_id, node_id);
+            self.pending_updates
+                .push(PendingDispatchUpdate::View(view_id, node_id));
             self.view_stack.push(view_id);
         }
     }
 
-    pub fn pop_node(&mut self) {
+    pub(crate) fn pop_node(&mut self) {
         let node = &self.nodes[self.active_node_id().unwrap().0];
         if node.context.is_some() {
             self.context_stack.pop();
@@ -272,206 +405,97 @@ impl DispatchTree {
         self.node_stack.pop();
     }
 
-    /// Pushes a node built from `source` as [`Self::push_node`], [`Self::set_key_context`],
-    /// [`Self::set_focus_id`] and [`Self::set_view_id`] would build it, taking its listeners.
-    /// It writes the node once instead of pushing a blank one and filling it in.
-    fn move_node(&mut self, source: &mut DispatchNode) {
-        let node_id = DispatchNodeId(self.nodes.len());
-        let parent = self.node_stack.last().copied();
-        if let Some(context) = &source.context {
-            self.context_stack.push(context.clone());
-        }
-        if let Some(focus_id) = source.focus_id {
-            self.focusable_node_ids.insert(focus_id, node_id);
-        }
-        let view_id = source
-            .view_id
-            .filter(|view_id| self.view_stack.last() != Some(view_id));
-        if let Some(view_id) = view_id {
-            self.view_node_ids.insert(view_id, node_id);
-            self.view_stack.push(view_id);
-        }
-        self.nodes.push(DispatchNode {
-            key_listeners: mem::take(&mut source.key_listeners),
-            action_listeners: mem::take(&mut source.action_listeners),
-            modifiers_changed_listeners: mem::take(&mut source.modifiers_changed_listeners),
-            context: source.context.clone(),
-            focus_id: source.focus_id,
-            view_id,
-            parent,
-        });
-        self.node_stack.push(node_id);
+    /// Queues reparenting `id` (and its entire subtree) under `parent` for end-of-frame publication.
+    pub(crate) fn set_parent(&mut self, id: DispatchNodeId, parent: Option<DispatchNodeId>) {
+        self.pending_updates
+            .push(PendingDispatchUpdate::Reparent { node: id, parent });
     }
 
-    pub fn reuse_subtree(
-        &mut self,
-        old_range: Range<usize>,
-        source: &mut Self,
-        focus: Option<FocusId>,
-    ) -> ReusedSubtree {
-        let new_range = self.nodes.len()..self.nodes.len() + old_range.len();
-
-        let mut contains_focus = false;
-        // The ancestors of the node being moved, which a replayed view keeps well inside the
-        // inline capacity, so reusing a subtree allocates nothing.
-        let mut source_stack = SmallVec::<[DispatchNodeId; 32]>::new();
-        for (source_node_id, source_node) in source
-            .nodes
-            .iter_mut()
-            .enumerate()
-            .skip(old_range.start)
-            .take(old_range.len())
-        {
-            let source_node_id = DispatchNodeId(source_node_id);
-            while let Some(source_ancestor) = source_stack.last() {
-                if source_node.parent == Some(*source_ancestor) {
-                    break;
-                } else {
-                    source_stack.pop();
-                    self.pop_node();
-                }
-            }
-
-            source_stack.push(source_node_id);
-            if source_node.focus_id.is_some() && source_node.focus_id == focus {
-                contains_focus = true;
-            }
-            self.move_node(source_node);
-        }
-
-        while !source_stack.is_empty() {
-            source_stack.pop();
-            self.pop_node();
-        }
-
-        ReusedSubtree {
-            old_range,
-            new_range,
-            contains_focus,
-        }
-    }
-
-    /// Moves the nodes `old_range` of `source` here as the next run of `reuse`, leaving the
-    /// nodes they open open for whatever follows the run. A node the run opens and closes
-    /// again never reaches the stacks of open nodes, contexts and views. Only those still open
-    /// at the end of the run are pushed there, so a node costs one write and its parent is
-    /// worked out from its place in the run.
-    pub fn reuse_run(
-        &mut self,
-        reuse: &mut SplicedReuse,
-        old_range: Range<usize>,
-        source: &mut Self,
-        focus: Option<FocusId>,
-    ) {
-        /// A node the run opened, by its id last frame and now, with the view open after it.
-        struct Opened {
-            source: DispatchNodeId,
-            target: DispatchNodeId,
-            view: Option<EntityId>,
-        }
-        let base = self.nodes.len();
-        reuse.runs.push((old_range.clone(), base));
-        self.nodes.reserve(old_range.len());
-        let mut opened = SmallVec::<[Opened; 32]>::new();
-        for (offset, source_node) in source.nodes[old_range.clone()].iter_mut().enumerate() {
-            let source_node_id = DispatchNodeId(old_range.start + offset);
-            while opened
-                .last()
-                .is_some_and(|open| source_node.parent != Some(open.source))
-            {
-                opened.pop();
-            }
-            if opened.is_empty() {
-                while let Some(source_ancestor) = reuse.open.last() {
-                    if source_node.parent == Some(*source_ancestor) {
-                        break;
+    /// Applies queued focus/view/reparent updates and commits `root_node` after freeing
+    /// obsolete nodes from the previous frame.
+    pub(crate) fn publish(&mut self, root_node: Option<DispatchNodeId>) {
+        self.root_node = root_node;
+        for update in self.pending_updates.drain(..) {
+            match update {
+                PendingDispatchUpdate::Focus(focus_id, node_id) => {
+                    if self.nodes.get(node_id.0).and_then(|node| node.focus_id) == Some(focus_id) {
+                        let entries = self.focusable_node_ids.entry(focus_id).or_default();
+                        if !entries.contains(&node_id) {
+                            entries.push(node_id);
+                        }
                     }
-                    reuse.open.pop();
-                    self.pop_node();
+                }
+                PendingDispatchUpdate::View(view_id, node_id) => {
+                    if self.nodes.get(node_id.0).and_then(|node| node.view_id) == Some(view_id) {
+                        let entries = self.view_node_ids.entry(view_id).or_default();
+                        if !entries.contains(&node_id) {
+                            entries.push(node_id);
+                        }
+                    }
+                }
+                PendingDispatchUpdate::Reparent { node, parent } => {
+                    if let Some(entry) = self.nodes.get_mut(node.0) {
+                        entry.parent = parent;
+                    }
                 }
             }
-            if source_node.focus_id.is_some() && source_node.focus_id == focus {
-                reuse.contains_focus = true;
-            }
+        }
+    }
 
-            let node_id = DispatchNodeId(base + offset);
-            let (parent, view_open) = match opened.last() {
-                Some(open) => (Some(open.target), open.view),
-                None => (
-                    self.node_stack.last().copied(),
-                    self.view_stack.last().copied(),
-                ),
+    /// Clears paint-phase listeners and key context on `ids` while preserving prepaint
+    /// structure (`parent`, `focus_id`, `view_id`) for hidden cached records.
+    pub(crate) fn clear_paint_state(&mut self, ids: impl IntoIterator<Item = DispatchNodeId>) {
+        for id in ids {
+            if let Some(node) = self.nodes.get_mut(id.0) {
+                node.clear_paint_state();
+            }
+        }
+    }
+
+    /// Releases `ids` back to the free-list and removes their exact focus/view entries.
+    pub(crate) fn free_nodes(&mut self, ids: impl IntoIterator<Item = DispatchNodeId>) {
+        for id in ids {
+            let Some(node) = self.nodes.get_mut(id.0) else {
+                continue;
             };
-            if let Some(focus_id) = source_node.focus_id {
-                self.focusable_node_ids.insert(focus_id, node_id);
-            }
-            let view_id = source_node
-                .view_id
-                .filter(|view_id| view_open != Some(*view_id));
-            if let Some(view_id) = view_id {
-                self.view_node_ids.insert(view_id, node_id);
-            }
-            self.nodes.push(DispatchNode {
-                key_listeners: mem::take(&mut source_node.key_listeners),
-                action_listeners: mem::take(&mut source_node.action_listeners),
-                modifiers_changed_listeners: mem::take(
-                    &mut source_node.modifiers_changed_listeners,
-                ),
-                context: source_node.context.clone(),
-                focus_id: source_node.focus_id,
-                view_id,
-                parent,
-            });
-            opened.push(Opened {
-                source: source_node_id,
-                target: node_id,
-                view: view_id.or(view_open),
-            });
-        }
-        for open in opened {
-            let node = &self.nodes[open.target.0];
-            if let Some(context) = &node.context {
-                self.context_stack.push(context.clone());
-            }
-            if let Some(view_id) = node.view_id {
-                self.view_stack.push(view_id);
-            }
-            self.node_stack.push(open.target);
-            reuse.open.push(open.source);
-        }
-    }
-
-    /// Closes every node the runs of `reuse` left open.
-    pub fn finish_reuse(&mut self, reuse: &mut SplicedReuse) {
-        while reuse.open.pop().is_some() {
-            self.pop_node();
-        }
-    }
-
-    pub fn truncate(&mut self, index: usize) {
-        for node in &self.nodes[index..] {
             if let Some(focus_id) = node.focus_id {
-                self.focusable_node_ids.remove(&focus_id);
+                Self::remove_lookup_entry(&mut self.focusable_node_ids, &focus_id, id);
             }
-
             if let Some(view_id) = node.view_id {
-                self.view_node_ids.remove(&view_id);
+                Self::remove_lookup_entry(&mut self.view_node_ids, &view_id, id);
             }
+            node.clear_paint_state();
+            node.focus_id = None;
+            node.view_id = None;
+            node.parent = None;
+            self.free_nodes.push(id.0);
         }
-        self.nodes.truncate(index);
     }
 
-    pub fn on_key_event(&mut self, listener: KeyListener) {
+    fn remove_lookup_entry<K: Eq + std::hash::Hash>(
+        map: &mut FxHashMap<K, SmallVec<[DispatchNodeId; 1]>>,
+        key: &K,
+        node_id: DispatchNodeId,
+    ) {
+        if let Some(entries) = map.get_mut(key) {
+            entries.retain(|&mut id| id != node_id);
+            if entries.is_empty() {
+                map.remove(key);
+            }
+        }
+    }
+
+    pub(crate) fn on_key_event(&mut self, listener: KeyListener) {
         self.active_node().key_listeners.push(listener);
     }
 
-    pub fn on_modifiers_changed(&mut self, listener: ModifiersChangedListener) {
+    pub(crate) fn on_modifiers_changed(&mut self, listener: ModifiersChangedListener) {
         self.active_node()
             .modifiers_changed_listeners
             .push(listener);
     }
 
-    pub fn on_action(
+    pub(crate) fn on_action(
         &mut self,
         action_type: TypeId,
         listener: Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Window, &mut App)>,
@@ -484,15 +508,21 @@ impl DispatchTree {
             });
     }
 
-    pub fn focus_contains(&self, parent: FocusId, child: FocusId) -> bool {
+    pub(crate) fn focus_contains(&self, parent: FocusId, child: FocusId) -> bool {
         if parent == child {
             return true;
         }
 
-        if let Some(parent_node_id) = self.focusable_node_ids.get(&parent) {
-            let mut current_node_id = self.focusable_node_ids.get(&child).copied();
+        let (Some(parent_nodes), Some(child_nodes)) = (
+            self.focusable_node_ids.get(&parent),
+            self.focusable_node_ids.get(&child),
+        ) else {
+            return false;
+        };
+        for &child_node_id in child_nodes {
+            let mut current_node_id = Some(child_node_id);
             while let Some(node_id) = current_node_id {
-                if node_id == *parent_node_id {
+                if parent_nodes.contains(&node_id) {
                     return true;
                 }
                 current_node_id = self.nodes[node_id.0].parent;
@@ -501,7 +531,7 @@ impl DispatchTree {
         false
     }
 
-    pub fn available_actions(&self, target: DispatchNodeId) -> Vec<Box<dyn Action>> {
+    pub(crate) fn available_actions(&self, target: Option<DispatchNodeId>) -> Vec<Box<dyn Action>> {
         let mut actions = Vec::<Box<dyn Action>>::new();
         for node_id in self.dispatch_path(target) {
             let node = &self.nodes[node_id.0];
@@ -520,7 +550,11 @@ impl DispatchTree {
         actions
     }
 
-    pub fn is_action_available(&self, action: &dyn Action, target: DispatchNodeId) -> bool {
+    pub(crate) fn is_action_available(
+        &self,
+        action: &dyn Action,
+        target: Option<DispatchNodeId>,
+    ) -> bool {
         for node_id in self.dispatch_path(target) {
             let node = &self.nodes[node_id.0];
             if node
@@ -539,7 +573,7 @@ impl DispatchTree {
     ///
     /// Bindings are only included if they are the highest precedence match for their keystrokes, so
     /// shadowed bindings are not included.
-    pub fn bindings_for_action(
+    pub(crate) fn bindings_for_action(
         &self,
         action: &dyn Action,
         context_stack: &[KeyContext],
@@ -548,42 +582,23 @@ impl DispatchTree {
         // methods, but this can't be done very cleanly since keymap must be borrowed.
         let keymap = self.keymap.borrow();
         keymap
-            .bindings_for_action(action)
-            .filter(|binding| {
-                Self::binding_matches_predicate_and_not_shadowed(&keymap, binding, context_stack)
-            })
+            .bindings_for_action_in_context(action, context_stack)
             .cloned()
             .collect()
     }
 
     /// Returns the highest precedence binding for the given action and context stack. This is the
     /// same as the last result of `bindings_for_action`, but more efficient than getting all bindings.
-    pub fn highest_precedence_binding_for_action(
+    pub(crate) fn highest_precedence_binding_for_action(
         &self,
         action: &dyn Action,
         context_stack: &[KeyContext],
     ) -> Option<KeyBinding> {
         let keymap = self.keymap.borrow();
         keymap
-            .bindings_for_action(action)
-            .rev()
-            .find(|binding| {
-                Self::binding_matches_predicate_and_not_shadowed(&keymap, binding, context_stack)
-            })
+            .bindings_for_action_in_context(action, context_stack)
+            .next_back()
             .cloned()
-    }
-
-    fn binding_matches_predicate_and_not_shadowed(
-        keymap: &Keymap,
-        binding: &KeyBinding,
-        context_stack: &[KeyContext],
-    ) -> bool {
-        let (bindings, _) = keymap.bindings_for_input(&binding.keystrokes, context_stack);
-        if let Some(found) = bindings.iter().next() {
-            found.action.partial_eq(binding.action.as_ref())
-        } else {
-            false
-        }
     }
 
     pub(crate) fn bindings_for_input(
@@ -604,7 +619,7 @@ impl DispatchTree {
     }
 
     /// Find the bindings that can follow the current input sequence.
-    pub fn possible_next_bindings_for_input(
+    pub(crate) fn possible_next_bindings_for_input(
         &self,
         input: &[Keystroke],
         context_stack: &[KeyContext],
@@ -621,7 +636,7 @@ impl DispatchTree {
     /// - pending: the new set of pending keystrokes to store
     /// - to_replay: any keystroke that had been pushed to pending, but are no-longer matched,
     ///   these should be replayed first.
-    pub fn dispatch_key(
+    pub(crate) fn dispatch_key(
         &mut self,
         mut input: SmallVec<[Keystroke; 1]>,
         keystroke: Keystroke,
@@ -661,7 +676,7 @@ impl DispatchTree {
 
     /// If the user types a matching prefix of a binding and then waits for a timeout
     /// flush_dispatch() converts any previously pending input to replay events.
-    pub fn flush_dispatch(
+    pub(crate) fn flush_dispatch(
         &mut self,
         input: SmallVec<[Keystroke; 1]>,
         dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
@@ -701,9 +716,12 @@ impl DispatchTree {
         (input, to_replay)
     }
 
-    pub fn dispatch_path(&self, target: DispatchNodeId) -> SmallVec<[DispatchNodeId; 32]> {
+    pub(crate) fn dispatch_path(
+        &self,
+        target: Option<DispatchNodeId>,
+    ) -> SmallVec<[DispatchNodeId; 32]> {
         let mut dispatch_path: SmallVec<[DispatchNodeId; 32]> = SmallVec::new();
-        let mut current_node_id = Some(target);
+        let mut current_node_id = target;
         while let Some(node_id) = current_node_id {
             dispatch_path.push(node_id);
             current_node_id = self.nodes.get(node_id.0).and_then(|node| node.parent);
@@ -712,9 +730,9 @@ impl DispatchTree {
         dispatch_path
     }
 
-    pub fn focus_path(&self, focus_id: FocusId) -> SmallVec<[FocusId; 8]> {
+    pub(crate) fn focus_path(&self, focus_id: FocusId) -> SmallVec<[FocusId; 8]> {
         let mut focus_path: SmallVec<[FocusId; 8]> = SmallVec::new();
-        let mut current_node_id = self.focusable_node_ids.get(&focus_id).copied();
+        let mut current_node_id = self.focusable_node_id(focus_id);
         while let Some(node_id) = current_node_id {
             let node = self.node(node_id);
             if let Some(focus_id) = node.focus_id {
@@ -726,17 +744,35 @@ impl DispatchTree {
         focus_path
     }
 
-    pub fn view_path_reversed(&self, view_id: EntityId) -> impl Iterator<Item = EntityId> {
-        let current_node_id = self.view_node_ids.get(&view_id).copied();
-
-        std::iter::successors(
-            current_node_id.map(|node_id| self.node(node_id)),
-            |node_id| Some(self.node(node_id.parent?)),
-        )
-        .filter_map(|node| node.view_id)
+    /// The views `view_id` is drawn in, itself first, up to the first one drawn at a node `ends`
+    /// answers true for.
+    pub(crate) fn view_path_reversed(
+        &self,
+        view_id: EntityId,
+        ends: impl Fn(DispatchNodeId) -> bool,
+    ) -> impl Iterator<Item = EntityId> {
+        self.view_node_ids
+            .get(&view_id)
+            .into_iter()
+            .flat_map(|nodes| nodes.iter().copied())
+            .flat_map(move |node_id| {
+                let mut ended = false;
+                std::iter::successors(Some(node_id), |&node_id| self.node(node_id).parent)
+                    .filter_map(|node_id| Some((node_id, self.node(node_id).view_id?)))
+                    .take_while(|&(node_id, _)| !std::mem::replace(&mut ended, ends(node_id)))
+                    .map(|(_, view)| view)
+                    .collect::<SmallVec<[EntityId; 8]>>()
+            })
     }
 
-    pub fn node(&self, node_id: DispatchNodeId) -> &DispatchNode {
+    /// The nodes `view_id` is drawn at.
+    pub(crate) fn view_nodes(&self, view_id: EntityId) -> &[DispatchNodeId] {
+        self.view_node_ids
+            .get(&view_id)
+            .map_or(&[], |nodes| nodes.as_slice())
+    }
+
+    pub(crate) fn node(&self, node_id: DispatchNodeId) -> &DispatchNode {
         &self.nodes[node_id.0]
     }
 
@@ -745,25 +781,55 @@ impl DispatchTree {
         &mut self.nodes[active_node_id.0]
     }
 
-    pub fn focusable_node_id(&self, target: FocusId) -> Option<DispatchNodeId> {
-        self.focusable_node_ids.get(&target).copied()
+    pub(crate) fn focusable_node_id(&self, target: FocusId) -> Option<DispatchNodeId> {
+        self.focusable_node_ids
+            .get(&target)
+            .and_then(|nodes| nodes.last().copied())
     }
 
-    pub fn root_node_id(&self) -> DispatchNodeId {
-        debug_assert!(!self.nodes.is_empty());
-        DispatchNodeId(0)
+    /// Returns whether `focus_id` belongs to `subtree_root` or any of its descendants.
+    pub(crate) fn focus_is_within(&self, focus_id: FocusId, subtree_root: DispatchNodeId) -> bool {
+        let Some(nodes) = self.focusable_node_ids.get(&focus_id) else {
+            return false;
+        };
+        for &start in nodes {
+            let mut current = Some(start);
+            while let Some(node_id) = current {
+                if node_id == subtree_root {
+                    return true;
+                }
+                current = self.nodes.get(node_id.0).and_then(|node| node.parent);
+            }
+        }
+        false
     }
 
-    pub fn active_node_id(&self) -> Option<DispatchNodeId> {
+    pub(crate) fn root_node_id(&self) -> Option<DispatchNodeId> {
+        self.root_node
+    }
+
+    pub(crate) fn active_node_id(&self) -> Option<DispatchNodeId> {
         self.node_stack.last().copied()
+    }
+}
+
+impl DispatchNode {
+    fn clear_paint_state(&mut self) {
+        self.key_listeners.clear();
+        self.action_listeners.clear();
+        self.modifiers_changed_listeners.clear();
+        self.context = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::TestBackgroundExecutorExt as _;
+    use crate::window::PENDING_INPUT_TIMEOUT;
     use crate::{
-        AppContext, DispatchResult, Element, ElementId, GlobalElementId, InspectorElementId,
-        Keystroke, LayoutId, Style,
+        AppContext, Element, ElementId, GlobalElementId, InspectorElementId, Keystroke, LayoutId,
+        Style,
+        key_dispatch::{DispatchResult, DispatchTree},
     };
     use core::panic;
     use smallvec::SmallVec;
@@ -774,11 +840,10 @@ mod tests {
     };
 
     use crate::{
-        Action, ActionRegistry, App, Bounds, Context, DispatchEventResult, DispatchPhase,
-        DispatchTree, Entity, FocusHandle, InputHandler, InputPreference, IntoElement, KeyBinding,
-        KeyContext, KeyDownEvent, Keymap, Modifiers, Pixels, PlatformInput, PlatformWindow, Point,
-        Render, Subscription, TestAppContext, UTF16Selection, Unbind, VisualContext,
-        VisualTestContext, Window,
+        Action, App, Bounds, Context, DispatchEventResult, DispatchPhase, Entity, FocusHandle,
+        InputHandler, InputPreference, IntoElement, KeyBinding, KeyContext, KeyDownEvent, Keymap,
+        Modifiers, Pixels, PlatformInput, PlatformWindow, Point, Render, Subscription,
+        TestAppContext, UTF16Selection, Unbind, VisualTestContext, Window, action::ActionRegistry,
     };
 
     actions!(dispatch_test, [TestAction, SecondaryTestAction]);
@@ -986,12 +1051,12 @@ mod tests {
     fn setup_pending_input_test(
         cx: &mut TestAppContext,
         bindings: impl IntoIterator<Item = KeyBinding>,
-    ) -> (&mut VisualTestContext, Rc<Cell<usize>>, Rc<Cell<usize>>) {
+    ) -> (VisualTestContext, Rc<Cell<usize>>, Rc<Cell<usize>>) {
         cx.update(|cx| cx.bind_keys(bindings));
 
         let action_count = Rc::new(Cell::new(0));
         let secondary_action_count = Rc::new(Cell::new(0));
-        let (view, cx) = cx.add_window_view(|_, cx| PendingInputTestView {
+        let (view, mut cx) = cx.add_window_view(|_, cx| PendingInputTestView {
             focus_handle: cx.focus_handle(),
             action_count: action_count.clone(),
             secondary_action_count: secondary_action_count.clone(),
@@ -1001,6 +1066,7 @@ mod tests {
             window.focus(&focus_handle, cx);
             window.activate_window();
         });
+        cx.run_until_parked();
 
         (cx, action_count, secondary_action_count)
     }
@@ -1042,7 +1108,7 @@ mod tests {
 
     fn setup_pending_input_timeout_test(
         cx: &mut TestAppContext,
-    ) -> (&mut VisualTestContext, Rc<Cell<usize>>, Rc<Cell<usize>>) {
+    ) -> (VisualTestContext, Rc<Cell<usize>>, Rc<Cell<usize>>) {
         setup_pending_input_test(
             cx,
             [
@@ -1053,8 +1119,8 @@ mod tests {
         )
     }
 
-    fn query_prefers_ime_for_printable_keys(cx: &mut VisualTestContext) -> Option<bool> {
-        let mut platform_window = cx.test_window(cx.window_handle());
+    fn query_prefers_ime_for_printable_keys(cx: &VisualTestContext) -> Option<bool> {
+        let mut platform_window = cx.platform_window();
         let mut input_handler = platform_window.take_input_handler()?;
         let prefers_ime = input_handler.query_prefers_ime_for_printable_keys();
         platform_window.set_input_handler(input_handler);
@@ -1063,9 +1129,9 @@ mod tests {
 
     fn setup_altgr_test(
         cx: &mut TestAppContext,
-    ) -> (Entity<PendingTextInputTestView>, &mut VisualTestContext) {
-        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
-        test.update_in(cx, |test, window, cx| {
+    ) -> (Entity<PendingTextInputTestView>, VisualTestContext) {
+        let (test, mut cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        test.update_in(&mut cx, |test, window, cx| {
             window.focus(&test.focus_handle, cx);
             window.activate_window();
             cx.bind_keys([KeyBinding::new("ctrl-alt-a", TestAction, Some("Terminal"))]);
@@ -1270,7 +1336,7 @@ mod tests {
         tree.set_key_context(KeyContext::parse("ContextB").unwrap());
         tree.pop_node();
 
-        let dispatch_path = tree.dispatch_path(node_id);
+        let dispatch_path = tree.dispatch_path(Some(node_id));
         let result = dispatch(&mut tree, SmallVec::new(), "space", &dispatch_path);
 
         assert_eq!(result.pending.len(), 1);
@@ -1432,7 +1498,7 @@ mod tests {
             cx.bind_keys([KeyBinding::new("ctrl-d h", TestAction, None)]);
         });
 
-        let (test, cx) = cx.add_window_view(|_, cx| CustomElement::new(cx));
+        let (test, ref mut cx) = cx.add_window_view(|_, cx| CustomElement::new(cx));
         let focus_handle = test.update(cx, |test, _| test.focus_handle.clone());
 
         let pending_input_changed_count = Rc::new(RefCell::new(0usize));
@@ -1476,9 +1542,10 @@ mod tests {
             let count_after_focus_change = *pending_input_changed_count.borrow();
             assert!(count_after_focus_change > *count_after_pending_for_assertion.borrow());
         });
+        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(
-            cx.test_window(cx.window_handle())
-                .text_input_state_changes(),
+            cx.platform_window().text_input_state_changes(),
             [
                 crate::TextInputStateChange::FocusGained,
                 crate::TextInputStateChange::FocusLost,
@@ -1524,7 +1591,7 @@ mod tests {
 
     #[crate::test]
     fn test_standalone_modifier_dispatch(cx: &mut TestAppContext) {
-        let (cx, action_count, _) =
+        let (ref mut cx, action_count, _) =
             setup_pending_input_test(cx, [KeyBinding::new("shift", TestAction, Some("Terminal"))]);
         let intercepted_keystrokes = Rc::new(RefCell::new(Vec::new()));
         let should_consume = Rc::new(Cell::new(true));
@@ -1584,7 +1651,7 @@ mod tests {
 
     #[crate::test]
     fn test_unbound_standalone_modifier_observation(cx: &mut TestAppContext) {
-        let (cx, _, _) = setup_pending_input_test(cx, []);
+        let (ref mut cx, _, _) = setup_pending_input_test(cx, []);
         let terminal_context = terminal_context();
         let (observed_keystrokes, _observer) = capture_observed_keystrokes(cx);
 
@@ -1647,7 +1714,7 @@ mod tests {
         });
         let consume = Rc::new(Cell::new(true));
         let releases = Rc::new(Cell::new(0));
-        let (view, cx) = cx.add_window_view(|_, cx| ModifierListenerTestView {
+        let (view, ref mut cx) = cx.add_window_view(|_, cx| ModifierListenerTestView {
             focus_handle: cx.focus_handle(),
             consume: consume.clone(),
             releases: releases.clone(),
@@ -1657,6 +1724,7 @@ mod tests {
             window.focus(&focus_handle, cx);
             window.activate_window();
         });
+        cx.run_until_parked();
         let (observed_keystrokes, _observer) = capture_observed_keystrokes(cx);
 
         simulate_modifier_tap(cx, Modifiers::shift());
@@ -1678,7 +1746,7 @@ mod tests {
 
     #[crate::test]
     fn test_pending_modifier_observed_when_binding_resolves(cx: &mut TestAppContext) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_test(
+        let (ref mut cx, action_count, secondary_action_count) = setup_pending_input_test(
             cx,
             [
                 KeyBinding::new("shift", TestAction, Some("Terminal")),
@@ -1691,7 +1759,7 @@ mod tests {
         assert!(observed_keystrokes.borrow().is_empty());
         assert_eq!(action_count.get(), 0);
 
-        cx.executor().advance_clock(crate::PENDING_INPUT_TIMEOUT);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
         cx.run_until_parked();
         assert_eq!(action_count.get(), 1);
         assert_eq!(
@@ -1721,7 +1789,7 @@ mod tests {
 
     #[crate::test]
     fn test_combined_shortcut_has_no_standalone_modifier(cx: &mut TestAppContext) {
-        let (cx, action_count, _) = setup_pending_input_test(
+        let (ref mut cx, action_count, _) = setup_pending_input_test(
             cx,
             [
                 KeyBinding::new("shift", TestAction, Some("Terminal")),
@@ -1764,8 +1832,196 @@ mod tests {
     }
 
     #[crate::test]
+    fn test_pointer_and_capslock_input_cancel_pending_modifier_tap(cx: &mut TestAppContext) {
+        let (ref mut cx, action_count, _) =
+            setup_pending_input_test(cx, [KeyBinding::new("shift", TestAction, Some("Terminal"))]);
+        let (observed_keystrokes, _observer) = capture_observed_keystrokes(cx);
+
+        // MouseDown while Shift is held cancels the pending modifier tap.
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.simulate_mouse_down(
+            crate::point(crate::px(10.0), crate::px(10.0)),
+            crate::MouseButton::Left,
+            Modifiers::shift(),
+        );
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_eq!(action_count.get(), 0);
+        assert!(observed_keystrokes.borrow().is_empty());
+
+        // Scroll while Shift is held cancels the pending modifier tap.
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.simulate_event(crate::ScrollEvent {
+            modifiers: Modifiers::shift(),
+            ..Default::default()
+        });
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_eq!(action_count.get(), 0);
+        assert!(observed_keystrokes.borrow().is_empty());
+
+        // Toggling Caps Lock while Shift is held cancels the pending modifier tap.
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.simulate_event(crate::ModifiersChangedEvent {
+            modifiers: Modifiers::shift(),
+            capslock: crate::Capslock { on: true },
+        });
+        cx.simulate_event(crate::ModifiersChangedEvent {
+            modifiers: Modifiers::none(),
+            capslock: crate::Capslock { on: true },
+        });
+        assert_eq!(action_count.get(), 0);
+        assert!(observed_keystrokes.borrow().is_empty());
+
+        // A clean Shift tap afterwards still synthesizes a standalone keystroke.
+        cx.simulate_event(crate::ModifiersChangedEvent {
+            modifiers: Modifiers::shift(),
+            capslock: crate::Capslock { on: true },
+        });
+        cx.simulate_event(crate::ModifiersChangedEvent {
+            modifiers: Modifiers::none(),
+            capslock: crate::Capslock { on: true },
+        });
+        assert_eq!(action_count.get(), 1);
+        assert_eq!(
+            observed_keystrokes.borrow().as_slice(),
+            &[ObservedKeystroke {
+                keystroke: Keystroke::parse("shift").expect("valid modifier"),
+                action_name: Some(TestAction.name()),
+                context_stack: vec![terminal_context()],
+            }]
+        );
+    }
+
+    #[crate::test]
+    fn test_drag_motion_cancels_modifier_tap_but_passive_motion_does_not(cx: &mut TestAppContext) {
+        let (mut cx, action_count, _) =
+            setup_pending_input_test(cx, [KeyBinding::new("shift", TestAction, Some("Terminal"))]);
+        let start = crate::point(crate::px(10.), crate::px(10.));
+        let end = crate::point(crate::px(30.), crate::px(30.));
+        cx.simulate_mouse_down(start, crate::MouseButton::Left, Modifiers::none());
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.simulate_mouse_move(end, crate::MouseButton::Left, Modifiers::shift());
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_eq!(action_count.get(), 0);
+        assert!(!cx.update(|window, _| window.last_input_was_keyboard()));
+        cx.simulate_mouse_up(end, crate::MouseButton::Left, Modifiers::none());
+
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.simulate_mouse_move(start, None, Modifiers::shift());
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_eq!(action_count.get(), 1);
+    }
+
+    #[crate::test]
+    fn test_external_drag_and_drop_cancel_modifier_taps(cx: &mut TestAppContext) {
+        let (mut cx, action_count, _) =
+            setup_pending_input_test(cx, [KeyBinding::new("shift", TestAction, Some("Terminal"))]);
+        let position = crate::point(crate::px(10.), crate::px(10.));
+        cx.simulate_event(crate::FileDropEvent::Entered {
+            position,
+            paths: crate::ExternalPaths(smallvec::smallvec!["file.txt".into()]),
+        });
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.simulate_event(crate::FileDropEvent::Pending { position });
+        cx.simulate_modifiers_change(Modifiers::none());
+        let after_motion = action_count.get();
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.simulate_event(crate::FileDropEvent::Submit { position });
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_eq!((after_motion, action_count.get()), (0, 0));
+        assert!(!cx.update(|window, _| window.last_input_was_keyboard()));
+    }
+
+    #[crate::test]
+    fn test_capslock_change_and_modifier_press_in_one_event(cx: &mut TestAppContext) {
+        let (mut cx, action_count, _) =
+            setup_pending_input_test(cx, [KeyBinding::new("shift", TestAction, Some("Terminal"))]);
+        cx.simulate_event(crate::ModifiersChangedEvent {
+            modifiers: Modifiers::shift(),
+            capslock: crate::Capslock { on: true },
+        });
+        cx.simulate_capslock_change(true);
+        assert_eq!(action_count.get(), 0);
+    }
+
+    #[crate::test]
+    fn test_inactive_window_and_activation_change_cancel_pending_modifier_tap(
+        cx: &mut TestAppContext,
+    ) {
+        let (ref mut cx, action_count, _) =
+            setup_pending_input_test(cx, [KeyBinding::new("shift", TestAction, Some("Terminal"))]);
+        let (observed_keystrokes, _observer) = capture_observed_keystrokes(cx);
+
+        // Losing and regaining activation while Shift is held resets pending modifier state.
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.deactivate_window();
+        assert!(!cx.update(|window, _| window.is_window_active()));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.is_window_active()));
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_eq!(action_count.get(), 0);
+        assert!(observed_keystrokes.borrow().is_empty());
+
+        // Modifier changes while inactive never synthesize a standalone tap.
+        cx.deactivate_window();
+        assert!(!cx.update(|window, _| window.is_window_active()));
+        simulate_modifier_tap(cx, Modifiers::shift());
+        assert_eq!(action_count.get(), 0);
+        assert!(observed_keystrokes.borrow().is_empty());
+
+        // Holding Shift while inactive, then activating and releasing Shift, does not synthesize a tap.
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_eq!(action_count.get(), 0);
+        assert!(observed_keystrokes.borrow().is_empty());
+
+        // Once active again, a standalone Shift tap dispatches normally.
+        simulate_modifier_tap(cx, Modifiers::shift());
+        assert_eq!(action_count.get(), 1);
+        assert_eq!(
+            observed_keystrokes.borrow().as_slice(),
+            &[ObservedKeystroke {
+                keystroke: Keystroke::parse("shift").expect("valid modifier"),
+                action_name: Some(TestAction.name()),
+                context_stack: vec![terminal_context()],
+            }]
+        );
+    }
+
+    #[crate::test]
+    fn test_standalone_modifier_tap_switches_input_modality_to_keyboard(cx: &mut TestAppContext) {
+        let (mut cx, action_count, _) =
+            setup_pending_input_test(cx, [KeyBinding::new("shift", TestAction, Some("Terminal"))]);
+
+        cx.simulate_click(
+            crate::point(crate::px(10.0), crate::px(10.0)),
+            Modifiers::none(),
+        );
+        assert!(!cx.update(|window, _| window.last_input_was_keyboard()));
+
+        // Cancelled modifier input keeps pointer modality.
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.simulate_event(crate::ScrollEvent {
+            modifiers: Modifiers::shift(),
+            ..Default::default()
+        });
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert!(!cx.update(|window, _| window.last_input_was_keyboard()));
+        assert_eq!(action_count.get(), 0);
+
+        // Pressing a modifier alone does not switch modality until release synthesizes the tap.
+        cx.simulate_modifiers_change(Modifiers::shift());
+        assert!(!cx.update(|window, _| window.last_input_was_keyboard()));
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert!(cx.update(|window, _| window.last_input_was_keyboard()));
+        assert_eq!(action_count.get(), 1);
+    }
+
+    #[crate::test]
     fn test_keystroke_input_preference(cx: &mut TestAppContext) {
-        let (test, cx) = setup_altgr_test(cx);
+        let (test, ref mut cx) = setup_altgr_test(cx);
         let intercepted_preferences = Rc::new(RefCell::new(Vec::new()));
         let observed_preferences = Rc::new(RefCell::new(Vec::new()));
         let _interceptor = cx.update(|_, cx| {
@@ -1825,7 +2081,7 @@ mod tests {
 
     #[crate::test]
     fn test_input_preference_rechecked_after_interception(cx: &mut TestAppContext) {
-        let (test, cx) = setup_altgr_test(cx);
+        let (test, ref mut cx) = setup_altgr_test(cx);
         let accepts_text_input = test.read_with(cx, |test, _| test.accepts_text_input.clone());
         let _interceptor = cx.update(|_, cx| {
             cx.intercept_keystrokes({
@@ -1875,7 +2131,7 @@ mod tests {
 
     #[crate::test]
     fn test_keystroke_interceptors_can_consume_preferred_character_input(cx: &mut TestAppContext) {
-        let (test, cx) = setup_altgr_test(cx);
+        let (test, ref mut cx) = setup_altgr_test(cx);
         let intercepted = Rc::new(Cell::new(false));
         let _interceptor = cx.update(|_, cx| {
             cx.intercept_keystrokes({
@@ -1896,7 +2152,7 @@ mod tests {
 
     #[crate::test]
     fn test_consumed_modifier_preserves_pending_input(cx: &mut TestAppContext) {
-        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        let (test, ref mut cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
         test.update_in(cx, |test, window, cx| {
             window.focus(&test.focus_handle, cx);
             window.activate_window();
@@ -1918,8 +2174,7 @@ mod tests {
             });
             test.update(cx, |test, _| test.text.borrow_mut().clear());
             cx.simulate_keystrokes("j");
-            cx.executor()
-                .advance_clock(crate::PENDING_INPUT_TIMEOUT / 2);
+            cx.executor().advance_clock(PENDING_INPUT_TIMEOUT / 2);
             cx.run_until_parked();
             let pending_keystrokes = cx.update(|window, _| {
                 window
@@ -1943,8 +2198,7 @@ mod tests {
             });
 
             // The unchanged timeout should replay `j` after its remaining half.
-            cx.executor()
-                .advance_clock(crate::PENDING_INPUT_TIMEOUT / 2);
+            cx.executor().advance_clock(PENDING_INPUT_TIMEOUT / 2);
             cx.run_until_parked();
             cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
             test.update(cx, |test, _| {
@@ -1959,7 +2213,7 @@ mod tests {
         cx.update(|cx| {
             cx.bind_keys([KeyBinding::new("j k", TestAction, Some("Terminal"))]);
         });
-        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        let (test, ref mut cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
         let focus_handle = test.update(cx, |test, _| test.focus_handle.clone());
         cx.update(|window, cx| {
             window.focus(&focus_handle, cx);
@@ -1978,7 +2232,7 @@ mod tests {
             assert_eq!(test.text.borrow().as_str(), "");
         });
 
-        cx.executor().advance_clock(crate::PENDING_INPUT_TIMEOUT);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
         cx.run_until_parked();
 
         cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
@@ -1990,7 +2244,8 @@ mod tests {
 
     #[crate::test]
     fn test_pending_input_timeout_dispatches_shorter_binding(cx: &mut TestAppContext) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
+        let (ref mut cx, action_count, secondary_action_count) =
+            setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
         cx.update(|window, _| {
             assert_eq!(
@@ -2004,15 +2259,14 @@ mod tests {
                     .pending_input()
                     .and_then(|pending_input| pending_input.timeout())
                     .map(|timeout| timeout.duration()),
-                Some(crate::PENDING_INPUT_TIMEOUT)
+                Some(PENDING_INPUT_TIMEOUT)
             );
         });
         assert_eq!(action_count.get(), 0);
 
         // Emulate a countdown indicator re-rendering the window while waiting for the timeout.
         for _ in 0..10 {
-            cx.executor()
-                .advance_clock(crate::PENDING_INPUT_TIMEOUT / 10);
+            cx.executor().advance_clock(PENDING_INPUT_TIMEOUT / 10);
             cx.update(|window, _| window.refresh());
             cx.run_until_parked();
         }
@@ -2024,11 +2278,11 @@ mod tests {
 
     #[crate::test]
     fn test_running_pending_input_timeout_resets_when_binding_advances(cx: &mut TestAppContext) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
+        let (ref mut cx, action_count, secondary_action_count) =
+            setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT * 4 / 5);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 4 / 5);
         cx.run_until_parked();
         cx.simulate_keystrokes("h");
         cx.run_until_parked();
@@ -2038,18 +2292,16 @@ mod tests {
             let timeout = pending_input.timeout().expect("pending input timeout");
             assert_eq!(pending_input.keystrokes().len(), 2);
             assert!(!timeout.is_paused());
-            assert_eq!(timeout.remaining(cx), crate::PENDING_INPUT_TIMEOUT);
+            assert_eq!(timeout.remaining(cx), PENDING_INPUT_TIMEOUT);
         });
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT / 5);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT / 5);
         cx.run_until_parked();
         cx.update(|window, _| assert!(window.has_pending_keystrokes()));
         assert_eq!(action_count.get(), 0);
         assert_eq!(secondary_action_count.get(), 0);
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT * 4 / 5);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 4 / 5);
         cx.run_until_parked();
         cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
         assert_eq!(action_count.get(), 0);
@@ -2058,7 +2310,7 @@ mod tests {
 
     #[crate::test]
     fn test_pending_input_timeout_starts_when_binding_becomes_ambiguous(cx: &mut TestAppContext) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_test(
+        let (ref mut cx, action_count, secondary_action_count) = setup_pending_input_test(
             cx,
             [
                 KeyBinding::new("ctrl-b h", SecondaryTestAction, Some("Terminal")),
@@ -2079,10 +2331,10 @@ mod tests {
             let pending_input = window.pending_input().expect("pending input");
             let timeout = pending_input.timeout().expect("pending input timeout");
             assert_eq!(pending_input.keystrokes().len(), 2);
-            assert_eq!(timeout.remaining(cx), crate::PENDING_INPUT_TIMEOUT);
+            assert_eq!(timeout.remaining(cx), PENDING_INPUT_TIMEOUT);
         });
 
-        cx.executor().advance_clock(crate::PENDING_INPUT_TIMEOUT);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
         cx.run_until_parked();
         cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
         assert_eq!(action_count.get(), 0);
@@ -2093,7 +2345,7 @@ mod tests {
     fn test_invalid_continuation_while_timeout_paused_replays_pending_input(
         cx: &mut TestAppContext,
     ) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_test(
+        let (ref mut cx, action_count, secondary_action_count) = setup_pending_input_test(
             cx,
             [
                 KeyBinding::new("ctrl-b", TestAction, Some("Terminal")),
@@ -2118,7 +2370,7 @@ mod tests {
         drop(pause_owner);
         cx.update(|_, _| {});
         cx.run_until_parked();
-        cx.executor().advance_clock(crate::PENDING_INPUT_TIMEOUT);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
         cx.run_until_parked();
 
         cx.update(|window, _| assert!(window.pending_input_is_none()));
@@ -2128,11 +2380,11 @@ mod tests {
 
     #[crate::test]
     fn test_pending_input_timeout_pauses_and_resumes(cx: &mut TestAppContext) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
+        let (ref mut cx, action_count, secondary_action_count) =
+            setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT * 7 / 10);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 7 / 10);
         cx.run_until_parked();
 
         let pause_owner = cx.update(|_, cx| cx.new(|_| PendingInputTimeoutPauseOwner));
@@ -2149,11 +2401,10 @@ mod tests {
                 .and_then(|pending_input| pending_input.timeout())
                 .expect("pending input timeout");
             assert!(timeout.is_paused());
-            assert_eq!(timeout.remaining(cx), crate::PENDING_INPUT_TIMEOUT * 3 / 10);
+            assert_eq!(timeout.remaining(cx), PENDING_INPUT_TIMEOUT * 3 / 10);
         });
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT * 2);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 2);
         cx.run_until_parked();
         cx.update(|window, _| assert!(window.has_pending_keystrokes()));
         assert_eq!(action_count.get(), 0);
@@ -2168,11 +2419,10 @@ mod tests {
                 .and_then(|pending_input| pending_input.timeout())
                 .expect("pending input timeout");
             assert!(!timeout.is_paused());
-            assert_eq!(timeout.remaining(cx), crate::PENDING_INPUT_TIMEOUT * 3 / 10);
+            assert_eq!(timeout.remaining(cx), PENDING_INPUT_TIMEOUT * 3 / 10);
         });
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT * 3 / 10);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 3 / 10);
         cx.run_until_parked();
 
         cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
@@ -2182,11 +2432,11 @@ mod tests {
 
     #[crate::test]
     fn test_pending_input_timeout_resumes_when_owner_is_released(cx: &mut TestAppContext) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
+        let (ref mut cx, action_count, secondary_action_count) =
+            setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT * 7 / 10);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 7 / 10);
         cx.run_until_parked();
 
         let pause_owner = cx.update(|_, cx| cx.new(|_| PendingInputTimeoutPauseOwner));
@@ -2204,11 +2454,10 @@ mod tests {
                 .and_then(|pending_input| pending_input.timeout())
                 .expect("pending input timeout");
             assert!(!timeout.is_paused());
-            assert_eq!(timeout.remaining(cx), crate::PENDING_INPUT_TIMEOUT * 3 / 10);
+            assert_eq!(timeout.remaining(cx), PENDING_INPUT_TIMEOUT * 3 / 10);
         });
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT * 3 / 10);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 3 / 10);
         cx.run_until_parked();
 
         cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
@@ -2218,10 +2467,10 @@ mod tests {
 
     #[crate::test]
     fn test_pending_input_timeout_resets_when_binding_advances(cx: &mut TestAppContext) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
+        let (ref mut cx, action_count, secondary_action_count) =
+            setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT / 2);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT / 2);
         cx.run_until_parked();
         let pause_owner = cx.update(|_, cx| cx.new(|_| PendingInputTimeoutPauseOwner));
         cx.update(|window, cx| {
@@ -2233,7 +2482,7 @@ mod tests {
                 .pending_input()
                 .and_then(|pending_input| pending_input.timeout())
                 .expect("pending input timeout");
-            assert_eq!(timeout.remaining(cx), crate::PENDING_INPUT_TIMEOUT / 2);
+            assert_eq!(timeout.remaining(cx), PENDING_INPUT_TIMEOUT / 2);
         });
 
         cx.simulate_keystrokes("h");
@@ -2243,11 +2492,10 @@ mod tests {
             let timeout = pending_input.timeout().expect("pending input timeout");
             assert_eq!(pending_input.keystrokes().len(), 2);
             assert!(timeout.is_paused());
-            assert_eq!(timeout.remaining(cx), crate::PENDING_INPUT_TIMEOUT);
+            assert_eq!(timeout.remaining(cx), PENDING_INPUT_TIMEOUT);
         });
 
-        cx.executor()
-            .advance_clock(crate::PENDING_INPUT_TIMEOUT * 2);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT * 2);
         cx.run_until_parked();
         cx.update(|window, _| assert!(window.has_pending_keystrokes()));
         assert_eq!(action_count.get(), 0);
@@ -2257,7 +2505,7 @@ mod tests {
             assert!(window.set_pending_input_timeout_paused(&pause_owner, false, cx));
         });
         cx.run_until_parked();
-        cx.executor().advance_clock(crate::PENDING_INPUT_TIMEOUT);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
         cx.run_until_parked();
 
         cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
@@ -2267,7 +2515,8 @@ mod tests {
 
     #[crate::test]
     fn test_clearing_pending_input_invalidates_timeout_pause(cx: &mut TestAppContext) {
-        let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
+        let (ref mut cx, action_count, secondary_action_count) =
+            setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
         let pause_owner = cx.update(|_, cx| cx.new(|_| PendingInputTimeoutPauseOwner));
         cx.update(|window, cx| {
@@ -2279,12 +2528,111 @@ mod tests {
         drop(pause_owner);
         cx.update(|_, _| {});
         cx.run_until_parked();
-        cx.executor().advance_clock(crate::PENDING_INPUT_TIMEOUT);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
         cx.run_until_parked();
 
         cx.update(|window, _| assert!(window.pending_input_is_none()));
         assert_eq!(action_count.get(), 0);
         assert_eq!(secondary_action_count.get(), 0);
+    }
+
+    #[crate::test]
+    fn text_input_hides_cursor_until_mouse_motion(cx: &mut TestAppContext) {
+        use crate::{CursorHideMode, point, px};
+
+        let (test, ref mut cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        test.update_in(cx, |test, window, cx| {
+            window.focus(&test.focus_handle, cx);
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        cx.run_frame();
+        let mut platform = cx.platform_window();
+        let mut handler = platform.take_input_handler().unwrap();
+        handler.replace_and_mark_text_in_range(None, "", None);
+        handler.replace_text_in_range(None, "");
+        assert!(cx.update(|_, cx| cx.is_cursor_visible()));
+
+        handler.replace_and_mark_text_in_range(None, "ni", Some(2..2));
+        platform.set_input_handler(handler);
+        assert!(!cx.update(|_, cx| cx.is_cursor_visible()));
+        test.update(cx, |test, _| assert_eq!(test.text.take(), "ni"));
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());
+        assert!(cx.update(|_, cx| cx.is_cursor_visible()));
+
+        let mut handler = platform.take_input_handler().unwrap();
+        handler.commit_text_on_pointer_press("ni");
+        test.update(cx, |test, _| assert_eq!(test.text.take(), "ni"));
+        assert!(cx.update(|_, cx| cx.is_cursor_visible()));
+        cx.update(|_, cx| cx.set_cursor_hide_mode(CursorHideMode::OnTyping));
+        handler.replace_text_in_range(None, "你");
+        platform.set_input_handler(handler);
+        assert!(!cx.update(|_, cx| cx.is_cursor_visible()));
+        cx.update(|window, cx| {
+            window.dispatch_mouse_move(point(px(20.), px(20.)), cx);
+            assert!(!cx.is_cursor_visible());
+        });
+        cx.simulate_mouse_move(point(px(20.), px(20.)), None, Modifiers::default());
+        cx.update(|_, cx| {
+            assert!(cx.is_cursor_visible());
+            cx.set_cursor_hide_mode(CursorHideMode::Never);
+        });
+        let mut handler = platform.take_input_handler().unwrap();
+        handler.replace_and_mark_text_in_range(None, "a", None);
+        handler.replace_text_in_range(None, "b");
+        platform.set_input_handler(handler);
+        assert!(cx.update(|_, cx| cx.is_cursor_visible()));
+        test.update(cx, |test, _| assert_eq!(test.text.take(), "你ab"));
+    }
+
+    #[crate::test]
+    fn test_ime_shortcut_candidates(cx: &mut TestAppContext) {
+        let (test, ref mut cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        test.update_in(cx, |test, window, cx| {
+            window.focus(&test.focus_handle, cx);
+            window.activate_window();
+            cx.bind_keys([
+                KeyBinding::new("alt-z", TestAction, Some("Terminal")),
+                KeyBinding::new("alt-shift-l", TestAction, Some("Terminal")),
+                KeyBinding::new("alt-o x", TestAction, Some("Terminal")),
+                KeyBinding::new("alt-a", TestAction, Some("Editor")),
+                KeyBinding::new("j", TestAction, Some("Terminal")),
+            ]);
+        });
+
+        cx.run_until_parked();
+        cx.run_frame();
+        let mut platform = cx.platform_window();
+        for (key, character) in [
+            ("alt-z", "Ω"),
+            ("alt-shift-l", "Ò"),
+            ("alt-o", "ø"),
+            ("alt-a", "å"),
+            ("j", "j"),
+        ] {
+            let mut keystroke = Keystroke::parse(key).unwrap();
+            keystroke.key_char = Some(character.into());
+            let mut handler = platform.take_input_handler().unwrap();
+            let ime_first = handler.query_prefers_ime_for_keystroke(&keystroke);
+            if ime_first {
+                handler.replace_text_in_range(None, character);
+            }
+            platform.set_input_handler(handler);
+            if !ime_first {
+                assert!(
+                    platform.simulate_input(PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke,
+                        is_held: false,
+                        prefer_character_input: false,
+                    }))
+                );
+            }
+        }
+        test.update(cx, |test, _| {
+            // The platform selected all five candidates, including the unmodified `j`.
+            assert_eq!(test.action_count.get(), 3);
+            assert_eq!(test.text.borrow().as_str(), "øå");
+        });
     }
 
     #[crate::test]
@@ -2294,35 +2642,37 @@ mod tests {
             cx.bind_keys([KeyBinding::new("ctrl-b h", TestAction, Some("Terminal"))]);
             cx.bind_keys([KeyBinding::new("ctrl-x k", TestAction, Some("Terminal"))]);
         });
-        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        let (test, ref mut cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
         let focus_handle = test.update(cx, |test, _| test.focus_handle.clone());
         cx.update(|window, cx| {
             window.focus(&focus_handle, cx);
             window.activate_window();
         });
 
+        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(query_prefers_ime_for_printable_keys(cx), Some(true));
         cx.simulate_keystrokes("ctrl-x");
         cx.update(|window, _| assert!(window.has_pending_keystrokes()));
         assert_eq!(query_prefers_ime_for_printable_keys(cx), Some(false));
 
         let prefers_ime_after_blur = {
-            let mut platform_window = cx.test_window(cx.window_handle());
-            let mut input_handler = platform_window.take_input_handler();
+            let mut platform_window = cx.platform_window();
+            let mut input_handler = platform_window.take_input_handler().unwrap();
             cx.update(|window, cx| {
                 window.blur(cx);
                 assert!(!window.has_pending_keystrokes());
                 assert!(window.pending_input_is_none());
             });
-            let prefers_ime = input_handler
-                .as_mut()
-                .map(|input_handler| input_handler.query_prefers_ime_for_printable_keys());
-            if let Some(input_handler) = input_handler {
-                platform_window.set_input_handler(input_handler);
-            }
+            // Until the next paint the platform can still have the old handler.
+            // It must not commit an Option character into the field that lost focus.
+            let option_key = Keystroke::parse("alt-z->Ω").unwrap();
+            assert!(!input_handler.query_prefers_ime_for_keystroke(&option_key));
+            let prefers_ime = input_handler.query_prefers_ime_for_printable_keys();
+            platform_window.set_input_handler(input_handler);
             prefers_ime
         };
-        assert_eq!(prefers_ime_after_blur, Some(true));
+        assert!(prefers_ime_after_blur);
         cx.update(|window, cx| window.focus(&focus_handle, cx));
 
         cx.simulate_keystrokes("ctrl-x");

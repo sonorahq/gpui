@@ -1,4 +1,5 @@
 use gpui_util::collections::FxHashMap;
+use std::rc::Rc;
 
 use crate::{KeybindingKeystroke, Keystroke};
 
@@ -8,6 +9,11 @@ pub trait PlatformKeyboardLayout {
     fn id(&self) -> &str;
     /// Get the keyboard layout display name
     fn name(&self) -> &str;
+
+    /// Builds the key mapper GPUI caches for the lifetime of this layout.
+    fn mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
+        Rc::new(DummyKeyboardMapper)
+    }
 }
 
 /// A trait for platform-specific keyboard mappings

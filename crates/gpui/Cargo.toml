@@ -1,56 +1,64 @@
 [package]
 name = "gpui"
-version = "0.3.0"
+version.workspace = true
 edition.workspace = true
-description = "Zed's GPU-accelerated UI framework"
+description = "A GPU-accelerated UI framework for Rust"
 repository.workspace = true
-publish = true
+publish.workspace = true
 license = "Apache-2.0"
-homepage = "https://gpui.rs"
+homepage.workspace = true
 readme = "README.md"
-keywords = ["desktop", "gui", "immediate"]
+keywords = ["gui", "ui", "desktop", "gpu", "cross-platform"]
 categories = ["gui"]
+# The examples load this at runtime; it is most of the packaged size.
+exclude = ["examples/image/black-cat-typing.gif"]
+# Links no native library. `links` lets `build.rs` pass this crate's source
+# directory to `gpui_renderer_metal`'s build script as `DEP_GPUI_ROOT`.
+links = "gpui"
 
 
 [lints]
 workspace = true
 
 [features]
-default = ["font-kit", "wayland", "x11", "windows-manifest"]
+default = ["font-kit", "wayland", "x11", "image"]
+image = [
+    "dep:image", "image/bmp", "image/dds", "image/exr", "image/ff",
+    "image/gif", "image/hdr", "image/ico", "image/jpeg", "image/png",
+    "image/pnm", "image/qoi", "image/rayon", "image/tga", "image/tiff",
+    "image/webp", "resvg/raster-images",
+]
 test-support = [
+    "headless-renderer",
     "bench_metrics?/test-support",
+    "gpui_scheduler/test-support",
     "http_client/test-support",
     "wayland",
     "x11",
     "proptest",
+    "dep:env_logger",
     "dep:futures-concurrency",
     "dep:postage",
-    "dep:web-time",
 ]
-bench-support = ["profiler", "dep:criterion", "dep:bench_metrics"]
+bench-support = ["headless-renderer", "profiler", "dep:criterion", "dep:bench_metrics"]
 # Preserve the published feature name while consumers migrate to `bench-support`.
 bench = ["bench-support"]
 inspector = ["gpui_macros/inspector"]
 # Tracks every entity handle so tests can assert nothing leaked. Also enabled
 # by setting `GPUI_LEAK_DETECTION` when building; see `build.rs`.
 leak-detection = []
+# `PlatformHeadlessRenderer`, which renderer tests and benchmarks draw scenes with.
+headless-renderer = []
 font-kit = []
 wayland = []
-x11 = [
-    "scap?/x11",
-]
-screen-capture = [
-    "scap",
-    "windows-capture",
-]
-windows-manifest = ["dep:embed-resource"]
+x11 = []
 profiler = ["dep:hdrhistogram"]
 stacker = ["dep:stacksafe"]
 hot-reload = [
+    "dep:async-io",
     "dep:async-tungstenite",
     "dep:dioxus-cli-config",
     "dep:dioxus-devtools-types",
-    "dep:smol",
     "dep:subsecond",
 ]
 
@@ -67,14 +75,16 @@ bitflags.workspace = true
 bench_metrics = { workspace = true, optional = true }
 criterion = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["add", "add_assign", "mul", "mul_assign", "not"] }
+env_logger = { workspace = true, optional = true }
 etagere.workspace = true
 futures.workspace = true
 futures-concurrency = { workspace = true, optional = true }
 gpui_macros.workspace = true
 gpui_shared_string.workspace = true
+hashlink.workspace = true
 http_client.workspace = true
 icu_segmenter.workspace = true
-image.workspace = true
+image = { workspace = true, optional = true }
 inventory.workspace = true
 itertools.workspace = true
 jiff.workspace = true
@@ -87,16 +97,15 @@ proptest = { workspace = true, optional = true }
 profiling.workspace = true
 rand = { workspace = true, features = ["small_rng", "thread_rng"] }
 raw-window-handle.workspace = true
-regex = { workspace = true, default-features = true }
 refineable.workspace = true
 gpui_scheduler.workspace = true
 resvg.workspace = true
 usvg.workspace = true
-ttf-parser = "0.25"
 schemars = { workspace = true, features = ["derive"] }
 seahash = "4.1"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
 slotmap.workspace = true
 smallvec.workspace = true
 stacksafe = { workspace = true, optional = true }
@@ -121,7 +130,6 @@ spin.workspace = true
 tiny-skia-path = "0.12"
 url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
-web-time = { workspace = true, optional = true }
 heapless.workspace = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
@@ -131,13 +139,14 @@ async-channel.workspace = true
 async-channel = { workspace = true, features = ["std"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+blocking.workspace = true
 pollster.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "ios"))'.dependencies]
+async-io = { workspace = true, optional = true }
 async-tungstenite = { workspace = true, optional = true }
 dioxus-cli-config = { version = "=0.7.10", optional = true }
 dioxus-devtools-types = { version = "=0.7.10", optional = true }
-smol = { workspace = true, optional = true }
 subsecond = { version = "=0.7.10", optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
@@ -156,9 +165,6 @@ log.workspace = true
 objc2 = { workspace = true, optional = true }
 objc2-metal = { version = "0.3", optional = true }
 
-[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))'.dependencies]
-scap = { workspace = true, optional = true }
-
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc.workspace = true
 
@@ -170,9 +176,6 @@ windows = { workspace = true, features = [
     "Win32_System_RemoteDesktop",
     "Win32_System_WindowsProgramming",
 ] }
-# Not used directly. scap requires windows-capture ^1.3.6, but 1.5.0 breaks scap's
-# build, so cap it until scap moves to windows-capture 2.x.
-windows-capture = { version = ">=1.3.6, <1.5", optional = true }
 
 
 [dev-dependencies]
@@ -180,31 +183,34 @@ backtrace.workspace = true
 env_logger.workspace = true
 futures-concurrency.workspace = true
 postage = { workspace = true, features = ["blocking"] }
-web-time.workspace = true
-gpui_platform = { path = "../../crates/gpui_platform", default-features = false , package = "gpui_platform", features = ["font-kit", "wayland", "x11"] }
-gpui_util = { path = "../../crates/gpui_util", package = "gpui_util" }
+gpui_platform = { workspace = true, features = ["font-kit", "wayland", "x11"] }
+gpui_util.workspace = true
 lyon_extra = "1.1.0"
 naga = { workspace = true, features = ["wgsl-in", "msl-out", "hlsl-out"] }
 rand = { workspace = true, default-features = true }
-gpui_scheduler = { path = "../../crates/gpui_scheduler", package = "gpui_scheduler", features = ["test-support"] }
+static_assertions = "1.1"
+gpui_scheduler = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
-http_client = { path = "../../crates/http_client", package = "gpui_http_client", features = ["test-support"] }
+http_client = { workspace = true, features = ["test-support"] }
+libtest-mimic = "0.8.2"
 proptest.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2.workspace = true
 
-[build-dependencies]
-embed-resource = { version = "3.0", optional = true }
 
 [package.metadata.cargo-shear]
 ignored = [
     "getrandom",
     "objc2",
     "objc2-metal",
-    "windows-capture",
 ]
+
+[[test]]
+name = "test_platform"
+path = "tests/test_platform/main.rs"
+harness = false
 
 [[example]]
 name = "native_view"
