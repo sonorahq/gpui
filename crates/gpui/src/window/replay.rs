@@ -122,16 +122,26 @@ impl Window {
                     if let Some(movement) = movement {
                         window.apply_movement(recording.record, movement);
                     }
-                    recording.cache_key = cache_key;
+                    // What it drew is still placed as it was rendered, which is what the next move
+                    // has to be measured from.
+                    let unrounded = recording.cache_key.unrounded.take();
+                    recording.cache_key = ViewCacheKey {
+                        unrounded,
+                        ..cache_key
+                    };
                     let focus_left = window.prepaint_islands(&islands, cx);
                     if window.a11y.is_active()
                         && let Some(a11y) = &recording.a11y
                     {
                         let shift = window.rendered_frame.records.shift(recording.record);
-                        window.a11y.replay_prepaint(a11y, shift);
+                        window.a11y.replay_prepaint(a11y, shift, window.focus);
                     }
+                    let focused = window.rendered_frame.focus;
                     window.reuse_prepaint_record(recording.record);
-                    if focus_left {
+                    if focus_left.is_some()
+                        && focused.is_none()
+                        && window.rendered_frame.focus == focus_left
+                    {
                         window.rendered_frame.focus = None;
                     }
                     cx.replay_accessed_entities(&recording.accessed_entities);
@@ -222,7 +232,7 @@ impl Window {
                         if window.a11y.is_active()
                             && let Some(a11y) = &recording.a11y
                         {
-                            window.a11y.replay_paint(a11y);
+                            window.a11y.replay_paint(a11y, window.focus);
                         }
                         window.reuse_paint_record(
                             recording.record,
@@ -254,10 +264,14 @@ impl Window {
         let stands = was.bounds == key.bounds
             && was.content_mask == key.content_mask
             && !self.rendered_frame.records.is_moved(recording.record);
-        match stands {
-            true => Some(self.movable_clip.map(|_| Movement::NONE)),
-            false => None,
+        if !stands {
+            return None;
         }
+        if self.movable_clip.is_none() {
+            return Some(None);
+        }
+        self.hovers_alike_in_place(recording.record)
+            .then_some(Some(Movement::NONE))
     }
 
     /// Lays out and prepaints what a cached view rendered. Laid out in place of the view's own

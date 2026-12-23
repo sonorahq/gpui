@@ -744,11 +744,12 @@ impl DispatchTree {
         focus_path
     }
 
-    /// The views `view_id` is drawn in, itself first, up to the first one `ends` answers true for.
+    /// The views `view_id` is drawn in, itself first, up to the first one drawn at a node `ends`
+    /// answers true for.
     pub(crate) fn view_path_reversed(
         &self,
         view_id: EntityId,
-        ends: impl Fn(EntityId) -> bool,
+        ends: impl Fn(DispatchNodeId) -> bool,
     ) -> impl Iterator<Item = EntityId> {
         self.view_node_ids
             .get(&view_id)
@@ -756,13 +757,19 @@ impl DispatchTree {
             .flat_map(|nodes| nodes.iter().copied())
             .flat_map(move |node_id| {
                 let mut ended = false;
-                std::iter::successors(Some(self.node(node_id)), |node| {
-                    Some(self.node(node.parent?))
-                })
-                .filter_map(|node| node.view_id)
-                .take_while(|&view| !std::mem::replace(&mut ended, ends(view)))
-                .collect::<SmallVec<[EntityId; 8]>>()
+                std::iter::successors(Some(node_id), |&node_id| self.node(node_id).parent)
+                    .filter_map(|node_id| Some((node_id, self.node(node_id).view_id?)))
+                    .take_while(|&(node_id, _)| !std::mem::replace(&mut ended, ends(node_id)))
+                    .map(|(_, view)| view)
+                    .collect::<SmallVec<[EntityId; 8]>>()
             })
+    }
+
+    /// The nodes `view_id` is drawn at.
+    pub(crate) fn view_nodes(&self, view_id: EntityId) -> &[DispatchNodeId] {
+        self.view_node_ids
+            .get(&view_id)
+            .map_or(&[], |nodes| nodes.as_slice())
     }
 
     pub(crate) fn node(&self, node_id: DispatchNodeId) -> &DispatchNode {

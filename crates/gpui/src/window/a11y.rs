@@ -389,7 +389,6 @@ impl A11y {
     ///
     /// Must only be called once per frame.
     pub(crate) fn set_focus(&mut self, node_id: NodeId) {
-        self.calls.push(A11yCall::Focus(node_id));
         // A focused node must have been registered as focusable this frame.
         if !self.focus_ids.contains_key(&node_id) {
             if cfg!(debug_assertions) {

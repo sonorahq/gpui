@@ -149,11 +149,12 @@ impl Saved {
 }
 
 impl Islands {
-    /// Whether a notify of `view` stops there, since it can be drawn without the views around it.
-    pub(super) fn contain(&self, view: EntityId) -> bool {
+    /// Whether a notify of the view drawn at `node` stops there, since it can be drawn without the
+    /// views around it. The same view may stand elsewhere in the window as no island.
+    pub(super) fn stand_at(&self, node: DispatchNodeId) -> bool {
         self.drawn
             .values()
-            .any(|island| island.view.entity_id() == view)
+            .any(|island| island.prepaint.dispatch_node == Some(node))
     }
 
     /// Forgets the islands the frame left out and what it prepainted without painting.
@@ -261,9 +262,13 @@ impl Window {
     }
 
     /// Renders and prepaints `islands` where they stand among records the frame is about to
-    /// reuse. Answers whether focus left one of them, which the reuse cannot tell.
-    pub(super) fn prepaint_islands(&mut self, islands: &[GlobalElementId], cx: &mut App) -> bool {
-        let mut focus_left = false;
+    /// reuse. Answers the focus that left one of them, which the reuse cannot tell.
+    pub(super) fn prepaint_islands(
+        &mut self,
+        islands: &[GlobalElementId],
+        cx: &mut App,
+    ) -> Option<FocusId> {
+        let mut focus_left = None;
         for id in islands {
             let Some(island) = self.islands.drawn.get(id) else {
                 continue;
@@ -283,7 +288,7 @@ impl Window {
                 island: Some(view.clone()),
                 ..CachedViewOptions::default()
             };
-            let had_focus = self.focus.is_some_and(|focus| {
+            let had_focus = self.focus.filter(|&focus| {
                 let frame = &self.rendered_frame;
                 frame
                     .records
@@ -307,7 +312,9 @@ impl Window {
             self.rendered_frame.records.splice_prepaint(old);
             saved.restore(self);
             self.rendered_frame.active_deferred_draws.truncate(deferred);
-            focus_left |= had_focus && self.rendered_frame.focus.is_none();
+            if self.rendered_frame.focus.is_none() {
+                focus_left = focus_left.or(had_focus);
+            }
             if let Some(island) = self.islands.drawn.get_mut(id) {
                 island.paint = paint;
                 island.accessed_entities = accessed_entities;
@@ -367,11 +374,12 @@ impl Window {
     /// Has the island `view` render this frame, as if it had been notified before the frame
     /// began, and answers whether it will. Call it while drawing, from the view that decides
     /// what the island draws, before the cached views around the island are prepainted. It
-    /// answers false, and does nothing, for a view the last frame did not draw as an island,
-    /// whose cached view around it then has to render. See
+    /// answers false, and does nothing, for a view the last frame did not draw as an island
+    /// wherever it drew it, and the cached views around it then have to render. See
     /// [`ViewElement::island`](crate::ViewElement::island).
     pub fn redraw_island_now(&mut self, view: EntityId) -> bool {
-        let contained = self.islands.contain(view);
+        let nodes = self.rendered_frame.dispatch_tree.view_nodes(view);
+        let contained = !nodes.is_empty() && nodes.iter().all(|&node| self.islands.stand_at(node));
         if contained {
             self.dirty_views.insert(view);
         }

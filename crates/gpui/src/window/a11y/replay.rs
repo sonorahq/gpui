@@ -2,7 +2,8 @@
 //!
 //! The tree is built anew each frame, so a view that does not render keeps its share of it. The
 //! nodes its elements finished are added again under the node now on top of the stack, moved along
-//! when the view moved, and its focus calls and action listeners are made again.
+//! when the view moved, and its action listeners are attached again. Focus may have moved since, so
+//! it is reported for whichever node holds it now.
 
 #[cfg(debug_assertions)]
 use super::debug;
@@ -18,7 +19,6 @@ pub(crate) type SharedActionListener = Rc<RefCell<A11yActionListener>>;
 #[derive(Clone)]
 pub(super) enum A11yCall {
     Focusable(NodeId, FocusId),
-    Focus(NodeId),
     /// A claim of the active descendant, with the nodes around the one that claims it.
     ActiveDescendant(NodeId, SmallVec<[NodeId; 16]>),
     Listen(NodeId, Action, SharedActionListener),
@@ -100,7 +100,12 @@ impl A11y {
     }
 
     /// Adds again what a reused view added as it prepainted, its nodes moved by `shift`.
-    pub(crate) fn replay_prepaint(&mut self, recording: &A11yRecording, shift: Option<&Shift>) {
+    pub(crate) fn replay_prepaint(
+        &mut self,
+        recording: &A11yRecording,
+        shift: Option<&Shift>,
+        focused: Option<FocusId>,
+    ) {
         for recorded in &recording.nodes {
             if !self.nodes.can_push(recorded.id) {
                 continue;
@@ -135,19 +140,23 @@ impl A11y {
                 parent.push_child(root);
             }
         }
-        self.replay_calls(&recording.prepaint_calls);
+        self.replay_calls(&recording.prepaint_calls, focused);
     }
 
     /// Makes the calls again that a reused view made as it painted.
-    pub(crate) fn replay_paint(&mut self, recording: &A11yRecording) {
-        self.replay_calls(&recording.paint_calls);
+    pub(crate) fn replay_paint(&mut self, recording: &A11yRecording, focused: Option<FocusId>) {
+        self.replay_calls(&recording.paint_calls, focused);
     }
 
-    fn replay_calls(&mut self, calls: &[A11yCall]) {
+    fn replay_calls(&mut self, calls: &[A11yCall], focused: Option<FocusId>) {
         for call in calls {
             match call {
-                A11yCall::Focusable(node, focus) => self.set_focusable(*node, *focus),
-                A11yCall::Focus(node) => self.set_focus(*node),
+                A11yCall::Focusable(node, focus) => {
+                    self.set_focusable(*node, *focus);
+                    if focused == Some(*focus) {
+                        self.set_focus(*node);
+                    }
+                }
                 A11yCall::ActiveDescendant(node, around) => {
                     self.claim_active_descendant(*node, around.clone());
                 }

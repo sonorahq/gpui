@@ -2659,7 +2659,7 @@ impl Window {
         self.dirty_views.extend(
             self.rendered_frame
                 .dispatch_tree
-                .view_path_reversed(view_id, |view| self.islands.contain(view)),
+                .view_path_reversed(view_id, |node| self.islands.stand_at(node)),
         );
     }
 
@@ -4631,7 +4631,7 @@ impl Window {
                     if self.a11y.is_active()
                         && let Some(recording) = &deferred_draw.a11y
                     {
-                        self.a11y.replay_prepaint(recording, None);
+                        self.a11y.replay_prepaint(recording, None, self.focus);
                     }
                     self.rendered_frame.records.mark_used(record_id);
                     self.attach_reused_prepaint_subtree(record_id, Some(parent_node));
@@ -4716,7 +4716,7 @@ impl Window {
                 if self.a11y.is_active()
                     && let Some(recording) = &deferred_draw.a11y
                 {
-                    self.a11y.replay_paint(recording);
+                    self.a11y.replay_paint(recording, self.focus);
                 }
                 deferred_draw.prepaint_layouts = prepaint_layouts;
                 deferred_draw.paint_layouts = paint_layouts;
@@ -6398,7 +6398,7 @@ impl Window {
 
         // A hitbox answers only where the window shows it, never in the overscan past its edges,
         // which a pointer dragged out of the window could otherwise reach.
-        let visible = Bounds::new(Point::default(), self.viewport_size);
+        let visible = self.visible_bounds();
         let own_mask = self.content_mask();
         let content_mask = ContentMask {
             bounds: self.clip_around(own_mask).bounds.intersect(&visible),
@@ -13547,6 +13547,194 @@ mod tests {
             cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
             crate::red().into()
         );
+    }
+
+    #[gpui::test]
+    fn a_view_drawn_as_an_island_and_as_no_island_updates_in_both_places(cx: &mut TestAppContext) {
+        let color = Rc::new(Cell::new(crate::blue()));
+        let leaf_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
+        let (_, ref mut cx) = cx.add_window_view({
+            let (color, leaf_holder) = (color.clone(), leaf_holder.clone());
+            move |_, cx| {
+                let leaf = fn_view(cx, move |_, _| {
+                    div().size(px(20.)).bg(color.get()).into_any_element()
+                });
+                *leaf_holder.borrow_mut() = Some(leaf.clone());
+                let around_island = fn_view(cx, {
+                    let leaf = leaf.clone();
+                    move |_, _| {
+                        let style = crate::StyleRefinement::default().size(px(20.));
+                        let island = leaf.clone().cached(style).island();
+                        div().size(px(30.)).child(island).into_any_element()
+                    }
+                });
+                let around_leaf = fn_view(cx, move |_, _| {
+                    div()
+                        .size(px(30.))
+                        .child(cached_box(&leaf, 20.))
+                        .into_any_element()
+                });
+                FnView(Box::new(move |_, _| {
+                    div()
+                        .child(cached_box(&around_island, 30.))
+                        .child(cached_box(&around_leaf, 30.))
+                        .into_any_element()
+                }))
+            }
+        });
+        cx.run_frame();
+
+        color.set(crate::red());
+        let leaf = leaf_holder.borrow().clone().unwrap();
+        leaf.update(cx, |_, cx| cx.notify());
+        cx.run_frame();
+        let shown = cx.update(|window, _| {
+            let quads = window.rendered_frame.scene.quads.iter();
+            quads.map(|quad| quad.background).collect::<Vec<_>>()
+        });
+        assert_eq!(shown, vec![crate::red().into(); 2]);
+    }
+
+    #[gpui::test]
+    fn an_island_hands_focus_to_the_cached_view_around_it(cx: &mut TestAppContext) {
+        let hand_over = Rc::new(Cell::new(false));
+        let holder: Rc<RefCell<Option<(crate::Entity<FnView>, [FocusHandle; 2])>>> = Rc::default();
+        let (_, ref mut cx) = cx.add_window_view({
+            let (hand_over, holder) = (hand_over.clone(), holder.clone());
+            move |_, cx| {
+                let handles = [cx.focus_handle(), cx.focus_handle()];
+                let [inside, outside] = handles.clone();
+                let isle = fn_view(cx, {
+                    let outside = outside.clone();
+                    move |window, cx| {
+                        if hand_over.get() {
+                            window.focus(&outside, cx);
+                        }
+                        div().size(px(20.)).track_focus(&inside).into_any_element()
+                    }
+                });
+                *holder.borrow_mut() = Some((isle.clone(), handles));
+                let panel = fn_view(cx, move |_, _| {
+                    let style = crate::StyleRefinement::default().size(px(20.));
+                    div()
+                        .size(px(40.))
+                        .child(isle.clone().cached(style).island())
+                        .child(div().size(px(10.)).track_focus(&outside))
+                        .into_any_element()
+                });
+                FnView(Box::new(move |_, _| cached_box(&panel, 40.)))
+            }
+        });
+        let (isle, [inside, outside]) = holder.borrow().clone().unwrap();
+        cx.update(|window, cx| window.focus(&inside, cx));
+        cx.run_frame();
+        cx.update(|window, _| assert_eq!(window.rendered_frame.focus, Some(inside.id)));
+
+        hand_over.set(true);
+        isle.update(cx, |_, cx| cx.notify());
+        cx.run_frame();
+        cx.update(|window, _| assert_eq!(window.rendered_frame.focus, Some(outside.id)));
+    }
+
+    #[gpui::test]
+    fn a_reused_view_reports_no_focus_it_lost_during_the_frame(cx: &mut TestAppContext) {
+        let take = Rc::new(Cell::new(false));
+        let holder: Rc<RefCell<Option<(crate::Entity<FnView>, [FocusHandle; 2])>>> = Rc::default();
+        let (_, ref mut cx) = cx.add_window_view({
+            let (take, holder) = (take.clone(), holder.clone());
+            move |_, cx| {
+                let handles = [cx.focus_handle(), cx.focus_handle()];
+                let [first, second] = handles.clone();
+                let button = |id: &'static str, handle: &FocusHandle| {
+                    div()
+                        .id(id)
+                        .size(px(20.))
+                        .role(accesskit::Role::Button)
+                        .aria_label(id)
+                        .track_focus(handle)
+                        .into_any_element()
+                };
+                let taker = fn_view(cx, move |window, cx| {
+                    if take.get() {
+                        window.focus(&first, cx);
+                    }
+                    button("taker", &first)
+                });
+                let loser = fn_view(cx, move |_, _| button("loser", &second));
+                *holder.borrow_mut() = Some((taker.clone(), handles));
+                FnView(Box::new(move |_, _| {
+                    div()
+                        .child(cached_box(&taker, 20.))
+                        .child(cached_box(&loser, 20.))
+                        .into_any_element()
+                }))
+            }
+        });
+        let (taker, [_, second]) = holder.borrow().clone().unwrap();
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.focus(&second, cx);
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+
+        take.set(true);
+        taker.update(cx, |_, cx| cx.notify());
+        cx.run_frame();
+        let focused = cx.update(|window, _| {
+            let update = window.last_a11y_tree_update().unwrap();
+            let node = update.nodes.iter().find(|(id, _)| *id == update.focus);
+            node.and_then(|(_, node)| node.label().map(str::to_string))
+        });
+        assert_eq!(focused.as_deref(), Some("taker"));
+    }
+
+    #[gpui::test]
+    fn a_cached_view_in_a_movable_one_hovers_once_the_clip_uncovers_it(cx: &mut TestAppContext) {
+        let shown = Rc::new(Cell::new(20.));
+        let row_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
+        let (root, ref mut cx) = cx.add_window_view({
+            let (shown, row_holder) = (shown.clone(), row_holder.clone());
+            move |_, cx| {
+                let leaf = fn_view(cx, |_, _| {
+                    div()
+                        .id("leaf")
+                        .size(px(40.))
+                        .bg(crate::red())
+                        .hover(|style| style.bg(crate::blue()))
+                        .into_any_element()
+                });
+                let row = fn_view(cx, move |_, _| {
+                    div()
+                        .size(px(40.))
+                        .child(cached_box(&leaf, 40.))
+                        .into_any_element()
+                });
+                *row_holder.borrow_mut() = Some(row.clone());
+                FnView(Box::new(move |_, _| {
+                    let style = crate::StyleRefinement::default().size(px(40.)).flex_none();
+                    div()
+                        .w(px(40.))
+                        .h(px(shown.get()))
+                        .overflow_hidden()
+                        .child(row.clone().cached(style).movable())
+                        .into_any_element()
+                }))
+            }
+        });
+        cx.simulate_mouse_move(point(px(10.), px(30.)), None, crate::Modifiers::default());
+        cx.run_frame();
+        let color = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| window.rendered_frame.scene.quads[0].background)
+        };
+        assert_eq!(color(cx), crate::red().into());
+
+        shown.set(40.);
+        let row = row_holder.borrow().clone().unwrap();
+        row.update(cx, |_, cx| cx.notify());
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_frame();
+        assert_eq!(color(cx), crate::blue().into());
     }
 
     #[gpui::test]

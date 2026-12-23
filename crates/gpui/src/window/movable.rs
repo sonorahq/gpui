@@ -155,12 +155,13 @@ impl FrameRecords {
     }
 
     /// Whether the pointer lies in the same hitboxes of the record once it moves by `offset`
-    /// under `clip`, so nothing in it hovers differently.
+    /// under `clip` in a window showing `visible`, so nothing in it hovers differently.
     fn hovers_alike(
         &self,
         id: FrameRecordId,
         offset: Point<Pixels>,
         clip: &ContentMask<Pixels>,
+        visible: Bounds<Pixels>,
         pointer: Point<Pixels>,
     ) -> bool {
         let Some(record) = self.records.get(id) else {
@@ -168,13 +169,13 @@ impl FrameRecords {
         };
         let alike = record.hitboxes.iter().all(|hitbox| {
             let was = hitbox.visible_bounds().contains(&pointer);
-            let (bounds, mask) = hitbox.moved(offset, clip);
+            let (bounds, mask) = hitbox.moved(offset, clip, visible);
             was == bounds.intersect(&mask.bounds).contains(&pointer)
         });
         alike
             && record.prepaint_children.iter().all(|child| {
                 let clip = self.child_clip(child.record, offset, clip);
-                self.hovers_alike(child.record, offset, &clip, pointer)
+                self.hovers_alike(child.record, offset, &clip, visible, pointer)
             })
     }
 
@@ -201,13 +202,14 @@ impl FrameRecords {
         offset: Point<Pixels>,
         device_offset: Point<ScaledPixels>,
         clip: ContentMask<Pixels>,
+        visible: Bounds<Pixels>,
         clips: &mut SmallVec<[(FrameRecordId, ContentMask<Pixels>); 4]>,
     ) {
         let Some(record) = self.records.get_mut(id) else {
             return;
         };
         for hitbox in &mut record.hitboxes {
-            let (bounds, content_mask) = hitbox.moved(offset, &clip);
+            let (bounds, content_mask) = hitbox.moved(offset, &clip, visible);
             hitbox.own_mask = moved_mask(hitbox.own_mask, offset);
             hitbox.bounds = bounds;
             hitbox.content_mask = content_mask;
@@ -219,7 +221,7 @@ impl FrameRecords {
             .collect();
         for child in children {
             let clip = self.child_clip(child, offset, &clip);
-            self.move_record(child, offset, device_offset, clip, clips);
+            self.move_record(child, offset, device_offset, clip, visible, clips);
         }
         if let Some(placed) = self.placed.get_mut(id) {
             if let Some((_, bounds)) = &mut placed.view {
@@ -281,10 +283,14 @@ impl Hitbox {
         &self,
         offset: Point<Pixels>,
         clip: &ContentMask<Pixels>,
+        visible: Bounds<Pixels>,
     ) -> (Bounds<Pixels>, ContentMask<Pixels>) {
+        let mask = moved_mask(self.own_mask, offset).intersect(clip);
         (
             Bounds::new(self.bounds.origin + offset, self.bounds.size),
-            moved_mask(self.own_mask, offset).intersect(clip),
+            ContentMask {
+                bounds: mask.bounds.intersect(&visible),
+            },
         )
     }
 }
@@ -371,17 +377,21 @@ impl Window {
         record: FrameRecordId,
         to: Point<Pixels>,
     ) -> Option<Movement> {
-        let (_, stands) = self.rendered_frame.records.placed.get(record)?.view?;
-        let from = stands.origin;
+        let placed = self.rendered_frame.records.placed.get(record)?;
+        let from = placed.view?.1.origin;
+        let rendered = from - placed.shift.logical;
+        let shifted = placed.shift.device;
         let clip = self.clip_around(self.content_mask());
         let logical = to - from;
-        let device = to.scale(self.scale_factor) - from.scale(self.scale_factor);
+        // Measured from where it rendered, or steps too short to paint would add up unseen.
+        let device = to.scale(self.scale_factor) - rendered.scale(self.scale_factor);
         let whole = device.map(|along| ScaledPixels(along.0.round()));
         let off = device - whole;
+        let whole = whole - shifted;
         if off.x.0.abs() > 1e-2 || off.y.0.abs() > 1e-2 {
             return None;
         }
-        let pointer = self.mouse_position;
+        let (pointer, visible) = (self.mouse_position, self.visible_bounds());
         let overscan = self.backdrops.overscan();
         let edges = WindowEdges {
             ends: [self.viewport_size.width, self.viewport_size.height]
@@ -393,17 +403,36 @@ impl Window {
             return None;
         }
         records
-            .hovers_alike(record, logical, &clip, pointer)
+            .hovers_alike(record, logical, &clip, visible, pointer)
             .then_some(Movement {
                 logical,
                 device: whole,
             })
     }
 
+    /// Whether the pointer lies in the same hitboxes of `record` under the mask that is around it
+    /// now, when it stays where it is.
+    pub(super) fn hovers_alike_in_place(&self, record: FrameRecordId) -> bool {
+        let clip = self.clip_around(self.content_mask());
+        self.rendered_frame.records.hovers_alike(
+            record,
+            Point::default(),
+            &clip,
+            self.visible_bounds(),
+            self.mouse_position,
+        )
+    }
+
+    /// The part of the window that answers the pointer, without the overscan past its edges.
+    pub(super) fn visible_bounds(&self) -> Bounds<Pixels> {
+        Bounds::new(Point::default(), self.viewport_size)
+    }
+
     /// Stands `record` where `movement` takes it, under the mask around it there.
     pub(super) fn apply_movement(&mut self, record: FrameRecordId, movement: Movement) {
         let mask = self.content_mask();
         let clip = self.clip_around(mask);
+        let visible = self.visible_bounds();
         let records = &mut self.rendered_frame.records;
         if movement.logical == Point::default()
             && records
@@ -414,7 +443,14 @@ impl Window {
             return;
         }
         let mut clips = SmallVec::new();
-        records.move_record(record, movement.logical, movement.device, clip, &mut clips);
+        records.move_record(
+            record,
+            movement.logical,
+            movement.device,
+            clip,
+            visible,
+            &mut clips,
+        );
         if let Some(placed) = records.placed.get_mut(record) {
             placed.mask = mask;
         }

@@ -1849,12 +1849,13 @@ mod tests {
         };
         let drawn = |cx: &mut TestAppContext| -> Vec<String> {
             cx.update_window(window.into(), |_, window, _| {
-                window
-                    .rendered_frame
+                let frame = &window.rendered_frame;
+                frame
                     .scene
                     .quads
                     .iter()
                     .map(|quad| format!("{:?} {:?}", quad.bounds, quad.content_mask))
+                    .chain(hitboxes(frame))
                     .collect()
             })
             .expect("the window is open")
