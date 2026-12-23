@@ -31,7 +31,7 @@ pub use entity::TestEntityExt;
 pub use executor::TestBackgroundExecutorExt;
 #[cfg(not(target_family = "wasm"))]
 pub use executor::TestForegroundExecutorExt;
-#[cfg(target_os = "macos")]
+#[cfg(not(target_family = "wasm"))]
 pub(crate) use executor::wait_for;
 
 use crate::{Entity, Subscription, TestAppContext, calculate_seeds};

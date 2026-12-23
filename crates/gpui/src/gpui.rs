@@ -132,7 +132,7 @@ pub use app::LeakDetectorSnapshot;
 pub use app::SystemWindowTab;
 #[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 pub use app::SystemWindowTabController;
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 pub use app::VisualTestAppContext;
 pub use app::{
     AnyDrag, AnyEntity, AnyTooltip, AnyWeakEntity, App, AppAccessError, Application,
@@ -255,7 +255,7 @@ pub use platform::HeadlessRendererFactory;
 pub use platform::PlatformHeadlessRenderer;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use platform::ThreadedDispatcher;
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 pub use platform::VisualTestPlatform;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use platform::WindowingModes;

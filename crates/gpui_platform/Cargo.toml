@@ -32,7 +32,7 @@ headless-renderer = ["gpui/headless-renderer", "gpui_platform_macos/headless-ren
 inspector = ["gpui/inspector"]
 # `current_text_system`: the platform's real text system, built without a `Platform`.
 text-system = ["font-kit", "gpui_renderer_wgpu"]
-test-support = ["gpui/test-support", "gpui_platform_macos/test-support", "gpui_platform_windows/test-support", "gpui_renderer_wgpu/test-support", "headless-renderer", "text-system"]
+test-support = ["gpui/test-support", "gpui_platform_ios/test-support", "gpui_platform_linux/test-support", "gpui_platform_macos/test-support", "gpui_platform_windows/test-support", "gpui_renderer_wgpu/test-support", "headless-renderer", "text-system"]
 runtime_shaders = ["gpui_platform_macos/runtime_shaders", "gpui_platform_ios/runtime_shaders"]
 wayland = ["gpui_platform_linux/wayland"]
 x11 = ["gpui_platform_linux/x11"]
@@ -46,6 +46,12 @@ harness = false
 name = "lifecycle"
 path = "tests/lifecycle/main.rs"
 harness = false
+
+[[test]]
+name = "visual"
+path = "tests/visual/main.rs"
+harness = false
+required-features = ["test-support"]
 
 [[bench]]
 name = "atlas_upload"

@@ -20,7 +20,7 @@ doctest = false
 
 [features]
 default = ["wayland", "x11"]
-test-support = ["gpui/test-support"]
+test-support = ["gpui/test-support", "gpui_renderer_wgpu?/test-support"]
 wayland = [
     "dep:accesskit_unix",
     "gpui_renderer_wgpu",

@@ -351,6 +351,19 @@ impl LinuxPlatform {
         }
     }
 
+    /// Creates a platform that is already connected to the display server the process
+    /// environment names, for opening windows without calling `run`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the environment names no supported display server or it can't be reached.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn connected_for_visual_test() -> Self {
+        let platform = Self::new(WindowingModes::WAYLAND | WindowingModes::X11);
+        platform.connect_initially();
+        platform
+    }
+
     /// Connects in the initial mode, before the app finishes launching.
     ///
     /// # Panics

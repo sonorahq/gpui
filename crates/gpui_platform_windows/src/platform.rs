@@ -201,6 +201,16 @@ impl WindowsPlatform {
         Self::create(headless)
     }
 
+    /// Creates a platform for [`VisualTestAppContext`], with graphics already initialized so that
+    /// windows can open without calling [`Platform::run`].
+    #[cfg(feature = "test-support")]
+    pub fn connected_for_visual_test() -> Result<Self> {
+        let platform = Self::new(false)?;
+        check_can_show_windows(&GraphicalEnvironment::detect())?;
+        platform.attach_gpu()?;
+        Ok(platform)
+    }
+
     /// Runs the native message loop for hidden test windows without a GPU or vsync.
     #[cfg(test)]
     pub(crate) fn for_window_tests() -> Result<Self> {

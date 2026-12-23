@@ -128,7 +128,7 @@ impl TestForegroundExecutorExt for ForegroundExecutor {
     }
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(not(target_family = "wasm"))]
 pub(crate) async fn wait_for(
     executor: &BackgroundExecutor,
     timeout: Duration,

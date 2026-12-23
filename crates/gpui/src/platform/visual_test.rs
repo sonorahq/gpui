@@ -1,7 +1,7 @@
-//! Visual test platform combining native macOS rendering with deterministic scheduling.
+//! Visual test platform combining native windows and rendering with deterministic scheduling.
 //!
 //! This platform is used for visual tests that need:
-//! - Real rendering (e.g. Metal/compositor) for accurate screenshots
+//! - Real rendering with the platform's GPU backend for accurate screenshots
 //! - Deterministic task scheduling
 //! - Controllable time via `advance_clock`
 
@@ -13,6 +13,8 @@ use crate::{
 use anyhow::Result;
 use futures::channel::oneshot;
 use parking_lot::Mutex;
+#[cfg(target_os = "windows")]
+use smallvec::SmallVec;
 
 use std::{
     path::{Path, PathBuf},
@@ -20,22 +22,32 @@ use std::{
     sync::Arc,
 };
 
-/// A platform that combines native macOS rendering with deterministic scheduling.
+/// A platform that combines native windows and rendering with deterministic scheduling.
 ///
 /// This allows visual tests to:
-/// - Render real UI via Metal for accurate screenshots
+/// - Render real UI with the platform's GPU backend for accurate screenshots
 /// - Control task scheduling using the application's executors
 /// - Advance simulated time for testing time-based behaviors (tooltips, animations, etc.)
+///
+/// It never runs the native event loop. Windows receive only the native events the OS delivers
+/// while a call into it is in progress, and work the native platform defers to its own executor
+/// doesn't run.
 pub struct VisualTestPlatform {
     foreground_executor: ForegroundExecutor,
     quit_callback: super::test::QuitCallback,
     platform: Rc<dyn Platform>,
     clipboard: Mutex<Option<ClipboardItem>>,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    primary: Mutex<Option<ClipboardItem>>,
+    #[cfg(target_os = "macos")]
     find_pasteboard: Mutex<Option<ClipboardItem>>,
 }
 
 impl VisualTestPlatform {
     /// Creates a new VisualTestPlatform with the given random seed.
+    ///
+    /// `platform` must already be able to open windows, since this never calls its `run`. Use
+    /// `gpui_platform::visual_test_platform()`.
     ///
     /// The seed controls the test scheduler's execution order.
     pub fn new(platform: Rc<dyn Platform>, seed: u64) -> Self {
@@ -46,6 +58,9 @@ impl VisualTestPlatform {
             quit_callback: Default::default(),
             platform,
             clipboard: Mutex::new(None),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            primary: Mutex::new(None),
+            #[cfg(target_os = "macos")]
             find_pasteboard: Mutex::new(None),
         }
     }
@@ -76,13 +91,33 @@ impl Platform for VisualTestPlatform {
 
     fn activate(&self, _ignoring_other_apps: bool) {}
 
+    #[cfg(target_os = "macos")]
     fn set_activation_policy(&self, _policy: crate::ActivationPolicy) {}
 
+    #[cfg(target_os = "macos")]
     fn hide(&self) {}
 
+    #[cfg(target_os = "macos")]
     fn hide_other_apps(&self) {}
 
+    #[cfg(target_os = "macos")]
     fn unhide_other_apps(&self) {}
+
+    #[cfg(target_os = "windows")]
+    fn perform_dock_menu_action(&self, _action: usize) {}
+
+    #[cfg(target_os = "windows")]
+    fn update_jump_list(
+        &self,
+        _menus: Vec<crate::MenuItem>,
+        _entries: Vec<SmallVec<[PathBuf; 2]>>,
+    ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
+        Task::ready(Vec::new())
+    }
+
+    fn compositor_name(&self) -> &'static str {
+        self.platform.compositor_name()
+    }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         self.platform.displays()
@@ -193,6 +228,16 @@ impl Platform for VisualTestPlatform {
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
         *self.clipboard.lock() = Some(item);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn read_from_primary(&self) -> Option<ClipboardItem> {
+        self.primary.lock().clone()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn write_to_primary(&self, item: ClipboardItem) {
+        *self.primary.lock() = Some(item);
     }
 
     #[cfg(target_os = "macos")]

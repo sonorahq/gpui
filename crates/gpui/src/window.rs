@@ -3203,7 +3203,7 @@ impl Window {
     }
 
     /// Redraws pending changes before capturing the scene of an offscreen window.
-    #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn capture_screenshot(&mut self, cx: &mut App) -> anyhow::Result<crate::BgraImage> {
         self.draw_if_dirty(cx);
         self.render_to_image()

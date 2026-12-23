@@ -41,7 +41,7 @@ use http_client::{HttpClient, Url};
 use smallvec::SmallVec;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_context::*;
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 pub use visual_test_context::*;
 
 use crate::asset_cache::CachedLoad;
@@ -85,7 +85,7 @@ mod test_context;
 mod test_input;
 #[cfg(any(test, feature = "test-support"))]
 mod test_rendering;
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 mod visual_test_context;
 
 /// The duration for which native applications wait for futures returned from
