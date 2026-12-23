@@ -843,10 +843,15 @@ impl WindowResources {
         self.registry.register(&this)?;
         this.wake_vsync_if_shown();
 
-        // Both show the window in the state it was created in, while
-        // `SW_SHOWNOACTIVATE` would restore a maximized window.
         let show = if params.show && !params.focus {
+            // Keeps the state the window was created in, while
+            // `SW_SHOWNOACTIVATE` would restore a maximized window.
             SW_SHOWNA
+        } else if this.state.is_maximized() {
+            // For a process's first `SW_SHOW`, Windows uses the launcher's show
+            // command instead. Explorer passes `SW_SHOWNORMAL`, which would
+            // restore the window.
+            SW_SHOWMAXIMIZED
         } else {
             SW_SHOW
         };
@@ -4555,6 +4560,120 @@ mod tests {
                 assert_eq!(system_backdrop(previous, next), None);
             }
         }
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn maximized_window_stays_maximized_when_launched_from_the_shell() -> anyhow::Result<()> {
+        use gpui::{AppContext, Application, Empty, WindowBounds, WindowOptions};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::{os::windows::process::CommandExt, process::Command, rc::Rc};
+        use windows::{
+            Win32::{
+                Foundation::{GENERIC_ALL, HWND},
+                System::StationsAndDesktops::{
+                    CreateDesktopW, DESKTOP_CONTROL_FLAGS, SetThreadDesktop,
+                },
+                UI::WindowsAndMessaging::{
+                    IsWindowVisible, IsZoomed, PostQuitMessage, SW_SHOWNORMAL,
+                },
+            },
+            core::w,
+        };
+
+        const CHILD_ENV: &str = "GPUI_TEST_MAXIMIZED_SHELL_LAUNCH";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Only a process's first `ShowWindow` call uses the show command its
+            // launcher supplied, so open the window in a process of its own.
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "the test thread has nothing else to do while the child runs"
+            )]
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "window::tests::maximized_window_stays_maximized_when_launched_from_the_shell",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .show_window(SW_SHOWNORMAL.0 as u16)
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "child failed\nstdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return Ok(());
+        }
+
+        // Showing the window activates it. Use a separate desktop so it doesn't
+        // take activation from windows in tests that run at the same time.
+        // SAFETY: This thread has no windows yet, and the desktop handle stays
+        // open until the process exits.
+        unsafe {
+            let desktop = CreateDesktopW(
+                w!("gpui-test-maximized-shell-launch"),
+                None,
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                GENERIC_ALL.0,
+                None,
+            )?;
+            SetThreadDesktop(desktop)?;
+        }
+
+        let maximized = Rc::new(Cell::new(None));
+        let headless = Rc::new(Cell::new(false));
+        Application::with_platform(Rc::new(crate::WindowsPlatform::new(false)?)).run({
+            let maximized = maximized.clone();
+            let headless = headless.clone();
+            move |cx| {
+                if cx.graphical_environment().is_none() {
+                    headless.set(true);
+                    cx.quit();
+                    return;
+                }
+                let bounds = Bounds::centered(None, size(px(400.), px(300.)), cx);
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Maximized(bounds)),
+                    ..Default::default()
+                };
+                let hwnd = Rc::new(Cell::new(HWND::default()));
+                let window = cx.open_window(options, {
+                    let hwnd = hwnd.clone();
+                    move |window, cx| {
+                        let RawWindowHandle::Win32(handle) =
+                            HasWindowHandle::window_handle(window).unwrap().as_raw()
+                        else {
+                            unreachable!()
+                        };
+                        hwnd.set(HWND(handle.hwnd.get() as _));
+                        cx.new(|_| Empty)
+                    }
+                });
+                cx.spawn(async move |cx| {
+                    if window.await.is_ok() {
+                        let hwnd = hwnd.get();
+                        // SAFETY: The window stays open until the app quits.
+                        while !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(1))
+                                .await;
+                        }
+                        // SAFETY: As above.
+                        maximized.set(Some(unsafe { IsZoomed(hwnd) }.as_bool()));
+                    }
+                    // SAFETY: This is the test's own UI thread.
+                    unsafe { PostQuitMessage(0) };
+                })
+                .detach();
+            }
+        });
+        if !headless.get() {
+            assert!(maximized.take().expect("window did not open"));
+        }
+        Ok(())
     }
 
     #[test]
