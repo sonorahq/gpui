@@ -24,7 +24,7 @@ const MIN_THREADS: usize = 2;
 /// creating thread drains them via [`Self::run_until_idle`], since there is no
 /// platform run loop pumping them.
 ///
-/// Unlike [`gpui_scheduler::TestScheduler`], which runs everything on a
+/// Unlike `gpui_scheduler::TestScheduler`, which runs everything on a
 /// single thread with a virtual clock, work dispatched through this dispatcher
 /// executes with production concurrency.
 pub struct ThreadedDispatcher {

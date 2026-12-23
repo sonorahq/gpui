@@ -31,6 +31,7 @@ image = [
 test-support = [
     "headless-renderer",
     "bench_metrics?/test-support",
+    "gpui_scheduler/test-support",
     "http_client/test-support",
     "wayland",
     "x11",

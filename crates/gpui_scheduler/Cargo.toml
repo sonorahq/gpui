@@ -18,26 +18,35 @@ workspace = true
 path = "src/gpui_scheduler.rs"
 doctest = false
 
+[package.metadata.docs.rs]
+features = ["test-support"]
+
 [features]
-test-support = []
+# `TestScheduler`, `TestRuntime` and `TestClock`.
+test-support = ["dep:backtrace", "dep:blocking", "dep:rand"]
 #[deprecated(since = "0.4.0", note = "remove `wasm-threads` from gpui_scheduler features; it has no effect")]
 wasm-threads = []
 
 [dependencies]
 async-task.workspace = true
-backtrace.workspace = true
+backtrace = { workspace = true, optional = true }
 futures.workspace = true
 indexmap.workspace = true
 parking_lot.workspace = true
-rand.workspace = true
+rand = { workspace = true, optional = true }
 web-time.workspace = true
 
 [dev-dependencies]
+backtrace.workspace = true
 flume.workspace = true
+rand.workspace = true
 static_assertions = "1.1"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 spin.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+blocking = { workspace = true, optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 blocking.workspace = true

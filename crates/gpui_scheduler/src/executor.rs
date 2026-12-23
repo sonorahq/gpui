@@ -37,10 +37,11 @@ pub struct LocalExecutor {
 impl LocalExecutor {
     /// Routes local tasks through the scheduler's queue for an existing session.
     ///
-    /// Panics if `scheduler` is a [`TestScheduler`](crate::TestScheduler) that
-    /// was created on another thread, because it couldn't run or drop the tasks.
+    /// Panics if `scheduler` is a `TestScheduler` that was created on another
+    /// thread, because it couldn't run or drop the tasks.
     #[track_caller]
     pub fn for_session(scheduler: Arc<dyn Scheduler>, session_id: SessionId) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(test) = scheduler.as_test() {
             test.assert_can_create_local_executor();
         }
@@ -92,9 +93,9 @@ impl LocalExecutor {
         &self.scheduler
     }
 
-    /// Whether this executor runs on a [`TestScheduler`](crate::TestScheduler).
+    /// Whether this executor runs on a `TestScheduler`.
     pub fn is_test(&self) -> bool {
-        self.scheduler.as_test().is_some()
+        self.scheduler.is_test()
     }
 
     #[track_caller]
@@ -322,7 +323,7 @@ impl DedicatedBuilder {
         // A simulated session lives in the scheduler's own queue. Retaining
         // the scheduler there would form a cycle before the first poll.
         let weak = Arc::downgrade(&self.scheduler);
-        let scheduler = self.scheduler.as_test().is_none().then_some(self.scheduler);
+        let scheduler = (!self.scheduler.is_test()).then_some(self.scheduler);
         // The task outlives this executor, so submit it without tracking it.
         let session = &executor.session;
         let session_id = session.session_id;
@@ -378,7 +379,7 @@ impl BackgroundExecutor {
     /// Runs synchronous work through [`Scheduler::schedule_blocking`].
     /// Dropping the task cannot interrupt a closure that has started.
     ///
-    /// [`TestScheduler`](crate::TestScheduler) queues the closure on its own thread by default.
+    /// `TestScheduler` queues the closure on its own thread by default.
     /// A synchronous wait for another task or timer on that scheduler can deadlock.
     /// Await dependencies first, or opt into `TestScheduler::allow_blocking_threads`
     /// in native tests that require concurrency.
@@ -448,9 +449,9 @@ impl BackgroundExecutor {
         &self.scheduler
     }
 
-    /// Whether this executor runs on a [`TestScheduler`](crate::TestScheduler).
+    /// Whether this executor runs on a `TestScheduler`.
     pub fn is_test(&self) -> bool {
-        self.scheduler.as_test().is_some()
+        self.scheduler.is_test()
     }
 
     /// Spawn a closure on a fresh session pinned to its own [`LocalExecutor`].
@@ -519,6 +520,7 @@ struct DedicatedSession {
 
 enum PanicTarget {
     Awaiter,
+    #[cfg(any(test, feature = "test-support"))]
     TestScheduler,
 }
 
@@ -588,6 +590,7 @@ impl DedicatedExecutor {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn simulated(
         session_id: SessionId,
         dispatch: impl Fn(Runnable<RunnableMeta>) + Send + Sync + 'static,
@@ -629,8 +632,8 @@ impl DedicatedExecutor {
     /// run without the handle for as long as this executor exists. Awaiting a
     /// task that was cancelled by dropping the executor panics. Use
     /// [`Task::fallible`] to handle that. Worker panics propagate to the task's
-    /// awaiter. Under [`crate::TestScheduler`], panics unwind the
-    /// scheduler itself so assertions in detached tasks fail the test.
+    /// awaiter. Under `TestScheduler`, panics unwind the scheduler itself so
+    /// assertions in detached tasks fail the test.
     #[track_caller]
     pub fn spawn<F>(&self, future: F) -> Task<F::Output>
     where
@@ -683,6 +686,7 @@ impl DedicatedSession {
             .metadata(RunnableMeta::new_with_callers_location())
             .propagate_panic(match self.panic_target {
                 PanicTarget::Awaiter => true,
+                #[cfg(any(test, feature = "test-support"))]
                 PanicTarget::TestScheduler => false,
             })
             .spawn(

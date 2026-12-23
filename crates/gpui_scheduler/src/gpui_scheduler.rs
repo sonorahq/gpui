@@ -2,18 +2,24 @@
 
 mod clock;
 mod executor;
+#[cfg(any(test, feature = "test-support"))]
+mod test_clock;
+#[cfg(any(test, feature = "test-support"))]
 mod test_scheduler;
 #[cfg(test)]
 mod tests;
 
 pub use clock::*;
 pub use executor::*;
+#[cfg(any(test, feature = "test-support"))]
+pub use test_clock::*;
+#[cfg(any(test, feature = "test-support"))]
 pub use test_scheduler::*;
 
 static TEST_SCHEDULER_CREATED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Whether this process has created a [`TestScheduler`].
+/// Whether this process has created a `TestScheduler`.
 ///
 /// Test harnesses create one before the test body runs, and applications never
 /// do. Code with no executor at hand, such as expensive data-structure invariant
@@ -208,8 +214,19 @@ pub trait Scheduler: Send + Sync {
     /// Thread-backed schedulers delegate to [`DedicatedExecutor::start_thread`].
     fn start_dedicated_session(self: Arc<Self>, options: DedicatedOptions) -> DedicatedExecutor;
 
+    #[cfg(any(test, feature = "test-support"))]
     fn as_test(&self) -> Option<&TestScheduler> {
         None
+    }
+}
+
+impl dyn Scheduler {
+    /// Without `test-support`, there is no `TestScheduler` to run on.
+    pub(crate) fn is_test(&self) -> bool {
+        cfg_select! {
+            any(test, feature = "test-support") => self.as_test().is_some(),
+            _ => false,
+        }
     }
 }
 
