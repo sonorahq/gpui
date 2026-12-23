@@ -65,7 +65,7 @@ pub(crate) fn test(args: TokenStream, item: TokenStream) -> TokenStream {
 
             ::gpui::run_test_once(
                 __seed,
-                Box::new(move |scheduler| #test_ret_ty {
+                Box::new(move |runtime| #test_ret_ty {
                     #run_test_body
                 }),
             )

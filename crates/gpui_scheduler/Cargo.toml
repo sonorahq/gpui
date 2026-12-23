@@ -20,22 +20,24 @@ doctest = false
 
 [features]
 test-support = []
-# Enable when the platform creates dedicated sessions on web workers.
-#
-# `flume/spin` replaces flume's internal `std::sync::Mutex` with a spinlock:
-# a contended `std` lock parks with `Atomics.wait`, which the browser forbids
-# on the main thread, and the main thread sends on flume channels every time
-# it schedules work onto a dedicated thread.
-wasm-threads = ["flume/spin"]
+#[deprecated(since = "0.4.0", note = "remove `wasm-threads` from gpui_scheduler features; it has no effect")]
+wasm-threads = []
 
 [dependencies]
 async-task.workspace = true
 backtrace.workspace = true
-flume.workspace = true
 futures.workspace = true
+indexmap.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 web-time.workspace = true
+
+[dev-dependencies]
+flume.workspace = true
+static_assertions = "1.1"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+spin.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 blocking.workspace = true

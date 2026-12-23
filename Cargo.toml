@@ -65,7 +65,8 @@ ashpd = { version = "0.14", default-features = false, features = ["async-io", "i
 async-channel = { version = "2.5", default-features = false }
 async-io = "2.6"
 async-process = "2.6"
-async-task = "4.8.0"
+# For `WeakWaker`, until it is part of an async-task release.
+async-task = { git = "https://github.com/Veykril/async-task", rev = "e91a66cfe9fbdbebe189d86a30d7957cececdc71" }
 async-tungstenite = "0.33"
 backtrace = "0.3"
 bitflags = "2.6.0"
@@ -99,6 +100,7 @@ http = "1.1"
 http-body = "1.0"
 icu_segmenter = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 image = { version = "0.25.10", default-features = false }
+indexmap = "2.14"
 inventory = "0.3.19"
 itertools = "0.14.0"
 jiff = "1"

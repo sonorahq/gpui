@@ -1,9 +1,11 @@
 #![cfg(feature = "test-support")]
 
+use futures::{FutureExt as _, channel::oneshot};
 use gpui::{AppAccessError, AppContext as _, Empty, TestAppContext, WindowContext as _, px, size};
+use gpui_scheduler::TestRuntime;
 use std::{
     cell::{Cell, RefCell},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::Arc,
 };
 
@@ -125,4 +127,59 @@ fn renderer_creation_is_fallible_and_scoped_to_the_configured_app(cx: &TestAppCo
         .open_headless_window(window_size, |_, app| app.new(|_| Empty))
         .unwrap();
     assert!(cx.platform().window(window.into()).is_some());
+}
+
+/// Parks a task that holds an executor, and so the scheduler, and returns a
+/// handle to check whether it still exists.
+fn park_task(cx: &TestAppContext) -> (Weak<()>, oneshot::Sender<()>) {
+    let (wake, woken) = oneshot::channel::<()>();
+    let resource = Rc::new(());
+    let weak = Rc::downgrade(&resource);
+    let executor = cx.executor();
+    cx.foreground_executor()
+        .spawn(async move {
+            woken.await.ok();
+            drop((resource, executor));
+        })
+        .detach();
+    cx.run_until_parked();
+    assert!(weak.upgrade().is_some());
+    (weak, wake)
+}
+
+#[test]
+fn last_standalone_context_cancels_pending_tasks() {
+    let sharers: [fn(&TestAppContext) -> TestAppContext; 3] = [
+        |cx| cx.clone(),
+        |cx| cx.new_app(),
+        |cx| cx.clone().add_empty_window().cx,
+    ];
+    for share in sharers {
+        let cx = TestAppContext::single();
+        let (task, _wake) = park_task(&cx);
+        let app = cx.application_handle().clone();
+        let owner = share(&cx);
+        drop(cx);
+        owner.run_until_parked();
+        assert!(task.upgrade().is_some());
+
+        drop(owner);
+        assert!(task.upgrade().is_none());
+        // The app is still usable, but its scheduler no longer accepts work.
+        let late = app.read(|app| app.foreground_executor().spawn(async {}));
+        assert!(late.fallible().now_or_never().unwrap().is_none());
+    }
+}
+
+#[test]
+fn context_on_a_supplied_scheduler_does_not_own_it() {
+    let runtime = TestRuntime::new(Default::default());
+    let cx = TestAppContext::builder()
+        .with_scheduler(runtime.scheduler().clone())
+        .build();
+    let (task, _wake) = park_task(&cx);
+    drop(cx);
+    assert!(task.upgrade().is_some());
+    drop(runtime);
+    assert!(task.upgrade().is_none());
 }

@@ -41,15 +41,12 @@ pub struct VisualTestPlatform {
 }
 
 impl VisualTestPlatform {
-    /// Creates a new VisualTestPlatform with the given random seed.
+    /// Creates a platform that runs tasks on `foreground_executor`. Get one from
+    /// a `gpui_scheduler::TestRuntime`, and keep the runtime alive during the test.
     ///
     /// `platform` must already be able to open windows, since this never calls its `run`. Use
     /// `gpui_platform::visual_test_platform()`.
-    ///
-    /// The seed controls the test scheduler's execution order.
-    pub fn new(platform: Rc<dyn Platform>, seed: u64) -> Self {
-        let foreground_executor = crate::test::new_scheduler(seed).foreground().into();
-
+    pub fn new(platform: Rc<dyn Platform>, foreground_executor: ForegroundExecutor) -> Self {
         Self {
             foreground_executor,
             quit_callback: Default::default(),

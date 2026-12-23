@@ -134,7 +134,7 @@ impl TestHarness {
         let cx = format_ident!("cx_{ix}");
         self.setup.extend(quote! {
             let mut #cx = ::gpui::TestAppContext::for_test(
-                &scheduler,
+                runtime.scheduler(),
                 stringify!(#test_name),
             );
             let _entity_refcounts = #cx.read(::gpui::App::ref_counts_drop_handle);
@@ -177,7 +177,7 @@ impl TestHarness {
         let needs_executor = needs_executor || asyncness.is_some();
         let executor = needs_executor.then(|| {
             quote! {
-                let foreground_executor = ::gpui::ForegroundExecutor::from(scheduler.foreground());
+                let foreground_executor = ::gpui::ForegroundExecutor::from(runtime.scheduler().foreground());
             }
         });
         let call = match asyncness {
@@ -193,16 +193,15 @@ impl TestHarness {
         let binding = result.as_ref().map(|name| quote!(let #name =));
         let drop_executor = needs_executor.then(|| quote!(drop(foreground_executor);));
 
-        // Keep every context's refcounts alive through the final drain: pending
-        // tasks can hold entity handles even after all runnable work has stopped.
+        // Keep every context's refcounts alive while the runtime cancels pending
+        // tasks: they can hold entity handles even after all runnable work has stopped.
         quote! {
             #executor
             #setup
             #binding #call;
             #drop_executor
             #teardown
-            scheduler.drain_tasks();
-            drop(scheduler);
+            runtime.finish();
             #result
         }
     }
@@ -268,7 +267,7 @@ fn generate_test_function(
                 #num_iterations,
                 &[#seeds],
                 #max_retries,
-                &mut |scheduler, _seed| { #body },
+                &mut |runtime, _seed| { #body },
                 #on_failure_fn_name,
             );
         }

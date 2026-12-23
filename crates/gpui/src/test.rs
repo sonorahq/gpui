@@ -36,20 +36,19 @@ pub(crate) use executor::wait_for;
 
 use crate::{Entity, Subscription, TestAppContext, calculate_seeds};
 use futures::StreamExt as _;
-use gpui_scheduler::{TestScheduler, TestSchedulerConfig};
+use gpui_scheduler::{TestRuntime, TestSchedulerConfig};
 use proptest::prelude::{Just, Strategy, any};
 use std::{
     panic::{self, RefUnwindSafe, UnwindSafe},
     pin::Pin,
-    sync::Arc,
 };
 
 pub(crate) fn default_seed() -> u64 {
     crate::seeds::env_seed().unwrap_or(0)
 }
 
-pub(crate) fn new_scheduler(seed: u64) -> Arc<TestScheduler> {
-    Arc::new(TestScheduler::new(TestSchedulerConfig::with_seed(seed)))
+pub(crate) fn new_runtime(seed: u64) -> TestRuntime {
+    TestRuntime::new(TestSchedulerConfig::with_seed(seed))
 }
 
 /// Strategy injected into `#[gpui::property_test]` tests to control the seed
@@ -91,18 +90,10 @@ fn init_logger() {
 /// `gpui::property_test` macro and generally should not be used directly.
 ///
 /// Doesn't support many features of [`run_test`], since these are provided by
-/// proptest.
-pub fn run_test_once<R>(
-    seed: u64,
-    test_fn: Box<dyn UnwindSafe + FnOnce(Arc<TestScheduler>) -> R>,
-) -> R {
+/// proptest. As there, the callback must call [`TestRuntime::finish`].
+pub fn run_test_once<R>(seed: u64, test_fn: Box<dyn UnwindSafe + FnOnce(TestRuntime) -> R>) -> R {
     init_logger();
-    let result = panic::catch_unwind(|| {
-        let scheduler = new_scheduler(seed);
-        let res = test_fn(scheduler.clone());
-        scheduler.end_test();
-        res
-    });
+    let result = panic::catch_unwind(|| test_fn(new_runtime(seed)));
 
     match result {
         Ok(r) => r,
@@ -113,11 +104,14 @@ pub fn run_test_once<R>(
 /// Run the given test function with the configured parameters.
 /// This is intended for use with the `gpui::test` macro
 /// and generally should not be used directly.
+///
+/// The callback owns the runtime. It must call [`TestRuntime::finish`] once its
+/// apps have shut down, to cancel pending tasks and detect nondeterminism.
 pub fn run_test(
     num_iterations: usize,
     explicit_seeds: &[u64],
     max_retries: usize,
-    test_fn: &mut (dyn RefUnwindSafe + Fn(Arc<TestScheduler>, u64)),
+    test_fn: &mut (dyn RefUnwindSafe + Fn(TestRuntime, u64)),
     on_fail_fn: Option<fn()>,
 ) {
     init_logger();
@@ -129,11 +123,7 @@ pub fn run_test(
             if is_multiple_runs {
                 eprintln!("seed = {seed}");
             }
-            let result = panic::catch_unwind(|| {
-                let scheduler = new_scheduler(seed);
-                test_fn(scheduler.clone(), seed);
-                scheduler.end_test();
-            });
+            let result = panic::catch_unwind(|| test_fn(new_runtime(seed), seed));
 
             match result {
                 Ok(_) => break,
@@ -203,4 +193,49 @@ pub fn observe<T: 'static>(entity: &Entity<T>, cx: &mut TestAppContext) -> Obser
         })
     });
     Observation::new(rx, subscription)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::channel::oneshot;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn failing_tests_reclaim_parked_tasks() {
+        thread_local! {
+            static WAKE: RefCell<Option<oneshot::Sender<()>>> = const { RefCell::new(None) };
+            static RESOURCE: RefCell<std::rc::Weak<()>> = const { RefCell::new(std::rc::Weak::new()) };
+        }
+
+        // The task owns an executor, so only teardown can break the cycle.
+        fn park_and_fail(runtime: TestRuntime) {
+            let scheduler = runtime.scheduler();
+            let (wake, woken) = oneshot::channel::<()>();
+            let resource = Rc::new(());
+            RESOURCE.set(Rc::downgrade(&resource));
+            WAKE.set(Some(wake));
+            let executor = scheduler.foreground();
+            scheduler
+                .foreground()
+                .spawn(async move {
+                    woken.await.ok();
+                    drop((resource, executor));
+                })
+                .detach();
+            scheduler.run();
+            assert!(RESOURCE.with_borrow(|resource| resource.upgrade().is_some()));
+            panic!("expected test failure");
+        }
+
+        let runs: [fn(); 2] = [
+            || run_test(1, &[], 0, &mut |runtime, _| park_and_fail(runtime), None),
+            || run_test_once(0, Box::new(park_and_fail)),
+        ];
+        for run in runs {
+            panic::catch_unwind(run).unwrap_err();
+            assert!(RESOURCE.with_borrow(|resource| resource.upgrade().is_none()));
+            assert!(WAKE.take().unwrap().send(()).is_err());
+        }
+    }
 }

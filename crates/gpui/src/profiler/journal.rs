@@ -832,16 +832,16 @@ pub(crate) fn install_test_foreground_journal(
     )
 }
 
-/// An executor on a fresh test scheduler, for tests without an app, with the
-/// scheduler's clock, which only moves when the test advances it.
+/// An executor for tests without an app, with its scheduler's clock, which only
+/// moves when the test advances it. Its runtime is gone, so it can't run tasks.
 #[cfg(test)]
 pub(crate) fn test_executor() -> (
     gpui_scheduler::BackgroundExecutor,
     Arc<gpui_scheduler::TestClock>,
 ) {
-    let scheduler = Arc::new(gpui_scheduler::TestScheduler::new(Default::default()));
-    let clock = scheduler.clock();
-    (gpui_scheduler::BackgroundExecutor::new(scheduler), clock)
+    let runtime = gpui_scheduler::TestRuntime::new(Default::default());
+    let scheduler = runtime.scheduler();
+    (scheduler.background(), scheduler.clock())
 }
 
 #[cfg(test)]

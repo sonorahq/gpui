@@ -1,25 +1,27 @@
 use crate::{
     BackgroundExecutor, Clock, Instant, LocalDispatch, LocalExecutor, Priority, RunnableMeta,
-    Scheduler, SessionId, Task, TestClock, ThreadPriority, Timer,
+    Scheduler, SessionId, TestClock, ThreadPriority, Timer, executor::discard_local,
 };
-use async_task::Runnable;
+use async_task::{Runnable, WeakWaker};
 use backtrace::{Backtrace, BacktraceFrame};
 use futures::channel::oneshot;
+use indexmap::IndexMap;
 use parking_lot::{Mutex, MutexGuard};
 use rand::{
     distr::{StandardUniform, uniform::SampleRange, uniform::SampleUniform},
     prelude::*,
 };
-use std::any::Any;
 use std::{
     any::type_name_of_val,
     collections::{BTreeMap, HashSet, VecDeque},
     env,
     fmt::Write,
     future::Future,
+    marker::PhantomData,
     mem,
     ops::RangeInclusive,
     pin::Pin,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -31,6 +33,62 @@ use std::{
 
 const PENDING_TRACES_VAR_NAME: &str = "PENDING_TRACES";
 
+/// Owns a [`TestScheduler`] and cancels its outstanding tasks when dropped.
+///
+/// Tasks and executors share the scheduler and can keep it alive from any
+/// thread, so they can't decide when the test is over. This owner does: it isn't
+/// `Send`, so it always cancels tasks on the thread that local futures are bound
+/// to.
+///
+/// Executors and scheduler handles may outlive the runtime. They can still read
+/// the clock, but new tasks are cancelled without being polled. Session tasks
+/// submitted from another thread are leaked instead, so awaiting them hangs.
+pub struct TestRuntime {
+    scheduler: Arc<TestScheduler>,
+    not_send: PhantomData<Rc<()>>,
+}
+
+impl TestRuntime {
+    /// Creates a scheduler that runs on the current thread.
+    pub fn new(config: TestSchedulerConfig) -> Self {
+        Self {
+            scheduler: Arc::new(TestScheduler::new(config)),
+            not_send: PhantomData,
+        }
+    }
+
+    /// The scheduler, for creating executors and driving their tasks.
+    pub fn scheduler(&self) -> &Arc<TestScheduler> {
+        &self.scheduler
+    }
+
+    /// Cancels all outstanding tasks, then panics if the scheduler saw
+    /// nondeterministic activity. Dropping the runtime skips that check.
+    pub fn finish(self) {
+        self.scheduler.close();
+        let mut state = self.scheduler.state.lock();
+        if let Some((message, backtrace)) = &state.non_determinism_error {
+            if cfg!(miri) {
+                // miri cannot debug print backtraces with `miri-disable-isolation` enabled
+                panic!("{}", message)
+            } else {
+                panic!("{}\n{:?}", message, backtrace)
+            }
+        }
+        state.phase = Phase::Finished;
+    }
+}
+
+impl Drop for TestRuntime {
+    fn drop(&mut self) {
+        self.scheduler.close();
+    }
+}
+
+/// A deterministic scheduler, shared by the executors of a test.
+///
+/// Create one with [`Self::once`], [`Self::many`] or [`TestRuntime::new`]. Only
+/// the thread that created it can run its tasks.
 pub struct TestScheduler {
     clock: Arc<TestClock>,
     rng: Arc<Mutex<StdRng>>,
@@ -77,7 +135,9 @@ impl TestScheduler {
     }
 
     fn with_seed<R>(seed: u64, f: impl AsyncFnOnce(Arc<TestScheduler>) -> R) -> R {
-        let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::with_seed(seed)));
+        // Declared first to drop after the test future.
+        let runtime = TestRuntime::new(TestSchedulerConfig::with_seed(seed));
+        let scheduler = runtime.scheduler();
         let output = std::cell::Cell::new(None);
         let future = f(scheduler.clone());
         let future = async {
@@ -96,6 +156,7 @@ impl TestScheduler {
         mut future: Pin<&mut dyn Future<Output = ()>>,
         timeout: Option<Duration>,
     ) -> bool {
+        self.assert_can_run();
         if let Some(session_id) = session_id {
             self.state.lock().blocked_sessions.push(session_id);
         }
@@ -153,13 +214,14 @@ impl TestScheduler {
         completed
     }
 
-    pub fn new(config: TestSchedulerConfig) -> Self {
+    fn new(config: TestSchedulerConfig) -> Self {
         crate::TEST_SCHEDULER_CREATED.store(true, std::sync::atomic::Ordering::Relaxed);
         Self {
             rng: Arc::new(Mutex::new(StdRng::seed_from_u64(config.seed))),
             state: Arc::new(Mutex::new(SchedulerState {
                 runnables: VecDeque::new(),
                 timers: Vec::new(),
+                parked: IndexMap::new(),
                 blocked_sessions: Vec::new(),
                 randomize_order: config.randomize_order,
                 allow_parking: config.allow_parking,
@@ -172,26 +234,13 @@ impl TestScheduler {
                 is_main_thread: true,
                 num_cpus_override: None,
                 non_determinism_error: None,
-                finished: false,
+                phase: Phase::Running,
                 parking_allowed_once: false,
                 unparked: false,
             })),
             clock: Arc::new(TestClock::new()),
             thread: thread::current(),
         }
-    }
-
-    pub fn end_test(&self) {
-        let mut state = self.state.lock();
-        if let Some((message, backtrace)) = &state.non_determinism_error {
-            if cfg!(miri) {
-                // miri cannot debug print backtraces with `miri-disable-isolation` enabled
-                panic!("{}", message)
-            } else {
-                panic!("{}\n{:?}", message, backtrace)
-            }
-        }
-        state.finished = true;
     }
 
     pub fn clock(&self) -> Arc<TestClock> {
@@ -256,6 +305,9 @@ impl TestScheduler {
     }
 
     /// Create a local executor for this scheduler.
+    ///
+    /// Panics on any thread other than the one that created the scheduler.
+    #[track_caller]
     pub fn foreground(self: &Arc<Self>) -> LocalExecutor {
         LocalExecutor::for_session(self.clone(), self.allocate_session_id())
     }
@@ -326,6 +378,7 @@ impl TestScheduler {
     }
 
     fn step_filtered(&self, filter: StepFilter) -> bool {
+        self.assert_can_run();
         let (elapsed_count, runnables_before) = {
             let mut state = self.state.lock();
             let end_ix = state
@@ -421,37 +474,163 @@ impl TestScheduler {
         };
 
         if let Some(runnable) = runnable {
+            // Copied out to release the lock, which destructors may take.
+            let phase = self.state.lock().phase;
+            match phase {
+                Phase::Running => {}
+                Phase::Closing | Phase::Closed | Phase::Finished => {
+                    // A destructor is driving the scheduler. Cancel the task, so
+                    // that waiting for it still makes progress.
+                    drop(runnable);
+                    return true;
+                }
+            }
             let is_foreground = runnable.session_id.is_some();
             let was_main_thread = self.state.lock().is_main_thread;
             self.state.lock().is_main_thread = is_foreground;
-            runnable.run();
-            self.state.lock().is_main_thread = was_main_thread;
+            // Restore on unwind too: teardown still runs destructors after a panic.
+            let _restore = mem::DropGuard::new(&self.state, |state| {
+                state.lock().is_main_thread = was_main_thread;
+            });
+            self.run_and_track(runnable.runnable);
             return true;
         }
 
         false
     }
 
-    /// Drops all runnable tasks from the scheduler.
-    ///
-    /// This is used by the leak detector to ensure that all tasks have been dropped as tasks may keep entities alive otherwise.
-    /// Why do we even have tasks left when tests finish you may ask. The reason for that is simple, the scheduler itself is the executor and it retains the scheduled runnables.
-    /// A lot of tasks, including every foreground task contain an executor handle that keeps the test scheduler alive, causing a reference cycle, thus the need for this function right now.
-    pub fn drain_tasks(&self) {
-        // dropping runnables may reschedule tasks
-        // due to drop impls with executors in them
-        // so drop until we reach a fixpoint
+    /// Runs a task and remembers it if it parks, so that teardown can reach it
+    /// even when only a producer outside the scheduler can wake it.
+    fn run_and_track(&self, runnable: Runnable<RunnableMeta>) {
+        let key = runnable.waker().data().addr();
+        let waker = runnable.weak_waker();
+        self.state.lock().parked.swap_remove(&key);
+        runnable.run();
+
+        // Finished tasks and those that nothing can wake no longer upgrade.
+        let Some(strong_waker) = waker.upgrade() else {
+            return;
+        };
+        let mut state = self.state.lock();
+        match state.phase {
+            Phase::Running => {
+                state.parked.insert(key, waker);
+            }
+            Phase::Closing | Phase::Closed | Phase::Finished => {
+                // The task dropped the runtime while it ran, so it is the only
+                // one left. Waking it cancels it.
+                drop(state);
+                strong_waker.wake();
+                return;
+            }
+        }
+        // Dropping a waker can schedule its task, which takes the lock.
+        drop(state);
+        drop(strong_waker);
+    }
+
+    /// Cancels all outstanding tasks without polling them, whether they are
+    /// queued or parked on a wake source outside the scheduler, then rejects new
+    /// ones. Only the runtime calls this, so it runs on the scheduler's thread.
+    fn close(&self) {
+        {
+            let mut state = self.state.lock();
+            match state.phase {
+                Phase::Running | Phase::Closing => state.phase = Phase::Closing,
+                Phase::Closed | Phase::Finished => return,
+            }
+        }
+        // Destructors may spawn or wake tasks. Keep queueing those until nothing
+        // is left, so that no task is destroyed inside the call that wakes it.
         loop {
             let mut state = self.state.lock();
-            if state.runnables.is_empty() && state.timers.is_empty() {
+            let runnables = mem::take(&mut state.runnables);
+            let timers = mem::take(&mut state.timers);
+            let parked = mem::take(&mut state.parked);
+            if runnables.is_empty() && timers.is_empty() && parked.is_empty() {
+                state.phase = Phase::Closed;
                 break;
             }
-            let runnables = std::mem::take(&mut state.runnables);
-            let timers = std::mem::take(&mut state.timers);
             drop(state);
             drop(timers);
             drop(runnables);
+            // Waking a task queues it, and the next iteration drops the queue.
+            for waker in parked.into_values() {
+                if let Some(waker) = waker.upgrade() {
+                    waker.wake();
+                }
+            }
         }
+    }
+
+    #[track_caller]
+    fn assert_can_run(&self) {
+        assert_eq!(
+            thread::current().id(),
+            self.thread.id(),
+            "a test scheduler can only run on the thread that created it"
+        );
+    }
+
+    /// A local task is bound to the thread that spawns it. The scheduler can't
+    /// run a task from another thread, and dropping it would abort the process.
+    #[track_caller]
+    pub(crate) fn assert_can_create_local_executor(&self) {
+        assert_eq!(
+            thread::current().id(),
+            self.thread.id(),
+            "a test scheduler's local executors can only be created on the thread that created it"
+        );
+    }
+
+    fn schedule(
+        &self,
+        session_id: Option<SessionId>,
+        priority: Priority,
+        runnable: Runnable<RunnableMeta>,
+    ) {
+        let mut state = self.state.lock();
+        match state.phase {
+            Phase::Running | Phase::Closing => {}
+            Phase::Closed | Phase::Finished => {
+                drop(state);
+                match session_id {
+                    Some(_) => discard_local(runnable, self.thread.id()),
+                    None => drop(runnable),
+                }
+                assert_correct_thread(&self.thread, &mut self.state.lock());
+                return;
+            }
+        }
+        assert_correct_thread(&self.thread, &mut state);
+
+        let ix = if state.randomize_order {
+            // Tasks of one session stay in order.
+            let start_ix = session_id
+                .and_then(|session_id| {
+                    state
+                        .runnables
+                        .iter()
+                        .rposition(|task| task.session_id == Some(session_id))
+                })
+                .map_or(0, |ix| ix + 1);
+            self.rng
+                .lock()
+                .random_range(start_ix..=state.runnables.len())
+        } else {
+            state.runnables.len()
+        };
+        state.runnables.insert(
+            ix,
+            ScheduledRunnable {
+                session_id,
+                priority,
+                runnable,
+            },
+        );
+        state.unparked = true;
+        drop(state);
+        self.thread.unpark();
     }
 
     pub fn advance_clock_to_next_timer(&self) -> bool {
@@ -585,9 +764,8 @@ impl TestScheduler {
     }
 }
 
-fn assert_correct_thread(expected: &Thread, state: &Arc<Mutex<SchedulerState>>) {
+fn assert_correct_thread(expected: &Thread, state: &mut SchedulerState) {
     let current_thread = thread::current();
-    let mut state = state.lock();
     if state.parking_allowed_once || current_thread.id() == expected.id() {
         return;
     }
@@ -602,11 +780,13 @@ fn assert_correct_thread(expected: &Thread, state: &Arc<Mutex<SchedulerState>>) 
         expected.name(),
         expected.id(),
     );
-    let backtrace = Backtrace::new();
-    if state.finished {
-        panic!("{}", message);
-    } else {
-        state.non_determinism_error = Some((message, backtrace))
+    match state.phase {
+        Phase::Running | Phase::Closing => {
+            state.non_determinism_error = Some((message, Backtrace::new()))
+        }
+        // Nobody can report the error.
+        Phase::Closed => {}
+        Phase::Finished => panic!("{}", message),
     }
 }
 
@@ -642,31 +822,7 @@ impl Scheduler for TestScheduler {
         runnable: Runnable<RunnableMeta>,
         _policy: LocalDispatch,
     ) {
-        assert_correct_thread(&self.thread, &self.state);
-        let mut state = self.state.lock();
-        let ix = if state.randomize_order {
-            let start_ix = state
-                .runnables
-                .iter()
-                .rposition(|task| task.session_id == Some(session_id))
-                .map_or(0, |ix| ix + 1);
-            self.rng
-                .lock()
-                .random_range(start_ix..=state.runnables.len())
-        } else {
-            state.runnables.len()
-        };
-        state.runnables.insert(
-            ix,
-            ScheduledRunnable {
-                session_id: Some(session_id),
-                priority: Priority::default(),
-                runnable,
-            },
-        );
-        state.unparked = true;
-        drop(state);
-        self.thread.unpark();
+        self.schedule(Some(session_id), Priority::default(), runnable);
     }
 
     fn schedule_background_with_priority(
@@ -674,30 +830,22 @@ impl Scheduler for TestScheduler {
         runnable: Runnable<RunnableMeta>,
         priority: Priority,
     ) {
-        assert_correct_thread(&self.thread, &self.state);
-        let mut state = self.state.lock();
-        let ix = if state.randomize_order {
-            self.rng.lock().random_range(0..=state.runnables.len())
-        } else {
-            state.runnables.len()
-        };
-        state.runnables.insert(
-            ix,
-            ScheduledRunnable {
-                session_id: None,
-                priority,
-                runnable,
-            },
-        );
-        state.unparked = true;
-        drop(state);
-        self.thread.unpark();
+        self.schedule(None, priority, runnable);
     }
 
     fn schedule_blocking(&self, runnable: Runnable<RunnableMeta>) {
         #[cfg(not(target_family = "wasm"))]
-        if self.state.lock().blocking.enabled {
-            self.state.lock().blocking.pending += 1;
+        let use_pool = {
+            let mut state = self.state.lock();
+            let use_pool = match state.phase {
+                Phase::Running => state.blocking.enabled,
+                Phase::Closing | Phase::Closed | Phase::Finished => false,
+            };
+            state.blocking.pending += usize::from(use_pool);
+            use_pool
+        };
+        #[cfg(not(target_family = "wasm"))]
+        if use_pool {
             let thread = self.thread.clone();
             let completion = mem::DropGuard::new(self.state.clone(), move |state| {
                 let mut state = state.lock();
@@ -728,7 +876,7 @@ impl Scheduler for TestScheduler {
         _priority: ThreadPriority,
         _body: Box<dyn FnOnce() + Send>,
     ) {
-        panic!("TestScheduler runs dedicated sessions through spawn_dedicated, not OS threads");
+        panic!("TestScheduler runs dedicated sessions on its own queue, not OS threads");
     }
 
     fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
@@ -755,37 +903,20 @@ impl Scheduler for TestScheduler {
         self.clock.clone()
     }
 
-    /// In the test world, dedicated work is just a fresh local session driven
-    /// by the test scheduler's run loop alongside everything else. No real
-    /// thread is spawned, so determinism under `TestScheduler::many` is
-    /// preserved.
-    fn spawn_dedicated(
+    fn start_dedicated_session(
         self: Arc<Self>,
-        f: Box<
-            dyn FnOnce(
-                    LocalExecutor,
-                )
-                    -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
-                + Send
-                + 'static,
-        >,
-    ) -> Task<Box<dyn Any + Send + Sync>> {
-        let spawner = self.foreground();
-        let session_id = spawner.session_id();
+        _options: crate::DedicatedOptions,
+    ) -> crate::DedicatedExecutor {
+        let session_id = self.allocate_session_id();
         let weak_scheduler = Arc::downgrade(&self);
-        // The dedicated future sits in this scheduler's own queue until its
-        // first poll. A `LocalExecutor` holds the scheduler strongly, so
-        // capturing one here would create a reference cycle
-        // (scheduler -> queued runnable -> future -> executor -> scheduler)
-        // that leaks both if the scheduler is dropped before ever being run.
-        // Construct the executor lazily at first poll, when the runnable is
-        // already out of the queue.
-        spawner.spawn(async move {
-            let scheduler = weak_scheduler
-                .upgrade()
-                .expect("dedicated tasks are only polled by their scheduler, which is still alive when polled");
-            let executor = LocalExecutor::for_session(scheduler, session_id);
-            f(executor).await
+        let thread = self.thread.id();
+        crate::DedicatedExecutor::simulated(session_id, move |runnable| {
+            match weak_scheduler.upgrade() {
+                Some(scheduler) => {
+                    scheduler.schedule_local(session_id, runnable, LocalDispatch::Normal)
+                }
+                None => discard_local(runnable, thread),
+            }
         })
     }
 
@@ -837,12 +968,6 @@ struct ScheduledRunnable {
     runnable: Runnable<RunnableMeta>,
 }
 
-impl ScheduledRunnable {
-    fn run(self) {
-        self.runnable.run();
-    }
-}
-
 struct ScheduledTimer {
     expiration: Instant,
     _notify: oneshot::Sender<()>,
@@ -858,9 +983,28 @@ struct BlockingTasks {
     completed_since_poll: bool,
 }
 
+/// Where a scheduler is in the life of its [`TestRuntime`].
+#[derive(Clone, Copy)]
+enum Phase {
+    /// The runtime exists and accepts work.
+    Running,
+    /// The runtime is cancelling its tasks. Destructors can still queue work,
+    /// but it is cancelled without running.
+    Closing,
+    /// The runtime is gone. New work is cancelled.
+    Closed,
+    /// As `Closed`, but nondeterministic activity was already checked for, so
+    /// further activity from another thread panics there.
+    Finished,
+}
+
 struct SchedulerState {
     runnables: VecDeque<ScheduledRunnable>,
     timers: Vec<ScheduledTimer>,
+    /// Tasks whose last poll was pending, keyed by the address of the task.
+    /// A `WeakWaker` keeps that address from being reused. Addresses vary
+    /// between runs, so this needs a map whose iteration order ignores them.
+    parked: IndexMap<usize, WeakWaker>,
     blocked_sessions: Vec<SessionId>,
     randomize_order: bool,
     allow_parking: bool,
@@ -874,7 +1018,7 @@ struct SchedulerState {
     num_cpus_override: Option<std::num::NonZeroUsize>,
     non_determinism_error: Option<(String, Backtrace)>,
     parking_allowed_once: bool,
-    finished: bool,
+    phase: Phase,
     unparked: bool,
 }
 
@@ -917,7 +1061,7 @@ impl Clone for TracingWaker {
 
 impl Drop for TracingWaker {
     fn drop(&mut self) {
-        assert_correct_thread(&self.thread, &self.state);
+        assert_correct_thread(&self.thread, &mut self.state.lock());
 
         if let Some(id) = self.id {
             self.state.lock().pending_traces.remove(&id);
@@ -931,7 +1075,7 @@ impl TracingWaker {
     }
 
     fn wake_by_ref(&self) {
-        assert_correct_thread(&self.thread, &self.state);
+        assert_correct_thread(&self.thread, &mut self.state.lock());
 
         let mut state = self.state.lock();
         if let Some(id) = self.id {

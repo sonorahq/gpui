@@ -27,7 +27,6 @@ pub fn test_scheduler_created() -> bool {
 use async_task::Runnable;
 use futures::channel::oneshot;
 use std::{
-    any::Any,
     future::Future,
     panic::Location,
     pin::Pin,
@@ -155,9 +154,7 @@ pub trait Scheduler: Send + Sync {
     ) -> bool;
 
     /// Schedule a runnable on the local (session-pinned) queue for `session_id`.
-    /// Runnables scheduled here run in order on whichever thread drains the
-    /// session — the main thread for ordinary sessions, or a dedicated OS
-    /// thread for sessions created via `spawn_dedicated_thread`.
+    /// Runnables scheduled here run in order on the thread draining the session.
     /// Queues without idle scheduling can treat both policies as ordinary work.
     fn schedule_local(
         &self,
@@ -184,7 +181,7 @@ pub trait Scheduler: Send + Sync {
     fn schedule_blocking(&self, runnable: Runnable<RunnableMeta>);
 
     /// Spawn a closure on a dedicated realtime thread for audio processing.
-    #[deprecated(since = "0.4.0", note = "use spawn_dedicated_with instead")]
+    #[deprecated(since = "0.4.0", note = "use BackgroundExecutor::dedicated instead")]
     fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
         self.spawn_dedicated_thread("realtime".into(), ThreadPriority::High, f);
     }
@@ -207,50 +204,9 @@ pub trait Scheduler: Send + Sync {
     fn timer(&self, timeout: Duration) -> Timer;
     fn clock(&self) -> Arc<dyn Clock>;
 
-    /// Spawn a closure on a fresh session pinned to its own [`LocalExecutor`].
-    ///
-    /// `PlatformScheduler` runs the closure on a new OS thread (see
-    /// [`spawn_dedicated_thread`]). `TestScheduler` runs it on the test
-    /// scheduler's loop alongside everything else so determinism under
-    /// `TestScheduler::many` is preserved.
-    ///
-    /// This is the dyn-safe entry point: the closure's output is type-erased
-    /// as `Box<dyn Any + Send + Sync>` so the trait stays object-safe.
-    /// Callers typically reach for the type-safe wrappers on
-    /// [`LocalExecutor::spawn_dedicated`] and
-    /// [`BackgroundExecutor::spawn_dedicated`], which compose this method
-    /// with [`Task::downcast`] to recover the closure's concrete return type.
-    fn spawn_dedicated(
-        self: Arc<Self>,
-        f: Box<
-            dyn FnOnce(
-                    LocalExecutor,
-                )
-                    -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
-                + Send
-                + 'static,
-        >,
-    ) -> Task<Box<dyn Any + Send + Sync>>;
-
-    /// Like [`spawn_dedicated`](Self::spawn_dedicated), with options such as
-    /// the thread's name. Schedulers that create threads should override this
-    /// and have `spawn_dedicated` call it with default options. The default
-    /// ignores `options`.
-    fn spawn_dedicated_with(
-        self: Arc<Self>,
-        options: DedicatedOptions,
-        f: Box<
-            dyn FnOnce(
-                    LocalExecutor,
-                )
-                    -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
-                + Send
-                + 'static,
-        >,
-    ) -> Task<Box<dyn Any + Send + Sync>> {
-        let _ = options;
-        self.spawn_dedicated(f)
-    }
+    /// Starts a session without waiting for its thread to initialize.
+    /// Thread-backed schedulers delegate to [`DedicatedExecutor::start_thread`].
+    fn start_dedicated_session(self: Arc<Self>, options: DedicatedOptions) -> DedicatedExecutor;
 
     fn as_test(&self) -> Option<&TestScheduler> {
         None
@@ -266,77 +222,6 @@ pub struct DedicatedOptions {
     pub name: Option<String>,
     /// The scheduling priority of the dedicated thread.
     pub priority: ThreadPriority,
-}
-
-/// Spawn work on a fresh OS thread that's exclusive to the returned task and
-/// anything spawned on the executor it provides. Blocking syscalls inside that
-/// work don't disturb any other executor in the process.
-///
-/// `f` is called on the dedicated thread with a [`LocalExecutor`] pinned
-/// to it. The future `f` returns may freely be `!Send`. The returned `Task`
-/// resolves to that future's output: dropping it cancels the root, but
-/// detached children keep running until they finish. The thread shuts down
-/// once the executor and every task on it are gone.
-///
-/// This function never blocks: the returned task starts as an asynchronous
-/// rendezvous that resolves to the root task's handle once the dedicated
-/// thread has spawned it, and behaves like that handle from then on. That
-/// makes it safe to call from threads that must not block, provided
-/// [`Scheduler::spawn_dedicated_thread`] also returns without waiting.
-///
-/// The caller is responsible for supplying a `session_id` that's distinct from
-/// every other live session on `scheduler`. Concrete schedulers typically wrap
-/// this in an inherent method that allocates the id from their own counter.
-pub fn spawn_dedicated_thread<F, Fut>(
-    session_id: SessionId,
-    scheduler: Arc<dyn Scheduler>,
-    f: F,
-) -> Task<Fut::Output>
-where
-    F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
-    Fut: Future + 'static,
-    Fut::Output: Send + 'static,
-{
-    spawn_dedicated_thread_with(session_id, scheduler, DedicatedOptions::default(), f)
-}
-
-/// Like [`spawn_dedicated_thread`], with options such as the thread's name.
-pub fn spawn_dedicated_thread_with<F, Fut>(
-    session_id: SessionId,
-    scheduler: Arc<dyn Scheduler>,
-    options: DedicatedOptions,
-    f: F,
-) -> Task<Fut::Output>
-where
-    F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
-    Fut: Future + 'static,
-    Fut::Output: Send + 'static,
-{
-    let (task, delivery) = Task::rendezvous();
-    let DedicatedOptions { name, priority } = options;
-    let thread_scheduler = scheduler.clone();
-    let thread_body = move || {
-        let (runnable_sender, runnable_receiver) = flume::unbounded::<Runnable<RunnableMeta>>();
-        let dispatch = move |runnable: Runnable<RunnableMeta>| {
-            let _ = runnable_sender.send(runnable);
-        };
-        let executor = LocalExecutor::new(session_id, scheduler, dispatch);
-        let root_task = executor.spawn(f(executor.clone()));
-        // If the caller already dropped or detached the rendezvous task,
-        // delivery applies that disposition to the root task here.
-        delivery.deliver(root_task);
-        // After this drop, every strong reference to the runnable sender
-        // lives inside a spawned task or a user-held executor clone. The
-        // recv loop exits once all of those are gone.
-        drop(executor);
-
-        while let Ok(runnable) = runnable_receiver.recv() {
-            runnable.run();
-        }
-    };
-    let thread_name = name.unwrap_or_else(|| format!("spawn_dedicated session {session_id:?}"));
-    thread_scheduler.spawn_dedicated_thread(thread_name, priority, Box::new(thread_body));
-    task
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
