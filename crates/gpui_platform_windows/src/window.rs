@@ -441,7 +441,10 @@ impl WindowsWindowState {
 
     fn restore_frame(&self) -> RestoreFrame {
         match self.restore.get() {
-            Some(Restore::Maximized(frame) | Restore::Fullscreen { frame, .. }) => frame,
+            // After a drag to the top of the screen maximizes the window, Windows
+            // corrects the restore position without sending WM_MOVE or WM_SIZE.
+            Some(Restore::Maximized(frame)) => self.normal_placement().unwrap_or(frame),
+            Some(Restore::Fullscreen { frame, .. }) => frame,
             None => {
                 let display = self.display.get();
                 RestoreFrame {
@@ -475,7 +478,7 @@ impl WindowsWindowState {
     fn window_bounds(&self) -> WindowBounds {
         match self.restore.get() {
             Some(Restore::Fullscreen { frame, .. }) => WindowBounds::Fullscreen(frame.logical()),
-            Some(Restore::Maximized(frame)) => WindowBounds::Maximized(frame.logical()),
+            Some(Restore::Maximized(_)) => WindowBounds::Maximized(self.restore_frame().logical()),
             None => WindowBounds::Windowed(self.bounds()),
         }
     }
@@ -3924,6 +3927,49 @@ mod tests {
         for state in restored {
             assert_eq!(state, (false, WindowBounds::Windowed(frame)));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_bounds_follow_a_restore_position_windows_changes_after_maximizing()
+    -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+
+        // Dragging a window to the top of the screen maximizes it while its restore
+        // position is still where the drag left it, above the screen. Windows
+        // corrects that position later, without sending WM_MOVE or WM_SIZE.
+        let (saved, fullscreen, restored, notifications) =
+            inspect_window(WindowBounds::Windowed, None, async |cx, hwnd, _| {
+                update_and_wait(cx, |window| {
+                    let mut dragged = window.bounds();
+                    dragged.origin.y = px(-16.);
+                    window.set_bounds(dragged, None);
+                })
+                .await;
+                maximize(hwnd);
+                let events = observe_bounds(cx, |_| ());
+                let mut placement = super::WINDOWPLACEMENT {
+                    length: std::mem::size_of::<super::WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: The HWND is live and the placement has the required length.
+                unsafe {
+                    super::GetWindowPlacement(hwnd, &mut placement).unwrap();
+                    placement.rcNormalPosition.top += 128;
+                    placement.rcNormalPosition.bottom += 128;
+                    super::SetWindowPlacement(hwnd, &placement).unwrap();
+                }
+                let notifications = events.update(cx, |events, _| events.len());
+                let saved = save(cx).0;
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                let fullscreen = save(cx).0;
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                restore(hwnd);
+                (saved, fullscreen, save(cx).0.get_bounds(), notifications)
+            })?;
+        assert_eq!(notifications, 0, "the correction must be silent");
+        assert_eq!(saved, WindowBounds::Maximized(restored));
+        assert_eq!(fullscreen, WindowBounds::Fullscreen(restored));
         Ok(())
     }
 
