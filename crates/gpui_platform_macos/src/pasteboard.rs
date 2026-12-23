@@ -298,6 +298,7 @@ fn pasteboard_type_for_image(format: &ImageFormat) -> Retained<NSString> {
 mod tests {
     use objc2::rc::autoreleasepool;
     use objc2_app_kit::NSPasteboardTypePNG;
+    use uuid::Uuid;
 
     use super::*;
 
@@ -306,9 +307,12 @@ mod tests {
 
     impl TestPasteboard {
         fn unique() -> Self {
-            // SAFETY: This class method takes no arguments and returns an autoreleased pasteboard.
+            // `pasteboardWithUniqueName` derives the name from `mach_absolute_time` alone, so
+            // tests running in parallel processes can end up sharing a pasteboard.
+            let name = NSString::from_str(&format!("dev.gpui.test.{}", Uuid::new_v4()));
+            // SAFETY: This class method takes a string and returns an autoreleased pasteboard.
             let board: Option<Retained<NSPasteboard>> =
-                unsafe { msg_send![class!(NSPasteboard), pasteboardWithUniqueName] };
+                unsafe { msg_send![class!(NSPasteboard), pasteboardWithName: &*name] };
             Self(Pasteboard::new(
                 board.expect("private pasteboard unavailable"),
             ))
