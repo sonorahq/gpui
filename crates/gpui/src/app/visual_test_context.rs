@@ -154,13 +154,10 @@ impl VisualTestAppContext {
         self.run_until_parked();
     }
 
-    /// Dispatches a single keystroke to a window.
+    /// Presses and releases a key in a window.
     #[track_caller]
     pub fn dispatch_keystroke(&mut self, window: AnyWindowHandle, keystroke: Keystroke) {
-        self.update_window(window, |_, window, cx| {
-            window.dispatch_keystroke(keystroke, cx);
-        })
-        .expect("failed to dispatch keystroke to test window");
+        test_input::dispatch_keystroke(self, window, keystroke);
     }
 
     /// Simulates typing text input on the given window.

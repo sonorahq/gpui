@@ -1,8 +1,12 @@
 use crate::{
-    Bounds, Empty, EmptyView, Global, Modifiers, MouseButton, Platform as _, TestAppContext,
-    VisualTestContext, Window, div, point, prelude::*, px, size,
+    Bounds, CursorStyle, Empty, EmptyView, FocusHandle, Global, Modifiers, MouseButton,
+    MouseExitEvent, Platform as _, PlatformWindow as _, TestAppContext, VisualTestContext, Window,
+    div, point, prelude::*, px, size,
 };
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 struct Counter(usize);
 
@@ -353,4 +357,112 @@ fn test_globals() {
             .as_deref(),
         Some("world")
     );
+}
+
+#[test]
+fn mouse_move_hovers_the_window_until_the_pointer_exits() {
+    struct PointerCursor;
+
+    impl Render for PointerCursor {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().cursor_pointer()
+        }
+    }
+
+    let mut cx = TestAppContext::single();
+    let (_, mut visual) = cx.add_window_view(|_, _| PointerCursor);
+    let position = point(px(10.), px(10.));
+    assert!(!visual.update(|window, _| window.is_window_hovered()));
+    assert_eq!(visual.platform().cursor_style(), CursorStyle::Arrow);
+
+    visual.simulate_mouse_move(position, None, Modifiers::none());
+    assert!(visual.update(|window, _| window.is_window_hovered()));
+    assert!(visual.platform_window().is_hovered());
+    assert_eq!(visual.platform().cursor_style(), CursorStyle::PointingHand);
+
+    visual.simulate_event(MouseExitEvent {
+        position,
+        ..Default::default()
+    });
+    assert!(!visual.update(|window, _| window.is_window_hovered()));
+    assert!(!visual.platform_window().is_hovered());
+}
+
+#[test]
+fn hover_changes_redraw_the_window_only_on_transitions() {
+    let mut cx = TestAppContext::single();
+    let renders = Rc::new(Cell::new(0));
+    let (_, mut visual) = cx.add_window_view(|_, _| RenderCount(renders.clone()));
+    visual.run_until_parked_with_frame();
+    let before = renders.get();
+
+    visual.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+    visual.run_frame();
+    assert_eq!(renders.get(), before + 1);
+
+    visual.simulate_mouse_move(point(px(20.), px(20.)), None, Modifiers::none());
+    visual.run_frame();
+    assert_eq!(renders.get(), before + 1);
+}
+
+struct KeyLog {
+    focus: FocusHandle,
+    events: Rc<RefCell<Vec<String>>>,
+}
+
+impl Render for KeyLog {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let log = |kind: &'static str| {
+            let events = self.events.clone();
+            move |key: &str| events.borrow_mut().push(format!("{kind} {key}"))
+        };
+        let (down, up, click) = (log("down"), log("up"), log("click"));
+        div()
+            .id("key-log")
+            .track_focus(&self.focus)
+            .on_key_down(move |event, _, _| down(&event.keystroke.key))
+            .on_key_up(move |event, _, _| up(&event.keystroke.key))
+            .on_click(move |_, _, _| click("button"))
+    }
+}
+
+#[test]
+fn simulated_keys_are_released_before_the_next_press() {
+    let mut cx = TestAppContext::single();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let (_, mut visual) = cx.add_window_view(|window, cx| {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        KeyLog {
+            focus,
+            events: events.clone(),
+        }
+    });
+
+    visual.simulate_keystrokes("enter space");
+    assert_eq!(
+        events.take(),
+        [
+            "down enter",
+            "click button",
+            "up enter",
+            "down space",
+            "click button",
+            "up space",
+        ]
+    );
+
+    visual.simulate_input("ab");
+    assert_eq!(events.take(), ["down a", "up a", "down b", "up b"]);
+}
+
+#[test]
+fn simulated_key_press_may_close_its_window() {
+    let mut cx = TestAppContext::single();
+    let mut visual = cx.add_empty_window();
+    let _subscription = visual
+        .cx
+        .update(|cx| cx.observe_keystrokes(|_, window, _| window.remove_window()));
+    visual.simulate_keystrokes("escape");
+    assert!(cx.windows().is_empty());
 }

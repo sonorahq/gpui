@@ -1,6 +1,6 @@
 use crate::{
-    Action, AnyWindowHandle, AppContext, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, OperatingSystem, Pixels, Point,
+    Action, AnyWindowHandle, AppContext, KeyUpEvent, Keystroke, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, OperatingSystem, Pixels, PlatformInput, Point,
 };
 
 #[track_caller]
@@ -14,6 +14,24 @@ pub(super) fn dispatch_action(
         window.dispatch_action(action.boxed_clone(), cx);
     })
     .expect("failed to dispatch action to test window");
+}
+
+/// Presses and releases a key. Effects of the press are flushed before the release.
+#[track_caller]
+pub(super) fn dispatch_keystroke(
+    cx: &mut impl AppContext,
+    window: AnyWindowHandle,
+    keystroke: Keystroke,
+) {
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_keystroke(keystroke.clone(), cx)
+    })
+    .expect("failed to dispatch keystroke to test window");
+    // The press may have closed the window, leaving nothing to receive the release.
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx)
+    })
+    .ok();
 }
 
 #[track_caller]

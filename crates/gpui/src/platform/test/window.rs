@@ -43,6 +43,7 @@ pub(super) struct TestWindowState {
     active_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     visibility: WindowVisibility,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
+    hovered: bool,
     hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     visual_viewport: Option<Bounds<Pixels>>,
@@ -184,6 +185,7 @@ impl TestWindow {
             active_status_change_callback: None,
             visibility: WindowVisibility::Visible,
             visibility_callback: None,
+            hovered: false,
             hover_status_change_callback: None,
             resize_callback: None,
             visual_viewport: None,
@@ -479,8 +481,44 @@ impl TestWindow {
         self.0.lock().draw_count
     }
 
+    /// Reports a hover transition to the application. Does nothing if the state is unchanged.
+    #[cfg(any(test, feature = "test-support"))]
+    fn set_hovered(&self, hovered: bool) {
+        let callback = {
+            let mut state = self.0.lock();
+            if state.hovered == hovered {
+                return;
+            }
+            state.hovered = hovered;
+            state.hover_status_change_callback.take()
+        };
+        if let Some(mut callback) = callback {
+            callback(hovered);
+            self.0.lock().hover_status_change_callback = Some(callback);
+        }
+    }
+
+    /// Updates the window's hover state from mouse moves and exits, then delivers the event.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn simulate_input(&self, event: PlatformInput) -> bool {
+        match &event {
+            PlatformInput::MouseMove(_) => self.set_hovered(true),
+            PlatformInput::MouseExited(_) => self.set_hovered(false),
+            // Native windows are entered by moving the pointer, before any other pointer input.
+            PlatformInput::MouseDown(_)
+            | PlatformInput::MouseUp(_)
+            | PlatformInput::Scroll(_)
+            | PlatformInput::Pinch(_)
+            | PlatformInput::MousePressure(_)
+            | PlatformInput::FileDrop(_)
+            | PlatformInput::KeyDown(_)
+            | PlatformInput::KeyUp(_)
+            | PlatformInput::ModifiersChanged(_)
+            | PlatformInput::Touch(_)
+            | PlatformInput::LongPress(_)
+            | PlatformInput::TouchDrag(_)
+            | PlatformInput::BackGesture(_) => {}
+        }
         let mut lock = self.0.lock();
         if let PlatformInput::MouseMove(_) = &event
             && let Some(platform) = lock.platform.upgrade()
@@ -728,7 +766,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn is_hovered(&self) -> bool {
-        false
+        self.0.lock().hovered
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {

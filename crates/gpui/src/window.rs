@@ -12496,6 +12496,9 @@ mod tests {
             Some(WindowControlArea::Close),
             "the initial paint registers the close button"
         );
+        // Entering the window redraws it without the cache.
+        cx.run_frame();
+        let initial_renders = button.read_with(cx, |button, _| button.renders);
 
         // Redraw the root without invalidating the cached button. Repeat to
         // check that the hitbox is available to the following frame too.
@@ -12505,7 +12508,11 @@ mod tests {
                 .expect("invalidate the root");
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
-                assert_eq!(button.read(cx).renders, 1, "the close button is reused");
+                assert_eq!(
+                    button.read(cx).renders,
+                    initial_renders,
+                    "the close button is reused"
+                );
             })
             .expect("redraw the window");
             assert_eq!(
@@ -12596,9 +12603,14 @@ mod tests {
         let handle_position = point(px(1.), px(10.));
         let drag_position = point(px(20.), px(10.));
         let cursor_observer = cx.clone();
+        cx.platform()
+            .expect_window(window.into())
+            .simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position: handle_position,
+                ..Default::default()
+            }));
 
         let update_result = cx.update_window(window.into(), |_, window, cx| {
-            window.hovered.set(true);
             window.active.set(true);
             window.draw(cx).clear(cx);
             window.dispatch_event(
@@ -13244,8 +13256,10 @@ mod tests {
                 }))
             }
         });
+        // Entering the window redraws it without the cache.
         cx.simulate_mouse_move(point(px(100.), px(100.)), None, crate::Modifiers::default());
         cx.run_frame();
+        let initial_unrelated_renders = unrelated_renders.get();
 
         // 1. Absent -> present: adding `.group("g")` on the parent invalidates `child` so it binds.
         has_group.set(true);
@@ -13255,7 +13269,7 @@ mod tests {
             .unwrap()
             .update(cx, |_, cx| cx.notify());
         cx.run_frame();
-        assert_eq!(unrelated_renders.get(), 1);
+        assert_eq!(unrelated_renders.get(), initial_unrelated_renders);
         let child_renders_after_bind = child_renders.get();
 
         // 2. Parent redraws with a fresh group HitboxId: `child` reuses & rebinds in place.
@@ -13265,7 +13279,7 @@ mod tests {
             .unwrap()
             .update(cx, |_, cx| cx.notify());
         cx.run_frame();
-        assert_eq!(unrelated_renders.get(), 1);
+        assert_eq!(unrelated_renders.get(), initial_unrelated_renders);
         assert_eq!(child_renders.get(), child_renders_after_bind);
 
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::default());

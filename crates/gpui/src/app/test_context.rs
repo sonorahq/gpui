@@ -399,13 +399,11 @@ impl TestAppContext {
         self.run_until_parked()
     }
 
-    /// Dispatches a single keystroke without pumping the scheduler.
+    /// Presses and releases a key without pumping the scheduler. To hold a key down,
+    /// pass a [`KeyDownEvent`](crate::KeyDownEvent) to [`VisualTestContext::simulate_event`].
     #[track_caller]
     pub fn dispatch_keystroke(&mut self, window: AnyWindowHandle, keystroke: Keystroke) {
-        self.update_window(window, |_, window, cx| {
-            window.dispatch_keystroke(keystroke, cx)
-        })
-        .expect("failed to dispatch keystroke to test window");
+        test_input::dispatch_keystroke(self, window, keystroke);
     }
 
     /// Returns a stream of notifications whenever the entity calls [`Context::notify`].
@@ -665,6 +663,9 @@ impl VisualTestContext {
 
     /// Deliver a pending frame before platform input so hit testing uses the
     /// latest layout. Drain ready tasks after dispatch.
+    ///
+    /// The first mouse move hovers the window until it receives a
+    /// [`MouseExitEvent`](crate::MouseExitEvent). Entering and leaving redraw the window.
     #[track_caller]
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
         let event = event.to_platform_input();
