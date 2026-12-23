@@ -6,8 +6,8 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AsyncApp, ClipboardItem, FocusHandle, Image, ImageFormat, MouseButton, Pixels, Point,
-    ScrollDelta, ScrollSource, Window, WindowHandle, WindowOptions, WindowVisibility,
+    AsyncApp, ClipboardItem, ClipboardKind, FocusHandle, Image, ImageFormat, MouseButton, Pixels,
+    Point, ScrollDelta, ScrollSource, Window, WindowHandle, WindowOptions, WindowVisibility,
     WindowingModes, div, point, prelude::*, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -178,7 +178,7 @@ impl Render for Probe {
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 // Wayland needs a selection serial from a real input event.
                 if let Some(item) = this.copy.take() {
-                    cx.write_to_clipboard(item);
+                    cx.write_clipboard(ClipboardKind::Standard, item);
                 }
                 let _ = this
                     .events
@@ -478,22 +478,27 @@ fn check_selection(cx: &AsyncApp) {
             ClipboardItem::new_string(String::new()),
             ClipboardItem::new_string("replacement".into()),
         ] {
-            cx.write_to_clipboard(item.clone());
-            assert_eq!(cx.read_from_clipboard(), Some(item));
+            cx.write_clipboard(ClipboardKind::Standard, item.clone());
+            assert_eq!(cx.read_clipboard(ClipboardKind::Standard), Some(item));
         }
 
         let image = Image::from_bytes(ImageFormat::PNG, PNG.to_vec());
-        cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
-        cx.write_to_clipboard(ClipboardItem::new_image(&image));
-        let result = cx.read_from_clipboard().expect("missing clipboard image");
+        cx.write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("before".into()),
+        );
+        cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_image(&image));
+        let result = cx
+            .read_clipboard(ClipboardKind::Standard)
+            .expect("missing clipboard image");
         let [gpui::ClipboardEntry::Image(actual)] = result.entries() else {
             panic!("expected only an image");
         };
         assert_eq!(actual.format, image.format);
         assert!(actual.bytes().starts_with(image.bytes()));
         let after = ClipboardItem::new_string("after".into());
-        cx.write_to_clipboard(after.clone());
-        assert_eq!(cx.read_from_clipboard(), Some(after));
+        cx.write_clipboard(ClipboardKind::Standard, after.clone());
+        assert_eq!(cx.read_clipboard(ClipboardKind::Standard), Some(after));
 
         let paths = ["/one file.txt", "/資料/two.txt"];
         let item = ClipboardItem {
@@ -504,7 +509,7 @@ fn check_selection(cx: &AsyncApp) {
                 paths.join("\n").into(),
             ],
         };
-        cx.write_to_clipboard(item.clone());
-        assert_eq!(cx.read_from_clipboard(), Some(item));
+        cx.write_clipboard(ClipboardKind::Standard, item.clone());
+        assert_eq!(cx.read_clipboard(ClipboardKind::Standard), Some(item));
     });
 }

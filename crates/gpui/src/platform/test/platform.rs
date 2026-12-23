@@ -1,5 +1,5 @@
 use crate::{
-    ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle,
+    ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
     ForegroundExecutor, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
     PromptButton, SharedString, SystemNotification, SystemNotificationResponse, Task,
     WindowAppearance, WindowId, WindowParams,
@@ -12,6 +12,7 @@ use crate::{
 use crate::{DisplayId, PathPromptOptions};
 use anyhow::Result;
 use futures::channel::oneshot;
+use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;
 #[cfg(target_os = "windows")]
 use smallvec::SmallVec;
@@ -43,11 +44,7 @@ pub struct TestPlatform {
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
     active_cursor: Mutex<CursorStyle>,
     cursor_visible: Cell<bool>,
-    current_clipboard_item: Mutex<Option<ClipboardItem>>,
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    current_primary_item: Mutex<Option<ClipboardItem>>,
-    #[cfg(target_os = "macos")]
-    current_find_pasteboard_item: Mutex<Option<ClipboardItem>>,
+    clipboards: Mutex<FxHashMap<ClipboardKind, ClipboardItem>>,
     #[cfg(any(test, feature = "test-support"))]
     prompts: RefCell<TestPrompts>,
     opened_url: RefCell<Option<String>>,
@@ -241,11 +238,7 @@ impl TestPlatform {
             active_window: Default::default(),
             menu_command_state: Default::default(),
             expect_restart: Default::default(),
-            current_clipboard_item: Mutex::new(None),
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            current_primary_item: Mutex::new(None),
-            #[cfg(target_os = "macos")]
-            current_find_pasteboard_item: Mutex::new(None),
+            clipboards: Default::default(),
             idle_sleep_prevention_count: Arc::new(AtomicUsize::new(0)),
             idle_sleep_prevention_delay: Cell::new(Duration::ZERO),
             idle_sleep_prevention_fails: Cell::new(false),
@@ -862,32 +855,12 @@ impl Platform for TestPlatform {
         false
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.current_clipboard_item.lock().clone()
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        self.clipboards.lock().get(&kind).cloned()
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        *self.current_clipboard_item.lock() = Some(item);
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn read_from_primary(&self) -> Option<ClipboardItem> {
-        self.current_primary_item.lock().clone()
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn write_to_primary(&self, item: ClipboardItem) {
-        *self.current_primary_item.lock() = Some(item);
-    }
-
-    #[cfg(target_os = "macos")]
-    fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
-        self.current_find_pasteboard_item.lock().clone()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn write_to_find_pasteboard(&self, item: ClipboardItem) {
-        *self.current_find_pasteboard_item.lock() = Some(item);
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        self.clipboards.lock().insert(kind, item);
     }
 
     fn write_credentials(&self, key: &str, username: &str, password: &[u8]) -> Task<Result<()>> {

@@ -1014,12 +1014,16 @@ impl Platform for WindowsPlatform {
         should_auto_hide_scrollbars().log_err().unwrap_or(false)
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        write_to_clipboard(self.handle, item);
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        match kind {
+            ClipboardKind::Standard => write_to_clipboard(self.handle, item),
+        }
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.inner.read_from_clipboard()
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        match kind {
+            ClipboardKind::Standard => self.inner.read_from_clipboard(),
+        }
     }
 
     fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {

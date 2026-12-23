@@ -6,12 +6,13 @@
 //! - Controllable time via `advance_clock`
 
 use crate::{
-    ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle, ForegroundExecutor,
+    ActivityGuard, AnyWindowHandle, ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor,
     PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
     PlatformWindow, Task, WindowAppearance, WindowParams,
 };
 use anyhow::Result;
 use futures::channel::oneshot;
+use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;
 #[cfg(target_os = "windows")]
 use smallvec::SmallVec;
@@ -36,11 +37,7 @@ pub struct VisualTestPlatform {
     foreground_executor: ForegroundExecutor,
     quit_callback: super::test::QuitCallback,
     platform: Rc<dyn Platform>,
-    clipboard: Mutex<Option<ClipboardItem>>,
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    primary: Mutex<Option<ClipboardItem>>,
-    #[cfg(target_os = "macos")]
-    find_pasteboard: Mutex<Option<ClipboardItem>>,
+    clipboards: Mutex<FxHashMap<ClipboardKind, ClipboardItem>>,
 }
 
 impl VisualTestPlatform {
@@ -57,11 +54,7 @@ impl VisualTestPlatform {
             foreground_executor,
             quit_callback: Default::default(),
             platform,
-            clipboard: Mutex::new(None),
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            primary: Mutex::new(None),
-            #[cfg(target_os = "macos")]
-            find_pasteboard: Mutex::new(None),
+            clipboards: Default::default(),
         }
     }
 }
@@ -222,32 +215,12 @@ impl Platform for VisualTestPlatform {
         self.platform.should_auto_hide_scrollbars()
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.clipboard.lock().clone()
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        self.clipboards.lock().get(&kind).cloned()
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        *self.clipboard.lock() = Some(item);
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn read_from_primary(&self) -> Option<ClipboardItem> {
-        self.primary.lock().clone()
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn write_to_primary(&self, item: ClipboardItem) {
-        *self.primary.lock() = Some(item);
-    }
-
-    #[cfg(target_os = "macos")]
-    fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
-        self.find_pasteboard.lock().clone()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn write_to_find_pasteboard(&self, item: ClipboardItem) {
-        *self.find_pasteboard.lock() = Some(item);
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        self.clipboards.lock().insert(kind, item);
     }
 
     fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {

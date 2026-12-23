@@ -640,7 +640,8 @@ mod tests {
         let _desktop = crate::WindowsPlatform::lock_desktop_for_test();
         use gpui::Platform as _;
         let platform = crate::WindowsPlatform::new(true).unwrap();
-        let write_to_clipboard = |item| platform.write_to_clipboard(item);
+        let write_to_clipboard =
+            |item| platform.write_clipboard(gpui::ClipboardKind::Standard, item);
         for (text, native, expected) in [
             ("before\0after", "before after", "before after"),
             ("a\nb\nc", "a\r\nb\r\nc", "a\nb\nc"),

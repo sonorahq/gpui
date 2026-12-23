@@ -28,11 +28,11 @@ use crate::linux::{
     Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, select_backend,
 };
 use gpui::{
-    ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result,
-    RunnableVariant, Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes,
-    WindowingRequest,
+    ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind,
+    CursorStyle, ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, PathPromptOptions,
+    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow,
+    PowerMode, Result, RunnableVariant, Task, WindowAppearance, WindowButtonLayout, WindowParams,
+    WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{BackgroundExecutor, Pixels, Point, px};
@@ -1126,12 +1126,8 @@ impl Platform for LinuxPlatform {
         Task::ready(Err(anyhow!("register_url_scheme unimplemented")))
     }
 
-    fn write_to_primary(&self, item: ClipboardItem) {
-        self.connection.borrow().write_to_primary(item)
-    }
-
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.connection.borrow().write_to_clipboard(item)
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        self.connection.borrow().write_clipboard(kind, item)
     }
 
     fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
@@ -1142,16 +1138,10 @@ impl Platform for LinuxPlatform {
         }
     }
 
-    fn read_from_primary(&self) -> Option<ClipboardItem> {
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
         self.connection
             .borrow()
-            .read_from_primary(&self.clipboard_image_preferences.borrow())
-    }
-
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.connection
-            .borrow()
-            .read_from_clipboard(&self.clipboard_image_preferences.borrow())
+            .read_clipboard(kind, &self.clipboard_image_preferences.borrow())
     }
 
     fn add_recent_document(&self, _path: &Path) {}

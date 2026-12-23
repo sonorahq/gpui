@@ -5,7 +5,7 @@ use calloop::{
     generic::{FdWrapper, Generic},
 };
 use core::str;
-use gpui::{Capslock, GraphicalEnvironment};
+use gpui::{Capslock, ClipboardKind, GraphicalEnvironment};
 use gpui_util::{
     ResultExt as _,
     collections::{FxHashMap, FxHashSet},
@@ -1858,62 +1858,37 @@ impl X11Client {
         );
     }
 
-    pub(crate) fn write_to_primary(&self, item: gpui::ClipboardItem) {
-        let state = self.0.borrow_mut();
-        state
-            .clipboard
-            .set(
-                &item,
-                clipboard::ClipboardKind::Primary,
-                clipboard::WaitConfig::None,
-            )
-            .context("X11 Failed to write to clipboard (primary)")
-            .log_with_level(log::Level::Debug);
-    }
-
-    pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
+    pub(crate) fn write_clipboard(&self, kind: ClipboardKind, item: gpui::ClipboardItem) {
         let mut state = self.0.borrow_mut();
         state
             .clipboard
-            .set(
-                &item,
-                clipboard::ClipboardKind::Clipboard,
-                clipboard::WaitConfig::None,
-            )
-            .context("X11: Failed to write to clipboard (clipboard)")
+            .set(&item, kind, clipboard::WaitConfig::None)
+            .with_context(|| format!("X11: Failed to write to clipboard ({kind:?})"))
             .log_with_level(log::Level::Debug);
-        state.clipboard_item.replace(item);
+        match kind {
+            ClipboardKind::Standard => state.clipboard_item = Some(item),
+            ClipboardKind::Primary => {}
+        }
     }
 
-    pub(crate) fn read_from_primary(
+    pub(crate) fn read_clipboard(
         &self,
+        kind: ClipboardKind,
         preferences: &gpui::ClipboardImagePreferences,
     ) -> Option<gpui::ClipboardItem> {
         let state = self.0.borrow_mut();
-        state
-            .clipboard
-            .get_any(clipboard::ClipboardKind::Primary, preferences)
-            .context("X11: Failed to read from clipboard (primary)")
-            .log_with_level(log::Level::Debug)
-    }
-
-    pub(crate) fn read_from_clipboard(
-        &self,
-        preferences: &gpui::ClipboardImagePreferences,
-    ) -> Option<gpui::ClipboardItem> {
-        let state = self.0.borrow_mut();
-        // if the last copy was from this app, return our cached item
-        // which has metadata attached.
-        if state
-            .clipboard
-            .is_owner(clipboard::ClipboardKind::Clipboard)
-        {
-            return state.clipboard_item.clone();
+        match kind {
+            // if the last copy was from this app, return our cached item
+            // which has metadata attached.
+            ClipboardKind::Standard if state.clipboard.is_owner(kind) => {
+                return state.clipboard_item.clone();
+            }
+            ClipboardKind::Standard | ClipboardKind::Primary => {}
         }
         state
             .clipboard
-            .get_any(clipboard::ClipboardKind::Clipboard, preferences)
-            .context("X11: Failed to read from clipboard (clipboard)")
+            .get_any(kind, preferences)
+            .with_context(|| format!("X11: Failed to read from clipboard ({kind:?})"))
             .log_with_level(log::Level::Debug)
     }
 

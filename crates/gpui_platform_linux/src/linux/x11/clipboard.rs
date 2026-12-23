@@ -47,7 +47,7 @@ use x11rb::{
 };
 
 use crate::linux::platform::clipboard_image;
-use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
+use gpui::{ClipboardImagePreferences, ClipboardItem, ClipboardKind, Image, ImageFormat};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -125,7 +125,6 @@ struct Inner {
 
     clipboard: Selection,
     primary: Selection,
-    secondary: Selection,
 
     handover_state: Mutex<ManagerHandoverState>,
     handover_cv: Condvar,
@@ -220,7 +219,6 @@ impl Inner {
             atoms,
             clipboard: Selection::default(),
             primary: Selection::default(),
-            secondary: Selection::default(),
             handover_state: Mutex::new(ManagerHandoverState::Idle),
             handover_cv: Condvar::new(),
             serve_stopped: AtomicBool::new(false),
@@ -483,25 +481,22 @@ impl Inner {
 
     fn atom_of(&self, selection: ClipboardKind) -> Atom {
         match selection {
-            ClipboardKind::Clipboard => self.atoms.CLIPBOARD,
+            ClipboardKind::Standard => self.atoms.CLIPBOARD,
             ClipboardKind::Primary => self.atoms.PRIMARY,
-            ClipboardKind::Secondary => self.atoms.SECONDARY,
         }
     }
 
     fn selection_of(&self, selection: ClipboardKind) -> &Selection {
         match selection {
-            ClipboardKind::Clipboard => &self.clipboard,
+            ClipboardKind::Standard => &self.clipboard,
             ClipboardKind::Primary => &self.primary,
-            ClipboardKind::Secondary => &self.secondary,
         }
     }
 
     fn kind_of(&self, atom: Atom) -> Option<ClipboardKind> {
         match atom {
-            a if a == self.atoms.CLIPBOARD => Some(ClipboardKind::Clipboard),
+            a if a == self.atoms.CLIPBOARD => Some(ClipboardKind::Standard),
             a if a == self.atoms.PRIMARY => Some(ClipboardKind::Primary),
-            a if a == self.atoms.SECONDARY => Some(ClipboardKind::Secondary),
             _ => None,
         }
     }
@@ -567,7 +562,7 @@ impl Inner {
         }
         if self.kind_of(event.selection).is_none() {
             log::info!(
-                "Received a SelectionNotify for a selection other than CLIPBOARD, PRIMARY or SECONDARY. This is unexpected."
+                "Received a SelectionNotify for a selection other than CLIPBOARD or PRIMARY. This is unexpected."
             );
             return Ok(ReadSelNotifyResult::EventNotRecognized);
         }
@@ -688,7 +683,7 @@ impl Inner {
             Some(kind) => kind,
             None => {
                 log::warn!(
-                    "Received a selection request to a selection other than the CLIPBOARD, PRIMARY or SECONDARY. This is unexpected."
+                    "Received a selection request to a selection other than CLIPBOARD or PRIMARY. This is unexpected."
                 );
                 return Ok(());
             }
@@ -792,12 +787,12 @@ impl Inner {
             return Ok(());
         }
 
-        if !self.is_owner(ClipboardKind::Clipboard)? {
+        if !self.is_owner(ClipboardKind::Standard)? {
             // We are not owning the clipboard, nothing to do.
             return Ok(());
         }
         if self
-            .selection_of(ClipboardKind::Clipboard)
+            .selection_of(ClipboardKind::Standard)
             .data
             .read()
             .is_none()
@@ -1110,7 +1105,7 @@ impl Clipboard {
         wait: WaitConfig,
     ) -> Result<()> {
         let mut data = Vec::new();
-        if let ClipboardKind::Clipboard = selection
+        if let ClipboardKind::Standard = selection
             && let Some(image) = clipboard_image(item)
         {
             let format = self
@@ -1263,27 +1258,6 @@ fn into_unknown<E: std::fmt::Display>(error: E) -> Error {
     Error::Unknown {
         description: error.to_string(),
     }
-}
-
-/// Clipboard selection
-///
-/// Linux has a concept of clipboard "selections" which tend to be used in different contexts. This
-/// enum provides a way to get/set to a specific clipboard
-///
-/// See <https://specifications.freedesktop.org/clipboards-spec/clipboards-0.1.txt> for a better
-/// description of the different clipboards.
-#[derive(Copy, Clone, Debug)]
-pub(crate) enum ClipboardKind {
-    /// Typically used selection for explicit cut/copy/paste actions (ie. windows/macos like
-    /// clipboard behavior)
-    Clipboard,
-
-    /// Typically used for mouse selections and/or currently selected text. Accessible via middle
-    /// mouse click.
-    Primary,
-
-    /// The secondary clipboard is rarely used but theoretically available on X11.
-    Secondary,
 }
 
 /// Configuration on how long to wait for a new X11 copy event is emitted.

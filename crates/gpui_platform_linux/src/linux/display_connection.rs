@@ -1,9 +1,9 @@
 use std::{path::PathBuf, rc::Rc};
 
 use gpui::{
-    AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, CursorStyle, GraphicalEnvironment,
-    HeadlessWindows, PlatformDisplay, PlatformKeyboardLayout, PlatformWindow, WindowAppearance,
-    WindowParams, WindowingModes,
+    AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind, CursorStyle,
+    GraphicalEnvironment, HeadlessWindows, PlatformDisplay, PlatformKeyboardLayout, PlatformWindow,
+    WindowAppearance, WindowParams, WindowingModes,
 };
 
 use super::LinuxKeyboardLayout;
@@ -177,26 +177,16 @@ impl DisplayConnection {
         dispatch!(self, connection => connection.reveal_path(path), headless => ())
     }
 
-    pub(crate) fn write_to_primary(&self, item: ClipboardItem) {
-        dispatch!(self, connection => connection.write_to_primary(item), headless => ())
+    pub(crate) fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        dispatch!(self, connection => connection.write_clipboard(kind, item), headless => ())
     }
 
-    pub(crate) fn write_to_clipboard(&self, item: ClipboardItem) {
-        dispatch!(self, connection => connection.write_to_clipboard(item), headless => ())
-    }
-
-    pub(crate) fn read_from_primary(
+    pub(crate) fn read_clipboard(
         &self,
+        kind: ClipboardKind,
         preferences: &ClipboardImagePreferences,
     ) -> Option<ClipboardItem> {
-        dispatch!(self, connection => connection.read_from_primary(preferences), headless => None)
-    }
-
-    pub(crate) fn read_from_clipboard(
-        &self,
-        preferences: &ClipboardImagePreferences,
-    ) -> Option<ClipboardItem> {
-        dispatch!(self, connection => connection.read_from_clipboard(preferences), headless => None)
+        dispatch!(self, connection => connection.read_clipboard(kind, preferences), headless => None)
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]

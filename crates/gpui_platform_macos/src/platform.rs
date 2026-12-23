@@ -14,11 +14,11 @@ use dispatch2::DispatchQueue;
 use futures::channel::oneshot;
 use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardImagePreferences,
-    ClipboardItem, CursorStyle, ForegroundExecutor, GraphicalEnvironment, HeadlessWindows,
-    KeyBinding, Keymap, Menu, MenuItem, OsMenu, PathPromptOptions, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType,
-    Task, ThermalState, WindowAppearance, WindowKind, WindowParams, WindowingRequest,
-    popup::PopupNotSupportedError,
+    ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor, GraphicalEnvironment,
+    HeadlessWindows, KeyBinding, Keymap, Menu, MenuItem, OsMenu, PathPromptOptions, Platform,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result,
+    SystemMenuType, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
+    WindowingRequest, popup::PopupNotSupportedError,
 };
 use gpui_platform_apple::{
     keychain,
@@ -1276,32 +1276,27 @@ impl Platform for MacPlatform {
         self.0.lock().clipboard_image_preferences = preferences;
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
         let state = self.0.lock();
-        state
-            .general_pasteboard
-            .as_ref()?
-            .read(&state.clipboard_image_preferences)
-    }
-
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        let state = self.0.lock();
-        if let Some(pasteboard) = &state.general_pasteboard {
-            pasteboard.write(item);
+        match kind {
+            ClipboardKind::Standard => state
+                .general_pasteboard
+                .as_ref()?
+                .read(&state.clipboard_image_preferences),
+            ClipboardKind::Find => state
+                .find_pasteboard
+                .as_ref()?
+                .read(&ClipboardImagePreferences::default()),
         }
     }
 
-    fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
         let state = self.0.lock();
-        state
-            .find_pasteboard
-            .as_ref()?
-            .read(&ClipboardImagePreferences::default())
-    }
-
-    fn write_to_find_pasteboard(&self, item: ClipboardItem) {
-        let state = self.0.lock();
-        if let Some(pasteboard) = &state.find_pasteboard {
+        let pasteboard = match kind {
+            ClipboardKind::Standard => &state.general_pasteboard,
+            ClipboardKind::Find => &state.find_pasteboard,
+        };
+        if let Some(pasteboard) = pasteboard {
             pasteboard.write(item);
         }
     }

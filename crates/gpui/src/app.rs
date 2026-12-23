@@ -51,14 +51,14 @@ use crate::subscription::{SingleSubscriberSet, SubscriberSet};
 use crate::{
     Action, ActionBuildError, ActivityGuard, AnyView, AnyWindowHandle, AppContext,
     AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
-    ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId, EventEmitter,
-    FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke,
-    LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority, PromptButton,
-    PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle, Reservation,
-    SharedString, Subscription, SvgRenderer, SystemNotification, SystemNotificationResponse, Task,
-    TextRenderingMode, TextSystem, ThermalState, WeakFocusHandle, Window, WindowAppearance,
-    WindowButtonLayout, WindowHandle, WindowId, WindowingRequest,
+    ClipboardKind, ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId,
+    EventEmitter, FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap,
+    Keystroke, LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
+    PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
+    Reservation, SharedString, Subscription, SvgRenderer, SystemNotification,
+    SystemNotificationResponse, Task, TextRenderingMode, TextSystem, ThermalState, WeakFocusHandle,
+    Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId, WindowingRequest,
     action::ActionRegistry,
     arena::{Arena, ArenaBox},
     colors::{Colors, GlobalColors},
@@ -1990,22 +1990,49 @@ impl App {
         self.platform.text_scale_factor()
     }
 
+    /// Reads data from the given clipboard.
+    pub fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        self.platform.read_clipboard(kind)
+    }
+
+    /// Reads data from the given clipboard, resolving once the contents
+    /// are available.
+    ///
+    /// Prefer this over [`App::read_clipboard`] in code that can await:
+    /// on platforms where clipboard access is asynchronous and
+    /// permission-gated (e.g. web), the synchronous read always returns
+    /// `None` while this method performs a real read.
+    pub fn read_clipboard_async(
+        &self,
+        kind: ClipboardKind,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        self.platform.read_clipboard_async(kind)
+    }
+
+    /// Writes data to the given clipboard.
+    pub fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        self.platform.write_clipboard(kind, item)
+    }
+
     /// Reads data from the platform clipboard.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use read_clipboard(ClipboardKind::Standard) instead"
+    )]
     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.platform.read_from_clipboard()
+        self.read_clipboard(ClipboardKind::Standard)
     }
 
     /// Reads data from the platform clipboard, resolving once the contents
     /// are available.
-    ///
-    /// Prefer this over [`App::read_from_clipboard`] in code that can await:
-    /// on platforms where clipboard access is asynchronous and
-    /// permission-gated (e.g. web), the synchronous read always returns
-    /// `None` while this method performs a real read.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use read_clipboard_async(ClipboardKind::Standard) instead"
+    )]
     pub fn read_from_clipboard_async(
         &self,
     ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
-        self.platform.read_from_clipboard_async()
+        self.read_clipboard_async(ClipboardKind::Standard)
     }
 
     /// Sets the text rendering mode for the application.
@@ -2025,42 +2052,54 @@ impl App {
     }
 
     /// Writes data to the platform clipboard.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use write_clipboard(ClipboardKind::Standard, item) instead"
+    )]
     pub fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.platform.write_to_clipboard(item)
+        self.write_clipboard(ClipboardKind::Standard, item)
     }
 
     /// Reads data from the primary selection buffer.
     /// Only available on Linux.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use read_clipboard(ClipboardKind::Primary) instead"
+    )]
     pub fn read_from_primary(&self) -> Option<ClipboardItem> {
-        self.platform.read_from_primary()
+        self.read_clipboard(ClipboardKind::Primary)
     }
 
     /// Writes data to the primary selection buffer.
     /// Only available on Linux.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use write_clipboard(ClipboardKind::Primary, item) instead"
+    )]
     pub fn write_to_primary(&self, item: ClipboardItem) {
-        self.platform.write_to_primary(item)
+        self.write_clipboard(ClipboardKind::Primary, item)
     }
 
     /// Reads data from macOS's "Find" pasteboard.
-    ///
-    /// Used to share the current search string between apps.
-    ///
-    /// https://developer.apple.com/documentation/appkit/nspasteboard/name-swift.struct/find
     #[cfg(target_os = "macos")]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use read_clipboard(ClipboardKind::Find) instead"
+    )]
     pub fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
-        self.platform.read_from_find_pasteboard()
+        self.read_clipboard(ClipboardKind::Find)
     }
 
     /// Writes data to macOS's "Find" pasteboard.
-    ///
-    /// Used to share the current search string between apps.
-    ///
-    /// https://developer.apple.com/documentation/appkit/nspasteboard/name-swift.struct/find
     #[cfg(target_os = "macos")]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use write_clipboard(ClipboardKind::Find, item) instead"
+    )]
     pub fn write_to_find_pasteboard(&self, item: ClipboardItem) {
-        self.platform.write_to_find_pasteboard(item)
+        self.write_clipboard(ClipboardKind::Find, item)
     }
 
     /// Writes credentials to the platform keychain.
@@ -3702,8 +3741,9 @@ mod test {
     use std::os::unix::ffi::OsStringExt;
 
     use crate::{
-        AppAccessError, AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph,
-        Render, TestAppContext, Window, WindowOptions,
+        AppAccessError, AppContext, ClipboardItem, ClipboardKind, Context, Empty,
+        FallbackFontClass, IntoElement, MissingGlyph, Render, TestAppContext, Window,
+        WindowOptions,
     };
     #[cfg(target_os = "macos")]
     use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
@@ -4316,5 +4356,59 @@ mod test {
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
         MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
+    }
+
+    #[gpui::test]
+    async fn clipboard_kinds_are_independent(cx: &mut TestAppContext) {
+        let kinds = [
+            ClipboardKind::Standard,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            ClipboardKind::Primary,
+            #[cfg(target_os = "macos")]
+            ClipboardKind::Find,
+        ];
+        let item = |kind: ClipboardKind| ClipboardItem::new_string(format!("{kind:?}"));
+
+        for kind in kinds {
+            assert_eq!(cx.update(|cx| cx.read_clipboard(kind)), None);
+            cx.update(|cx| cx.write_clipboard(kind, item(kind)));
+        }
+        for kind in kinds {
+            assert_eq!(cx.update(|cx| cx.read_clipboard(kind)), Some(item(kind)));
+            let read = cx.update(|cx| cx.read_clipboard_async(kind));
+            assert_eq!(read.await, Ok(Some(item(kind))));
+        }
+    }
+
+    #[gpui::test]
+    #[expect(deprecated, reason = "checks the deprecated clipboard aliases")]
+    async fn deprecated_clipboard_methods_select_their_kind(cx: &mut TestAppContext) {
+        let item = |text: &str| ClipboardItem::new_string(text.into());
+
+        cx.update(|cx| {
+            cx.write_to_clipboard(item("standard"));
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            {
+                cx.write_to_primary(item("primary"));
+                assert_eq!(
+                    cx.read_clipboard(ClipboardKind::Primary),
+                    Some(item("primary"))
+                );
+                assert_eq!(cx.read_from_primary(), Some(item("primary")));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                cx.write_to_find_pasteboard(item("find"));
+                assert_eq!(cx.read_clipboard(ClipboardKind::Find), Some(item("find")));
+                assert_eq!(cx.read_from_find_pasteboard(), Some(item("find")));
+            }
+            assert_eq!(
+                cx.read_clipboard(ClipboardKind::Standard),
+                Some(item("standard"))
+            );
+            assert_eq!(cx.read_from_clipboard(), Some(item("standard")));
+        });
+        let read = cx.update(|cx| cx.read_from_clipboard_async());
+        assert_eq!(read.await, Ok(Some(item("standard"))));
     }
 }

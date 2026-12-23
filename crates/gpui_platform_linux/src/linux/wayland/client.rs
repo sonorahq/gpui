@@ -1470,7 +1470,14 @@ impl WaylandConnection {
         }
     }
 
-    pub(crate) fn write_to_primary(&self, item: gpui::ClipboardItem) {
+    pub(crate) fn write_clipboard(&self, kind: gpui::ClipboardKind, item: gpui::ClipboardItem) {
+        match kind {
+            gpui::ClipboardKind::Standard => self.write_to_clipboard(item),
+            gpui::ClipboardKind::Primary => self.write_to_primary(item),
+        }
+    }
+
+    fn write_to_primary(&self, item: gpui::ClipboardItem) {
         let mut state = self.0.borrow_mut();
         let (Some(primary_selection_manager), Some(primary_selection)) = (
             state.globals.primary_selection_manager.clone(),
@@ -1495,7 +1502,7 @@ impl WaylandConnection {
         }
     }
 
-    pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
+    fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
         let mut state = self.0.borrow_mut();
         let (Some(data_device_manager), Some(data_device)) = (
             state.globals.data_device_manager.clone(),
@@ -1526,18 +1533,16 @@ impl WaylandConnection {
         self.0.borrow_mut().clipboard.invalidate_reads();
     }
 
-    pub(crate) fn read_from_primary(
+    pub(crate) fn read_clipboard(
         &self,
+        kind: gpui::ClipboardKind,
         preferences: &gpui::ClipboardImagePreferences,
     ) -> Option<gpui::ClipboardItem> {
-        self.0.borrow_mut().clipboard.read_primary(preferences)
-    }
-
-    pub(crate) fn read_from_clipboard(
-        &self,
-        preferences: &gpui::ClipboardImagePreferences,
-    ) -> Option<gpui::ClipboardItem> {
-        self.0.borrow_mut().clipboard.read(preferences)
+        let clipboard = &mut self.0.borrow_mut().clipboard;
+        match kind {
+            gpui::ClipboardKind::Standard => clipboard.read(preferences),
+            gpui::ClipboardKind::Primary => clipboard.read_primary(preferences),
+        }
     }
 
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {
