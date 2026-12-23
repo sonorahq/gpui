@@ -1,7 +1,7 @@
 use crate::{
-    Bounds, CursorStyle, Empty, EmptyView, FocusHandle, Global, Modifiers, MouseButton,
-    MouseExitEvent, Platform as _, PlatformWindow as _, TestAppContext, VisualTestContext, Window,
-    div, point, prelude::*, px, size,
+    Bounds, Capslock, CursorStyle, Empty, EmptyView, FileDropEvent, FocusHandle, Global, Modifiers,
+    MouseButton, MouseExitEvent, Platform as _, PlatformWindow as _, TestAppContext,
+    VisualTestContext, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, size,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -465,4 +465,123 @@ fn simulated_key_press_may_close_its_window() {
         .update(|cx| cx.observe_keystrokes(|_, window, _| window.remove_window()));
     visual.simulate_keystrokes("escape");
     assert!(cx.windows().is_empty());
+}
+
+#[gpui::test]
+fn mouse_and_modifiers_survive_platform_resyncs(cx: &mut TestAppContext) {
+    let mut cx = cx.add_empty_window();
+    let position = point(px(30.), px(40.));
+    let input_state =
+        |window: &mut Window, _: &mut crate::App| (window.mouse_position(), window.modifiers());
+
+    cx.simulate_mouse_move(position, None, Modifiers::shift());
+    cx.simulate_resize(size(px(500.), px(400.)));
+    assert_eq!(cx.update(input_state), (position, Modifiers::shift()));
+
+    cx.simulate_modifiers_change(Modifiers::control());
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert_eq!(cx.update(input_state), (position, Modifiers::control()));
+
+    let position = point(px(50.), px(60.));
+    cx.simulate_event(FileDropEvent::Pending { position });
+    cx.simulate_resize(size(px(600.), px(400.)));
+    assert_eq!(cx.update(input_state), (position, Modifiers::control()));
+
+    let position = point(px(-5.), px(60.));
+    cx.simulate_event(MouseExitEvent {
+        position,
+        pressed_button: None,
+        modifiers: Modifiers::alt(),
+    });
+    cx.simulate_resize(size(px(500.), px(400.)));
+    assert_eq!(cx.update(input_state), (position, Modifiers::alt()));
+}
+
+#[gpui::test]
+fn capslock_survives_activation(cx: &mut TestAppContext) {
+    let mut cx = cx.add_empty_window();
+    cx.simulate_capslock_change(true);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|window, _| window.capslock()),
+        Capslock { on: true }
+    );
+}
+
+#[gpui::test]
+fn platform_window_reports_activation(cx: &mut TestAppContext) {
+    let mut cx = cx.add_empty_window();
+    assert!(!cx.platform_window().is_active());
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert!(cx.platform_window().is_active());
+    cx.deactivate_window();
+    assert!(!cx.platform_window().is_active());
+}
+
+#[gpui::test]
+fn windows_report_their_placement(cx: &mut TestAppContext) {
+    let bounds = Bounds::new(point(px(10.), px(20.)), size(px(300.), px(200.)));
+    let open = |window_bounds| {
+        let window = cx
+            .application_handle()
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(window_bounds),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| Empty),
+            )
+            .expect("open a test window");
+        VisualTestContext::from_window(window.into(), cx)
+    };
+    let placement = |window: &mut Window, _: &mut crate::App| {
+        (
+            window.window_bounds(),
+            window.is_maximized(),
+            window.is_fullscreen(),
+        )
+    };
+    let windowed = (WindowBounds::Windowed(bounds), false, false);
+    let maximized = (WindowBounds::Maximized(bounds), true, false);
+    let fullscreen = (WindowBounds::Fullscreen(bounds), false, true);
+
+    let mut window = open(WindowBounds::Fullscreen(bounds));
+    assert_eq!(window.update(placement), fullscreen);
+    window.update(|window, _| window.toggle_fullscreen());
+    assert_eq!(window.update(placement), windowed);
+
+    let mut window = open(WindowBounds::Maximized(bounds));
+    assert_eq!(window.update(placement), maximized);
+    window.update(|window, _| window.set_bounds(Bounds::default(), None));
+    assert_eq!(window.update(placement), maximized);
+    window.update(|window, _| window.toggle_fullscreen());
+    assert_eq!(window.update(placement), fullscreen);
+    window.update(|window, _| window.zoom_window());
+    assert_eq!(window.update(placement), fullscreen);
+    window.update(|window, _| window.toggle_fullscreen());
+    assert_eq!(window.update(placement), maximized);
+    window.update(|window, _| window.zoom_window());
+    assert_eq!(window.update(placement), windowed);
+}
+
+#[gpui::test]
+fn window_manager_requests_are_recorded(cx: &mut TestAppContext) {
+    let mut cx = cx.add_empty_window();
+    let window = cx.platform_window();
+    assert_eq!(window.minimize_count(), 0);
+    assert_eq!(window.window_move_count(), 0);
+    assert_eq!(window.window_menu_position(), None);
+
+    let position = point(px(3.), px(4.));
+    cx.update(|window, _| {
+        window.minimize_window();
+        window.start_window_move();
+        window.show_window_menu(position);
+    });
+    assert_eq!(window.minimize_count(), 1);
+    assert_eq!(window.window_move_count(), 1);
+    assert_eq!(window.window_menu_position(), Some(position));
 }

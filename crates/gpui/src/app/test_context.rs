@@ -805,6 +805,60 @@ mod tests {
     }
 
     #[test]
+    fn application_receives_opened_urls() {
+        let platform = crate::TestPlatform::new(crate::test::new_scheduler(0).foreground().into());
+        let application = crate::Application::with_platform(platform.clone());
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        application.on_open_urls({
+            let opened = opened.clone();
+            move |urls| opened.borrow_mut().extend(urls)
+        });
+        let mut open_urls = platform
+            .open_urls_callback
+            .take()
+            .expect("the application registers its callback");
+        open_urls(vec!["example://one".into()]);
+        assert_eq!(opened.take(), ["example://one"]);
+    }
+
+    #[gpui::test]
+    async fn credentials_round_trip(cx: &mut TestAppContext) {
+        let (key, other_key) = ("com.example.app:one", "com.example.app:two");
+        let read = |key| cx.read(|cx| cx.read_credentials(key));
+        let write = |key, username, password: &[u8]| {
+            cx.read(|cx| cx.write_credentials(key, username, password))
+        };
+
+        assert_eq!(read(key).await.unwrap(), None);
+        write(key, "alice", b"first").await.unwrap();
+        write(other_key, "carol", b"other").await.unwrap();
+        write(key, "bob", b"second").await.unwrap();
+        assert_eq!(
+            read(key).await.unwrap(),
+            Some(("bob".into(), b"second".to_vec()))
+        );
+
+        cx.read(|cx| cx.delete_credentials(key)).await.unwrap();
+        assert_eq!(read(key).await.unwrap(), None);
+        assert_eq!(
+            read(other_key).await.unwrap(),
+            Some(("carol".into(), b"other".to_vec()))
+        );
+    }
+
+    #[gpui::test]
+    fn unavailable_and_recorded_platform_paths(cx: &mut TestAppContext) {
+        let path = PathBuf::from("/tmp/revealed");
+        assert_eq!(cx.platform().revealed_path(), None);
+        cx.read(|cx| {
+            cx.reveal_path(&path);
+            assert!(cx.app_path().is_err());
+            assert!(cx.path_for_auxiliary_executable("helper").is_err());
+        });
+        assert_eq!(cx.platform().revealed_path(), Some(path));
+    }
+
+    #[test]
     fn embedded_updates_flush_at_the_outermost_scope() {
         let platform = crate::TestPlatform::new(crate::test::new_scheduler(0).foreground().into());
         let mut handle = crate::Application::with_platform(platform).run_embedded(|_| {});

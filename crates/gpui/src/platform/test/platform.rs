@@ -51,6 +51,9 @@ pub struct TestPlatform {
     #[cfg(any(test, feature = "test-support"))]
     prompts: RefCell<TestPrompts>,
     opened_url: RefCell<Option<String>>,
+    revealed_path: RefCell<Option<PathBuf>>,
+    /// Usernames and passwords by the key they were stored under.
+    credentials: RefCell<BTreeMap<String, (String, Vec<u8>)>>,
     opened_path: RefCell<Option<PathBuf>>,
     system_notifications: RefCell<TestSystemNotifications>,
     text_system: Arc<dyn PlatformTextSystem>,
@@ -60,6 +63,7 @@ pub struct TestPlatform {
     idle_sleep_prevention_fails: Cell<bool>,
     headless_renderer_factory: Option<Rc<HeadlessRendererFn>>,
     weak: Weak<Self>,
+    pub(crate) open_urls_callback: Cell<Option<Box<dyn FnMut(Vec<String>)>>>,
     pub(crate) reopen_callback: Cell<Option<Box<dyn FnMut()>>>,
     pub(crate) app_lifecycle_callback: RefCell<Option<Box<dyn FnMut(AppLifecyclePhase)>>>,
     pub(crate) memory_warning_callback: RefCell<Option<Box<dyn FnMut()>>>,
@@ -104,6 +108,12 @@ impl TestPlatform {
     #[cfg(any(test, feature = "test-support"))]
     pub fn opened_url(&self) -> Option<String> {
         self.opened_url.borrow().clone()
+    }
+
+    /// Returns the last path the application asked to reveal in the file manager.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn revealed_path(&self) -> Option<PathBuf> {
+        self.revealed_path.borrow().clone()
     }
 
     /// Returns the last path the application opened with the system.
@@ -241,10 +251,13 @@ impl TestPlatform {
             idle_sleep_prevention_fails: Cell::new(false),
             weak: weak.clone(),
             opened_url: Default::default(),
+            revealed_path: Default::default(),
+            credentials: Default::default(),
             opened_path: Default::default(),
             system_notifications: Default::default(),
             text_system,
             headless_renderer_factory,
+            open_urls_callback: Default::default(),
             reopen_callback: Default::default(),
             app_lifecycle_callback: Default::default(),
             memory_warning_callback: Default::default(),
@@ -618,9 +631,7 @@ impl Platform for TestPlatform {
     fn set_activation_policy(&self, _policy: crate::ActivationPolicy) {}
 
     #[cfg(target_os = "macos")]
-    fn hide(&self) {
-        unimplemented!()
-    }
+    fn hide(&self) {}
 
     #[cfg(target_os = "macos")]
     fn hide_other_apps(&self) {}
@@ -679,7 +690,6 @@ impl Platform for TestPlatform {
             Some(factory) => factory()?,
             None => None,
         };
-        let window_bounds = params.window_bounds;
         let display = params
             .display_id
             .and_then(|display_id| {
@@ -693,11 +703,6 @@ impl Platform for TestPlatform {
         self.windows
             .borrow_mut()
             .insert(handle.window_id(), Rc::downgrade(&window.0));
-        match window_bounds {
-            crate::WindowBounds::Maximized(_) => crate::PlatformWindow::zoom(&window),
-            crate::WindowBounds::Fullscreen(_) => crate::PlatformWindow::toggle_fullscreen(&window),
-            crate::WindowBounds::Windowed(_) => {}
-        }
         Ok(Box::new(window))
     }
 
@@ -709,8 +714,8 @@ impl Platform for TestPlatform {
         *self.opened_url.borrow_mut() = Some(url.to_string())
     }
 
-    fn on_open_urls(&self, _callback: Box<dyn FnMut(Vec<String>)>) {
-        unimplemented!()
+    fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
+        self.open_urls_callback.set(Some(callback));
     }
 
     /// Queues the prompt so a test can later answer it through
@@ -770,8 +775,8 @@ impl Platform for TestPlatform {
         true
     }
 
-    fn reveal_path(&self, _path: &std::path::Path) {
-        unimplemented!()
+    fn reveal_path(&self, path: &std::path::Path) {
+        *self.revealed_path.borrow_mut() = Some(path.to_path_buf());
     }
 
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
@@ -834,11 +839,11 @@ impl Platform for TestPlatform {
     fn add_recent_document(&self, _paths: &Path) {}
 
     fn app_path(&self) -> Result<std::path::PathBuf> {
-        unimplemented!()
+        anyhow::bail!("app_path is not available on the test platform")
     }
 
     fn path_for_auxiliary_executable(&self, _name: &str) -> Result<std::path::PathBuf> {
-        unimplemented!()
+        anyhow::bail!("path_for_auxiliary_executable is not available on the test platform")
     }
 
     fn set_cursor_style(&self, style: crate::CursorStyle) {
@@ -885,15 +890,19 @@ impl Platform for TestPlatform {
         *self.current_find_pasteboard_item.lock() = Some(item);
     }
 
-    fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {
+    fn write_credentials(&self, key: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
+        self.credentials
+            .borrow_mut()
+            .insert(key.to_owned(), (username.to_owned(), password.to_vec()));
         Task::ready(Ok(()))
     }
 
-    fn read_credentials(&self, _url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
-        Task::ready(Ok(None))
+    fn read_credentials(&self, key: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        Task::ready(Ok(self.credentials.borrow().get(key).cloned()))
     }
 
-    fn delete_credentials(&self, _url: &str) -> Task<Result<()>> {
+    fn delete_credentials(&self, key: &str) -> Task<Result<()>> {
+        self.credentials.borrow_mut().remove(key);
         Task::ready(Ok(()))
     }
 

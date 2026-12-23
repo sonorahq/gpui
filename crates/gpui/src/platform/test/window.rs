@@ -1,13 +1,13 @@
-#[cfg(any(test, feature = "test-support"))]
-use crate::platform::test::TestDisplay;
 use crate::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId,
-    DrawOutcome, GpuSpecs, HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform,
+    AnyWindowHandle, Bounds, Capslock, Decorations, DevicePixels, DispatchEventResult, DisplayId,
+    DrawOutcome, GpuSpecs, HeadlessAtlas, KeyDownEvent, Modifiers, NativeViewId, Pixels, Platform,
     PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler,
     PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration,
     TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowControlArea, WindowInsets, WindowParams, WindowVisibility, platform::test::TestPlatform,
 };
+#[cfg(any(test, feature = "test-support"))]
+use crate::{FileDropEvent, platform::test::TestDisplay};
 use gpui_util::ResultExt as _;
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -63,12 +63,56 @@ pub(super) struct TestWindowState {
     input_handler: Option<PlatformInputHandler>,
     text_input_configurations: Vec<TextInputConfiguration>,
     text_input_state_changes: Vec<TextInputStateChange>,
+    /// Kept while fullscreen, so that leaving fullscreen returns to the maximized state.
+    is_maximized: bool,
     is_fullscreen: bool,
+    is_active: bool,
+    mouse_position: Point<Pixels>,
+    modifiers: Modifiers,
+    capslock: Capslock,
+    minimize_count: usize,
+    window_move_count: usize,
+    window_menu_position: Option<Point<Pixels>>,
     scale_factor: f32,
     appearance: WindowAppearance,
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+}
+
+impl TestWindowState {
+    /// Remembers the pointer and modifier state that native windows can query
+    /// from the OS at any time.
+    #[cfg(any(test, feature = "test-support"))]
+    fn track_input(&mut self, event: &PlatformInput) {
+        let (position, modifiers) = match event {
+            PlatformInput::MouseDown(event) => (event.position, event.modifiers),
+            PlatformInput::MouseUp(event) => (event.position, event.modifiers),
+            PlatformInput::MousePressure(event) => (event.position, event.modifiers),
+            PlatformInput::MouseMove(event) => (event.position, event.modifiers),
+            PlatformInput::MouseExited(event) => (event.position, event.modifiers),
+            PlatformInput::Scroll(event) => (event.position, event.modifiers),
+            PlatformInput::Pinch(event) => (event.position, event.modifiers),
+            PlatformInput::FileDrop(
+                FileDropEvent::Entered { position, paths: _ }
+                | FileDropEvent::Pending { position }
+                | FileDropEvent::Submit { position },
+            ) => (*position, self.modifiers),
+            PlatformInput::ModifiersChanged(event) => {
+                self.capslock = event.capslock;
+                (self.mouse_position, event.modifiers)
+            }
+            PlatformInput::KeyDown(_)
+            | PlatformInput::KeyUp(_)
+            | PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended)
+            | PlatformInput::LongPress(_)
+            | PlatformInput::TouchDrag(_)
+            | PlatformInput::BackGesture(_)
+            | PlatformInput::Touch(_) => return,
+        };
+        self.mouse_position = position;
+        self.modifiers = modifiers;
+    }
 }
 
 /// A simulated window. Only the original platform window owns the registration;
@@ -161,6 +205,11 @@ impl TestWindow {
             None => Rc::new(HeadlessAtlas::default()),
         };
         let registration = (platform.clone(), handle.window_id());
+        let (is_maximized, is_fullscreen) = match params.window_bounds {
+            WindowBounds::Windowed(_) => (false, false),
+            WindowBounds::Maximized(_) => (true, false),
+            WindowBounds::Fullscreen(_) => (false, true),
+        };
         let state = TestWindowState {
             a11y_callbacks: None,
             bounds: params.window_bounds.get_bounds(),
@@ -210,7 +259,15 @@ impl TestWindow {
             input_handler: None,
             text_input_configurations: Vec::new(),
             text_input_state_changes: Vec::new(),
-            is_fullscreen: false,
+            is_maximized,
+            is_fullscreen,
+            is_active: false,
+            mouse_position: Point::default(),
+            modifiers: Modifiers::default(),
+            capslock: Capslock::default(),
+            minimize_count: 0,
+            window_move_count: 0,
+            window_menu_position: None,
             // Preserve the test platform's historical 2x default.
             scale_factor: 2.0,
             appearance: WindowAppearance::Light,
@@ -430,6 +487,7 @@ impl TestWindow {
 
     pub(crate) fn simulate_active_status_change(&self, active: bool) {
         let mut lock = self.0.lock();
+        lock.is_active = active;
         let Some(mut callback) = lock.active_status_change_callback.take() else {
             return;
         };
@@ -481,6 +539,24 @@ impl TestWindow {
         self.0.lock().draw_count
     }
 
+    /// Returns how many times the application asked to minimize this window.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn minimize_count(&self) -> usize {
+        self.0.lock().minimize_count
+    }
+
+    /// Returns how many times the application handed a window move to the platform.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn window_move_count(&self) -> usize {
+        self.0.lock().window_move_count
+    }
+
+    /// Returns where the application last asked to open the native window menu.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn window_menu_position(&self) -> Option<Point<Pixels>> {
+        self.0.lock().window_menu_position
+    }
+
     /// Reports a hover transition to the application. Does nothing if the state is unchanged.
     #[cfg(any(test, feature = "test-support"))]
     fn set_hovered(&self, hovered: bool) {
@@ -525,6 +601,7 @@ impl TestWindow {
         {
             platform.restore_cursor_visibility();
         }
+        lock.track_input(&event);
         let Some(mut callback) = lock.input_callback.take() else {
             return false;
         };
@@ -617,6 +694,20 @@ impl TestWindow {
             })
             .detach();
     }
+
+    fn report_size_later(&self) {
+        let Some(platform) = self.0.lock().platform.upgrade() else {
+            return;
+        };
+        let window = self.clone();
+        platform
+            .foreground_executor()
+            .spawn(async move {
+                let size = window.bounds().size;
+                window.simulate_resize(size);
+            })
+            .detach();
+    }
 }
 
 impl PlatformWindow for TestWindow {
@@ -656,11 +747,19 @@ impl PlatformWindow for TestWindow {
     }
 
     fn window_bounds(&self) -> WindowBounds {
-        WindowBounds::Windowed(self.bounds())
+        let state = self.0.lock();
+        if state.is_fullscreen {
+            WindowBounds::Fullscreen(state.bounds)
+        } else if state.is_maximized {
+            WindowBounds::Maximized(state.bounds)
+        } else {
+            WindowBounds::Windowed(state.bounds)
+        }
     }
 
     fn is_maximized(&self) -> bool {
-        false
+        let state = self.0.lock();
+        state.is_maximized && !state.is_fullscreen
     }
 
     fn content_size(&self) -> Size<Pixels> {
@@ -673,7 +772,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
-        if self.is_fullscreen() {
+        if self.is_fullscreen() || self.is_maximized() {
             return;
         }
         let display = match display_id {
@@ -704,15 +803,15 @@ impl PlatformWindow for TestWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        Point::default()
+        self.0.lock().mouse_position
     }
 
-    fn modifiers(&self) -> crate::Modifiers {
-        crate::Modifiers::default()
+    fn modifiers(&self) -> Modifiers {
+        self.0.lock().modifiers
     }
 
-    fn capslock(&self) -> crate::Capslock {
-        crate::Capslock::default()
+    fn capslock(&self) -> Capslock {
+        self.0.lock().capslock
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
@@ -758,7 +857,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn is_active(&self) -> bool {
-        false
+        self.0.lock().is_active
     }
 
     fn visibility(&self) -> WindowVisibility {
@@ -860,34 +959,30 @@ impl PlatformWindow for TestWindow {
     }
 
     #[cfg(target_os = "macos")]
-    fn show_character_palette(&self) {
-        unimplemented!()
-    }
+    fn show_character_palette(&self) {}
 
     fn minimize(&self) {
-        unimplemented!()
+        self.0.lock().minimize_count += 1;
     }
 
+    /// Like [`Self::toggle_fullscreen`], keeps the bounds and reports a resize later.
     fn zoom(&self) {
-        unimplemented!()
+        {
+            let mut state = self.0.lock();
+            if state.is_fullscreen {
+                return;
+            }
+            state.is_maximized = !state.is_maximized;
+        }
+        self.report_size_later();
     }
 
     fn toggle_fullscreen(&self) {
-        let platform = {
-            let mut lock = self.0.lock();
-            lock.is_fullscreen = !lock.is_fullscreen;
-            lock.platform.upgrade()
-        };
-        if let Some(platform) = platform {
-            let window = self.clone();
-            platform
-                .foreground_executor()
-                .spawn(async move {
-                    let size = window.0.lock().bounds.size;
-                    window.simulate_resize(size);
-                })
-                .detach();
+        {
+            let mut state = self.0.lock();
+            state.is_fullscreen = !state.is_fullscreen;
         }
+        self.report_size_later();
     }
 
     fn is_fullscreen(&self) -> bool {
@@ -1035,12 +1130,12 @@ impl PlatformWindow for TestWindow {
         unimplemented!()
     }
 
-    fn show_window_menu(&self, _position: Point<Pixels>) {
-        unimplemented!()
+    fn show_window_menu(&self, position: Point<Pixels>) {
+        self.0.lock().window_menu_position = Some(position);
     }
 
     fn start_window_move(&self) {
-        unimplemented!()
+        self.0.lock().window_move_count += 1;
     }
 
     fn can_start_external_drag(&self) -> bool {
