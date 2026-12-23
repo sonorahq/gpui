@@ -298,18 +298,26 @@ fn clusters(layout: &LineLayout, lines: &BidiLines, range: Range<usize>) -> Vec<
         }
     }
 
-    // a cluster reads right to left when what is read after it sits to its left, or what is read
-    // before it sits to its right
-    let lefts = clusters
+    // a cluster reads the way of the neighbour it touches, since where the direction turns only one
+    // of them does, and by which side they sit on when that settles nothing
+    let edges = clusters
         .iter()
-        .map(|cluster| cluster.left)
+        .map(|cluster| (cluster.left, cluster.right))
         .collect::<Vec<_>>();
     for (at, cluster) in clusters.iter_mut().enumerate() {
-        let next = lefts.get(at + 1).is_some_and(|&next| next < cluster.left);
-        let previous = at
-            .checked_sub(1)
-            .is_some_and(|before| lefts[before] > cluster.left);
-        cluster.rtl = next || previous;
+        let next = edges.get(at + 1);
+        let previous = at.checked_sub(1).map(|before| edges[before]);
+        let onward = next.is_some_and(|next| next.0 == cluster.right)
+            || previous.is_some_and(|previous| previous.1 == cluster.left);
+        let backward = next.is_some_and(|next| next.1 == cluster.left)
+            || previous.is_some_and(|previous| previous.0 == cluster.right);
+        cluster.rtl = match onward == backward {
+            true => {
+                next.is_some_and(|next| next.0 < cluster.left)
+                    || previous.is_some_and(|previous| previous.0 > cluster.left)
+            }
+            false => backward,
+        };
     }
     clusters
 }
@@ -632,6 +640,31 @@ mod tests {
         assert_eq!(layout.x_for_index(2), px(10.));
         assert_eq!(layout.x_for_index(5), px(30.));
         assert_eq!(layout.x_for_index(7), px(50.));
+    }
+
+    #[test]
+    fn a_caret_around_latin_letters_inside_right_to_left_text() {
+        // "אב cd א" read from the right: the latin letters keep their own order
+        let layout = LineLayout {
+            width: px(70.),
+            len: 10,
+            ..make_layout(vec![
+                glyph_at(0., 8),
+                glyph_at(10., 7),
+                glyph_at(20., 5),
+                glyph_at(30., 6),
+                glyph_at(40., 4),
+                glyph_at(50., 2),
+                glyph_at(60., 0),
+            ])
+        };
+
+        assert_eq!(layout.x_for_index(4), px(50.));
+        assert_eq!(layout.x_for_index(5), px(20.));
+        assert_eq!(layout.x_for_index(6), px(30.));
+        assert_eq!(layout.x_for_index(7), px(20.));
+        assert_eq!(layout.closest_index_for_x(px(21.)), 5);
+        assert_eq!(layout.closest_index_for_x(px(31.)), 6);
     }
 
     #[test]
