@@ -1,43 +1,53 @@
 use crate::{
-    Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor,
-    Bounds, ClipboardItem, Context, Entity, EntityId, ForegroundExecutor, Global, InputEvent,
-    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Platform, Point, Render, Result, Size, Task, TestDispatcher, TextSystem, VisualTestPlatform,
-    Window, WindowBounds, WindowHandle, WindowOptions, app::GpuiMode,
+    Action, AnyWindowHandle, App, AppContext, ApplicationHandle, AssetSource, Bounds, Entity,
+    Global, GlobalContext, InputEvent, Keystroke, Modifiers, MouseButton, Pixels, Platform, Point,
+    Render, Result, Size, TestBackgroundExecutorExt as _, VisualTestPlatform, Window, WindowBounds,
+    WindowHandle, WindowOptions,
+    app::{test_context::start_test_app, test_input},
 };
-use anyhow::anyhow;
-use image::RgbaImage;
-use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
+use gpui_scheduler::TestRuntime;
+use std::{rc::Rc, sync::Arc, time::Duration};
 
-/// A test context that uses real macOS rendering instead of mocked rendering.
+/// A test context that uses native windows and rendering instead of mocked rendering.
 /// This is used for visual tests that need to capture actual screenshots.
 ///
 /// Unlike `TestAppContext` which uses `TestPlatform` with mocked rendering,
-/// `VisualTestAppContext` uses the real `MacPlatform` to produce actual rendered output.
+/// `VisualTestAppContext` wraps the platform's real backend, such as
+/// `gpui_platform::visual_test_platform()`, to produce actual rendered output. Construct it on
+/// the main thread. Linux and FreeBSD need a Wayland or X11 display.
+///
+/// The backend's crate must be built with its `test-support` feature, which
+/// `gpui_platform/test-support` turns on.
 ///
 /// Windows created through this context are positioned off-screen (at coordinates like -10000, -10000)
-/// so they are invisible to the user but still fully rendered by the compositor.
+/// where the platform lets applications choose a position. Screenshots come from GPUI's own render through
+/// [`Window::render_to_image`], not from the compositor, so they don't need the window on screen.
 #[derive(Clone)]
 pub struct VisualTestAppContext {
-    /// The underlying app cell
-    pub app: Rc<AppCell>,
-    /// The background executor for running async tasks
-    pub background_executor: BackgroundExecutor,
-    /// The foreground executor for running tasks on the main thread
-    pub foreground_executor: ForegroundExecutor,
-    /// The test dispatcher for deterministic task scheduling
-    dispatcher: TestDispatcher,
-    platform: Rc<dyn Platform>,
-    text_system: Arc<TextSystem>,
+    /// Declared before `app`, so that tasks release their entity handles before
+    /// the app checks for leaked ones.
+    _runtime: Rc<TestRuntime>,
+    app: ApplicationHandle,
+    platform: Rc<VisualTestPlatform>,
 }
 
 impl VisualTestAppContext {
-    /// Creates a new `VisualTestAppContext` with real macOS platform rendering
-    /// but deterministic task scheduling via TestDispatcher.
+    /// The embedded application driven by this context.
+    pub fn application_handle(&self) -> &ApplicationHandle {
+        &self.app
+    }
+
+    /// The native platform wrapper driving this application.
+    pub fn platform(&self) -> &VisualTestPlatform {
+        &self.platform
+    }
+
+    /// Creates a new `VisualTestAppContext` with the platform's real rendering
+    /// and deterministic task scheduling.
     ///
     /// This provides:
-    /// - Real Metal/compositor rendering for accurate screenshots
-    /// - Deterministic task scheduling via TestDispatcher
+    /// - Real GPU rendering for accurate screenshots
+    /// - Deterministic task scheduling
     /// - Controllable time via `advance_clock`
     ///
     /// Note: This uses a no-op asset source, so SVG icons won't render.
@@ -54,42 +64,26 @@ impl VisualTestAppContext {
         platform: Rc<dyn Platform>,
         asset_source: Arc<dyn AssetSource>,
     ) -> Self {
-        // Use a seeded RNG for deterministic behavior
-        let seed = std::env::var("SEED")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-
-        // Create a visual test platform that combines real Mac rendering
-        // with controllable TestDispatcher for deterministic task scheduling
-        let platform = Rc::new(VisualTestPlatform::new(platform, seed));
-
-        // Get the dispatcher and executors from the platform
-        let dispatcher = platform.dispatcher().clone();
-        let background_executor = platform.background_executor();
-        let foreground_executor = platform.foreground_executor();
-
-        let text_system = Arc::new(TextSystem::new(platform.text_system()));
-
-        let http_client = http_client::FakeHttpClient::with_404_response();
-
-        let app = App::new_app(platform.clone(), asset_source, http_client);
-        app.borrow_mut().mode = GpuiMode::test();
-
-        Self {
-            app,
-            background_executor,
-            foreground_executor,
-            dispatcher,
+        let runtime = Rc::new(crate::test::new_runtime(crate::test::default_seed()));
+        let platform = Rc::new(VisualTestPlatform::new(
             platform,
-            text_system,
+            runtime.scheduler().foreground().into(),
+        ));
+        let app = start_test_app(platform.clone(), asset_source);
+        Self {
+            _runtime: runtime,
+            app,
+            platform,
         }
     }
 
     /// Opens a window positioned off-screen for invisible rendering.
     ///
-    /// The window is positioned at (-10000, -10000) so it's not visible on any display,
-    /// but it's still fully rendered by the compositor and can be captured via ScreenCaptureKit.
+    /// The window is requested at (-10000, -10000) so it's not visible on any display. Wayland
+    /// ignores the position, but never shows a window that hasn't presented a frame. An X11
+    /// window manager may move the window onto a display.
+    /// [`Self::capture_screenshot`] still captures it, since it renders the window's scene
+    /// to a texture.
     ///
     /// # Arguments
     /// * `size` - The size of the window to create
@@ -106,8 +100,7 @@ impl VisualTestAppContext {
             size,
         };
 
-        let mut cx = self.app.borrow_mut();
-        cx.open_window_sync(
+        self.app.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 focus: false,
@@ -127,134 +120,73 @@ impl VisualTestAppContext {
         self.open_offscreen_window(size(px(1280.0), px(800.0)), build_root)
     }
 
-    /// Returns whether screen capture is supported on this platform.
-    pub fn is_screen_capture_supported(&self) -> bool {
-        self.platform.is_screen_capture_supported()
-    }
-
-    /// Returns the text system used by this context.
-    pub fn text_system(&self) -> &Arc<TextSystem> {
-        &self.text_system
-    }
-
-    /// Returns the background executor.
-    pub fn executor(&self) -> BackgroundExecutor {
-        self.background_executor.clone()
-    }
-
-    /// Returns the foreground executor.
-    pub fn foreground_executor(&self) -> ForegroundExecutor {
-        self.foreground_executor.clone()
-    }
-
     /// Runs all pending foreground and background tasks until there's nothing left to do.
     /// This is essential for processing async operations like tooltip timers.
     pub fn run_until_parked(&self) {
-        self.dispatcher.run_until_parked();
+        self.app.background_executor().run_until_parked();
     }
 
     /// Advances the simulated clock by the given duration and processes any tasks
     /// that become ready. This is essential for testing time-based behaviors like
     /// tooltip delays.
     pub fn advance_clock(&self, duration: Duration) {
-        self.dispatcher.advance_clock(duration);
+        self.app.background_executor().advance_clock(duration);
     }
 
     /// Updates the app state.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
-        let mut app = self.app.borrow_mut();
-        f(&mut app)
+        self.app.update(f)
     }
 
     /// Reads from the app state.
     pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
-        let app = self.app.borrow();
-        f(&app)
-    }
-
-    /// Updates a window.
-    pub fn update_window<T, F>(&mut self, window: AnyWindowHandle, f: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        let mut lock = self.app.borrow_mut();
-        lock.update_window(window, f)
-    }
-
-    /// Spawns a task on the foreground executor.
-    pub fn spawn<F, R>(&self, f: F) -> Task<R>
-    where
-        F: Future<Output = R> + 'static,
-        R: 'static,
-    {
-        self.foreground_executor.spawn(f)
+        self.app.read(f)
     }
 
     /// Checks if a global of type G exists.
     pub fn has_global<G: Global>(&self) -> bool {
-        let app = self.app.borrow();
-        app.has_global::<G>()
-    }
-
-    /// Reads a global value.
-    pub fn read_global<G: Global, R>(&self, f: impl FnOnce(&G, &App) -> R) -> R {
-        let app = self.app.borrow();
-        f(app.global::<G>(), &app)
+        self.read(App::has_global::<G>)
     }
 
     /// Sets a global value.
     pub fn set_global<G: Global>(&mut self, global: G) {
-        let mut app = self.app.borrow_mut();
-        app.set_global(global);
+        self.update(|cx| cx.set_global(global));
     }
 
     /// Updates a global value.
     pub fn update_global<G: Global, R>(&mut self, f: impl FnOnce(&mut G, &mut App) -> R) -> R {
-        let mut lock = self.app.borrow_mut();
-        lock.update(|cx| {
-            let mut global = cx.lease_global::<G>();
-            let result = f(&mut global, cx);
-            cx.end_global_lease(global);
-            result
-        })
+        self.update(|cx| cx.update_global(f))
     }
 
     /// Simulates a sequence of keystrokes on the given window.
     ///
-    /// Keystrokes are specified as a space-separated string, e.g., "cmd-p escape".
+    /// Keystrokes are separated by whitespace, e.g., "cmd-p escape".
+    #[track_caller]
     pub fn simulate_keystrokes(&mut self, window: AnyWindowHandle, keystrokes: &str) {
-        let os = self.app.borrow().platform_info().os;
-        for keystroke_text in keystrokes.split_whitespace() {
-            let keystroke = Keystroke::parse_with_os(keystroke_text, os)
-                .unwrap_or_else(|_| panic!("Invalid keystroke: {}", keystroke_text));
-            self.dispatch_keystroke(window, keystroke);
+        let os = self.read(|cx| cx.platform_info().os);
+        for source in keystrokes.split_whitespace() {
+            self.dispatch_keystroke(window, test_input::parse_keystroke(source, os));
         }
         self.run_until_parked();
     }
 
-    /// Dispatches a single keystroke to a window.
+    /// Presses and releases a key in a window.
+    #[track_caller]
     pub fn dispatch_keystroke(&mut self, window: AnyWindowHandle, keystroke: Keystroke) {
-        self.update_window(window, |_, window, cx| {
-            window.dispatch_keystroke(keystroke, cx);
-        })
-        .ok();
+        test_input::dispatch_keystroke(self, window, keystroke);
     }
 
     /// Simulates typing text input on the given window.
+    #[track_caller]
     pub fn simulate_input(&mut self, window: AnyWindowHandle, input: &str) {
-        for char in input.chars() {
-            let key = char.to_string();
-            let keystroke = Keystroke {
-                modifiers: Modifiers::default(),
-                key: key.clone(),
-                key_char: Some(key),
-            };
+        for keystroke in test_input::text(input) {
             self.dispatch_keystroke(window, keystroke);
         }
         self.run_until_parked();
     }
 
     /// Simulates a mouse move event.
+    #[track_caller]
     pub fn simulate_mouse_move(
         &mut self,
         window: AnyWindowHandle,
@@ -264,15 +196,12 @@ impl VisualTestAppContext {
     ) {
         self.simulate_event(
             window,
-            MouseMoveEvent {
-                position,
-                modifiers,
-                pressed_button: button.into(),
-            },
+            test_input::mouse_move(position, button.into(), modifiers),
         );
     }
 
     /// Simulates a mouse down event.
+    #[track_caller]
     pub fn simulate_mouse_down(
         &mut self,
         window: AnyWindowHandle,
@@ -280,19 +209,11 @@ impl VisualTestAppContext {
         button: MouseButton,
         modifiers: Modifiers,
     ) {
-        self.simulate_event(
-            window,
-            MouseDownEvent {
-                position,
-                modifiers,
-                button,
-                click_count: 1,
-                first_mouse: false,
-            },
-        );
+        self.simulate_event(window, test_input::mouse_down(position, button, modifiers));
     }
 
     /// Simulates a mouse up event.
+    #[track_caller]
     pub fn simulate_mouse_up(
         &mut self,
         window: AnyWindowHandle,
@@ -300,18 +221,11 @@ impl VisualTestAppContext {
         button: MouseButton,
         modifiers: Modifiers,
     ) {
-        self.simulate_event(
-            window,
-            MouseUpEvent {
-                position,
-                modifiers,
-                button,
-                click_count: 1,
-            },
-        );
+        self.simulate_event(window, test_input::mouse_up(position, button, modifiers));
     }
 
     /// Simulates a click (mouse down followed by mouse up).
+    #[track_caller]
     pub fn simulate_click(
         &mut self,
         window: AnyWindowHandle,
@@ -322,73 +236,50 @@ impl VisualTestAppContext {
         self.simulate_mouse_up(window, position, MouseButton::Left, modifiers);
     }
 
-    /// Simulates an input event on the given window.
+    /// Redraws a dirty window before dispatching input, then drains ready tasks.
+    #[track_caller]
     pub fn simulate_event<E: InputEvent>(&mut self, window: AnyWindowHandle, event: E) {
         self.update_window(window, |_, window, cx| {
+            window.draw_if_dirty(cx);
             window.dispatch_event(event.to_platform_input(), cx);
         })
-        .ok();
+        .expect("failed to dispatch input event to test window");
         self.run_until_parked();
     }
 
-    /// Dispatches an action to the given window.
+    /// Redraws a dirty window before dispatching to the focused node, then drains ready tasks.
+    #[track_caller]
     pub fn dispatch_action(&mut self, window: AnyWindowHandle, action: impl Action) {
-        self.update_window(window, |_, window, cx| {
-            window.dispatch_action(action.boxed_clone(), cx);
-        })
-        .ok();
+        test_input::dispatch_action(self, window, action);
         self.run_until_parked();
     }
 
-    /// Writes to the clipboard.
-    pub fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.platform.write_to_clipboard(item);
-    }
-
-    /// Reads from the clipboard.
-    pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.platform.read_from_clipboard()
-    }
-
-    /// Waits for a condition to become true, with a timeout.
+    /// Polls every 10 ms of test time, including at the deadline.
     pub async fn wait_for<T: 'static>(
         &mut self,
         entity: &Entity<T>,
         predicate: impl Fn(&T) -> bool,
         timeout: Duration,
     ) -> Result<()> {
-        let start = web_time::Instant::now();
-        loop {
-            {
-                let app = self.app.borrow();
-                if predicate(entity.read(&app)) {
-                    return Ok(());
-                }
-            }
-
-            if start.elapsed() > timeout {
-                return Err(anyhow!("Timed out waiting for condition"));
-            }
-
-            self.run_until_parked();
-            self.background_executor
-                .timer(Duration::from_millis(10))
-                .await;
-        }
+        crate::test::wait_for(self.app.background_executor(), timeout, || {
+            self.read(|cx| predicate(entity.read(cx)))
+        })
+        .await
     }
 
     /// Captures a screenshot of the specified window using direct texture capture.
     ///
-    /// This renders the scene to a Metal texture and reads the pixels directly,
+    /// This renders the scene to an offscreen texture and reads the pixels directly,
     /// which does not require the window to be visible on screen.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<RgbaImage> {
-        self.update_window(window, |_, window, _cx| window.render_to_image())?
+    pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<crate::BgraImage> {
+        self.update_window(window, |_, window, cx| window.capture_screenshot(cx))?
     }
 
-    /// Waits for animations to complete by waiting a couple of frames.
+    /// Waits 32 ms of test time and drains ready tasks, not necessarily all animations.
     pub async fn wait_for_animations(&self) {
-        self.background_executor
+        self.app
+            .background_executor()
             .timer(Duration::from_millis(32))
             .await;
         self.run_until_parked();
@@ -396,90 +287,56 @@ impl VisualTestAppContext {
 }
 
 impl AppContext for VisualTestAppContext {
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        let mut app = self.app.borrow_mut();
-        app.new(build_entity)
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.app.read(read)
+    }
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.app.update(update)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VisualTestAppContext;
+    use crate::{AppContext as _, Empty, Modifiers, platform::TestPlatform, point, px};
+
+    #[test]
+    #[should_panic(expected = "failed to dispatch input event to test window: window not found")]
+    fn visual_click_on_a_closed_window_panics_but_screenshot_returns_an_error() {
+        let runtime = crate::test::new_runtime(0);
+        let mut cx =
+            VisualTestAppContext::new(TestPlatform::new(runtime.scheduler().foreground().into()));
+        let window = cx
+            .open_offscreen_window_default(|_, app| app.new(|_| Empty))
+            .expect("open visual test window")
+            .into();
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .expect("close visual test window");
+        assert!(cx.capture_screenshot(window).is_err());
+        cx.simulate_click(window, point(px(10.), px(10.)), Modifiers::none());
     }
 
-    fn reserve_entity<T: 'static>(&mut self) -> crate::Reservation<T> {
-        let mut app = self.app.borrow_mut();
-        app.reserve_entity()
-    }
+    #[test]
+    fn last_visual_context_cancels_pending_tasks_before_the_leak_check() {
+        let platform_runtime = crate::test::new_runtime(0);
+        let mut cx = VisualTestAppContext::new(TestPlatform::new(
+            platform_runtime.scheduler().foreground().into(),
+        ));
+        let entity = cx.new(|_| ());
+        let (wake, woken) = futures::channel::oneshot::channel::<()>();
+        cx.application_handle()
+            .foreground_executor()
+            .spawn(async move {
+                woken.await.ok();
+                drop(entity);
+            })
+            .detach();
+        cx.run_until_parked();
 
-    fn insert_entity<T: 'static>(
-        &mut self,
-        reservation: crate::Reservation<T>,
-        build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Entity<T> {
-        let mut app = self.app.borrow_mut();
-        app.insert_entity(reservation, build_entity)
-    }
-
-    fn update_entity<T: 'static, R>(
-        &mut self,
-        handle: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> R {
-        let mut app = self.app.borrow_mut();
-        app.update_entity(handle, update)
-    }
-
-    fn as_mut<'a, T>(&'a mut self, _: &Entity<T>) -> crate::GpuiBorrow<'a, T>
-    where
-        T: 'static,
-    {
-        panic!("Cannot use as_mut with a visual test app context. Try calling update() first")
-    }
-
-    fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
-    where
-        T: 'static,
-    {
-        let app = self.app.borrow();
-        app.read_entity(handle, read)
-    }
-
-    fn update_window<T, F>(&mut self, window: AnyWindowHandle, f: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        let mut lock = self.app.borrow_mut();
-        lock.update_window(window, f)
-    }
-
-    fn with_window<R>(
-        &mut self,
-        entity_id: EntityId,
-        f: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R> {
-        let mut lock = self.app.borrow_mut();
-        lock.with_window(entity_id, f)
-    }
-
-    fn read_window<T, R>(
-        &self,
-        window: &WindowHandle<T>,
-        read: impl FnOnce(Entity<T>, &App) -> R,
-    ) -> Result<R>
-    where
-        T: 'static,
-    {
-        let app = self.app.borrow();
-        app.read_window(window, read)
-    }
-
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
-    where
-        R: Send + 'static,
-    {
-        self.background_executor.spawn(future)
-    }
-
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
-    where
-        G: Global,
-    {
-        let app = self.app.borrow();
-        callback(app.global::<G>(), &app)
+        let clone = cx.clone();
+        drop(cx);
+        assert!(!wake.is_canceled());
+        drop(clone);
+        assert!(wake.is_canceled());
     }
 }

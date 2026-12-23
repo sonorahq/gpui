@@ -5,12 +5,14 @@
 use ashpd::desktop::settings::{ColorScheme, Settings};
 use calloop::channel::{Channel, Sender};
 use calloop::{EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
+use futures::StreamExt;
 use futures::future::BoxFuture;
-use smol::stream::StreamExt;
 
 use gpui::{BackgroundExecutor, Task, WindowAppearance};
 
-pub enum Event {
+use crate::linux::SystemTextRenderingMode;
+
+pub(super) enum Event {
     WindowAppearance(WindowAppearance),
     #[cfg_attr(feature = "x11", allow(dead_code))]
     CursorTheme(String),
@@ -19,19 +21,24 @@ pub enum Event {
     ButtonLayout(String),
     #[cfg_attr(feature = "x11", allow(dead_code))]
     TextScaleFactor(f32),
+    TextRenderingMode(SystemTextRenderingMode),
 }
+
+const GNOME_INTERFACE: &str = "org.gnome.desktop.interface";
+const FONT_ANTIALIASING: &str = "font-antialiasing";
+const FONT_RGBA_ORDER: &str = "font-rgba-order";
 
 /// Forwards desktop settings from the portal to the event loop.
 ///
 /// Owns the task that listens to the portal, so removing the source from the loop cancels it and
 /// releases its D-Bus subscriptions.
-pub struct XDPEventSource {
+pub(super) struct XDPEventSource {
     channel: Channel<Event>,
     _listener: Task<()>,
 }
 
 impl XDPEventSource {
-    pub fn new(executor: &BackgroundExecutor) -> Self {
+    pub(super) fn new(executor: &BackgroundExecutor) -> Self {
         let (sender, channel) = calloop::channel::channel();
         let listener = executor.spawn(async move {
             if let Err(error) = listen(sender).await {
@@ -47,6 +54,35 @@ impl XDPEventSource {
 
 async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
     let settings = Settings::new().await?;
+
+    // Each listener runs until its stream or the channel closes. They're joined rather than
+    // spawned, so that cancelling this future cancels them all.
+    let mut listeners: Vec<BoxFuture<'_, anyhow::Result<()>>> = Vec::new();
+
+    // Subscribe before the first read so that no change is missed in between. Read the rendering
+    // mode before the other settings, because windows paint text in the default mode until then.
+    for key in [FONT_ANTIALIASING, FONT_RGBA_ORDER] {
+        let Ok(mut changes) = settings
+            .receive_setting_changed_with_args::<String>(GNOME_INTERFACE, key)
+            .await
+        else {
+            continue;
+        };
+        let sender = sender.clone();
+        let settings = &settings;
+        listeners.push(Box::pin(async move {
+            while let Some(change) = changes.next().await {
+                change?;
+                if let Some(mode) = read_text_rendering_mode(settings).await {
+                    sender.send(Event::TextRenderingMode(mode))?;
+                }
+            }
+            anyhow::Ok(())
+        }));
+    }
+    if let Some(mode) = read_text_rendering_mode(&settings).await {
+        sender.send(Event::TextRenderingMode(mode))?;
+    }
 
     if let Ok(initial_appearance) = settings.color_scheme().await {
         sender.send(Event::WindowAppearance(
@@ -83,10 +119,6 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
             sender.send(Event::TextScaleFactor(scale))?;
         }
     }
-
-    // Each listener runs until its stream or the channel closes. They're joined rather than
-    // spawned, so that cancelling this future cancels them all.
-    let mut listeners: Vec<BoxFuture<'_, anyhow::Result<()>>> = Vec::new();
 
     if let Ok(mut cursor_theme_changed) = settings
         .receive_setting_changed_with_args("org.gnome.desktop.interface", "cursor-theme")
@@ -222,6 +254,79 @@ fn text_scale_factor(value: f64) -> Option<f32> {
     Some((value as f32).clamp(MIN_TEXT_SCALE_FACTOR, MAX_TEXT_SCALE_FACTOR))
 }
 
+/// GNOME's `font-antialiasing` setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FontAntialiasing {
+    None,
+    Grayscale,
+    Rgba,
+}
+
+impl FontAntialiasing {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::None),
+            "grayscale" => Some(Self::Grayscale),
+            "rgba" => Some(Self::Rgba),
+            _ => None,
+        }
+    }
+}
+
+/// GNOME's `font-rgba-order` setting: the order of a panel's subpixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubpixelOrder {
+    Rgb,
+    Bgr,
+    Vrgb,
+    Vbgr,
+}
+
+impl SubpixelOrder {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "rgb" => Some(Self::Rgb),
+            "bgr" => Some(Self::Bgr),
+            "vrgb" => Some(Self::Vrgb),
+            "vbgr" => Some(Self::Vbgr),
+            _ => None,
+        }
+    }
+}
+
+/// Reads the desktop's rendering mode, or `None` if it doesn't report a known antialiasing mode.
+async fn read_text_rendering_mode(settings: &Settings) -> Option<SystemTextRenderingMode> {
+    let (antialiasing, order) = futures::join!(
+        settings.read::<String>(GNOME_INTERFACE, FONT_ANTIALIASING),
+        settings.read::<String>(GNOME_INTERFACE, FONT_RGBA_ORDER),
+    );
+    let antialiasing = FontAntialiasing::parse(&antialiasing.ok()?)?;
+    // A desktop without `font-rgba-order` gets its default.
+    let order = order
+        .ok()
+        .and_then(|order| SubpixelOrder::parse(&order))
+        .unwrap_or(SubpixelOrder::Rgb);
+    Some(text_rendering_mode(antialiasing, order))
+}
+
+fn text_rendering_mode(
+    antialiasing: FontAntialiasing,
+    order: SubpixelOrder,
+) -> SystemTextRenderingMode {
+    match antialiasing {
+        // GPUI has no unantialiased mode, and grayscale is closest.
+        FontAntialiasing::None | FontAntialiasing::Grayscale => SystemTextRenderingMode::Grayscale,
+        FontAntialiasing::Rgba => match order {
+            SubpixelOrder::Rgb => SystemTextRenderingMode::Subpixel,
+            // The rasterizer only produces horizontal RGB subpixel masks, which would fringe on
+            // other panels.
+            SubpixelOrder::Bgr | SubpixelOrder::Vrgb | SubpixelOrder::Vbgr => {
+                SystemTextRenderingMode::Grayscale
+            }
+        },
+    }
+}
+
 fn window_appearance_from_color_scheme(cs: ColorScheme) -> WindowAppearance {
     match cs {
         ColorScheme::PreferDark => WindowAppearance::Dark,
@@ -232,7 +337,10 @@ fn window_appearance_from_color_scheme(cs: ColorScheme) -> WindowAppearance {
 
 #[cfg(test)]
 mod tests {
-    use super::text_scale_factor;
+    use super::{
+        FontAntialiasing, SubpixelOrder, SystemTextRenderingMode, text_rendering_mode,
+        text_scale_factor,
+    };
 
     #[test]
     fn text_scale_factor_is_clamped_to_a_usable_range() {
@@ -245,5 +353,53 @@ mod tests {
         assert_eq!(text_scale_factor(-1.0), None);
         assert_eq!(text_scale_factor(f64::NAN), None);
         assert_eq!(text_scale_factor(f64::INFINITY), None);
+    }
+
+    #[test]
+    fn gnome_font_settings_parse() {
+        assert_eq!(
+            FontAntialiasing::parse("none"),
+            Some(FontAntialiasing::None)
+        );
+        assert_eq!(
+            FontAntialiasing::parse("grayscale"),
+            Some(FontAntialiasing::Grayscale)
+        );
+        assert_eq!(
+            FontAntialiasing::parse("rgba"),
+            Some(FontAntialiasing::Rgba)
+        );
+        assert_eq!(FontAntialiasing::parse("subpixel"), None);
+        assert_eq!(SubpixelOrder::parse("rgb"), Some(SubpixelOrder::Rgb));
+        assert_eq!(SubpixelOrder::parse("bgr"), Some(SubpixelOrder::Bgr));
+        assert_eq!(SubpixelOrder::parse("vrgb"), Some(SubpixelOrder::Vrgb));
+        assert_eq!(SubpixelOrder::parse("vbgr"), Some(SubpixelOrder::Vbgr));
+        assert_eq!(SubpixelOrder::parse("rgba"), None);
+    }
+
+    #[test]
+    fn only_rgb_subpixel_antialiasing_renders_subpixel() {
+        use SubpixelOrder::{Bgr, Rgb, Vbgr, Vrgb};
+
+        assert_eq!(
+            text_rendering_mode(FontAntialiasing::Rgba, Rgb),
+            SystemTextRenderingMode::Subpixel
+        );
+        for order in [Bgr, Vrgb, Vbgr] {
+            assert_eq!(
+                text_rendering_mode(FontAntialiasing::Rgba, order),
+                SystemTextRenderingMode::Grayscale,
+                "{order:?}"
+            );
+        }
+        for antialiasing in [FontAntialiasing::None, FontAntialiasing::Grayscale] {
+            for order in [Rgb, Bgr, Vrgb, Vbgr] {
+                assert_eq!(
+                    text_rendering_mode(antialiasing, order),
+                    SystemTextRenderingMode::Grayscale,
+                    "{antialiasing:?} {order:?}"
+                );
+            }
+        }
     }
 }

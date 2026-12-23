@@ -1,34 +1,54 @@
 [package]
 name = "gpui_platform"
-version = "0.3.0"
+version.workspace = true
 edition.workspace = true
-publish = true
+publish.workspace = true
 license = "Apache-2.0"
 description = "Selects the GPUI platform backend for the current target"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "gui", "platform", "windowing"]
+categories = ["gui"]
+readme = "README.md"
 
 [lints]
 workspace = true
 
 [lib]
 path = "src/gpui_platform.rs"
+test = false
 doctest = false
 
 [features]
-default = []
-bench-support = ["gpui/bench-support", "gpui_platform_macos/bench-support", "gpui_renderer_wgpu/bench-support", "font-kit"]
+default = ["image"]
+image = ["gpui/image"]
+bench-support = ["gpui/bench-support", "gpui_platform_macos/bench-support", "gpui_platform_windows/bench-support", "gpui_renderer_wgpu/bench-support", "headless-renderer", "text-system"]
 font-kit = ["gpui_platform_linux/font-kit", "gpui_platform_macos/font-kit"]
+# `current_headless_renderer`: the platform's renderer, drawing into an offscreen texture.
+headless-renderer = ["gpui/headless-renderer", "gpui_platform_macos/headless-renderer", "gpui_platform_windows/headless-renderer", "gpui_renderer_wgpu/headless-renderer"]
 inspector = ["gpui/inspector"]
-test-support = ["gpui/test-support", "gpui_platform_macos/test-support", "gpui_platform_windows/test-support", "gpui_renderer_wgpu/test-support"]
-screen-capture = [
-    "gpui/screen-capture",
-    "gpui_platform_linux/screen-capture",
-    "gpui_platform_macos/screen-capture",
-    "gpui_platform_windows/screen-capture",
-]
+# `current_text_system`: the platform's real text system, built without a `Platform`.
+text-system = ["font-kit", "gpui_renderer_wgpu"]
+test-support = ["gpui/test-support", "gpui_platform_linux/test-support", "gpui_platform_macos/test-support", "gpui_platform_windows/test-support", "gpui_renderer_wgpu/test-support", "headless-renderer", "text-system"]
 runtime_shaders = ["gpui_platform_macos/runtime_shaders"]
 wayland = ["gpui_platform_linux/wayland"]
 x11 = ["gpui_platform_linux/x11"]
+
+[[test]]
+name = "native"
+path = "tests/native/main.rs"
+harness = false
+
+[[test]]
+name = "lifecycle"
+path = "tests/lifecycle/main.rs"
+harness = false
+
+[[test]]
+name = "visual"
+path = "tests/visual/main.rs"
+harness = false
+required-features = ["test-support"]
 
 [[bench]]
 name = "atlas_upload"
@@ -61,6 +81,11 @@ harness = false
 required-features = ["bench-support"]
 
 [[bench]]
+name = "line_layout"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
 name = "realistic_ui"
 harness = false
 required-features = ["bench-support"]
@@ -70,17 +95,28 @@ anyhow.workspace = true
 gpui.workspace = true
 
 [dev-dependencies]
-bench_metrics = { path = "../../crates/bench_metrics", package = "gpui_bench_metrics" }
+bench_metrics.workspace = true
 criterion.workspace = true
+# The integration tests use `current_text_system` and `current_headless_renderer`, and
+# `cargo test --workspace` doesn't enable features on its own. Not `test-support`: benchmarks
+# share dev-dependencies and must not build with it.
+gpui_platform = { workspace = true, features = ["headless-renderer", "text-system"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
+async-io.workspace = true
+async-process.workspace = true
+futures.workspace = true
+gpui_macros.workspace = true
+inventory.workspace = true
+libtest-mimic = "0.8.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform_macos.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-gpui_platform_windows.workspace = true
-gpui = { workspace = true, features = ["windows-manifest"] }
+gpui_platform_windows = { workspace = true, features = ["d3d11", "windows-manifest"] }
 
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+[target.'cfg(all(any(target_os = "linux", target_os = "freebsd"), not(target_env = "ohos")))'.dependencies]
 gpui_platform_linux.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -1,27 +1,18 @@
 use crate::{
-    AnyElement, AnyEntity, AnyWeakEntity, App, AvailableSpace, Bounds, ContentMask, Context,
-    Element, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size, Style,
-    StyleRefinement, TextStyle, WeakEntity,
+    AnyElement, AnyEntity, AnyWeakEntity, App, Bounds, Context, Element, ElementId, Entity,
+    EntityId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Render,
+    RenderOnce, Style, StyleRefinement, WeakEntity,
 };
 use crate::{
     Empty, Window,
-    key_dispatch::SplicedReuse,
-    scene::{Culled, Footprint, Shift, Shown},
-    taffy::{ScopeRun, Unrounded},
+    window::{CachedViewOptions, Stand},
 };
 use anyhow::Result;
-use gpui_util::collections::FxHashSet;
 use refineable::Refineable;
 use std::{
     any::{TypeId, type_name},
     fmt,
-    ops::Range,
 };
-
-pub(crate) mod island;
-
-pub(crate) use island::IslandRecord;
 
 /// A dynamically-typed view handle that can be downcast to a specific `Entity<V>`.
 ///
@@ -191,13 +182,8 @@ mod any_view {
         cx: &mut App,
     ) -> AnyElement {
         let view = view.clone().downcast::<V>().unwrap();
-        // Record the view's Render type name so the accessibility debug dump can
-        // attribute nodes to the view that produced them.
         #[cfg(debug_assertions)]
-        window
-            .a11y
-            .view_type_names
-            .insert(view.entity_id(), std::any::type_name::<V>());
+        window.record_a11y_view_type(view.entity_id(), std::any::type_name::<V>());
         view.update(cx, |view, cx| view.render(window, cx).into_any_element())
     }
 }
@@ -275,15 +261,7 @@ pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
     cached_style: Option<StyleRefinement>,
-    /// Whether the cache may replay the view moved, see [`ViewElement::movable`].
-    movable: bool,
-    /// The view as an island, see [`ViewElement::island`].
-    island: Option<AnyView>,
-    /// Whether the view renders this frame though nothing notified it, see
-    /// [`ViewElement::stale`].
-    stale: bool,
-    /// The node the view took in its parent's layout, from [`Element::request_layout`].
-    layout_id: Option<LayoutId>,
+    options: CachedViewOptions,
     #[cfg(feature = "profiler")]
     view_type_name: &'static str,
     #[cfg(debug_assertions)]
@@ -306,10 +284,7 @@ impl<V: View> ViewElement<V> {
         ViewElement {
             entity_id,
             cached_style: None,
-            movable: false,
-            island: None,
-            stale: false,
-            layout_id: None,
+            options: CachedViewOptions::default(),
             #[cfg(feature = "profiler")]
             view_type_name,
             view: Some(view),
@@ -334,8 +309,7 @@ impl<V: View> ViewElement<V> {
 
     /// Lets a cached view that only moved since last frame, as rows of a scrolled list do,
     /// replay last frame's output moved along instead of rendering again. It still renders
-    /// whenever a render could come out differently, such as under the pointer or where its
-    /// clip left something out, see [`Window::view_shift`].
+    /// whenever a render could come out differently, such as when the pointer comes over it.
     ///
     /// The view promises that nothing it renders decides what to draw from where it stands,
     /// as a virtual list does from its clip, and that nothing keeps its bounds past the frame
@@ -344,7 +318,7 @@ impl<V: View> ViewElement<V> {
     /// until the pointer reaches the view and it renders again. gpui's own listeners measure
     /// against [`Window::hitbox_bounds`] instead.
     pub fn movable(mut self) -> Self {
-        self.movable = true;
+        self.options.movable = true;
         self
     }
 
@@ -353,23 +327,20 @@ impl<V: View> ViewElement<V> {
     /// that changed rather than notifying the view in the middle of drawing. It is still laid
     /// out from its style, so what it draws changes nothing around it.
     pub fn stale(mut self, stale: bool) -> Self {
-        self.stale = stale;
+        self.options.stale = stale;
         self
     }
 }
 
 impl<T: Render> ViewElement<Entity<T>> {
-    /// Lets this cached view draw alone when it is notified. The cached views around it are not
-    /// dirtied by it: they replay what they drew last frame with this view rendered again in
-    /// its place, and render only where that cannot work, such as on the first frame after
-    /// they replayed whole or while an accessibility client is active.
+    /// Lets a cached view draw alone when it is notified, as something that changes many times a
+    /// second inside a large screen does, so the cached views around it are reused whole.
     ///
-    /// The views around it promise that nothing they draw comes from this view's state, since
-    /// they do not render when it changes. One that does read it, as a button reading whether
-    /// the island scrolled away, has to be notified itself when that changes. An island inside
-    /// a movable view or a deferred draw is drawn as any cached view is.
+    /// The view stays laid out from its style, so what it draws cannot change anything around it.
+    /// It still draws with the views around it when they draw, and always does inside a movable
+    /// view or a deferred element and when it reads the hover of a group around it.
     pub fn island(mut self) -> Self {
-        self.island = self.view.clone().map(AnyView::from);
+        self.options.island = self.view.clone().map(AnyView::from);
         self
     }
 }
@@ -377,70 +348,21 @@ impl<T: Render> ViewElement<Entity<T>> {
 impl ViewElement<AnyView> {
     /// See [`ViewElement::<Entity<T>>::island`].
     pub fn island(mut self) -> Self {
-        self.island = self.view.clone();
+        self.options.island = self.view.clone();
         self
     }
 }
 
-struct ViewElementState {
-    prepaint_range: Range<PrepaintStateIndex>,
-    paint_range: Range<PaintIndex>,
-    /// The frame the ranges were recorded on, from [`Window::drawn_frames`]. They index the
-    /// frame drawn last only when that frame recorded them. A view whose cached ancestor was
-    /// replayed whole last frame was not visited then, so its ranges are older and it renders.
-    frame: u64,
-    /// The frame `paint_range` was recorded on, `None` before the view first paints. A view can
-    /// prepaint on a frame that does not paint it, which leaves its paint range older than its
-    /// prepaint range, so a replay needs both from the frame drawn last.
-    painted: Option<u64>,
-    cache_key: ViewElementCacheKey,
-    /// The entities the view accessed while it was last drawn, in any phase,
-    /// restored when its prepaint is reused so the window stays subscribed.
-    accessed_entities: FxHashSet<EntityId>,
-    /// What a replay that moves the view has to know about what it painted, `None` unless the
-    /// view is movable and painted.
-    footprint: Option<Footprint>,
-    /// What the view's paint left out whole because it lay outside its clip, which a replay
-    /// leaves out too and has to note again for the views around it.
-    culled: Vec<Culled>,
-    /// How far the glyphs the view's paint drew reach, which a replay notes again for the
-    /// views around it.
-    shown: Vec<Shown>,
-    /// Whether the view was replayed somewhere other than where it last rendered, so its
-    /// listeners hold places it no longer stands at.
-    moved: bool,
-    /// The move prepaint replayed the view with, which its paint replays with too.
-    shift: Option<Shift>,
-    /// The layout scopes the view's last render requested, kept while it replays so a render
-    /// after it lays out from what it left.
-    layout_scopes: Vec<ScopeRun>,
-    /// How prepaint replayed the view around the dirty islands inside it, which its paint
-    /// replays the same way.
-    splice: Option<island::Splice>,
-}
-
-struct ViewElementCacheKey {
-    bounds: Bounds<Pixels>,
-    content_mask: ContentMask<Pixels>,
-    text_style: TextStyle,
-    /// What a rem is inside the view, which a parent can change without moving its bounds.
-    rem_size: Pixels,
-    opacity: f32,
-    /// Where the view sat in its parent's layout before rounding, which moves the edges inside it
-    /// without always moving its bounds.
-    unrounded: Option<Unrounded>,
-}
-
 #[cfg(not(gpui_hot_reload))]
 #[inline]
-fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
+pub(crate) fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
     view.render(window, cx).into_any_element()
 }
 
 /// Every view and component render passes through this hot-patchable boundary, so the
 /// patched code for that render and everything it calls runs on the next frame.
 #[cfg(gpui_hot_reload)]
-fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
+pub(crate) fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
     #[inline(never)]
     fn render_view_impl<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
         view.render(window, cx).into_any_element()
@@ -475,7 +397,7 @@ impl<V: View> Element for ViewElement<V> {
         if let Some(entity_id) = self.entity_id {
             // Stateful path: create a reactive boundary.
             #[cfg(feature = "profiler")]
-            let start = window.window_profiler.begin_view();
+            let start = window.begin_view_profile();
             let view = &mut self.view;
             let layout = request_layout_view(
                 entity_id,
@@ -484,9 +406,9 @@ impl<V: View> Element for ViewElement<V> {
                 cx,
                 &mut |window, cx| render_view(view.take().unwrap(), window, cx),
             );
-            self.layout_id = Some(layout.0);
+            self.options.stand = Stand::Node(layout.0);
             #[cfg(feature = "profiler")]
-            window.window_profiler.end_view(
+            window.end_view_profile(
                 start,
                 self.view_type_name,
                 crate::profiler::ViewPhase::RequestLayout,
@@ -512,23 +434,18 @@ impl<V: View> Element for ViewElement<V> {
         if let Some(entity_id) = self.entity_id {
             // Stateful path.
             #[cfg(feature = "profiler")]
-            let start = window.window_profiler.begin_view();
-            let prepainted = prepaint_view(
+            let start = window.begin_view_profile();
+            let prepainted = window.prepaint_view(
                 entity_id,
-                self.movable,
-                self.stale,
-                self.island.as_ref(),
                 global_id,
-                self.layout_id
-                    .expect("a view requests its layout before it prepaints"),
                 bounds,
                 element,
-                window,
+                self.options.clone(),
                 cx,
                 &mut |window, cx| render_view(self.view.take().unwrap(), window, cx),
             );
             #[cfg(feature = "profiler")]
-            window.window_profiler.end_view(
+            window.end_view_profile(
                 start,
                 self.view_type_name,
                 crate::profiler::ViewPhase::Prepaint,
@@ -553,19 +470,17 @@ impl<V: View> Element for ViewElement<V> {
         if let Some(entity_id) = self.entity_id {
             // Stateful path.
             #[cfg(feature = "profiler")]
-            let start = window.window_profiler.begin_view();
-            paint_view(
+            let start = window.begin_view_profile();
+            window.paint_view(
                 entity_id,
                 self.cached_style.is_some(),
-                self.movable,
-                self.island.is_some(),
+                self.options.movable,
                 global_id,
                 element,
-                window,
                 cx,
             );
             #[cfg(feature = "profiler")]
-            window.window_profiler.end_view(
+            window.end_view_profile(
                 start,
                 self.view_type_name,
                 crate::profiler::ViewPhase::Paint,
@@ -627,214 +542,6 @@ fn request_layout_component(
 }
 
 #[inline(never)]
-fn prepaint_view(
-    entity_id: EntityId,
-    movable: bool,
-    stale: bool,
-    island: Option<&AnyView>,
-    global_id: Option<&GlobalElementId>,
-    layout_id: LayoutId,
-    bounds: Bounds<Pixels>,
-    element: &mut Option<AnyElement>,
-    window: &mut Window,
-    cx: &mut App,
-    render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
-) -> Option<AnyElement> {
-    window.set_view_id(entity_id);
-    window.with_rendered_view(entity_id, |window| {
-        if let Some(mut element) = element.take() {
-            window.note_notified(entity_id, bounds);
-            element.prepaint(window, cx);
-            return Some(element);
-        }
-
-        window.with_element_state::<ViewElementState, _>(
-            global_id.unwrap(),
-            |element_state, window| {
-                let content_mask = window.content_mask();
-                let text_style = window.text_style();
-                let rem_size = window.rem_size();
-                let opacity = window.element_opacity();
-                let unrounded = window.layout_unrounded(layout_id);
-                let last_frame = |frame: u64| frame + 1 == window.drawn_frames;
-
-                // Opacity is compared by bits so that a NaN opacity still matches itself and the
-                // view keeps using its cache.
-                let replay = match element_state {
-                    Some(element_state)
-                        if element_state.cache_key.text_style == text_style
-                            && element_state.cache_key.rem_size == rem_size
-                            && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
-                            && lands_alike(element_state.cache_key.unrounded, unrounded)
-                            && !stale
-                            && !window.dirty_views.contains(&entity_id)
-                            && !window.refreshing
-                            && window.can_replay_a11y()
-                            && last_frame(element_state.frame)
-                            && element_state.painted.is_some_and(last_frame) =>
-                    {
-                        let shift = match element_state.cache_key.bounds == bounds {
-                            true => (element_state.cache_key.content_mask == content_mask)
-                                .then_some(None),
-                            false => element_state
-                                .footprint
-                                .filter(|_| movable)
-                                .and_then(|footprint| {
-                                    window.view_shift(
-                                        element_state.cache_key.bounds,
-                                        &element_state.cache_key.content_mask,
-                                        bounds,
-                                        &element_state.prepaint_range,
-                                        &element_state.paint_range,
-                                        &footprint,
-                                        &element_state.shown,
-                                    )
-                                })
-                                .map(Some),
-                        };
-                        shift.map(|shift| (element_state, shift))
-                    }
-                    _ => None,
-                };
-                // A view holding a dirty island replays around it, or renders where it cannot.
-                let replay = replay.and_then(|(element_state, shift)| {
-                    match window.holding_views.contains(&entity_id) {
-                        false => Some((element_state, shift, None)),
-                        true if shift.is_some() || movable => None,
-                        true => island::plan(
-                            window,
-                            entity_id,
-                            &element_state.prepaint_range,
-                            &element_state.paint_range,
-                        )
-                        .map(|splice| (element_state, None, Some(splice))),
-                    }
-                });
-                if let Some((mut element_state, shift, splice)) = replay {
-                    if let Some(island) = island {
-                        island::record_prepaint(window, island, global_id.unwrap(), layout_id);
-                    }
-                    let prepaint_start = window.prepaint_index();
-                    window.note_view_cache(true);
-                    let recorded = element_state.prepaint_range.clone();
-                    match splice {
-                        Some(splice) => {
-                            // The islands lay themselves out again from the nodes they had,
-                            // so the replay keeps every other node of the view around them.
-                            let scopes_start = window.layout_scope_mark();
-                            let islands = island::layout_scopes(window, &splice);
-                            let pending = window
-                                .keep_layout_scopes_around(&element_state.layout_scopes, &islands);
-                            let mut reuse = SplicedReuse::default();
-                            island::splice_prepaint(window, cx, &recorded, &splice, &mut reuse);
-                            window.next_frame.dispatch_tree.finish_reuse(&mut reuse);
-                            if reuse.contains_focus() {
-                                window.next_frame.focus = window.focus;
-                            }
-                            window.keep_layout_scopes(&pending);
-                            element_state.layout_scopes = window.layout_scopes_since(scopes_start);
-                            element_state.splice = Some(splice);
-                        }
-                        None => {
-                            window.reuse_prepaint(recorded.clone(), shift.as_ref());
-                            window.keep_layout_scopes(&element_state.layout_scopes);
-                            if shift.is_none() && island::on_chain(window, entity_id) {
-                                island::carry_prepaint(window, &recorded, &prepaint_start);
-                            }
-                            element_state.splice = None;
-                        }
-                    }
-                    cx.entities
-                        .extend_accessed(element_state.accessed_entities.iter().copied());
-                    let prepaint_end = window.prepaint_index();
-                    element_state.prepaint_range = prepaint_start..prepaint_end;
-                    element_state.frame = window.drawn_frames;
-                    element_state.cache_key.unrounded = unrounded;
-                    if shift.is_some() {
-                        element_state.cache_key.bounds = bounds;
-                        element_state.cache_key.content_mask = content_mask;
-                        element_state.moved = true;
-                    }
-                    element_state.shift = shift;
-                    if element_state.moved {
-                        window.next_frame.moved_views.push((entity_id, bounds));
-                    }
-
-                    return (None, element_state);
-                }
-
-                // A cached view nested in this one replays what it recorded last frame, which
-                // its frame stamp vouches for, so rendering this view leaves the others alone.
-                window.note_view_cache(false);
-                window.note_notified(entity_id, bounds);
-                window.note_repaint(entity_id, bounds);
-                if let Some(island) = island {
-                    island::record_prepaint(window, island, global_id.unwrap(), layout_id);
-                }
-                // An island inside a movable view could not be drawn alone where it moved to.
-                window.island_blocked += usize::from(movable);
-                window
-                    .island_path
-                    .push((entity_id, global_id.unwrap().clone()));
-                let prepaint_start = window.prepaint_index();
-                let scopes_start = window.layout_scope_mark();
-                let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
-                    let mut element = render(window, cx);
-                    // Laid out in place of the view's own node, the subtree rounds every edge
-                    // where it would round drawn inline. Its layout then already holds the
-                    // node's place, so it is offset only as far as the parent was.
-                    let root = element.request_layout(window, cx);
-                    window.stand_in(root, layout_id);
-                    element.layout_as_root(Size::<AvailableSpace>::from(bounds.size), window, cx);
-                    element.prepaint_at(window.element_offset(), window, cx);
-                    element
-                });
-                window.island_path.pop();
-                window.island_blocked -= usize::from(movable);
-
-                let prepaint_end = window.prepaint_index();
-
-                (
-                    Some(element),
-                    ViewElementState {
-                        accessed_entities,
-                        prepaint_range: prepaint_start..prepaint_end,
-                        paint_range: PaintIndex::default()..PaintIndex::default(),
-                        frame: window.drawn_frames,
-                        painted: None,
-                        footprint: None,
-                        culled: Vec::new(),
-                        shown: Vec::new(),
-                        moved: false,
-                        shift: None,
-                        layout_scopes: window.layout_scopes_since(scopes_start),
-                        splice: None,
-                        cache_key: ViewElementCacheKey {
-                            bounds,
-                            content_mask,
-                            text_style,
-                            rem_size,
-                            opacity,
-                            unrounded,
-                        },
-                    },
-                )
-            },
-        )
-    })
-}
-
-/// Whether a view laid out at `was` before rounding comes out as it did when laid out at `now`.
-/// See [`Unrounded::lands_alike`].
-fn lands_alike(was: Option<Unrounded>, now: Option<Unrounded>) -> bool {
-    match (was, now) {
-        (Some(was), Some(now)) => was.lands_alike(&now),
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-#[inline(never)]
 fn prepaint_component(
     name: &'static str,
     element: &mut Option<AnyElement>,
@@ -848,147 +555,13 @@ fn prepaint_component(
 }
 
 #[inline(never)]
-fn paint_view(
-    entity_id: EntityId,
-    cached: bool,
-    movable: bool,
-    island: bool,
-    global_id: Option<&GlobalElementId>,
-    element: &mut Option<AnyElement>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    window.with_rendered_view(entity_id, |window| {
-        let caching_disabled = window.is_inspector_picking(cx);
-        if cached && !caching_disabled {
-            window.with_element_state::<ViewElementState, _>(
-                global_id.unwrap(),
-                |element_state, window| {
-                    let mut element_state = element_state.unwrap();
-                    if island {
-                        island::record_paint(window, entity_id);
-                    }
-                    // What a movable view's clip leaves out stays as dormant paint operations,
-                    // so a replay that moves it into view shows it instead of rendering.
-                    if movable {
-                        window.next_frame.scene.set_keeping_dormant(true);
-                    }
-
-                    let paint_start = window.paint_index();
-                    let opacity = window.element_opacity();
-                    let culled_start = window.next_frame.scene.clipped_away();
-                    let shown_start = window.next_frame.scene.shown_count();
-
-                    // Prepaint can only predict the opacity paint applies: an ancestor's
-                    // hover or drag-over style depends on this frame's hit test, which
-                    // isn't known until prepaint finishes. The key records what was
-                    // actually painted, and output replayed under a different opacity is
-                    // redrawn on the next frame.
-                    let rendered = element.is_some();
-                    let splice = element_state.splice.take();
-                    let spliced = splice.is_some();
-                    if let Some(splice) = splice {
-                        // The islands inside note what they leave out as they paint. What the
-                        // rest left out stays recorded as it was, since no movable view holds an
-                        // island and so none reads it.
-                        let recorded = element_state.paint_range.clone();
-                        island::splice_paint(window, cx, &recorded, &splice);
-                        if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
-                            window.request_animation_frame();
-                        }
-                    } else if let Some(element) = element {
-                        let ((), accessed_entities) =
-                            cx.detect_accessed_entities(|cx| match island {
-                                true => window.paint_group(|window| element.paint(window, cx)),
-                                false => element.paint(window, cx),
-                            });
-                        element_state.accessed_entities.extend(accessed_entities);
-                        element_state.cache_key.opacity = opacity;
-                    } else {
-                        let shift = element_state.shift.take();
-                        // What the view left out stays out, moved along with it, and goes
-                        // first so whatever the replay itself leaves out follows it.
-                        for culled in &element_state.culled {
-                            let culled = match shift {
-                                Some(shift) => Culled {
-                                    bounds: shift.bounds(culled.bounds),
-                                    mask: shift.mask(culled.mask),
-                                    ..*culled
-                                },
-                                None => *culled,
-                            };
-                            window.next_frame.scene.note_clipped_away(culled);
-                        }
-                        for shown in &element_state.shown {
-                            let shown = match shift {
-                                Some(shift) => shown.moved(&shift),
-                                None => *shown,
-                            };
-                            window.next_frame.scene.note_shown(shown);
-                        }
-                        let kept = element_state.culled.len();
-                        let recorded = element_state.paint_range.clone();
-                        window.reuse_paint(recorded.clone(), shift.as_ref());
-                        if shift.is_none() && island::on_chain(window, entity_id) {
-                            island::carry_paint(window, &recorded, &paint_start);
-                        }
-                        if let Some(shift) = shift {
-                            let outer = window.primitive_mask();
-                            element_state.footprint = element_state.footprint.map(|footprint| {
-                                let mut footprint = footprint.moved(shift.device);
-                                for culled in
-                                    window.next_frame.scene.culled_since(culled_start + kept)
-                                {
-                                    footprint.cull(culled, outer);
-                                }
-                                footprint
-                            });
-                        }
-                        if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
-                            window.request_animation_frame();
-                        }
-                    }
-
-                    let paint_end = window.paint_index();
-                    if !spliced {
-                        let culled = window.next_frame.scene.culled_since(culled_start);
-                        let shown = window.next_frame.scene.shown_since(shown_start);
-                        if movable && rendered {
-                            element_state.footprint = Some(window.next_frame.scene.footprint(
-                                paint_start.scene_index..paint_end.scene_index,
-                                culled,
-                                window.primitive_mask(),
-                                window.device_viewport(),
-                            ));
-                        }
-                        element_state.culled.clear();
-                        element_state.culled.extend_from_slice(culled);
-                        element_state.shown.clear();
-                        element_state.shown.extend_from_slice(shown);
-                    }
-                    element_state.paint_range = paint_start..paint_end;
-                    element_state.painted = Some(window.drawn_frames);
-                    if movable {
-                        window.next_frame.scene.set_keeping_dormant(false);
-                    }
-
-                    ((), element_state)
-                },
-            )
-        } else {
-            element.as_mut().unwrap().paint(window, cx);
-        }
-    });
-}
-
-#[inline(never)]
 fn paint_component(
     name: &'static str,
     element: &mut Option<AnyElement>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    window.with_id(ElementId::from(name), |window| {
+    window.with_id(ElementId::Name(name.into()), |window| {
         element.as_mut().unwrap().paint(window, cx);
     });
 }
@@ -1003,6 +576,21 @@ mod tests {
         util::FluentBuilder as _,
     };
     use std::{cell::Cell, rc::Rc};
+
+    fn set_scale_factor(window: AnyWindowHandle, scale_factor: f32, cx: &mut TestAppContext) {
+        crate::VisualTestContext::from_window(window, cx)
+            .simulate_scale_factor_change(scale_factor);
+        cx.run_frame();
+    }
+
+    fn hitboxes(frame: &crate::window::Frame) -> Vec<String> {
+        let mut hitboxes = Vec::new();
+        frame.records.hitboxes_rev(|hitbox| {
+            hitboxes.push(format!("{:?} {:?}", hitbox.bounds, hitbox.content_mask));
+            std::ops::ControlFlow::Continue(())
+        });
+        hitboxes
+    }
 
     /// A box of one colour that counts how often it renders.
     struct Leaf {
@@ -1209,6 +797,7 @@ mod tests {
         for _ in 0..3 {
             let before = drawn.renders(cx);
             drawn.leaves[0].update(cx, |_, cx| cx.notify());
+            cx.run_frame();
             assert_eq!(
                 drawn.renders(cx),
                 [before[0] + 1, before[1]],
@@ -1219,20 +808,22 @@ mod tests {
     }
 
     #[crate::test]
-    fn a_cached_view_not_visited_last_frame_renders(cx: &mut TestAppContext) {
+    fn a_cached_view_not_visited_last_frame_replays(cx: &mut TestAppContext) {
         let drawn = Drawn::open(cx);
 
-        // The pane replays whole behind a sibling that now records more, so what the leaves
-        // recorded two frames ago no longer lines up with the frame drawn last.
+        // The pane replays whole behind a sibling that now records more, and the leaves in it
+        // are not visited.
         let before = drawn.shell.read_with(cx, |shell, _| shell.before.clone());
         before.update(cx, |leaf, cx| {
             leaf.extra = true;
             cx.notify();
         });
+        cx.run_frame();
         let replayed = drawn.renders(cx);
 
         drawn.leaves[0].update(cx, |_, cx| cx.notify());
-        assert_eq!(drawn.renders(cx), [replayed[0] + 1, replayed[1] + 1]);
+        cx.run_frame();
+        assert_eq!(drawn.renders(cx), [replayed[0] + 1, replayed[1]]);
         assert_eq!(drawn.shown(cx), drawn.refreshed(cx));
     }
 
@@ -1249,6 +840,7 @@ mod tests {
             shell.opacity = 0.5;
             cx.notify();
         });
+        cx.run_frame();
         // The pane replays on the frame the shell renders in, and asks for the next one.
         cx.run_until_parked();
         cx.update_window(drawn.window.into(), |_, window, cx| {
@@ -1273,6 +865,7 @@ mod tests {
                 shell.hidden = hidden;
                 cx.notify();
             });
+            cx.run_frame();
         };
         // The pane prepaints on the hidden frame, so its prepaint range is new, but its paint
         // range is still the one the frame before recorded.
@@ -1289,6 +882,7 @@ mod tests {
             shell.rem_size = Some(px(32.));
             cx.notify();
         });
+        cx.run_frame();
         let resized = drawn.shown(cx);
         assert_ne!(resized, shown, "a rem wide box inside the pane grows");
         assert_eq!(resized, drawn.refreshed(cx));
@@ -1380,7 +974,7 @@ mod tests {
             lead,
             off_grid,
         });
-        cx.simulate_window_scale_factor_change(window.into(), 1.);
+        set_scale_factor(window.into(), 1., cx);
         window
     }
 
@@ -1421,11 +1015,13 @@ mod tests {
         painted(window.into(), cx);
         for _ in 0..2 {
             root.update(cx, |_, cx| cx.notify());
+            cx.run_frame();
             painted(window.into(), cx);
         }
         assert_eq!(renders.get(), 1, "the leaf replays while its slot renders");
         let before = fresh(cx);
         content.update(cx, |_, cx| cx.notify());
+        cx.run_frame();
         painted(window.into(), cx);
         assert_eq!(renders.get(), 2, "the leaf renders once notified");
         assert_eq!(
@@ -1442,7 +1038,7 @@ mod tests {
             let cached = column(true, None, off_grid, cx);
             for scale_factor in [1., 1.25, 2.] {
                 for window in [inline, cached] {
-                    cx.simulate_window_scale_factor_change(window.into(), scale_factor);
+                    set_scale_factor(window.into(), scale_factor, cx);
                 }
                 assert_eq!(
                     painted(cached.into(), cx),
@@ -1469,6 +1065,7 @@ mod tests {
             column.lead = Some(0.00035);
             cx.notify();
         });
+        cx.run_frame();
         let shown = painted(window.into(), cx);
         assert_eq!(renders(cx), before + 1);
 
@@ -1524,6 +1121,7 @@ mod tests {
                 stuck.top = at;
                 cx.notify();
             });
+            cx.run_frame();
             painted(window.into(), cx)
         };
         let refreshed = |cx: &mut TestAppContext| {
@@ -1646,7 +1244,7 @@ mod tests {
                 width: px(300.),
                 off_grid: false,
             });
-            cx.simulate_window_scale_factor_change(window.into(), 1.);
+            set_scale_factor(window.into(), 1., cx);
             window
         };
         let inline = open(false, cx);
@@ -1664,7 +1262,7 @@ mod tests {
                 width: px(525.),
                 off_grid: false,
             });
-            cx.simulate_window_scale_factor_change(window.into(), 1.1);
+            set_scale_factor(window.into(), 1.1, cx);
             window
         };
         let inline = open(false, cx);
@@ -1678,6 +1276,7 @@ mod tests {
                         cx.notify();
                     })
                     .unwrap();
+                cx.run_frame();
             }
             let (cached, inline) = (painted(cached.into(), cx), painted(inline.into(), cx));
             if cached != inline {
@@ -1711,7 +1310,7 @@ mod tests {
                     off_grid: true,
                 }
             });
-            cx.simulate_window_scale_factor_change(window.into(), 1.);
+            set_scale_factor(window.into(), 1., cx);
             window
         };
         let inline = painted(open(false, false, cx).into(), cx);
@@ -1854,6 +1453,7 @@ mod tests {
                 list.scroll.set_offset(crate::point(px(0.), px(offset)));
                 cx.notify();
             });
+            cx.run_frame();
         };
         // Every quad of the frame drawn last, with its mask.
         let drawn = |cx: &mut TestAppContext| -> Vec<String> {
@@ -1934,6 +1534,7 @@ mod tests {
                 list.scroll.set_offset(crate::point(px(0.), px(offset)));
                 cx.notify();
             });
+            cx.run_frame();
         };
         // Every quad and hitbox of the frame drawn last, in the order they were recorded.
         let drawn = |cx: &mut TestAppContext| -> Vec<String> {
@@ -1949,12 +1550,7 @@ mod tests {
                             quad.bounds, quad.content_mask, quad.background
                         )
                     })
-                    .chain(
-                        frame
-                            .hitboxes
-                            .iter()
-                            .map(|hitbox| format!("{:?} {:?}", hitbox.bounds, hitbox.content_mask)),
-                    )
+                    .chain(hitboxes(frame))
                     .collect()
             })
             .expect("the window is open")
@@ -2069,12 +1665,7 @@ mod tests {
                     .quads
                     .iter()
                     .map(|quad| format!("{:?} {:?}", quad.bounds, quad.background))
-                    .chain(
-                        frame
-                            .hitboxes
-                            .iter()
-                            .map(|hitbox| format!("{:?} {:?}", hitbox.bounds, hitbox.content_mask)),
-                    )
+                    .chain(hitboxes(frame))
                     .collect()
             })
             .expect("the window is open")
@@ -2089,7 +1680,7 @@ mod tests {
         };
         let point_at = |x: f32, y: f32, cx: &mut TestAppContext| {
             cx.update_window(window.into(), |_, window, cx| {
-                window.simulate_mouse_move(crate::point(px(x), px(y)), cx);
+                window.dispatch_mouse_move(crate::point(px(x), px(y)), cx);
             })
             .expect("the window is open");
             refreshed(cx);
@@ -2099,6 +1690,7 @@ mod tests {
                 list.scroll.set_offset(crate::point(px(0.), px(offset)));
                 cx.notify();
             });
+            cx.run_frame();
             cx.run_until_parked();
         };
 
@@ -2253,6 +1845,7 @@ mod tests {
                 list.scroll.set_offset(crate::point(px(0.), px(offset)));
                 cx.notify();
             });
+            cx.run_frame();
         };
         let drawn = |cx: &mut TestAppContext| -> Vec<String> {
             cx.update_window(window.into(), |_, window, _| {
@@ -2416,8 +2009,9 @@ mod tests {
             true => rows[chosen].read_with(cx, |row, _| row.focus.clone()),
             false => list.read_with(cx, |list, _| list.focus.clone()),
         };
+        crate::VisualTestContext::from_window(window.into(), cx)
+            .simulate_accessibility_activation();
         cx.update_window(window.into(), |_, window, cx| {
-            window.a11y.set_active_for_test(true);
             window.focus(&focus, cx);
             window.refresh();
             window.draw(cx).clear(cx);
@@ -2434,49 +2028,49 @@ mod tests {
                 list.scroll.set_offset(crate::point(px(0.), px(offset)));
                 cx.notify();
             });
+            cx.run_frame();
         };
         // The tree the frame drawn last sent, with what an action on it reaches: the bounds a
         // click lands in, the focus handles and the action listeners of every node.
-        let tree = |cx: &mut TestAppContext| -> Vec<String> {
-            cx.update_window(window.into(), |_, window, _| {
-                let update = window
-                    .a11y
-                    .last_tree_update()
-                    .expect("a screen reader is active");
-                let mut tree = update
-                    .nodes
-                    .iter()
-                    .map(|(id, node)| format!("{id:?} {node:?}"))
-                    .chain(
-                        window
-                            .a11y
-                            .node_bounds
+        let tree =
+            |cx: &mut TestAppContext| -> Vec<String> {
+                cx.update_window(window.into(), |_, window, _| {
+                    let update = window
+                        .last_a11y_tree_update()
+                        .expect("a screen reader is active");
+                    let mut tree =
+                        update
+                            .nodes
                             .iter()
-                            .map(|(id, bounds)| format!("{id:?} at {bounds:?}")),
-                    )
-                    .chain(
-                        window
-                            .a11y
-                            .focus_ids
-                            .iter()
-                            .map(|(id, focus)| format!("{id:?} focuses {focus:?}")),
-                    )
-                    .chain(
-                        window
-                            .rendered_frame
-                            .a11y
-                            .action_listeners
-                            .iter()
-                            .filter(|(_, _, listener)| listener.is_some())
-                            .map(|(id, action, _)| format!("{id:?} listens for {action:?}")),
-                    )
-                    .collect::<Vec<_>>();
-                tree.sort();
-                tree.push(format!("focus {:?}", update.focus));
-                tree
-            })
-            .expect("the window is open")
-        };
+                            .map(|(id, node)| format!("{id:?} {node:?}"))
+                            .chain(
+                                window
+                                    .a11y
+                                    .node_bounds
+                                    .iter()
+                                    .map(|(id, bounds)| format!("{id:?} at {bounds:?}")),
+                            )
+                            .chain(
+                                window
+                                    .a11y
+                                    .focus_ids
+                                    .iter()
+                                    .map(|(id, focus)| format!("{id:?} focuses {focus:?}")),
+                            )
+                            .chain(window.a11y.action_listeners.iter().flat_map(
+                                |(id, listeners)| {
+                                    listeners.iter().map(move |(action, _)| {
+                                        format!("{id:?} listens for {action:?}")
+                                    })
+                                },
+                            ))
+                            .collect::<Vec<_>>();
+                    tree.sort();
+                    tree.push(format!("focus {:?}", update.focus));
+                    tree
+                })
+                .expect("the window is open")
+            };
         let refreshed = |cx: &mut TestAppContext| {
             cx.update_window(window.into(), |_, window, cx| {
                 window.refresh();
@@ -2488,8 +2082,7 @@ mod tests {
         let node_of = |label: &str, cx: &mut TestAppContext| -> accesskit::NodeId {
             cx.update_window(window.into(), |_, window, _| {
                 let update = window
-                    .a11y
-                    .last_tree_update()
+                    .last_a11y_tree_update()
                     .expect("a screen reader is active");
                 update
                     .nodes
@@ -2523,7 +2116,7 @@ mod tests {
         let claimed = node_of(claimed, cx);
         let focus = |cx: &mut TestAppContext| {
             cx.update_window(window.into(), |_, window, _| {
-                window.a11y.last_tree_update().map(|update| update.focus)
+                window.last_a11y_tree_update().map(|update| update.focus)
             })
             .expect("the window is open")
         };
@@ -2532,6 +2125,7 @@ mod tests {
         let fresh = tree(cx);
         let before = renders(cx);
         list.update(cx, |_, cx| cx.notify());
+        cx.run_frame();
         assert_eq!(renders(cx), before, "every row replays in place");
         assert_eq!(tree(cx), fresh, "in place");
 
@@ -2699,7 +2293,7 @@ mod tests {
                 bay: cx.new(|_| bay),
             }
         });
-        cx.simulate_window_scale_factor_change(window.into(), 1.25);
+        set_scale_factor(window.into(), 1.25, cx);
         let sea = window.root(cx).expect("the window has a root");
         let (bay, coast, near, far) = sea.read_with(cx, |sea, cx| {
             let bay = sea.bay.read(cx);
@@ -2754,6 +2348,7 @@ mod tests {
                     isle.step += 1;
                     cx.notify();
                 });
+                cx.run_frame();
             }
             cx.run_until_parked();
             let after = renders(cx);
@@ -2781,6 +2376,7 @@ mod tests {
             isle.step += 1;
             cx.notify();
         });
+        cx.run_frame();
         cx.run_until_parked();
         assert_eq!(coast.read_with(cx, |coast, _| coast.renders), renders(cx).1);
         let click = |x: f32, y: f32, cx: &mut TestAppContext| {
@@ -2860,10 +2456,12 @@ mod tests {
         });
         let before = coast.read_with(cx, |coast, _| coast.renders);
         coast.update(cx, |_, cx| cx.notify());
+        cx.run_frame();
         isle.update(cx, |isle, cx| {
             isle.step += 1;
             cx.notify();
         });
+        cx.run_frame();
         cx.run_until_parked();
         assert_eq!(coast.read_with(cx, |coast, _| coast.renders), before + 1);
     }
@@ -2923,6 +2521,7 @@ mod tests {
                 isle.step += 3;
                 cx.notify();
             });
+            cx.run_frame();
             cx.run_until_parked();
         };
         step(&far, cx);
@@ -2941,6 +2540,7 @@ mod tests {
         );
 
         coast.update(cx, |_, cx| cx.notify());
+        cx.run_frame();
         cx.run_until_parked();
         assert_eq!(renders(cx), (around.0 + 1, around.1 + 1));
         assert_eq!(
@@ -2992,7 +2592,7 @@ mod tests {
                 bump: false,
             }
         });
-        cx.simulate_window_scale_factor_change(window.into(), 1.25);
+        set_scale_factor(window.into(), 1.25, cx);
         let tide = window.root(cx).expect("the window has a root");
         let (coast, isle) = tide.read_with(cx, |tide, cx| {
             (tide.coast.clone(), tide.coast.read(cx).isle.clone())
@@ -3016,6 +2616,7 @@ mod tests {
                 tide.bump = true;
                 cx.notify();
             });
+            cx.run_frame();
             cx.run_until_parked();
             assert_eq!(
                 coast.read_with(cx, |coast, _| coast.renders),

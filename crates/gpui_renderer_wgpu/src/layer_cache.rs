@@ -147,7 +147,7 @@ impl LayerCache {
     }
 
     /// How many copies are kept.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }

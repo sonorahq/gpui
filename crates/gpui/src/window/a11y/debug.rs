@@ -11,10 +11,10 @@ use gpui_util::collections::FxHashMap;
 use crate::{Pixels, SharedString, Size};
 
 #[derive(Default)]
-pub(crate) struct FrameDebugInfo {
-    pub viewport_size: Size<Pixels>,
-    pub scale_factor: f32,
-    pub tab_stop_count: usize,
+pub(in crate::window) struct FrameDebugInfo {
+    pub(in crate::window) viewport_size: Size<Pixels>,
+    pub(in crate::window) scale_factor: f32,
+    pub(in crate::window) tab_stop_count: usize,
 }
 
 struct CapturedFrame {
@@ -33,29 +33,29 @@ pub(crate) struct NodeDebugInfo {
     /// Whether the node was synthesized via
     /// [`crate::Element::a11y_synthetic_children`] rather than created from a
     /// real element with a role and ID.
-    pub synthetic: bool,
+    pub(crate) synthetic: bool,
     /// The type name of the `Render` view that was rendering when the node was
     /// created.
-    pub view: Option<&'static str>,
+    pub(crate) view: Option<&'static str>,
     /// The [`ElementId`](crate::ElementId) of the creating element (the leaf of
     /// its `GlobalElementId`, not the full path). For a synthetic node, this is
     /// the real element whose `a11y_synthetic_children` produced it.
-    pub element_id: Option<String>,
+    pub(crate) element_id: Option<String>,
     /// Source location where the creating element was constructed.
-    pub source_location: Option<&'static core::panic::Location<'static>>,
+    pub(crate) source_location: Option<&'static core::panic::Location<'static>>,
 }
 
 #[cfg(debug_assertions)]
 #[derive(Clone, Default)]
 pub(crate) struct NodeCreator {
-    pub view: Option<&'static str>,
-    pub element_id: Option<String>,
-    pub source_location: Option<&'static core::panic::Location<'static>>,
+    pub(crate) view: Option<&'static str>,
+    pub(crate) element_id: Option<String>,
+    pub(crate) source_location: Option<&'static core::panic::Location<'static>>,
 }
 
 #[derive(Default)]
 pub(crate) struct A11yDebug {
-    last_tree_update: Option<TreeUpdate>,
+    pub(super) last_tree_update: Option<TreeUpdate>,
     last_gpui_focus: Option<NodeId>,
     last_active_descendant: Option<NodeId>,
     /// Monotonic counter incremented on each captured frame, so a re-dump makes
@@ -68,7 +68,7 @@ pub(crate) struct A11yDebug {
 }
 
 impl A11yDebug {
-    pub(crate) fn capture(
+    pub(super) fn capture(
         &mut self,
         update: &TreeUpdate,
         gpui_focus: Option<NodeId>,
@@ -81,7 +81,7 @@ impl A11yDebug {
         self.last_active_descendant = active_descendant;
         self.frame_number += 1;
         self.last_frame = Some(CapturedFrame {
-            rendered_at: jiff::Zoned::now()
+            rendered_at: jiff::ZonedDateTime::now()
                 .strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
                 .to_string(),
             frame_number: self.frame_number,
@@ -91,12 +91,6 @@ impl A11yDebug {
             viewport_size: frame.viewport_size,
             scale_factor: frame.scale_factor,
         });
-    }
-
-    /// The update the last frame sent.
-    #[cfg(test)]
-    pub(crate) fn last_tree_update(&self) -> Option<&TreeUpdate> {
-        self.last_tree_update.as_ref()
     }
 
     #[cfg(debug_assertions)]

@@ -46,6 +46,8 @@ const DELETE_KEY_EQUIVALENT: u32 = 0x7f;
 pub(crate) fn key_to_menu_equivalent(key: &str) -> Cow<'_, str> {
     let code = match key {
         "space" => SPACE_KEY,
+        "enter" => ENTER_KEY,
+        "tab" => TAB_KEY,
         "backspace" => BACKSPACE_KEY_EQUIVALENT,
         "escape" => u32::from(ESCAPE_KEY),
         "up" => NSUpArrowFunctionKey,
@@ -436,7 +438,7 @@ pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
             // * Czech            7 | ý    | cmd-ý | cmd-7        (layout has shifted numbers)
             // * Norwegian        7 | 7    | cmd-7 | cmd-/        (macOS reports cmd-shift-7 instead of cmd-/)
             // * Russian          7 | 7    | cmd-7 | cmd-&        (shift-7 is . but when cmd is down, should use cmd layout)
-            // * German QWERTZ    ; | ö    | cmd-ö | cmd-Ö        (Zed's shift special case only applies to a-z)
+            // * German QWERTZ    ; | ö    | cmd-ö | cmd-Ö        (the shift special case only applies to a-z)
             //
             let mut chars_ignoring_modifiers =
                 chars_for_modified_key(native_event.keyCode(), NO_MOD);
@@ -577,4 +579,25 @@ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
         let _: () = msg_send![keyboard, release];
     }
     String::from_utf16(&buffer[..buffer_size]).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{KeyBinding, NoAction};
+
+    #[test]
+    fn menu_key_equivalents_for_enter_and_tab() {
+        let cases = [
+            ("cmd-enter", "\r"),
+            ("cmd-shift-enter", "\r"),
+            ("ctrl-tab", "\t"),
+        ];
+        let equivalents = cases.map(|(shortcut, _)| {
+            let binding = KeyBinding::new(shortcut, NoAction, None);
+            key_to_menu_equivalent(binding.keystrokes()[0].key()).into_owned()
+        });
+
+        assert_eq!(equivalents, cases.map(|(_, expected)| expected));
+    }
 }

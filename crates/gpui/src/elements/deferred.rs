@@ -170,14 +170,14 @@ mod tests {
                     deferred_panel,
                     renders: root_renders.clone(),
                 });
-                cx.run_until_parked();
+                cx.run_frame();
                 assert_eq!(output.get(), 1);
                 let initial_renders = renders.get();
                 for _ in 0..2 {
                     window
                         .update(cx, |_, _, cx| cx.notify())
                         .expect("notify root");
-                    cx.run_until_parked();
+                    cx.run_frame();
                     assert_eq!(
                         renders.get(),
                         initial_renders,
@@ -190,7 +190,7 @@ mod tests {
                     leaf.value = 2;
                     cx.notify();
                 });
-                cx.run_until_parked();
+                cx.run_frame();
                 let context =
                     format!("deferred child {deferred_child}, deferred panel {deferred_panel}");
                 assert!(
@@ -202,7 +202,7 @@ mod tests {
                 window
                     .update(cx, |_, window, _| window.refresh())
                     .expect("refresh canvas");
-                cx.run_until_parked();
+                cx.run_frame();
                 assert_eq!(output.get(), 2, "{context}");
             }
         }
@@ -264,7 +264,7 @@ mod tests {
             let panel = cx.new(|_| PanelView);
             RootView { panel }
         });
-        cx.run_until_parked();
+        cx.run_frame();
 
         let menu_bounds = window
             .update(cx, |_, window, _| {
@@ -282,12 +282,12 @@ mod tests {
         // including both deferred draw records - is reused from the previous
         // frame.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
         // Reuse the subtree a second time, exercising ranges that were
         // themselves recorded during a reused frame.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
         // Re-render the panel itself again to prove the popovers still draw.
         window
@@ -295,7 +295,7 @@ mod tests {
                 root.panel.update(cx, |_, cx| cx.notify());
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
         window
             .update(cx, |_, window, _| {
@@ -339,11 +339,11 @@ mod tests {
     #[gpui::test]
     fn test_deferred_content_mask_clips_hitboxes(cx: &mut TestAppContext) {
         let clicks = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let clicks = clicks.clone();
             |_, _| MaskedOverlayView(clicks)
         });
-        cx.run_until_parked();
+        cx.run_frame();
 
         cx.simulate_click(point(px(50.), px(50.)), Modifiers::none());
         assert_eq!(clicks.get(), 0, "the visible overlay should block clicks");
@@ -417,15 +417,13 @@ mod tests {
         }
     }
 
-    /// A cached view drawn in a deferred element of a cached parent is built
-    /// again with its parent, as it would be outside a deferred draw. Its
-    /// recorded ranges went stale on the frames its parent was reused, and
-    /// replaying them panicked in `LineLayoutCache::reuse_layouts` or
-    /// `Scene::replay`.
+    /// A cached view drawn in a deferred element of a cached parent is reused
+    /// when only its parent changed, on the frames after its parent was itself
+    /// reused as well as on the others.
     #[gpui::test]
-    fn test_cached_view_in_deferred_draw_rebuilds_with_reused_parent(cx: &mut TestAppContext) {
+    fn test_cached_view_in_deferred_draw_is_reused_under_its_parent(cx: &mut TestAppContext) {
         let renders = Rc::new(Cell::new(0));
-        let (root, cx) = cx.add_window_view(|_, cx| {
+        let (root, mut cx) = cx.add_window_view(|_, cx| {
             let child = cx.new(|_| DeferredCachedChild {
                 renders: renders.clone(),
             });
@@ -454,24 +452,24 @@ mod tests {
             });
             draw(cx);
         };
-        draw(cx);
+        draw(&mut cx);
 
         for round in 0..3 {
             // The parent, and with it its deferred draw, is reused.
-            tick(cx);
+            tick(&mut cx);
             let before = renders.get();
             cx.update(|_, cx| parent.update(cx, |_, cx| cx.notify()));
-            draw(cx);
+            draw(&mut cx);
             assert_eq!(
                 renders.get(),
-                before + 1,
-                "round {round}: the child is built again with its parent"
+                before,
+                "round {round}: the unchanged child is reused under its parent"
             );
 
-            tick(cx);
+            tick(&mut cx);
             let before = renders.get();
             cx.update(|_, cx| child.update(cx, |_, cx| cx.notify()));
-            draw(cx);
+            draw(&mut cx);
             assert_eq!(
                 renders.get(),
                 before + 1,
@@ -486,11 +484,255 @@ mod tests {
                 cx.notify();
             })
         });
-        draw(cx);
+        draw(&mut cx);
         let before = renders.get();
         for _ in 0..3 {
-            tick(cx);
+            tick(&mut cx);
         }
         assert_eq!(renders.get(), before, "an unchanged child reuses its cache");
+    }
+
+    fn painted_colors_at(window: &Window, target: crate::Point<crate::Pixels>) -> Vec<crate::Hsla> {
+        let p = target.scale(window.scale_factor());
+        window
+            .painted_quads()
+            .iter()
+            .filter(|q| q.bounds.intersect(&q.content_mask.bounds).contains(&p))
+            .filter_map(|q| q.background.as_solid())
+            .collect()
+    }
+
+    #[gpui::test]
+    fn test_nested_deferred_hit_order_respects_priority(cx: &mut TestAppContext) {
+        struct View {
+            clicks: Rc<Cell<usize>>,
+            parent_priority: usize,
+            target_priority: usize,
+            backdrop_priority: Option<usize>,
+            occlude_parent: bool,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                let popup = deferred(
+                    div()
+                        .size(px(80.))
+                        .bg(crate::red())
+                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                            clicks.set(clicks.get() + 1)
+                        }),
+                )
+                .with_priority(self.target_priority);
+                let mut parent = div().child(popup);
+                if self.occlude_parent {
+                    parent = parent.size(px(160.)).bg(crate::blue()).occlude();
+                }
+                let mut root = div()
+                    .size_full()
+                    .child(deferred(parent).with_priority(self.parent_priority));
+                if let Some(priority) = self.backdrop_priority {
+                    root = root.child(
+                        deferred(div().absolute().inset_0().bg(crate::blue()).occlude())
+                            .with_priority(priority),
+                    );
+                }
+                root
+            }
+        }
+
+        let cases = [
+            (0, 1, Some(20), false, [crate::red(), crate::blue()], 0),
+            (0, 30, Some(20), false, [crate::blue(), crate::red()], 1),
+            (20, 1, None, true, [crate::red(), crate::blue()], 0),
+        ];
+        let target = point(px(40.), px(40.));
+        for (
+            parent_priority,
+            target_priority,
+            backdrop_priority,
+            occlude_parent,
+            colors,
+            expected,
+        ) in cases
+        {
+            let clicks = Rc::new(Cell::new(0));
+            let (_, mut cx) = cx.add_window_view({
+                let clicks = clicks.clone();
+                move |_, _| View {
+                    clicks,
+                    parent_priority,
+                    target_priority,
+                    backdrop_priority,
+                    occlude_parent,
+                }
+            });
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert_eq!(painted_colors_at(window, target), colors);
+            });
+            cx.simulate_click(target, Modifiers::none());
+            assert_eq!(clicks.get(), expected);
+        }
+    }
+
+    #[gpui::test]
+    fn test_cached_view_nested_deferred_hit_order_across_frames(cx: &mut TestAppContext) {
+        struct CachedPanel {
+            clicks: Rc<Cell<usize>>,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for CachedPanel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let clicks = self.clicks.clone();
+                let popup = deferred(
+                    div()
+                        .size(px(80.))
+                        .bg(crate::red())
+                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                            clicks.set(clicks.get() + 1)
+                        }),
+                )
+                .with_priority(10);
+                div().size_full().child(deferred(div().child(popup)))
+            }
+        }
+
+        struct CachedRoot {
+            panel: Entity<CachedPanel>,
+            backdrop_priority: Option<usize>,
+            extra_hitboxes: usize,
+        }
+
+        impl Render for CachedRoot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let mut root = div().size_full();
+                for _ in 0..self.extra_hitboxes {
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .top(px(200.))
+                            .left(px(200.))
+                            .size(px(10.))
+                            .occlude(),
+                    );
+                }
+                root = root.child(
+                    self.panel
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                );
+                if let Some(priority) = self.backdrop_priority {
+                    root = root.child(
+                        deferred(div().absolute().inset_0().bg(crate::blue()).occlude())
+                            .with_priority(priority),
+                    );
+                }
+                root
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let renders = Rc::new(Cell::new(0));
+        let (root, ref mut cx) = cx.add_window_view({
+            let clicks = clicks.clone();
+            let renders = renders.clone();
+            move |_, cx| {
+                let panel = cx.new(|_| CachedPanel { clicks, renders });
+                CachedRoot {
+                    panel,
+                    backdrop_priority: None,
+                    extra_hitboxes: 0,
+                }
+            }
+        });
+        let target = point(px(40.), px(40.));
+        let steps: &[(Option<usize>, usize, &[crate::Hsla], usize)] = &[
+            (None, 0, &[crate::red()], 1),
+            (Some(20), 2, &[crate::red(), crate::blue()], 1),
+            (Some(10), 0, &[crate::blue(), crate::red()], 2),
+            (Some(5), 3, &[crate::blue(), crate::red()], 3),
+            (Some(20), 1, &[crate::red(), crate::blue()], 3),
+            (None, 0, &[crate::red()], 4),
+        ];
+        for &(backdrop_priority, extra_hitboxes, colors, expected_clicks) in steps {
+            root.update(cx, |root, cx| {
+                root.backdrop_priority = backdrop_priority;
+                root.extra_hitboxes = extra_hitboxes;
+                cx.notify();
+            });
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert_eq!(painted_colors_at(window, target), colors);
+            });
+            assert_eq!(renders.get(), 1, "panel should reuse its cache");
+            cx.simulate_click(target, Modifiers::none());
+            assert_eq!(clicks.get(), expected_clicks);
+        }
+    }
+
+    #[gpui::test]
+    fn test_nested_deferred_block_mouse_except_scroll_and_occlude_scroll(cx: &mut TestAppContext) {
+        struct View {
+            clicks: Rc<Cell<usize>>,
+            scrolls: Rc<Cell<usize>>,
+            block_scroll: bool,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                let scrolls = self.scrolls.clone();
+                let target = div()
+                    .size(px(80.))
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        clicks.set(clicks.get() + 1)
+                    })
+                    .on_scroll(move |_, _, _| scrolls.set(scrolls.get() + 1));
+                let overlay = if self.block_scroll {
+                    div().absolute().inset_0().occlude()
+                } else {
+                    div().absolute().inset_0().block_mouse_except_scroll()
+                };
+                div()
+                    .size_full()
+                    .child(deferred(div().child(deferred(target).with_priority(1))))
+                    .child(deferred(overlay).with_priority(20))
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let scrolls = Rc::new(Cell::new(0));
+        let (view, ref mut cx) = cx.add_window_view({
+            let clicks = clicks.clone();
+            let scrolls = scrolls.clone();
+            move |_, _| View {
+                clicks,
+                scrolls,
+                block_scroll: false,
+            }
+        });
+        let target = point(px(40.), px(40.));
+        cx.run_frame();
+
+        cx.simulate_click(target, Modifiers::none());
+        assert_eq!(clicks.get(), 0);
+        let scroll_event = crate::ScrollEvent {
+            position: target,
+            delta: crate::ScrollDelta::Pixels(point(px(0.), px(-20.))),
+            ..Default::default()
+        };
+        cx.simulate_event(scroll_event.clone());
+        assert_eq!(scrolls.get(), 1);
+
+        view.update(cx, |view, cx| {
+            view.block_scroll = true;
+            cx.notify();
+        });
+        cx.run_frame();
+        cx.simulate_event(scroll_event);
+        assert_eq!(scrolls.get(), 1);
     }
 }

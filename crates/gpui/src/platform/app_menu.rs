@@ -1,6 +1,16 @@
-use crate::{Action, App, Platform, SharedString};
+use crate::{Action, App, AppCell, KeyBinding, Platform, SharedString};
+use std::rc::Rc;
+
+/// A native command's availability and preferred shortcut in the current focus context.
+pub struct MenuCommandState {
+    /// Whether a handler can receive the action.
+    pub enabled: bool,
+    /// The highest-precedence active binding, if any.
+    pub binding: Option<KeyBinding>,
+}
 
 /// A menu of the application, either a main menu or a submenu
+#[derive(Clone)]
 pub struct Menu {
     /// The name of the menu
     pub name: SharedString,
@@ -34,19 +44,17 @@ impl Menu {
         self
     }
 
-    /// Create an OwnedMenu from this Menu
-    pub fn owned(self) -> OwnedMenu {
-        OwnedMenu {
-            name: self.name.to_string().into(),
-            items: self.items.into_iter().map(|item| item.owned()).collect(),
-            disabled: self.disabled,
-        }
+    /// Returns this menu unchanged.
+    #[deprecated(since = "0.4.0", note = "Menu already owns its contents")]
+    pub fn owned(self) -> Self {
+        self
     }
 }
 
 /// OS menus are menus that are recognized by the operating system
 /// This allows the operating system to provide specialized items for
 /// these menus
+#[derive(Clone)]
 pub struct OsMenu {
     /// The name of the menu
     pub name: SharedString,
@@ -56,12 +64,10 @@ pub struct OsMenu {
 }
 
 impl OsMenu {
-    /// Create an OwnedOsMenu from this OsMenu
-    pub fn owned(self) -> OwnedOsMenu {
-        OwnedOsMenu {
-            name: self.name.to_string().into(),
-            menu_type: self.menu_type,
-        }
+    /// Returns this menu unchanged.
+    #[deprecated(since = "0.4.0", note = "OsMenu already owns its contents")]
+    pub fn owned(self) -> Self {
+        self
     }
 }
 
@@ -148,26 +154,10 @@ impl MenuItem {
         }
     }
 
-    /// Create an OwnedMenuItem from this MenuItem
-    pub fn owned(self) -> OwnedMenuItem {
-        match self {
-            MenuItem::Separator => OwnedMenuItem::Separator,
-            MenuItem::Submenu(submenu) => OwnedMenuItem::Submenu(submenu.owned()),
-            MenuItem::Action {
-                name,
-                action,
-                os_action,
-                checked,
-                disabled,
-            } => OwnedMenuItem::Action {
-                name: name.into(),
-                action,
-                os_action,
-                checked,
-                disabled,
-            },
-            MenuItem::SystemMenu(os_menu) => OwnedMenuItem::SystemMenu(os_menu.owned()),
-        }
+    /// Returns this item unchanged.
+    #[deprecated(since = "0.4.0", note = "MenuItem already owns its contents")]
+    pub fn owned(self) -> Self {
+        self
     }
 
     /// Set whether this menu item is checked
@@ -178,7 +168,7 @@ impl MenuItem {
             MenuItem::Action { checked: old, .. } => {
                 *old = checked;
             }
-            _ => {}
+            MenuItem::Separator | MenuItem::Submenu(_) | MenuItem::SystemMenu(_) => {}
         }
         self
     }
@@ -190,7 +180,7 @@ impl MenuItem {
     pub fn is_checked(&self) -> bool {
         match self {
             MenuItem::Action { checked, .. } => *checked,
-            _ => false,
+            MenuItem::Separator | MenuItem::Submenu(_) | MenuItem::SystemMenu(_) => false,
         }
     }
 
@@ -203,7 +193,7 @@ impl MenuItem {
             MenuItem::Submenu(submenu) => {
                 submenu.disabled = disabled;
             }
-            _ => {}
+            MenuItem::Separator | MenuItem::SystemMenu(_) => {}
         }
         self
     }
@@ -216,86 +206,40 @@ impl MenuItem {
         match self {
             MenuItem::Action { disabled, .. } => *disabled,
             MenuItem::Submenu(submenu) => submenu.disabled,
-            _ => false,
+            MenuItem::Separator | MenuItem::SystemMenu(_) => false,
         }
     }
 }
 
-/// OS menus are menus that are recognized by the operating system
-/// This allows the operating system to provide specialized items for
-/// these menus
-#[derive(Clone)]
-pub struct OwnedOsMenu {
-    /// The name of the menu
-    pub name: SharedString,
+/// Compatibility alias for [`Menu`].
+#[deprecated(since = "0.4.0", note = "use Menu instead")]
+pub type OwnedMenu = Menu;
+/// Compatibility alias for [`MenuItem`].
+#[deprecated(since = "0.4.0", note = "use MenuItem instead")]
+pub type OwnedMenuItem = MenuItem;
+/// Compatibility alias for [`OsMenu`].
+#[deprecated(since = "0.4.0", note = "use OsMenu instead")]
+pub type OwnedOsMenu = OsMenu;
 
-    /// The type of menu
-    pub menu_type: SystemMenuType,
-}
-
-/// A menu of the application, either a main menu or a submenu
-#[derive(Clone)]
-pub struct OwnedMenu {
-    /// The name of the menu
-    pub name: SharedString,
-
-    /// The items in the menu
-    pub items: Vec<OwnedMenuItem>,
-
-    /// Whether this menu is disabled
-    pub disabled: bool,
-}
-
-/// The different kinds of items that can be in a menu
-pub enum OwnedMenuItem {
-    /// A separator between items
-    Separator,
-
-    /// A submenu
-    Submenu(OwnedMenu),
-
-    /// A menu, managed by the system (for example, the Services menu on macOS)
-    SystemMenu(OwnedOsMenu),
-
-    /// An action that can be performed
-    Action {
-        /// The name of this menu item
-        name: String,
-
-        /// The action to perform when this menu item is selected
-        action: Box<dyn Action>,
-
-        /// The OS Action that corresponds to this action, if any
-        /// See [`OsAction`] for more information
-        os_action: Option<OsAction>,
-
-        /// Whether this action is checked
-        checked: bool,
-
-        /// Whether this action is disabled
-        disabled: bool,
-    },
-}
-
-impl Clone for OwnedMenuItem {
+impl Clone for MenuItem {
     fn clone(&self) -> Self {
         match self {
-            OwnedMenuItem::Separator => OwnedMenuItem::Separator,
-            OwnedMenuItem::Submenu(submenu) => OwnedMenuItem::Submenu(submenu.clone()),
-            OwnedMenuItem::Action {
+            Self::Separator => Self::Separator,
+            Self::Submenu(submenu) => Self::Submenu(submenu.clone()),
+            Self::Action {
                 name,
                 action,
                 os_action,
                 checked,
                 disabled,
-            } => OwnedMenuItem::Action {
+            } => Self::Action {
                 name: name.clone(),
                 action: action.boxed_clone(),
                 os_action: *os_action,
                 checked: *checked,
                 disabled: *disabled,
             },
-            OwnedMenuItem::SystemMenu(os_menu) => OwnedMenuItem::SystemMenu(os_menu.clone()),
+            Self::SystemMenu(os_menu) => Self::SystemMenu(os_menu.clone()),
         }
     }
 }
@@ -328,31 +272,41 @@ pub enum OsAction {
     Redo,
 }
 
-pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
-    platform.on_will_open_app_menu(Box::new({
-        let cx = cx.to_async();
-        move || {
-            if let Some(app) = cx.app.upgrade() {
-                app.borrow_mut().update(|cx| cx.clear_pending_keystrokes());
-            }
-        }
-    }));
+pub(crate) fn init_app_menus(platform: &dyn Platform, app: &Rc<AppCell>) {
+    platform.on_will_open_app_menu(app.callback(App::clear_pending_keystrokes));
 
     platform.on_validate_app_menu_command(Box::new({
-        let cx = cx.to_async();
+        let app = Rc::downgrade(app);
         move |action| {
-            cx.app
-                .upgrade()
-                .map(|app| app.borrow_mut().update(|cx| cx.is_action_available(action)))
-                .unwrap_or(false)
+            let app = app.upgrade()?;
+            app.try_read(|cx| {
+                if let Some(handle) = cx.active_window() {
+                    let window = cx.windows.get(handle.window_id())?.as_ref()?;
+                    return Some(MenuCommandState {
+                        enabled: window.is_action_available(action, cx),
+                        binding: window.highest_precedence_binding_for_action(action),
+                    });
+                }
+                Some(MenuCommandState {
+                    enabled: cx.has_global_action_listener(action),
+                    binding: cx
+                        .keymap
+                        .try_borrow()
+                        .ok()?
+                        .bindings_for_action_in_context(action, &[])
+                        .next_back()
+                        .cloned(),
+                })
+            })
+            .ok()?
         }
     }));
 
     platform.on_app_menu_action(Box::new({
-        let cx = cx.to_async();
+        let app = Rc::downgrade(app);
         move |action| {
-            if let Some(app) = cx.app.upgrade() {
-                app.borrow_mut().update(|cx| cx.dispatch_action(action));
+            if let Some(app) = app.upgrade() {
+                app.update(|cx| cx.dispatch_action(action));
             }
         }
     }));
@@ -360,7 +314,73 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
 
 #[cfg(test)]
 mod tests {
-    use crate::Menu;
+    use crate::{App, Menu, MenuItem, NoAction};
+
+    #[gpui::test]
+    fn menu_shortcuts_follow_focus(cx: &mut gpui::TestAppContext) {
+        use crate::{
+            Context, FocusHandle, InteractiveElement, KeyBinding, ParentElement, Render, Window,
+            div,
+        };
+        gpui::actions!(menu_tests, [Run, Override]);
+
+        struct Panes([FocusHandle; 2]);
+        impl Render for Panes {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+                div()
+                    .key_context("Root")
+                    .child(div().key_context("Left").track_focus(&self.0[0]))
+                    .child(
+                        div()
+                            .key_context("Right")
+                            .track_focus(&self.0[1])
+                            .on_action(|_: &Override, _, _| {}),
+                    )
+            }
+        }
+
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("ctrl-a", Run, Some("Root > Left")),
+                KeyBinding::new("ctrl-c", Run, Some("Right")),
+                KeyBinding::new("ctrl-d", Run, Some("Right")),
+                KeyBinding::new("ctrl-b", Run, Some("Right")),
+                KeyBinding::new("ctrl-b", Override, Some("Right")),
+            ]);
+            cx.set_menus([Menu::new("App").items([MenuItem::action("Run", Run)])]);
+        });
+        let window = cx.add_window(|_, cx| Panes([cx.focus_handle(), cx.focus_handle()]));
+        for (index, key) in [(0, "a"), (1, "d"), (0, "a")] {
+            window
+                .update(cx, |panes, window, cx| {
+                    window.activate_window();
+                    panes.0[index].focus(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let mut callback = cx.platform().menu_command_state.borrow_mut();
+            let validate = callback.as_mut().unwrap();
+            let binding = cx.read(|_| validate(&Run)).unwrap().binding.unwrap();
+            assert_eq!(binding.keystrokes()[0].key(), key);
+            cx.update(|_| assert!(validate(&Run).is_none()));
+            let state = validate(&Override).unwrap();
+            assert_eq!(state.enabled, index == 1);
+            assert_eq!(state.binding.is_some(), index == 1);
+        }
+    }
+
+    #[gpui::test]
+    fn app_menu_snapshot(cx: &App) {
+        assert!(cx.get_menus().is_none());
+        cx.set_menus(
+            [Menu::new("App").items([MenuItem::action("Toggle", NoAction).checked(true)])],
+        );
+        let snapshot = cx.get_menus().unwrap();
+        cx.set_menus([]);
+        assert!(cx.get_menus().unwrap().is_empty());
+        assert_eq!(snapshot[0].name.as_ref(), "App");
+        assert!(snapshot[0].items[0].is_checked());
+    }
 
     #[test]
     fn test_menu() {
@@ -378,8 +398,6 @@ mod tests {
 
     #[test]
     fn test_menu_item_builder() {
-        use super::MenuItem;
-
         let item = MenuItem::action("Test Action", gpui::NoAction);
         assert_eq!(
             match &item {

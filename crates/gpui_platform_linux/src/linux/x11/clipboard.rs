@@ -19,7 +19,6 @@
 // https://freedesktop.org/wiki/ClipboardManager/
 
 use std::{
-    borrow::Cow,
     cell::RefCell,
     collections::hash_map::Entry,
     sync::{
@@ -47,13 +46,13 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use gpui::{ClipboardItem, Image, ImageFormat, hash};
-use gpui_util::collections::FxHashMap;
-use strum::IntoEnumIterator;
+use crate::linux::platform::clipboard_image;
+use gpui::{ClipboardImagePreferences, ClipboardItem, ClipboardKind, Image, ImageFormat};
+use gpui_util::collections::{FxHashMap, FxHashSet};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
-static CLIPBOARD: Mutex<Option<GlobalClipboard>> = parking_lot::const_mutex(None);
+static CLIPBOARD: Mutex<Option<GlobalClipboard>> = Mutex::new(None);
 
 x11rb::atom_manager! {
     pub Atoms: AtomCookies {
@@ -81,15 +80,6 @@ x11rb::atom_manager! {
         // HTML: b"text/html",
         // URI_LIST: b"text/uri-list",
 
-        PNG__MIME: ImageFormat::mime_type(ImageFormat::Png ).as_bytes(),
-        JPEG_MIME: ImageFormat::mime_type(ImageFormat::Jpeg).as_bytes(),
-        WEBP_MIME: ImageFormat::mime_type(ImageFormat::Webp).as_bytes(),
-        GIF__MIME: ImageFormat::mime_type(ImageFormat::Gif ).as_bytes(),
-        SVG__MIME: ImageFormat::mime_type(ImageFormat::Svg ).as_bytes(),
-        BMP__MIME: ImageFormat::mime_type(ImageFormat::Bmp ).as_bytes(),
-        TIFF_MIME: ImageFormat::mime_type(ImageFormat::Tiff).as_bytes(),
-        ICO__MIME: ImageFormat::mime_type(ImageFormat::Ico ).as_bytes(),
-        PNM__MIME: ImageFormat::mime_type(ImageFormat::Pnm ).as_bytes(),
         // This is just some random name for the property on our window, into which
         // the clipboard owner writes the data we requested.
         ARBOARD_CLIPBOARD,
@@ -104,6 +94,7 @@ thread_local! {
 // `SelectionNotify`. Multiple seconds long.
 const LONG_TIMEOUT_DUR: Duration = Duration::from_millis(4000);
 const SHORT_TIMEOUT_DUR: Duration = Duration::from_millis(10);
+const MAX_UNKNOWN_TARGET_NAMES: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
 enum ManagerHandoverState {
@@ -134,7 +125,6 @@ struct Inner {
 
     clipboard: Selection,
     primary: Selection,
-    secondary: Selection,
 
     handover_state: Mutex<ManagerHandoverState>,
     handover_cv: Condvar,
@@ -204,6 +194,11 @@ struct ClipboardData {
     format: Atom,
 }
 
+enum ReadData {
+    Image(Image),
+    Text(ClipboardData),
+}
+
 enum ReadSelNotifyResult {
     GotData(ClipboardData),
     IncrStarted,
@@ -224,7 +219,6 @@ impl Inner {
             atoms,
             clipboard: Selection::default(),
             primary: Selection::default(),
-            secondary: Selection::default(),
             handover_state: Mutex::new(ManagerHandoverState::Idle),
             handover_cv: Condvar::new(),
             serve_stopped: AtomicBool::new(false),
@@ -283,88 +277,107 @@ impl Inner {
         Ok(())
     }
 
-    /// `formats` must be a slice of atoms, where each atom represents a target format.
-    /// The first format from `formats`, which the clipboard owner supports will be the
-    /// format of the return value.
-    fn read(&self, formats: &[Atom], selection: ClipboardKind) -> Result<ClipboardData> {
-        // if we are the current owner, we can get the current clipboard ourselves
+    fn read(
+        &self,
+        selection: ClipboardKind,
+        preferences: &ClipboardImagePreferences,
+        text_formats: &[Atom],
+    ) -> Result<ReadData> {
         if self.is_owner(selection)? {
             let data = self.selection_of(selection).data.read();
-            if let Some(data_list) = &*data {
-                for data in data_list {
-                    for format in formats {
-                        if *format == data.format {
-                            return Ok(data.clone());
-                        }
-                    }
-                }
+            let ClipboardData { bytes, format } = data
+                .as_ref()
+                .and_then(|entries| entries.first())
+                .cloned()
+                .ok_or(Error::ContentNotAvailable)?;
+            if text_formats.contains(&format) {
+                return Ok(ReadData::Text(ClipboardData { bytes, format }));
             }
-            return Err(Error::ContentNotAvailable);
+            if bytes.is_empty() {
+                return Err(Error::ContentNotAvailable);
+            }
+            let format = ImageFormat::from_mime_type(&self.query_atom_name(format)?)
+                .ok_or(Error::ConversionFailure)?;
+            return Ok(ReadData::Image(Image::from_bytes(format, bytes)));
         }
         let reader = XContext::new(&self.display)?;
 
-        let highest_precedence_format =
-            match self.read_single(&reader, selection, self.atoms.TARGETS) {
-                Err(err) => {
-                    log::trace!("Clipboard TARGETS query failed with {err:?}");
-                    None
-                }
-                Ok(ClipboardData { bytes, format }) => {
-                    if format == self.atoms.ATOM {
-                        let available_formats = Self::parse_formats(&bytes);
-                        formats
-                            .iter()
-                            .find(|format| available_formats.contains(format))
-                    } else {
-                        log::trace!(
-                            "Unexpected clipboard TARGETS format {}",
-                            self.atom_name(format)
-                        );
-                        None
-                    }
-                }
-            };
-
-        if let Some(&format) = highest_precedence_format {
-            let data = self.read_single(&reader, selection, format)?;
-            if !formats.contains(&data.format) {
-                // This shouldn't happen since the format is from the TARGETS list.
-                log::trace!(
-                    "Conversion to {} responded with {} which is not supported",
-                    self.atom_name(format),
-                    self.atom_name(data.format),
-                );
-                return Err(Error::ConversionFailure);
+        let targets = match self.read_single(
+            &reader,
+            selection,
+            self.atoms.TARGETS,
+            Instant::now() + LONG_TIMEOUT_DUR,
+        ) {
+            Ok(ClipboardData { bytes, format }) if format == self.atoms.ATOM => {
+                Some(Self::parse_formats(&bytes))
             }
-            return Ok(data);
-        }
+            Ok(_) | Err(_) => None,
+        };
 
-        log::trace!("Falling back on attempting to convert clipboard to each format.");
-        for format in formats {
-            match self.read_single(&reader, selection, *format) {
-                Ok(data) => {
-                    if formats.contains(&data.format) {
-                        return Ok(data);
-                    } else {
-                        log::trace!(
-                            "Conversion to {} responded with {} which is not supported",
-                            self.atom_name(*format),
-                            self.atom_name(data.format),
-                        );
-                        continue;
-                    }
-                }
-                Err(Error::ContentNotAvailable) => {
-                    continue;
-                }
-                Err(e) => {
-                    log::trace!("Conversion to {} failed: {}", self.atom_name(*format), e);
-                    return Err(e);
-                }
+        let canonical = preferences
+            .formats()
+            .iter()
+            .map(|format| (format.mime_type(), format.clone()));
+        let aliases = [
+            "image/jpg",
+            "image/tif",
+            "image/x-icon",
+            "image/vnd.microsoft.icon",
+        ];
+        let aliases = aliases
+            .into_iter()
+            .filter(|_| targets.is_some())
+            .filter_map(|name| Some((name, ImageFormat::from_mime_type(name)?)));
+        let requests = canonical
+            .chain(aliases)
+            .filter_map(|(name, format)| {
+                let cookie = reader.conn.intern_atom(true, name.as_bytes()).ok()?;
+                Some((cookie, format))
+            })
+            .collect::<Vec<_>>();
+        let images = requests
+            .into_iter()
+            .filter_map(|(cookie, format)| {
+                let atom = cookie.reply().ok()?.atom;
+                (atom != NONE).then_some((atom, format))
+            })
+            .collect::<Vec<_>>();
+        let images = match &targets {
+            Some(targets) => advertised_images(
+                targets,
+                images.into_iter().collect(),
+                text_formats,
+                &[
+                    NONE,
+                    self.atoms.CLIPBOARD,
+                    self.atoms.PRIMARY,
+                    self.atoms.SECONDARY,
+                    self.atoms.CLIPBOARD_MANAGER,
+                    self.atoms.SAVE_TARGETS,
+                    self.atoms.TARGETS,
+                    self.atoms.ATOM,
+                    self.atoms.INCR,
+                    self.atoms.ARBOARD_CLIPBOARD,
+                ],
+                preferences,
+                |atom| {
+                    let cookie = reader.conn.get_atom_name(atom).ok()?;
+                    Some(move || Some(cookie.reply().ok()?.name))
+                },
+            ),
+            None => {
+                log::trace!("Falling back on attempting to convert clipboard to each format.");
+                images
             }
-        }
-        log::trace!("All conversions to supported formats failed.");
-        Err(Error::ContentNotAvailable)
+        };
+
+        read_representations(
+            &images,
+            text_formats,
+            targets.as_deref(),
+            Instant::now() + LONG_TIMEOUT_DUR,
+            |atom, deadline| self.read_single(&reader, selection, atom, deadline),
+        )
     }
 
     fn parse_formats(bytes: &[u8]) -> Vec<Atom> {
@@ -379,6 +392,7 @@ impl Inner {
         reader: &XContext,
         selection: ClipboardKind,
         target_format: Atom,
+        deadline: Instant,
     ) -> Result<ClipboardData> {
         // Delete the property so that we can detect (using property notify)
         // when the selection owner receives our request.
@@ -405,9 +419,8 @@ impl Inner {
         let mut incr_data: Vec<u8> = Vec::new();
         let mut using_incr = false;
 
-        let mut timeout_end = Instant::now() + LONG_TIMEOUT_DUR;
-
-        while Instant::now() < timeout_end {
+        let mut timeout_end = deadline;
+        while Instant::now() < timeout_end.min(deadline) {
             let event = reader.conn.poll_for_event().map_err(into_unknown)?;
             let event = match event {
                 Some(e) => e,
@@ -429,13 +442,8 @@ impl Inner {
                     )?;
                     match result {
                         ReadSelNotifyResult::GotData(data) => return Ok(data),
-                        ReadSelNotifyResult::IncrStarted => {
-                            // This means we received an indication that an the
-                            // data is going to be sent INCRementally. Let's
-                            // reset our timeout.
-                            timeout_end += SHORT_TIMEOUT_DUR;
-                        }
-                        ReadSelNotifyResult::EventNotRecognized => (),
+                        ReadSelNotifyResult::IncrStarted
+                        | ReadSelNotifyResult::EventNotRecognized => (),
                     }
                 }
                 // If the previous SelectionNotify event specified that the data
@@ -453,7 +461,11 @@ impl Inner {
                     if result {
                         return Ok(ClipboardData {
                             bytes: incr_data,
-                            format: target_format,
+                            format: if target_format == self.atoms.TARGETS {
+                                self.atoms.ATOM
+                            } else {
+                                target_format
+                            },
                         });
                     }
                 }
@@ -469,25 +481,22 @@ impl Inner {
 
     fn atom_of(&self, selection: ClipboardKind) -> Atom {
         match selection {
-            ClipboardKind::Clipboard => self.atoms.CLIPBOARD,
+            ClipboardKind::Standard => self.atoms.CLIPBOARD,
             ClipboardKind::Primary => self.atoms.PRIMARY,
-            ClipboardKind::Secondary => self.atoms.SECONDARY,
         }
     }
 
     fn selection_of(&self, selection: ClipboardKind) -> &Selection {
         match selection {
-            ClipboardKind::Clipboard => &self.clipboard,
+            ClipboardKind::Standard => &self.clipboard,
             ClipboardKind::Primary => &self.primary,
-            ClipboardKind::Secondary => &self.secondary,
         }
     }
 
     fn kind_of(&self, atom: Atom) -> Option<ClipboardKind> {
         match atom {
-            a if a == self.atoms.CLIPBOARD => Some(ClipboardKind::Clipboard),
+            a if a == self.atoms.CLIPBOARD => Some(ClipboardKind::Standard),
             a if a == self.atoms.PRIMARY => Some(ClipboardKind::Primary),
-            a if a == self.atoms.SECONDARY => Some(ClipboardKind::Secondary),
             _ => None,
         }
     }
@@ -553,7 +562,7 @@ impl Inner {
         }
         if self.kind_of(event.selection).is_none() {
             log::info!(
-                "Received a SelectionNotify for a selection other than CLIPBOARD, PRIMARY or SECONDARY. This is unexpected."
+                "Received a SelectionNotify for a selection other than CLIPBOARD or PRIMARY. This is unexpected."
             );
             return Ok(ReadSelNotifyResult::EventNotRecognized);
         }
@@ -674,7 +683,7 @@ impl Inner {
             Some(kind) => kind,
             None => {
                 log::warn!(
-                    "Received a selection request to a selection other than the CLIPBOARD, PRIMARY or SECONDARY. This is unexpected."
+                    "Received a selection request to a selection other than CLIPBOARD or PRIMARY. This is unexpected."
                 );
                 return Ok(());
             }
@@ -778,12 +787,12 @@ impl Inner {
             return Ok(());
         }
 
-        if !self.is_owner(ClipboardKind::Clipboard)? {
+        if !self.is_owner(ClipboardKind::Standard)? {
             // We are not owning the clipboard, nothing to do.
             return Ok(());
         }
         if self
-            .selection_of(ClipboardKind::Clipboard)
+            .selection_of(ClipboardKind::Standard)
             .data
             .read()
             .is_none()
@@ -833,6 +842,113 @@ impl Inner {
             "The handover was not finished and the condvar didn't time out, yet the condvar wait ended. This should be unreachable.",
         ))
     }
+}
+
+fn advertised_images<F: FnOnce() -> Option<Vec<u8>>>(
+    targets: &[Atom],
+    mut images: FxHashMap<Atom, ImageFormat>,
+    text_formats: &[Atom],
+    control_targets: &[Atom],
+    preferences: &ClipboardImagePreferences,
+    mut request_name: impl FnMut(Atom) -> Option<F>,
+) -> Vec<(Atom, ImageFormat)> {
+    let mut seen = FxHashSet::default();
+    let names = targets
+        .iter()
+        .copied()
+        .filter(|atom| {
+            !images.contains_key(atom)
+                && !text_formats.contains(atom)
+                && !control_targets.contains(atom)
+                && seen.insert(*atom)
+        })
+        .take(MAX_UNKNOWN_TARGET_NAMES)
+        .filter_map(|atom| Some((atom, request_name(atom)?)))
+        .collect::<Vec<_>>();
+    for (atom, name) in names {
+        let Some(name) = name() else { continue };
+        let Ok(name) = std::str::from_utf8(&name) else {
+            continue;
+        };
+        let Some(format) = ImageFormat::from_mime_type(name) else {
+            continue;
+        };
+        images.insert(atom, format);
+    }
+
+    let mut candidates = targets
+        .iter()
+        .filter_map(|atom| Some((*atom, images.remove(atom)?)))
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|(_, format)| preferences.rank(format));
+    candidates
+}
+
+fn read_representations(
+    images: &[(Atom, ImageFormat)],
+    text_formats: &[Atom],
+    advertised: Option<&[Atom]>,
+    deadline: Instant,
+    mut convert: impl FnMut(Atom, Instant) -> Result<ClipboardData>,
+) -> Result<ReadData> {
+    let text = text_formats
+        .iter()
+        .filter(|atom| advertised.is_none_or(|targets| targets.contains(atom)));
+    let candidates = images
+        .iter()
+        .map(|(atom, format)| (*atom, Some(format)))
+        .chain(text.map(|atom| (*atom, None)));
+    let mut deferred_text = None;
+    for (target, image) in candidates {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if image.is_none()
+            && let Some(data) = deferred_text
+        {
+            return Ok(ReadData::Text(data));
+        }
+
+        let ClipboardData { bytes, format } = match convert(target, deadline) {
+            Ok(data) => data,
+            Err(Error::ContentNotAvailable) => continue,
+            Err(error) => return Err(error),
+        };
+        if bytes.is_empty() && (image.is_some() || format == NONE) {
+            continue;
+        }
+        if text_formats.contains(&format) {
+            let data = ClipboardData { bytes, format };
+            if image.is_none() {
+                return Ok(ReadData::Text(data));
+            }
+            deferred_text.get_or_insert(data);
+            continue;
+        }
+
+        let image = if format == target {
+            image
+        } else if advertised.is_none() {
+            images
+                .iter()
+                .find_map(|(atom, image)| (*atom == format).then_some(image))
+        } else {
+            None
+        };
+        match image {
+            Some(image) if !bytes.is_empty() => {
+                return Ok(ReadData::Image(Image::from_bytes(image.clone(), bytes)));
+            }
+            Some(_) => continue,
+            None if advertised.is_none() => {
+                log::trace!("Conversion to atom {target} responded with unsupported atom {format}");
+            }
+            None => return Err(Error::ConversionFailure),
+        }
+    }
+    deferred_text
+        .map(ReadData::Text)
+        .ok_or(Error::ContentNotAvailable)
 }
 
 fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>> {
@@ -982,53 +1098,45 @@ impl Clipboard {
         Ok(Self { inner: ctx })
     }
 
-    pub(crate) fn set_text(
+    pub(crate) fn set(
         &self,
-        message: Cow<'_, str>,
+        item: &ClipboardItem,
         selection: ClipboardKind,
         wait: WaitConfig,
     ) -> Result<()> {
-        let data = vec![ClipboardData {
-            bytes: message.into_owned().into_bytes(),
-            format: self.inner.atoms.UTF8_STRING,
-        }];
-        self.inner.write(data, selection, wait)
-    }
-
-    fn image_format_atom(&self, format: ImageFormat) -> Atom {
-        match format {
-            ImageFormat::Png => self.inner.atoms.PNG__MIME,
-            ImageFormat::Jpeg => self.inner.atoms.JPEG_MIME,
-            ImageFormat::Webp => self.inner.atoms.WEBP_MIME,
-            ImageFormat::Gif => self.inner.atoms.GIF__MIME,
-            ImageFormat::Svg => self.inner.atoms.SVG__MIME,
-            ImageFormat::Bmp => self.inner.atoms.BMP__MIME,
-            ImageFormat::Tiff => self.inner.atoms.TIFF_MIME,
-            ImageFormat::Ico => self.inner.atoms.ICO__MIME,
-            ImageFormat::Pnm => self.inner.atoms.PNM__MIME,
+        let mut data = Vec::new();
+        if let ClipboardKind::Standard = selection
+            && let Some(image) = clipboard_image(item)
+        {
+            let format = self
+                .inner
+                .server
+                .conn
+                .intern_atom(false, image.format.mime_type().as_bytes())
+                .map_err(into_unknown)?
+                .reply()
+                .map_err(into_unknown)?
+                .atom;
+            data.push(ClipboardData {
+                bytes: image.bytes.clone(),
+                format,
+            });
         }
-    }
-
-    #[allow(unused)]
-    pub(crate) fn set_image(
-        &self,
-        image: Image,
-        selection: ClipboardKind,
-        wait: WaitConfig,
-    ) -> Result<()> {
-        let format = self.image_format_atom(image.format);
-        let data = vec![ClipboardData {
-            bytes: image.bytes,
-            format: self.inner.atoms.PNG__MIME,
-        }];
+        let text = item.text();
+        if text.is_some() || data.is_empty() {
+            data.push(ClipboardData {
+                bytes: text.unwrap_or_default().into_bytes(),
+                format: self.inner.atoms.UTF8_STRING,
+            });
+        }
         self.inner.write(data, selection, wait)
     }
 
-    pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
-        let image_entries = ImageFormat::iter()
-            .map(|format| (self.image_format_atom(format), format))
-            .collect::<Vec<_>>();
-
+    pub(crate) fn get_any(
+        &self,
+        selection: ClipboardKind,
+        preferences: &ClipboardImagePreferences,
+    ) -> Result<ClipboardItem> {
         let text_format_atoms: &[Atom] = &[
             self.inner.atoms.UTF8_STRING,
             self.inner.atoms.UTF8_MIME_0,
@@ -1038,30 +1146,10 @@ impl Clipboard {
             self.inner.atoms.TEXT_MIME_UNKNOWN,
         ];
 
-        // image formats first, as they are more specific, and read will return the first
-        // format that the contents can be converted to
-        let mut format_atoms = Vec::with_capacity(image_entries.len() + text_format_atoms.len());
-        format_atoms.extend(image_entries.iter().map(|(atom, _)| *atom));
-        format_atoms.extend_from_slice(text_format_atoms);
-
-        let result = self.inner.read(&format_atoms, selection)?;
-
-        log::trace!(
-            "read clipboard as format {:?}",
-            self.inner.atom_name(result.format)
-        );
-
-        for (format_atom, image_format) in image_entries {
-            if result.format == format_atom {
-                let bytes = result.bytes;
-                let id = hash(&bytes);
-                return Ok(ClipboardItem::new_image(&Image {
-                    id,
-                    format: image_format,
-                    bytes,
-                }));
-            }
-        }
+        let result = match self.inner.read(selection, preferences, text_format_atoms)? {
+            ReadData::Image(image) => return Ok(image.into()),
+            ReadData::Text(data) => data,
+        };
 
         let text = if result.format == self.inner.atoms.STRING {
             // ISO Latin-1
@@ -1073,7 +1161,7 @@ impl Clipboard {
         Ok(ClipboardItem::new_string(text))
     }
 
-    pub fn is_owner(&self, selection: ClipboardKind) -> bool {
+    pub(crate) fn is_owner(&self, selection: ClipboardKind) -> bool {
         self.inner.is_owner(selection).unwrap_or(false)
     }
 }
@@ -1115,7 +1203,7 @@ impl Drop for Clipboard {
 }
 
 /// Threads handing a dropped clipboard's data to the clipboard manager.
-static HANDOVERS: Mutex<Vec<JoinHandle<()>>> = parking_lot::const_mutex(Vec::new());
+static HANDOVERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
 /// Waits for dropped clipboards to finish handing their data to the clipboard manager.
 ///
@@ -1172,27 +1260,6 @@ fn into_unknown<E: std::fmt::Display>(error: E) -> Error {
     }
 }
 
-/// Clipboard selection
-///
-/// Linux has a concept of clipboard "selections" which tend to be used in different contexts. This
-/// enum provides a way to get/set to a specific clipboard
-///
-/// See <https://specifications.freedesktop.org/clipboards-spec/clipboards-0.1.txt> for a better
-/// description of the different clipboards.
-#[derive(Copy, Clone, Debug)]
-pub enum ClipboardKind {
-    /// Typically used selection for explicit cut/copy/paste actions (ie. windows/macos like
-    /// clipboard behavior)
-    Clipboard,
-
-    /// Typically used for mouse selections and/or currently selected text. Accessible via middle
-    /// mouse click.
-    Primary,
-
-    /// The secondary clipboard is rarely used but theoretically available on X11.
-    Secondary,
-}
-
 /// Configuration on how long to wait for a new X11 copy event is emitted.
 #[derive(Default)]
 pub(crate) enum WaitConfig {
@@ -1216,7 +1283,7 @@ pub(crate) enum WaitConfig {
 }
 
 #[non_exhaustive]
-pub enum Error {
+pub(crate) enum Error {
     /// The clipboard contents were not available in the requested format.
     /// This could either be due to the clipboard being empty or the clipboard contents having
     /// an incompatible format to the requested one (eg when calling `get_image` on text)
@@ -1284,5 +1351,135 @@ impl Error {
         Error::Unknown {
             description: message.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advertised_images_find_known_and_preferred_atoms_past_the_lookup_limit() {
+        let preferred = ImageFormat::from_mime_type("image/jxl").unwrap();
+        let preferences = ClipboardImagePreferences::new(std::slice::from_ref(&preferred));
+        let known = [
+            (1, ImageFormat::JPEG),
+            (2, ImageFormat::JPEG),
+            (3, preferred.clone()),
+        ];
+        let mut targets = vec![4, 5, 1000, 1000];
+        targets.extend(1001..1000 + MAX_UNKNOWN_TARGET_NAMES as Atom);
+        targets.extend([3000, 2, 1, 3, 2]);
+        let mut lookups = Vec::new();
+        let candidates = advertised_images(
+            &targets,
+            known.into_iter().collect(),
+            &[4],
+            &[5],
+            &preferences,
+            |atom| {
+                lookups.push(atom);
+                Some(move || match atom {
+                    1000 => Some(b"image/JPG; quality=high".to_vec()),
+                    1001 => Some(b"image/custom-z".to_vec()),
+                    1002 => Some(b"image/custom-a".to_vec()),
+                    _ => None,
+                })
+            },
+        );
+        assert_eq!(
+            lookups,
+            (1000..1000 + MAX_UNKNOWN_TARGET_NAMES as Atom).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            candidates,
+            [
+                (3, preferred),
+                (1000, ImageFormat::JPEG),
+                (2, ImageFormat::JPEG),
+                (1, ImageFormat::JPEG),
+                (1001, ImageFormat::from_mime_type("image/custom-z").unwrap()),
+                (1002, ImageFormat::from_mime_type("image/custom-a").unwrap()),
+            ]
+        );
+    }
+
+    #[test]
+    fn declined_and_empty_images_retry_before_text() {
+        let images = [
+            (1, ImageFormat::PNG),
+            (2, ImageFormat::JPEG),
+            (3, ImageFormat::GIF),
+        ];
+        let deadline = Instant::now() + LONG_TIMEOUT_DUR;
+        let mut attempts = Vec::new();
+        let result = read_representations(
+            &images,
+            &[4],
+            Some(&[4, 3, 2, 1]),
+            deadline,
+            |target, attempt_deadline| {
+                assert_eq!(deadline, attempt_deadline);
+                attempts.push(target);
+                match target {
+                    1 => Err(Error::ContentNotAvailable),
+                    2 => Ok(ClipboardData {
+                        bytes: Vec::new(),
+                        format: target,
+                    }),
+                    3 => Ok(ClipboardData {
+                        bytes: vec![42],
+                        format: target,
+                    }),
+                    _ => panic!("unexpected conversion to atom {target}"),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, [1, 2, 3]);
+        let ReadData::Image(image) = result else {
+            panic!("expected an image");
+        };
+        assert_eq!(image.format, ImageFormat::GIF);
+        assert_eq!(image.bytes, [42]);
+    }
+
+    #[test]
+    fn empty_images_fall_back_to_text_with_or_without_targets() {
+        for advertised in [Some([2, 1].as_slice()), None] {
+            let mut attempts = Vec::new();
+            let result = read_representations(
+                &[(1, ImageFormat::PNG)],
+                &[2],
+                advertised,
+                Instant::now() + LONG_TIMEOUT_DUR,
+                |target, _| {
+                    attempts.push(target);
+                    Ok(ClipboardData {
+                        bytes: Vec::new(),
+                        format: target,
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(attempts, [1, 2]);
+            let ReadData::Text(data) = result else {
+                panic!("expected text");
+            };
+            assert!(data.bytes.is_empty());
+            assert_eq!(data.format, 2);
+        }
+    }
+
+    #[test]
+    fn exhausted_conversion_budget_does_not_probe_targets() {
+        let result = read_representations(
+            &[(1, ImageFormat::PNG)],
+            &[2],
+            Some(&[1, 2]),
+            Instant::now(),
+            |target, _| panic!("unexpected conversion to atom {target}"),
+        );
+        assert!(matches!(result, Err(Error::ContentNotAvailable)));
     }
 }

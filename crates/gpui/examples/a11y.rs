@@ -200,6 +200,7 @@ impl Render for A11yDemo {
                     .id("task-list")
                     .role(Role::List)
                     .aria_label("Tasks")
+                    .aria_size_of_set(3)
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -213,7 +214,6 @@ impl Render for A11yDemo {
                                     .role(Role::ListItem)
                                     .aria_label(SharedString::from(*label))
                                     .aria_position_in_set(i + 1)
-                                    .aria_size_of_set(3)
                                     .py_1()
                                     .px_2()
                                     // Note: even though this `text!` macro

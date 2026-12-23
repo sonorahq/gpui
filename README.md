@@ -36,6 +36,11 @@ the GPU-accelerated UI framework behind Zed. Everything below works on wgpu, Met
   - Colour emoji detection and rendering
   - ClearType text inside layers on Windows and wgpu
 
+- **Cached views**
+  - `ViewElement::movable` replays a scrolled row at its new place instead of rendering it
+  - `ViewElement::island` draws a notified view alone inside the cached views around it
+  - `ViewElement::stale` renders a cached view its owner knows has changed
+
 - **Memory**
   - Offscreen targets allocated on first use and freed when idle
   - Instance buffers shrink after a quiet period on wgpu and Metal
@@ -52,6 +57,14 @@ the GPU-accelerated UI framework behind Zed. Everything below works on wgpu, Met
   - `GPUI_SHOW_REPAINTS=1` highlights what each frame redraws
   - `GPUI_LOG_NOTIFIES=1` logs notifies and re-renders
 
+## Following upstream
+
+The fork's code sits in files of its own wherever it can, such as `window/effects.rs`,
+`window/snapping.rs`, `window/movable.rs`, `window/island.rs`, `window/zoom.rs` and
+`scene/effects.rs` in `crates/gpui/src`, and upstream's files hold only the calls into them. A
+sync merges a `vendor` branch that carries upstream's own files with one commit for each upstream
+commit, so conflicts stay small.
+
 ## Licence
 
-Apache-2.0, inherited from Zed. See `LICENSE` and `NOTICE`.
+Apache-2.0, inherited from Zed. See `LICENSE-APACHE` and `NOTICE`.

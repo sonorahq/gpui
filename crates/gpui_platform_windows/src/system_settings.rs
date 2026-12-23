@@ -17,12 +17,39 @@ pub(crate) struct WindowsSystemSettings {
     pub(crate) mouse_wheel_settings: MouseWheelSettings,
 }
 
+/// How far one wheel notch scrolls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WheelScrollAmount {
+    /// One screen, for the "One screen at a time" setting.
+    Page,
+    /// A number of lines, or characters for horizontal scrolling.
+    Units(u32),
+}
+
+impl WheelScrollAmount {
+    fn from_system_parameter(value: u32) -> Self {
+        /// Not exposed by the `windows` crate.
+        const WHEEL_PAGESCROLL: u32 = u32::MAX;
+
+        match value {
+            WHEEL_PAGESCROLL => Self::Page,
+            units => Self::Units(units),
+        }
+    }
+}
+
+impl Default for WheelScrollAmount {
+    fn default() -> Self {
+        Self::Units(0)
+    }
+}
+
 #[derive(Default, Debug, Clone)]
 pub(crate) struct MouseWheelSettings {
     /// SEE: SPI_GETWHEELSCROLLCHARS
-    pub(crate) wheel_scroll_chars: Cell<u32>,
+    pub(crate) wheel_scroll_chars: Cell<WheelScrollAmount>,
     /// SEE: SPI_GETWHEELSCROLLLINES
-    pub(crate) wheel_scroll_lines: Cell<u32>,
+    pub(crate) wheel_scroll_lines: Cell<WheelScrollAmount>,
 }
 
 impl WindowsSystemSettings {
@@ -65,6 +92,7 @@ impl MouseWheelSettings {
             )
         };
 
+        let value = WheelScrollAmount::from_system_parameter(value);
         if result.log_err() != None && self.wheel_scroll_chars.get() != value {
             self.wheel_scroll_chars.set(value);
         }
@@ -81,8 +109,25 @@ impl MouseWheelSettings {
             )
         };
 
+        let value = WheelScrollAmount::from_system_parameter(value);
         if result.log_err() != None && self.wheel_scroll_lines.get() != value {
             self.wheel_scroll_lines.set(value);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WheelScrollAmount;
+
+    #[test]
+    fn page_scroll_parameter_is_not_a_unit_count() {
+        for (value, expected) in [
+            (0, WheelScrollAmount::Units(0)),
+            (3, WheelScrollAmount::Units(3)),
+            (u32::MAX, WheelScrollAmount::Page),
+        ] {
+            assert_eq!(WheelScrollAmount::from_system_parameter(value), expected);
         }
     }
 }

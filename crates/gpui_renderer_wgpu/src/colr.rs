@@ -1,4 +1,4 @@
-use skrifa::{
+use cosmic_text::skrifa::{
     FontRef, GlyphId, MetadataProvider as _,
     color::{Brush, ColorGlyphFormat, ColorPainter, ColorStop, CompositeMode, Extend, Transform},
     instance::{LocationRef, Size},
@@ -187,7 +187,7 @@ impl Painter<'_> {
 
     /// The shader for `brush`, whose geometry is in font units mapped through `transform`.
     fn shader(&self, brush: Brush<'_>, transform: sk::Transform) -> Option<sk::Shader<'static>> {
-        let point = |p: skrifa::raw::types::Point<f32>| sk::Point::from_xy(p.x, p.y);
+        let point = |p: cosmic_text::skrifa::raw::types::Point<f32>| sk::Point::from_xy(p.x, p.y);
         match brush {
             Brush::Solid {
                 palette_index,

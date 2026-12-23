@@ -6,12 +6,12 @@ mod example_support;
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, Keystroke, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, WindowBounds,
-    WindowOptions, actions, black, div, fill, hsla, opaque_grey, point, prelude::*, px, relative,
-    rgb, rgba, size, white, yellow,
+    App, Bounds, ClipboardItem, ClipboardKind, Context, CursorStyle, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
+    KeyBinding, Keystroke, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WindowBounds, WindowOptions, actions, black, div, fill, hsla,
+    opaque_grey, point, prelude::*, px, relative, rgb, rgba, size, white, yellow,
 };
 use gpui_platform::application;
 use unicode_segmentation::*;
@@ -28,13 +28,15 @@ actions!(
         SelectAll,
         Home,
         End,
-        ShowCharacterPalette,
         Paste,
         Cut,
         Copy,
         Quit,
     ]
 );
+
+#[cfg(target_os = "macos")]
+actions!(text_input, [ShowCharacterPalette]);
 
 struct TextInput {
     focus_handle: FocusHandle,
@@ -141,6 +143,7 @@ impl TextInput {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn show_character_palette(
         &mut self,
         _: &ShowCharacterPalette,
@@ -151,23 +154,28 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        if let Some(text) = cx
+            .read_clipboard(ClipboardKind::Standard)
+            .and_then(|item| item.text())
+        {
             self.replace_text_in_range(None, &text.replace("\n", " "), window, cx);
         }
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()),
+            );
         }
     }
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()),
+            );
             self.replace_text_in_range(None, "", window, cx)
         }
     }
@@ -638,7 +646,7 @@ impl Element for TextElement {
 
 impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let input = div()
             .flex()
             .key_context("TextInput")
             .track_focus(&self.focus_handle(cx))
@@ -651,8 +659,10 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::select_right))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
-            .on_action(cx.listener(Self::end))
-            .on_action(cx.listener(Self::show_character_palette))
+            .on_action(cx.listener(Self::end));
+        #[cfg(target_os = "macos")]
+        let input = input.on_action(cx.listener(Self::show_character_palette));
+        input
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
@@ -767,6 +777,7 @@ fn run_example() {
             KeyBinding::new("cmd-x", Cut, None),
             KeyBinding::new("home", Home, None),
             KeyBinding::new("end", End, None),
+            #[cfg(target_os = "macos")]
             KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, None),
         ]);
 
@@ -902,13 +913,13 @@ mod tests {
 
     #[gpui::test]
     fn long_single_line_selection_uses_one_geometry_fragment(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| input("", cx));
-        view.update(cx, |input, cx| {
+        let (view, mut cx) = cx.add_window_view(|_, cx| input("", cx));
+        view.update(&mut cx, |input, cx| {
             input.content = "a".repeat(10_000).into();
             cx.notify();
         });
-        cx.run_until_parked();
-        view.update_in(cx, |input, window, cx| {
+        cx.run_frame();
+        view.update_in(&mut cx, |input, window, cx| {
             let bounds = input.last_bounds.expect("input was painted");
             let rectangles = input.selection_bounds_for_range(0..10_000, bounds, window, cx);
             assert_eq!(rectangles.len(), 1);

@@ -8,7 +8,7 @@ on:
   pull_request:
     paths:
       - "crates/gpui/src/backdrop_test_fixture.rs"
-      - "crates/gpui/src/bounds_tree.rs"
+      - "crates/gpui/src/scene/**"
       - "crates/gpui/src/scene.rs"
       - "crates/gpui/src/shader/**"
       - "crates/gpui/src/window.rs"
@@ -17,6 +17,7 @@ on:
       - "crates/gpui_platform_macos/**"
       - "crates/gpui_platform_windows/**"
       - "crates/gpui_renderer_d3d11/**"
+      - "crates/gpui_renderer_metal/**"
       - ".github/workflows/shaders.yml"
   workflow_dispatch:
 
@@ -35,7 +36,7 @@ jobs:
       # The validation layer rejects wrong load actions, texture usage and scissors outside the
       # target, which a compiler cannot catch. Shader validation adds out of bounds reads and
       # writes inside the shaders.
-      - run: cargo test --package gpui_platform_apple --package gpui_platform_macos
+      - run: cargo test --package gpui_platform_apple --package gpui_platform_macos --package gpui_renderer_metal
         env:
           MTL_DEBUG_LAYER: "1"
           MTL_SHADER_VALIDATION: "1"

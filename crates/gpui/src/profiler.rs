@@ -1,5 +1,7 @@
 //! Profiling utilities for task, frame, and thread performance tracking.
 
+#[cfg(feature = "profiler")]
+use gpui_scheduler::Clock;
 use gpui_scheduler::{Instant, SpawnTime};
 use gpui_util::collections::FxHashMap;
 #[cfg(feature = "profiler")]
@@ -27,6 +29,27 @@ pub mod journal;
 pub use actions::{ActionStatistics, ActionTiming, take_action_stats};
 
 use serde::{Deserialize, Serialize};
+
+/// The system clock, for profiling outside an app, where there's no
+/// scheduler clock to read.
+#[cfg(feature = "profiler")]
+pub(crate) fn system_clock() -> Arc<dyn Clock> {
+    Arc::new(SystemClock)
+}
+
+#[cfg(feature = "profiler")]
+struct SystemClock;
+
+#[cfg(feature = "profiler")]
+impl Clock for SystemClock {
+    fn utc_now(&self) -> gpui_scheduler::SystemTime {
+        gpui_scheduler::SystemTime::now()
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
 
 #[cfg(feature = "profiler")]
 use crate::{Action, App, WindowId};
@@ -96,9 +119,17 @@ impl std::fmt::Debug for TaskTiming {
     }
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum TaskKind {
+    Cooperative,
+    #[cfg(any(test, not(target_family = "wasm")))]
+    Blocking,
+}
+
 #[doc(hidden)]
 #[derive(Debug, Copy, Clone)]
 pub struct ActiveTiming {
+    kind: TaskKind,
     pub location: &'static core::panic::Location<'static>,
     pub spawned: SpawnTime,
     pub start: Instant,
@@ -200,6 +231,7 @@ impl ThreadTaskStatistics {
                 let mut stats = std::mem::take(&mut timings.stats);
                 if let TasksIncluded::CompletedAndRunning = include_running
                     && let Some(ActiveTiming {
+                        kind,
                         location,
                         spawned,
                         start,
@@ -212,8 +244,7 @@ impl ThreadTaskStatistics {
                         start,
                         end,
                     };
-                    stats.add_runtime(timing);
-                    stats.add_yield_timing(timing);
+                    stats.record(timing, kind);
                 }
 
                 Self {
@@ -469,6 +500,15 @@ impl Default for TaskStatistics {
 }
 
 impl TaskStatistics {
+    fn record(&mut self, timing: TaskTiming, kind: TaskKind) {
+        self.add_runtime(timing);
+        match kind {
+            TaskKind::Cooperative => self.add_yield_timing(timing),
+            #[cfg(any(test, not(target_family = "wasm")))]
+            TaskKind::Blocking => (),
+        }
+    }
+
     #[inline(always)]
     fn add_yield_timing(&mut self, task: TaskTiming) {
         let yielded_after = task.poll_duration();
@@ -561,6 +601,9 @@ pub struct ThreadTimings {
     pub thread_id: ThreadId,
     pub timings: TaskTimings,
     pub running: Option<ActiveTiming>,
+    /// Polls interrupted by nested event loops, innermost last.
+    #[cfg(feature = "profiler")]
+    suspended: Vec<ActiveTiming>,
     pub stats: TaskStatistics,
     pub total_pushed: u64,
 }
@@ -574,35 +617,47 @@ impl ThreadTimings {
             stats: TaskStatistics::default(),
             total_pushed: 0,
             running: None,
+            #[cfg(feature = "profiler")]
+            suspended: Vec::new(),
         }
     }
 
-    #[cfg(feature = "profiler")]
+    /// Records the start of a cooperative poll.
     pub fn update_running_task(
         &mut self,
         spawned: SpawnTime,
         location: &'static std::panic::Location<'_>,
+        start: Instant,
     ) {
-        let start = Instant::now();
-        self.running = Some(ActiveTiming {
+        self.start_task(ActiveTiming {
             spawned,
             location,
+            kind: TaskKind::Cooperative,
             start,
         });
     }
+
+    #[cfg(feature = "profiler")]
+    fn start_task(&mut self, timing: ActiveTiming) {
+        if let Some(outer) = self.running.replace(timing) {
+            self.suspended.push(outer);
+        }
+    }
     #[cfg(not(feature = "profiler"))]
-    pub fn update_running_task(&mut self, _: SpawnTime, _: &'static std::panic::Location<'_>) {}
+    fn start_task(&mut self, _: ActiveTiming) {}
 
     #[cfg(feature = "profiler")]
     pub fn save_task_timing(&mut self, ended: YieldTime) -> TaskTiming {
         let ActiveTiming {
+            kind,
             location,
             start,
             spawned,
         } = self
             .running
             .take()
-            .expect("this function is only ever called after register_task_start");
+            .expect("a task poll must start before it yields");
+        self.running = self.suspended.pop();
 
         let timing = TaskTiming {
             location,
@@ -610,8 +665,7 @@ impl ThreadTimings {
             start,
             end: ended,
         };
-        self.stats.add_yield_timing(timing);
-        self.stats.add_runtime(timing);
+        self.stats.record(timing, kind);
 
         if trace_enabled() {
             std::hint::cold_path(); // optimize for when the profiling is off
@@ -669,17 +723,54 @@ impl Drop for ThreadTimings {
 }
 
 #[doc(hidden)]
+/// Records that the task spawned at `spawned` from `location` started a poll.
+/// Called by the platform dispatchers, whose clock is the system clock.
 pub fn update_running_task(spawned: SpawnTime, location: &'static std::panic::Location<'_>) {
+    update_running_task_at(spawned, location, Instant::now());
+}
+
+/// [`update_running_task`] with the poll's start time read from the clock of
+/// the dispatcher polling it.
+pub(crate) fn update_running_task_at(
+    spawned: SpawnTime,
+    location: &'static std::panic::Location<'_>,
+    start: Instant,
+) {
     #[cfg(feature = "profiler")]
     journal::begin_foreground_turn();
     THREAD_TIMINGS.with(|timings| {
-        timings.lock().update_running_task(spawned, location);
+        timings.lock().update_running_task(spawned, location, start);
     });
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn profile_blocking_task(metadata: &crate::RunnableMeta) -> impl Drop + use<> {
+    THREAD_TIMINGS.with(|timings| {
+        timings.lock().start_task(ActiveTiming {
+            spawned: metadata.spawned,
+            location: metadata.location,
+            kind: TaskKind::Blocking,
+            start: Instant::now(),
+        });
+    });
+    gpui_util::defer(|| {
+        THREAD_TIMINGS.with(|timings| {
+            timings.lock().save_task_timing(YieldTime(Instant::now()));
+        });
+    })
+}
+
 #[doc(hidden)]
+/// Records that the poll begun with [`update_running_task`] yielded. Called by
+/// the platform dispatchers, whose clock is the system clock.
 pub fn save_task_timing() {
-    let yielded_at = YieldTime(Instant::now());
+    save_task_timing_at(Instant::now());
+}
+
+/// [`save_task_timing`] with the yield time read from the same clock as the
+/// poll's start.
+pub(crate) fn save_task_timing_at(yielded_at: Instant) {
+    let yielded_at = YieldTime(yielded_at);
     #[cfg(feature = "profiler")]
     {
         let timing = THREAD_TIMINGS.with(|timings| timings.lock().save_task_timing(yielded_at));
@@ -1204,6 +1295,7 @@ pub(crate) struct PendingPresent {
 #[cfg(feature = "profiler")]
 pub struct WindowProfiler {
     window_id: WindowId,
+    clock: Arc<dyn Clock>,
     active_activities: SmallVec<[WindowActivity; 4]>,
     active_actions: SmallVec<[(&'static str, Instant); 2]>,
     dirty_to_present_histogram: Histogram<u64>,
@@ -1232,10 +1324,18 @@ pub struct WindowProfiler {
 
 #[cfg(feature = "profiler")]
 impl WindowProfiler {
-    /// Creates a profiler for a window.
+    /// Creates a profiler for a window that measures time with the system
+    /// clock.
     pub fn new(window_id: WindowId) -> anyhow::Result<Self> {
+        Self::with_clock(window_id, system_clock())
+    }
+
+    /// Creates a profiler for a window that measures time with `clock`, the
+    /// clock of the window's app scheduler.
+    pub(crate) fn with_clock(window_id: WindowId, clock: Arc<dyn Clock>) -> anyhow::Result<Self> {
         let profiler = Self {
             window_id,
+            clock,
             active_activities: SmallVec::new(),
             active_actions: SmallVec::new(),
             dirty_to_present_histogram: Histogram::new(3).map_err(|error| {
@@ -1268,8 +1368,13 @@ impl WindowProfiler {
             draw_phases: DrawPhases::default(),
             nested_view_time: SmallVec::new(),
         };
-        journal::record_frame_pending(window_id, Instant::now());
+        journal::record_frame_pending(window_id, profiler.now());
         Ok(profiler)
+    }
+
+    /// The current time on this profiler's clock.
+    pub(crate) fn now(&self) -> Instant {
+        self.clock.now()
     }
 
     /// Records the beginning of an input dispatch. `kind` names the platform
@@ -1277,7 +1382,7 @@ impl WindowProfiler {
     pub fn begin_input(&mut self, kind: &'static str) {
         journal::begin_foreground_turn();
         self.active_activities.push(WindowActivity::Input {
-            started_at: Instant::now(),
+            started_at: self.now(),
             kind,
         });
     }
@@ -1294,7 +1399,7 @@ impl WindowProfiler {
             journal::record_input(journal::InputTiming {
                 kind,
                 start: started_at,
-                end: Instant::now(),
+                end: self.now(),
                 caused_invalidation,
             });
         }
@@ -1326,8 +1431,9 @@ impl WindowProfiler {
     /// Records the beginning of an action handler.
     pub fn begin_action_handler(&mut self, action: &(dyn Action + 'static), cx: &mut App) {
         journal::begin_foreground_turn();
-        let name = actions::update_running_action(action, cx);
-        self.active_actions.push((name, Instant::now()));
+        let start = self.now();
+        let name = actions::update_running_action(action, start, cx);
+        self.active_actions.push((name, start));
     }
 
     /// Records the end of the current action handler.
@@ -1335,18 +1441,15 @@ impl WindowProfiler {
         // Dual-write to the legacy aggregate store; its single global running
         // slot misbehaves when tests run actions concurrently, which is why
         // the journal entry is tracked here on the window instead.
-        actions::save_action_timing();
+        let end = self.now();
+        actions::save_action_timing(end);
         let Some((name, start)) = self.active_actions.pop() else {
             debug_assert!(false, "action handler must be begun before it ends");
             journal::end_foreground_turn();
             return;
         };
         if !journal::power_interrupted_since(start) {
-            journal::record_action(ActionTiming {
-                name,
-                start,
-                end: Instant::now(),
-            });
+            journal::record_action(ActionTiming { name, start, end });
         }
         journal::end_foreground_turn();
     }
@@ -1372,7 +1475,7 @@ impl WindowProfiler {
     /// Records the beginning of a window draw.
     pub fn begin_draw(&mut self) {
         journal::begin_foreground_turn();
-        let started_at = Instant::now();
+        let started_at = self.now();
         journal::record_frame_pending(self.window_id, started_at);
         self.active_activities
             .push(WindowActivity::Draw { started_at });
@@ -1387,13 +1490,13 @@ impl WindowProfiler {
     /// time to pass to [`WindowProfiler::end_view`].
     pub fn begin_view(&mut self) -> Instant {
         self.nested_view_time.push(Duration::ZERO);
-        Instant::now()
+        self.now()
     }
 
     /// Records the end of a view phase begun at `start`, journaling it when
     /// its own work reached [`VIEW_TIMING_FLOOR`].
     pub fn end_view(&mut self, start: Instant, name: &'static str, phase: ViewPhase) {
-        let end = Instant::now();
+        let end = self.now();
         let duration = end.saturating_duration_since(start);
         let nested = self.nested_view_time.pop().unwrap_or_default();
         if let Some(parent_nested) = self.nested_view_time.last_mut() {
@@ -1422,7 +1525,7 @@ impl WindowProfiler {
             return Duration::ZERO;
         };
 
-        let draw_end = Instant::now();
+        let draw_end = self.now();
         // Taken even when the draw isn't recorded, so a later draw can't claim it.
         let signal_at = self.frame_signal_at.take();
         let dirty_at = dirty_at.filter(|at| journal::frame_sample_is_valid(self.window_id, *at));
@@ -1729,18 +1832,111 @@ impl FrameTimingCollector {
     }
 }
 
+#[cfg(all(test, feature = "bench-support"))]
+pub(crate) use tests::TraceTestGuard;
+
 #[cfg(all(test, feature = "profiler"))]
 mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard};
 
     #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn spawn_blocking_preserves_kind_and_caller() {
+        let foreground = crate::ForegroundExecutor::new(Arc::new(crate::ThreadedDispatcher::new()));
+        let background = foreground.background_executor();
+        let line = line!() + 2;
+        let task = background
+            .spawn_blocking(|| THREAD_TIMINGS.with(|timings| timings.lock().running.unwrap()));
+        let running = futures::executor::block_on(task);
+        assert_eq!(running.kind, TaskKind::Blocking);
+        assert_eq!(running.location.file(), file!());
+        assert_eq!(running.location.line(), line);
+    }
+
+    #[test]
+    fn spawn_blocking_retains_traces_and_runtime_but_not_slow_polls() {
+        let _guard = TraceTestGuard::new();
+        let _trace = trace_scope();
+        for kind in [TaskKind::Blocking, TaskKind::Cooperative] {
+            let id = std::thread::current().id();
+            let timings = Arc::new(spin::Mutex::new(ThreadTimings::new(None, id)));
+            let start = Instant::now() - Duration::from_secs(1);
+            let timing = ActiveTiming {
+                location: std::panic::Location::caller(),
+                spawned: SpawnTime(start),
+                start,
+                kind,
+            };
+            timings.lock().start_task(timing);
+            for included in [
+                TasksIncluded::CompletedAndRunning,
+                TasksIncluded::OnlyCompleted,
+            ] {
+                if let TasksIncluded::OnlyCompleted = included {
+                    timings
+                        .lock()
+                        .save_task_timing(YieldTime(start + Duration::from_secs(1)));
+                }
+                let snapshots =
+                    ThreadTaskStatistics::collect_and_reset(vec![(id, timings.clone())], included);
+                let stats = &snapshots[0].stats;
+                assert!(
+                    stats
+                        .longest_runtimes
+                        .iter()
+                        .any(|task| task.location == timing.location)
+                );
+                assert_eq!(
+                    stats
+                        .longest_poll_times
+                        .iter()
+                        .any(|task| task.location == timing.location),
+                    kind == TaskKind::Cooperative
+                );
+            }
+            assert_eq!(timings.lock().timings.len(), 1);
+        }
+    }
+
+    #[test]
+    fn nested_foreground_dispatch_restores_the_outer_poll() {
+        let _guard = TraceTestGuard::new();
+        let _trace = trace_scope();
+        let dispatcher = Arc::new(crate::ThreadedDispatcher::new());
+        let foreground = crate::ForegroundExecutor::new(dispatcher.clone());
+        let nested = dispatcher.clone();
+        let foreground_inside = foreground.clone();
+        foreground
+            .spawn(async move {
+                let outer = THREAD_TIMINGS.with(|timings| timings.lock().running.unwrap());
+                foreground_inside.spawn(async {}).detach();
+                assert!(nested.run_ready_main_tasks());
+                let resumed = THREAD_TIMINGS.with(|timings| timings.lock().running.unwrap());
+                assert_eq!(resumed.location, outer.location);
+                assert_eq!(resumed.start, outer.start);
+            })
+            .detach();
+        dispatcher.run_until_idle();
+
+        let snapshot = get_current_thread_task_timings(TasksIncluded::CompletedAndRunning);
+        let [inner, outer] = snapshot.timings.as_slice() else {
+            panic!("expected two polls, got {:?}", snapshot.timings);
+        };
+        assert_eq!(snapshot.total_pushed, 2);
+        assert_ne!(inner.location, outer.location);
+    }
+
+    #[test]
     fn interruptions_drop_latency_samples_but_hiding_keeps_draw_work() {
         for sleep in [false, true] {
-            let (_journal, _guard) = journal::install_test_foreground_journal(64, 4);
+            let (executor, clock) = journal::test_executor();
+            let (_journal, _guard) = journal::install_test_foreground_journal(64, 4, executor);
             let id = WindowId::from(1);
-            let mut profiler = WindowProfiler::new(id).expect("valid histograms");
-            let old = Instant::now() - Duration::from_secs(1);
+            let mut profiler =
+                WindowProfiler::with_clock(id, clock.clone()).expect("valid histograms");
+            let old = clock.now();
+            clock.advance(Duration::from_secs(1));
             record_test_draw(&mut profiler, old);
             profiler.record_present_at(old, old, true, true, false);
             profiler.first_input_at = Some(old);
@@ -1754,7 +1950,7 @@ mod tests {
                 journal::record_window_visibility(id, crate::WindowVisibility::Visible);
             }
             profiler.end_draw(Some(old), 1);
-            let now = Instant::now();
+            let now = clock.now();
             profiler.record_present_at(now, now, true, true, false);
             assert_eq!(
                 profiler.draw_duration_histogram.len(),
@@ -1763,12 +1959,64 @@ mod tests {
             assert_eq!(profiler.input_latency_histogram.len(), 0);
             assert_eq!(profiler.dirty_to_present_histogram.len(), 1);
             assert_eq!(profiler.present_interval_histogram.len(), 0);
+            clock.advance(Duration::from_millis(1));
             profiler.begin_draw();
-            profiler.end_draw(Some(Instant::now()), 1);
-            let now = Instant::now();
+            profiler.end_draw(Some(clock.now()), 1);
+            let now = clock.now();
             profiler.record_present_at(now, now, true, true, false);
             assert_eq!(profiler.dirty_to_present_histogram.len(), 2);
         }
+    }
+
+    /// Only view phases whose own time, excluding nested views, reaches
+    /// [`VIEW_TIMING_FLOOR`] are journaled.
+    #[test]
+    fn view_phases_below_the_floor_are_not_journaled() {
+        let (executor, clock) = journal::test_executor();
+        let (journal, _guard) = journal::install_test_foreground_journal(64, 4, executor);
+        let mut collector = journal.collector();
+        let mut profiler =
+            WindowProfiler::with_clock(WindowId::from(1), clock.clone()).expect("valid histograms");
+        let tick = Duration::from_micros(1);
+
+        // A fast phase on its own.
+        let start = profiler.begin_view();
+        clock.advance(VIEW_TIMING_FLOOR - tick);
+        profiler.end_view(start, "Fast", ViewPhase::Paint);
+
+        // A slow child inside a parent whose own time is below the floor,
+        // even though its total time is above it.
+        let parent_start = profiler.begin_view();
+        clock.advance(tick);
+        let child_start = profiler.begin_view();
+        clock.advance(VIEW_TIMING_FLOOR * 2);
+        profiler.end_view(child_start, "SlowChild", ViewPhase::Paint);
+        clock.advance(tick);
+        profiler.end_view(parent_start, "FastParent", ViewPhase::Paint);
+
+        // A phase exactly at the floor.
+        let start = profiler.begin_view();
+        clock.advance(VIEW_TIMING_FLOOR);
+        profiler.end_view(start, "AtFloor", ViewPhase::Prepaint);
+
+        let journaled: Vec<(&str, ViewPhase, Duration)> = collector
+            .collect_unseen()
+            .entries
+            .into_iter()
+            .filter_map(|entry| match entry {
+                journal::ForegroundJournalEntry::Event(journal::ForegroundEvent::View(timing)) => {
+                    Some((timing.name, timing.phase, timing.self_duration))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            journaled,
+            [
+                ("SlowChild", ViewPhase::Paint, VIEW_TIMING_FLOOR * 2),
+                ("AtFloor", ViewPhase::Prepaint, VIEW_TIMING_FLOOR),
+            ]
+        );
     }
 
     #[test]
@@ -1806,7 +2054,8 @@ mod tests {
 
     #[test]
     fn frames_are_split_by_refresh_interval_and_classified() {
-        let (_journal, _guard) = journal::install_test_foreground_journal(64, 4);
+        let (_journal, _guard) =
+            journal::install_test_foreground_journal(64, 4, journal::test_executor().0);
         let mut profiler = WindowProfiler::new(WindowId::from(1)).expect("valid histograms");
         let sixty_hertz = Duration::from_secs(1) / 60;
         let one_hundred_twenty_hertz = Duration::from_secs(1) / 120;
@@ -2048,6 +2297,7 @@ mod tests {
     #[cfg(feature = "bench-support")]
     #[test]
     fn benchmark_collector_ignores_draws_from_other_threads() {
+        let _trace_test_guard = TraceTestGuard::new();
         let _scope = trace_scope();
         let window_id = WindowId::from(0xB3AC);
         let mut local = FrameTimingCollector::for_current_thread();
@@ -2280,13 +2530,13 @@ mod tests {
     const FRAME: Duration = Duration::from_millis(16);
     static TRACE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    struct TraceTestGuard {
+    pub(crate) struct TraceTestGuard {
         was_enabled: bool,
         _lock: MutexGuard<'static, ()>,
     }
 
     impl TraceTestGuard {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let lock = TRACE_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());

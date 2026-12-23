@@ -1,9 +1,11 @@
+#![doc = include_str!("../README.md")]
+
 mod bench;
 mod derive_action;
 mod derive_app_context;
 mod derive_into_element;
 mod derive_render;
-mod derive_visual_context;
+mod derive_window_context;
 mod property_test;
 mod register_action;
 mod styles;
@@ -13,7 +15,39 @@ mod test;
 mod derive_inspector_reflection;
 
 use proc_macro::TokenStream;
+use quote::quote;
 use syn::{DeriveInput, Ident};
+
+/// Registers a synchronous or async test with gpui_platform's native runner.
+/// The test may take a single `&mut AsyncApp` argument.
+/// `#[test(window_manager)]` opts into tests that manipulate the desktop.
+/// Return `libtest_mimic::Completion` to report an unsupported compositor at runtime.
+#[doc(hidden)]
+#[proc_macro_attribute]
+pub fn platform_test(args: TokenStream, input: TokenStream) -> TokenStream {
+    syn::custom_keyword!(window_manager);
+    let managed = syn::parse_macro_input!(args as Option<window_manager>).is_some();
+    let function = syn::parse_macro_input!(input as syn::ItemFn);
+    let name = &function.sig.ident;
+    let context = (!function.sig.inputs.is_empty()).then(|| quote!(cx));
+    let wait = function.sig.asyncness.map(|_| quote!(.await));
+    let run = quote!(#name(#context)#wait);
+    let run = match function.sig.output {
+        syn::ReturnType::Default => quote! { #run; libtest_mimic::Completion::Completed },
+        syn::ReturnType::Type(..) => run,
+    };
+    quote! {
+        #function
+        inventory::submit! {
+            crate::NativeTest {
+                name: concat!(module_path!(), "::", stringify!(#name)),
+                window_manager: #managed,
+                run: |cx| Box::pin(async move { #run }),
+            }
+        }
+    }
+    .into()
+}
 
 /// `Action` derive macro - see the trait documentation for details.
 #[proc_macro_derive(Action, attributes(action))]
@@ -42,8 +76,8 @@ pub fn derive_render(input: TokenStream) -> TokenStream {
     derive_render::derive_render(input)
 }
 
-/// #[derive(AppContext)] is used to create a context out of anything that holds a `&mut App`
-/// Note that a `#[app]` attribute is required to identify the variable holding the &mut App.
+/// Derives `AppContext`, `Borrow<App>` and `BorrowMut<App>` for a context
+/// holding a `&mut App`. Mark the field with `#[app]`.
 ///
 /// Failure to add the attribute causes a compile error:
 ///
@@ -60,8 +94,7 @@ pub fn derive_app_context(input: TokenStream) -> TokenStream {
     derive_app_context::derive_app_context(input)
 }
 
-/// #[derive(VisualContext)] is used to create a visual context out of anything that holds a `&mut Window` and
-/// implements `AppContext`
+/// Derives `WindowContext` for an `AppContext` holding a `&mut Window`.
 /// Note that a `#[app]` and a `#[window]` attribute are required to identify the variables holding the &mut App,
 /// and &mut Window respectively.
 ///
@@ -70,7 +103,7 @@ pub fn derive_app_context(input: TokenStream) -> TokenStream {
 /// ```compile_fail
 /// # #[macro_use] extern crate gpui_macros;
 /// # #[macro_use] extern crate gpui;
-/// #[derive(VisualContext)]
+/// #[derive(WindowContext)]
 /// struct MyContext<'a, 'b> {
 ///     #[app]
 ///     app: &'a mut gpui::App,
@@ -81,16 +114,23 @@ pub fn derive_app_context(input: TokenStream) -> TokenStream {
 /// ```compile_fail
 /// # #[macro_use] extern crate gpui_macros;
 /// # #[macro_use] extern crate gpui;
-/// #[derive(VisualContext)]
+/// #[derive(WindowContext)]
 /// struct MyContext<'a, 'b> {
 ///     app: &'a mut gpui::App,
 ///     #[window]
 ///     window: &'b mut gpui::Window
 /// }
 /// ```
+#[proc_macro_derive(WindowContext, attributes(window, app))]
+pub fn derive_window_context(input: TokenStream) -> TokenStream {
+    derive_window_context::derive_window_context(input)
+}
+
+/// Deprecated alias for `WindowContext`.
+#[deprecated(since = "0.4.0", note = "use `WindowContext` instead")]
 #[proc_macro_derive(VisualContext, attributes(window, app))]
 pub fn derive_visual_context(input: TokenStream) -> TokenStream {
-    derive_visual_context::derive_visual_context(input)
+    derive_window_context::derive_window_context(input)
 }
 
 /// Used by GPUI to generate the style helpers.
@@ -185,6 +225,9 @@ pub fn box_shadow_style_methods(input: TokenStream) -> TokenStream {
 ///
 /// - `SEED`: sets a seed for the first run
 /// - `ITERATIONS`: forces the value of the `iterations` argument
+/// - `RUST_LOG`: filters the log records the test prints. The test installs
+///   `env_logger` unless the process already has a logger, and logs only
+///   errors when `RUST_LOG` is unset.
 #[proc_macro_attribute]
 pub fn test(args: TokenStream, function: TokenStream) -> TokenStream {
     test::test(args, function)
@@ -254,6 +297,9 @@ pub fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
 /// a test needs to make a random decision based on the current state of some
 /// structure. In this case, a standard GPUI randomized test may be more
 /// suitable.
+///
+/// Like `#[gpui::test]`, a property test installs `env_logger`, filtered by
+/// `RUST_LOG`.
 ///
 /// ## Customizing random values
 ///

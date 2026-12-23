@@ -1,11 +1,15 @@
 [package]
 name = "gpui_http_client"
-version = "0.3.0"
+version.workspace = true
 edition.workspace = true
-publish = true
+publish.workspace = true
 license = "Apache-2.0"
 repository.workspace = true
-description = "A HTTP client library for Zed and GPUI"
+homepage.workspace = true
+keywords = ["gpui", "http", "client"]
+categories = ["web-programming::http-client"]
+readme = "README.md"
+description = "HTTP client abstractions for GPUI"
 
 [lints]
 workspace = true
@@ -17,7 +21,6 @@ test-support = ["dep:log"]
 path = "src/http_client.rs"
 test = false
 doctest = false
-name = "http_client"
 
 [dependencies]
 anyhow.workspace = true
@@ -29,5 +32,4 @@ log = { workspace = true, optional = true }
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde_urlencoded.workspace = true
 url.workspace = true

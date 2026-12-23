@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 mod cursor;
 #[cfg(any(test, feature = "test-support"))]
 pub mod property_test;
@@ -89,8 +91,8 @@ impl ContextLessSummary for NoSummary {
 /// You can use dimensions to seek to a specific location in the [`SumTree`]
 ///
 /// # Example:
-/// Zed's rope has a `TextSummary` type that summarizes lines, characters, and bytes.
-/// Each of these are different dimensions we may want to seek to
+/// A rope can summarize lines, characters, and bytes in a single `TextSummary`.
+/// Each count is a different dimension for seeking through the text.
 pub trait Dimension<'a, S: Summary>: Clone {
     fn zero(cx: S::Context<'_>) -> Self;
 

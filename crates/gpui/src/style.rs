@@ -5,25 +5,16 @@ use std::{
 };
 
 use crate::{
-    AbsoluteLength, App, Background, BackgroundTag, BorderStyle, Bounds, ContentMask, Corners,
-    CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font,
-    FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, LetterSpacing,
-    Pixels, Point, PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun,
-    Window, black, phi, point, px, quad, rems, size,
+    AbsoluteLength, Background, BorderStyle, Bounds, ContentMask, Corners, CornersRefinement,
+    CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font, FontFallbacks,
+    FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, LetterSpacing, Pixels, Point,
+    PointRefinement, Rgba, SharedString, Size, SizeRefinement, StrikethroughStyle, TextAlign,
+    TextRun, UnderlineStyle, black, phi, point, px, rems, size,
 };
-use gpui_util::collections::FxHashSet;
+use gpui_util::{canonical_float_bits, collections::FxHashSet};
 use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-
-/// Use this struct for interfacing with the 'debug_below' styling from your own elements.
-/// If a parent element has this style set on it, then this struct will be set as a global in
-/// GPUI.
-#[cfg(debug_assertions)]
-pub struct DebugBelow;
-
-#[cfg(debug_assertions)]
-impl crate::Global for DebugBelow {}
 
 /// How to fit the image into the bounds of the element.
 pub enum ObjectFit {
@@ -347,12 +338,6 @@ pub struct Style {
     pub debug_below: bool,
 }
 
-impl Styled for StyleRefinement {
-    fn style(&mut self) -> &mut StyleRefinement {
-        self
-    }
-}
-
 impl StyleRefinement {
     /// The grid location of this element
     pub fn grid_location_mut(&mut self) -> &mut GridLocation {
@@ -456,20 +441,6 @@ pub enum TextOverflow {
     TruncateMiddle(SharedString),
 }
 
-/// How to align text within the element
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub enum TextAlign {
-    /// Align the text to the left of the element
-    #[default]
-    Left,
-
-    /// Center the text within the element
-    Center,
-
-    /// Align the text to the right of the element
-    Right,
-}
-
 /// A shadow painted under text, like one entry of the CSS `text-shadow` property. It follows
 /// the glyphs and any underline or strikethrough, but not emoji, which keep their own colours.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -570,7 +541,7 @@ pub struct TextStyle {
     /// The font size to use, in pixels or rems.
     pub font_size: AbsoluteLength,
 
-    /// The line height to use, in pixels or fractions
+    /// Line height in pixels, rems, or a multiplier of each element's font size.
     pub line_height: DefiniteLength,
 
     /// The font weight, e.g. bold
@@ -706,7 +677,7 @@ impl TextStyle {
 
 /// A highlight style to apply, similar to a `TextStyle` except
 /// for a single font, uniformly sized and spaced text.
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct HighlightStyle {
     /// The color of the text
     pub color: Option<Hsla>,
@@ -730,19 +701,40 @@ pub struct HighlightStyle {
     pub fade_out: Option<f32>,
 }
 
+impl HighlightStyle {
+    fn key(&self) -> impl Eq + Hash {
+        let Self {
+            color,
+            font_weight,
+            font_style,
+            background_color,
+            underline,
+            strikethrough,
+            fade_out,
+        } = self;
+        (
+            color,
+            font_weight,
+            font_style,
+            background_color,
+            underline,
+            strikethrough,
+            fade_out.map(canonical_float_bits),
+        )
+    }
+}
+
+impl PartialEq for HighlightStyle {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
 impl Eq for HighlightStyle {}
 
 impl Hash for HighlightStyle {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.color.hash(state);
-        self.font_weight.hash(state);
-        self.font_style.hash(state);
-        self.background_color.hash(state);
-        self.underline.hash(state);
-        self.strikethrough.hash(state);
-        state.write_u32(u32::from_be_bytes(
-            self.fade_out.map(|f| f.to_be_bytes()).unwrap_or_default(),
-        ));
+        self.key().hash(state);
     }
 }
 
@@ -819,144 +811,6 @@ impl Style {
             }
         }
     }
-
-    /// Paints the background of an element styled with this style.
-    pub fn paint(
-        &self,
-        bounds: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut App,
-        continuation: impl FnOnce(&mut Window, &mut App),
-    ) {
-        if self.filter.is_none() {
-            return self.paint_sharp(bounds, window, cx, continuation);
-        }
-
-        let corners = match self.filter.clip_corners {
-            true => self
-                .corner_radii
-                .to_pixels(window.rem_size())
-                .clamp_radii_for_quad_size(bounds.size),
-            false => Corners::default(),
-        };
-        window.with_clipped_filter(
-            bounds,
-            self.filter,
-            corners,
-            self.corner_smoothing.clamp(0., 1.),
-            self.shadow_reach(),
-            |window| self.paint_sharp(bounds, window, cx, continuation),
-        );
-    }
-
-    /// How far this element's drop shadows reach past its bounds, the gaussian tail included,
-    /// which is the room a layer opened for its filter has to keep.
-    fn shadow_reach(&self) -> Pixels {
-        self.box_shadow
-            .iter()
-            .filter(|shadow| !shadow.inset)
-            .map(|shadow| {
-                shadow.offset.x.abs().max(shadow.offset.y.abs())
-                    + shadow.spread_radius
-                    + shadow.blur_radius * 3.
-            })
-            .fold(Pixels::ZERO, Pixels::max)
-    }
-
-    fn paint_sharp(
-        &self,
-        bounds: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut App,
-        continuation: impl FnOnce(&mut Window, &mut App),
-    ) {
-        #[cfg(debug_assertions)]
-        if self.debug_below {
-            cx.set_global(DebugBelow)
-        }
-
-        #[cfg(debug_assertions)]
-        if self.debug || cx.has_global::<DebugBelow>() {
-            window.paint_quad(crate::outline(bounds, crate::red(), BorderStyle::default()));
-        }
-
-        let rem_size = window.rem_size();
-        let corner_radii = self
-            .corner_radii
-            .to_pixels(rem_size)
-            .clamp_radii_for_quad_size(bounds.size);
-        let smoothing = self.corner_smoothing.clamp(0., 1.);
-
-        window.paint_drop_shadows(bounds, corner_radii, smoothing, &self.box_shadow);
-
-        if let Some(blur) = self.backdrop_blur {
-            let tint = self.backdrop_tint.unwrap_or_default();
-            let saturation = self.backdrop_saturation.unwrap_or(1.);
-            window.paint_backdrop(bounds, corner_radii, smoothing, blur, saturation, tint);
-        }
-
-        let background_color = self.background.as_ref().and_then(Fill::color);
-        if background_color.is_some_and(|color| !color.is_transparent()) {
-            let mut border_color = match background_color {
-                Some(color) => match color.tag {
-                    BackgroundTag::Solid
-                    | BackgroundTag::PatternSlash
-                    | BackgroundTag::Checkerboard => color.solid,
-
-                    BackgroundTag::LinearGradient => color
-                        .colors
-                        .first()
-                        .map(|stop| stop.color)
-                        .unwrap_or_default(),
-                },
-                None => Hsla::default(),
-            };
-            border_color.a = 0.;
-            window.paint_quad(
-                quad(
-                    bounds,
-                    corner_radii,
-                    background_color.unwrap_or_default(),
-                    Edges::default(),
-                    border_color,
-                    self.border_style,
-                )
-                .corner_smoothing(smoothing),
-            );
-        }
-
-        window.paint_inset_shadows(bounds, corner_radii, smoothing, &self.box_shadow);
-
-        continuation(window, cx);
-
-        if self.is_border_visible() {
-            let border_widths = self.border_widths.to_pixels(rem_size);
-            let mut background = self.border_color.unwrap_or_default();
-            background.a = 0.;
-            window.paint_quad(
-                quad(
-                    bounds,
-                    corner_radii,
-                    background,
-                    border_widths,
-                    self.border_color.unwrap_or_default(),
-                    self.border_style,
-                )
-                .corner_smoothing(smoothing),
-            );
-        }
-
-        #[cfg(debug_assertions)]
-        if self.debug_below {
-            cx.remove_global::<DebugBelow>();
-        }
-    }
-
-    fn is_border_visible(&self) -> bool {
-        self.border_color
-            .is_some_and(|color| !color.is_transparent())
-            && self.border_widths.any(|length| !length.is_zero())
-    }
 }
 
 impl Default for Style {
@@ -1017,33 +871,6 @@ impl Default for Style {
             debug_below: false,
         }
     }
-}
-
-/// The properties that can be applied to an underline.
-#[derive(
-    Refineable, Copy, Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema,
-)]
-pub struct UnderlineStyle {
-    /// The thickness of the underline.
-    pub thickness: Pixels,
-
-    /// The color of the underline.
-    pub color: Option<Hsla>,
-
-    /// Whether the underline should be wavy, like in a spell checker.
-    pub wavy: bool,
-}
-
-/// The properties that can be applied to a strikethrough.
-#[derive(
-    Refineable, Copy, Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema,
-)]
-pub struct StrikethroughStyle {
-    /// The thickness of the strikethrough.
-    pub thickness: Pixels,
-
-    /// The color of the strikethrough.
-    pub color: Option<Hsla>,
 }
 
 /// The kinds of fill that can be applied to a shape.
@@ -1528,7 +1355,7 @@ impl From<Position> for taffy::style::Position {
 
 #[cfg(test)]
 mod tests {
-    use crate::{blue, green, point, px, red, yellow};
+    use crate::{Styled, blue, green, point, px, red, yellow};
 
     use super::*;
 

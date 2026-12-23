@@ -1,37 +1,38 @@
 use crate::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs,
-    HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
-    PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, RequestFrameOptions, Scene, Size, TestDisplay, TestPlatform,
-    TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
+    AnyWindowHandle, Bounds, Capslock, Decorations, DevicePixels, DispatchEventResult, DisplayId,
+    DrawOutcome, GpuSpecs, HeadlessAtlas, KeyDownEvent, Modifiers, NativeViewId, Pixels, Platform,
+    PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration,
+    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowInsets, WindowParams, WindowVisibility, platform::test::TestPlatform,
 };
 use gpui_util::ResultExt as _;
-#[cfg(any(test, feature = "test-support"))]
-use image::RgbaImage;
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::{
     cell::Cell,
     path::PathBuf,
     rc::{Rc, Weak},
-    sync::{self, Arc},
 };
 
-pub(crate) struct TestWindowState {
+#[cfg(any(test, feature = "test-support"))]
+mod simulation;
+
+pub(super) struct TestWindowState {
     a11y_callbacks: Option<crate::A11yCallbacks>,
-    pub(crate) bounds: Bounds<Pixels>,
-    pub(crate) handle: AnyWindowHandle,
+    bounds: Bounds<Pixels>,
+    handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
-    pub(crate) title: Option<String>,
-    pub(crate) edited: bool,
-    pub(crate) document_path: Option<std::path::PathBuf>,
-    pub(crate) previewed_file: Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)>,
+    title: Option<String>,
+    #[cfg(target_os = "macos")]
+    edited: bool,
+    #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+    document_path: Option<std::path::PathBuf>,
+    previewed_file: Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)>,
     platform: Weak<TestPlatform>,
-    // TODO: Replace with `Rc`
-    sprite_atlas: Arc<dyn PlatformAtlas>,
+    sprite_atlas: Rc<dyn PlatformAtlas>,
     renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
-    pub(crate) should_close_handler: Option<Box<dyn FnMut() -> bool>>,
+    should_close_handler: Option<Box<dyn FnMut() -> bool>>,
     close_callback: Option<Box<dyn FnOnce()>>,
     hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
     attached_native_views: Rc<Cell<usize>>,
@@ -43,6 +44,7 @@ pub(crate) struct TestWindowState {
     active_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     visibility: WindowVisibility,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
+    hovered: bool,
     hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     visual_viewport: Option<Bounds<Pixels>>,
@@ -56,24 +58,51 @@ pub(crate) struct TestWindowState {
     appearance_change_callback: Option<Box<dyn FnMut()>>,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     frame_wake_count: Rc<Cell<usize>>,
-    frame_scheduled: bool,
-    frame_callback_pending: bool,
+    frame_scheduled: Rc<Cell<bool>>,
+    next_draw_outcome: Option<DrawOutcome>,
+    draw_count: usize,
     input_handler: Option<PlatformInputHandler>,
     text_input_configurations: Vec<TextInputConfiguration>,
     text_input_state_changes: Vec<TextInputStateChange>,
+    /// Kept while fullscreen, so that leaving fullscreen returns to the maximized state.
+    is_maximized: bool,
     is_fullscreen: bool,
+    is_active: bool,
+    mouse_position: Point<Pixels>,
+    modifiers: Modifiers,
+    capslock: Capslock,
+    minimize_count: usize,
+    window_move_count: usize,
+    window_menu_position: Option<Point<Pixels>>,
     scale_factor: f32,
     appearance: WindowAppearance,
-    background_appearance: WindowBackgroundAppearance,
-    #[cfg(test)]
-    subpixel_rendering_supported: bool,
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
 }
 
-#[derive(Clone)]
-pub struct TestWindow(pub(crate) Rc<Mutex<TestWindowState>>);
+/// A simulated window. Only the original platform window owns the registration;
+/// inspection handles share the state without extending the registration's lifetime.
+pub struct TestWindow(
+    pub(super) Rc<Mutex<TestWindowState>>,
+    Option<(Weak<TestPlatform>, crate::WindowId)>,
+);
+
+impl Clone for TestWindow {
+    fn clone(&self) -> Self {
+        Self::from_state(self.0.clone())
+    }
+}
+
+impl Drop for TestWindow {
+    fn drop(&mut self) {
+        if let Some((platform, id)) = self.1.take()
+            && let Some(platform) = platform.upgrade()
+        {
+            platform.remove_window(id);
+        }
+    }
+}
 
 // Test windows are not backed by a real platform window, so there is no raw
 // handle to report; `NotSupported` is `raw_window_handle`'s variant for exactly this.
@@ -94,25 +123,15 @@ impl HasDisplayHandle for TestWindow {
 }
 
 impl TestWindow {
+    pub(super) fn from_state(state: Rc<Mutex<TestWindowState>>) -> Self {
+        Self(state, None)
+    }
+
     #[cfg(feature = "bench-support")]
     pub(crate) fn take_gpu_stats(&self) -> anyhow::Result<crate::GpuStats> {
         match self.0.lock().renderer.as_mut() {
             Some(renderer) => renderer.take_gpu_stats(),
             None => Err(crate::GpuStatsUnsupported.into()),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_subpixel_rendering_supported(&self, supported: bool) {
-        self.0.lock().subpixel_rendering_supported = supported;
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn simulate_accessibility_activation(&self) {
-        let callbacks = self.0.lock().a11y_callbacks.take();
-        if let Some(callbacks) = callbacks {
-            (callbacks.activation)();
-            self.0.lock().a11y_callbacks = Some(callbacks);
         }
     }
 
@@ -123,20 +142,31 @@ impl TestWindow {
         display: Rc<dyn PlatformDisplay>,
         renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     ) -> Self {
-        let sprite_atlas: Arc<dyn PlatformAtlas> = match &renderer {
+        let sprite_atlas: Rc<dyn PlatformAtlas> = match &renderer {
             Some(r) => r.sprite_atlas(),
-            None => Arc::new(HeadlessAtlas::default()),
+            None => Rc::new(HeadlessAtlas::default()),
         };
-        Self(Rc::new(Mutex::new(TestWindowState {
+        let registration = (platform.clone(), handle.window_id());
+        let (is_maximized, is_fullscreen) = match params.window_bounds {
+            WindowBounds::Windowed(_) => (false, false),
+            WindowBounds::Maximized(_) => (true, false),
+            WindowBounds::Fullscreen(_) => (false, true),
+        };
+        let state = TestWindowState {
             a11y_callbacks: None,
-            bounds: params.bounds,
+            bounds: params.window_bounds.get_bounds(),
             display,
             platform,
             handle,
             sprite_atlas,
             renderer,
-            title: Default::default(),
+            title: params
+                .titlebar
+                .and_then(|bar| bar.title)
+                .map(|title| title.to_string()),
+            #[cfg(target_os = "macos")]
             edited: false,
+            #[cfg(any(target_os = "macos", test, feature = "test-support"))]
             document_path: None,
             previewed_file: None,
             should_close_handler: None,
@@ -146,6 +176,7 @@ impl TestWindow {
             active_status_change_callback: None,
             visibility: WindowVisibility::Visible,
             visibility_callback: None,
+            hovered: false,
             hover_status_change_callback: None,
             resize_callback: None,
             visual_viewport: None,
@@ -164,120 +195,52 @@ impl TestWindow {
             key_down_before_native_view_callback: None,
             request_frame_callback: None,
             frame_wake_count: Rc::new(Cell::new(0)),
-            frame_scheduled: false,
-            frame_callback_pending: false,
+            frame_scheduled: Rc::default(),
+            next_draw_outcome: None,
+            draw_count: 0,
             input_handler: None,
             text_input_configurations: Vec::new(),
             text_input_state_changes: Vec::new(),
-            is_fullscreen: false,
+            is_maximized,
+            is_fullscreen,
+            is_active: false,
+            mouse_position: Point::default(),
+            modifiers: Modifiers::default(),
+            capslock: Capslock::default(),
+            minimize_count: 0,
+            window_move_count: 0,
+            window_menu_position: None,
             // Preserve the test platform's historical 2x default.
             scale_factor: 2.0,
             appearance: WindowAppearance::Light,
-            background_appearance: WindowBackgroundAppearance::Opaque,
-            #[cfg(test)]
-            subpixel_rendering_supported: false,
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
-        })))
-    }
-    pub fn simulate_close(&self) {
-        let callback = self.0.lock().close_callback.take();
-        if let Some(callback) = callback {
-            callback();
-        }
+        };
+        Self(Rc::new(Mutex::new(state)), Some(registration))
     }
 
-    pub fn simulate_scheduled_frame(&self) -> bool {
-        let callback = {
-            let mut state = self.0.lock();
-            if !std::mem::take(&mut state.frame_scheduled) {
-                return false;
-            }
-            state.frame_callback_pending = false;
-            state.request_frame_callback.take()
-        };
-        let Some(mut callback) = callback else {
-            self.0.lock().frame_scheduled = true;
+    /// Deliver a platform tick even without a pending request. Use default
+    /// options to exercise normal frame pacing. Call between updates.
+    pub fn simulate_frame_request(&self, options: RequestFrameOptions) -> bool {
+        let mut state = self.0.lock();
+        let Some(mut callback) = state.request_frame_callback.take() else {
             return false;
         };
-
-        callback(RequestFrameOptions::default());
+        state.frame_scheduled.set(false);
+        drop(state);
+        callback(options);
         self.0.lock().request_frame_callback = Some(callback);
         true
     }
 
+    /// Returns whether a display tick is pending, even if no redraw is needed.
     pub fn frame_scheduled(&self) -> bool {
-        self.0.lock().frame_scheduled
+        self.0.lock().frame_scheduled.get()
     }
 
-    pub fn simulate_visibility_change(&self, visibility: WindowVisibility) {
-        let callback = {
-            let mut state = self.0.lock();
-            state.visibility = visibility;
-            state.visibility_callback.take()
-        };
-        if let Some(mut callback) = callback {
-            callback(visibility);
-            self.0.lock().visibility_callback = Some(callback);
-        }
-    }
-
-    /// Moves the window to the display with the given ID.
-    pub fn simulate_move_to_display(&self, display_id: DisplayId) {
-        let callback = {
-            let mut state = self.0.lock();
-            state.display = Rc::new(TestDisplay::with_id(display_id));
-            state.display_changed_callback.take()
-        };
-        if let Some(mut callback) = callback {
-            callback();
-            self.0.lock().display_changed_callback = Some(callback);
-        }
-    }
-
-    pub fn simulate_visual_viewport_change(&self, bounds: Bounds<Pixels>) {
-        let callback = {
-            let mut state = self.0.lock();
-            state.visual_viewport = Some(bounds);
-            state.visual_viewport_callback.take()
-        };
-        if let Some(mut callback) = callback {
-            callback();
-            self.0.lock().visual_viewport_callback = Some(callback);
-        }
-    }
-
-    pub fn simulate_insets_change(&self, insets: WindowInsets) {
-        let callback = {
-            let mut state = self.0.lock();
-            state.insets = insets.clone();
-            state.insets_callback.take()
-        };
-        if let Some(mut callback) = callback {
-            callback(insets);
-            self.0.lock().insets_callback = Some(callback);
-        }
-    }
-
-    pub fn virtual_keyboard_requests(&self) -> usize {
-        self.0.lock().virtual_keyboard_requests
-    }
-
-    pub fn virtual_keyboard_dismissals(&self) -> usize {
-        self.0.lock().virtual_keyboard_dismissals
-    }
-
-    /// Every [`TextInputConfiguration`] forwarded to this window, in order.
-    pub fn text_input_configurations(&self) -> Vec<TextInputConfiguration> {
-        self.0.lock().text_input_configurations.clone()
-    }
-
-    pub fn text_input_state_changes(&self) -> Vec<TextInputStateChange> {
-        self.0.lock().text_input_state_changes.clone()
-    }
-
-    pub fn simulate_resize(&mut self, size: Size<Pixels>) {
+    /// Resizes the window in logical pixels and notifies the application.
+    pub fn simulate_resize(&self, size: Size<Pixels>) {
         let scale_factor = self.scale_factor();
         let mut lock = self.0.lock();
         // Always update bounds, even if no callback is registered
@@ -290,59 +253,9 @@ impl TestWindow {
         self.0.lock().resize_callback = Some(callback);
     }
 
-    /// Simulates a display scale change through the resize callback, preserving logical bounds.
-    pub fn simulate_scale_factor_change(&mut self, scale_factor: f32) {
-        let size = {
-            let mut lock = self.0.lock();
-            lock.scale_factor = scale_factor;
-            lock.bounds.size
-        };
-        self.simulate_resize(size);
-    }
-
-    /// How many native views are attached to the window.
-    pub fn attached_native_view_count(&self) -> usize {
-        self.0.lock().attached_native_views.get()
-    }
-
-    /// The native view the window last gave keyboard input to.
-    pub fn focused_native_view(&self) -> Option<NativeViewId> {
-        self.0.lock().focused_native_view
-    }
-
-    /// Asks the window which native view a mouse event at `position` reaches.
-    pub fn hit_test_native_view(&self, position: Point<Pixels>) -> Option<NativeViewId> {
-        let mut callback = self.0.lock().hit_test_native_view_callback.take()?;
-        let id = callback(position);
-        self.0.lock().hit_test_native_view_callback = Some(callback);
-        id
-    }
-
-    /// Acts as if the user pressed a key while a native view had keyboard input,
-    /// and returns whether the window used the key before the view saw it.
-    pub fn simulate_key_down_before_native_view(&self, event: KeyDownEvent) -> bool {
-        let Some(mut callback) = self.0.lock().key_down_before_native_view_callback.take() else {
-            return false;
-        };
-        let handled = callback(event);
-        self.0.lock().key_down_before_native_view_callback = Some(callback);
-        handled
-    }
-
-    /// Acts as if the user moved keyboard input to a native view through the platform.
-    pub fn simulate_native_view_focused(&self, id: NativeViewId) {
-        let mut lock = self.0.lock();
-        lock.focused_native_view = Some(id);
-        let Some(mut callback) = lock.native_view_focused_callback.take() else {
-            return;
-        };
-        drop(lock);
-        callback(id);
-        self.0.lock().native_view_focused_callback = Some(callback);
-    }
-
     pub(crate) fn simulate_active_status_change(&self, active: bool) {
         let mut lock = self.0.lock();
+        lock.is_active = active;
         let Some(mut callback) = lock.active_status_change_callback.take() else {
             return;
         };
@@ -351,62 +264,89 @@ impl TestWindow {
         self.0.lock().active_status_change_callback = Some(callback);
     }
 
-    pub fn simulate_appearance_change(&self, appearance: WindowAppearance) {
-        let mut lock = self.0.lock();
-        lock.appearance = appearance;
-        let Some(mut callback) = lock.appearance_change_callback.take() else {
+    /// Sets the [`DrawOutcome`] returned by the next [`PlatformWindow::draw`] call.
+    #[cfg(all(test, feature = "profiler"))]
+    pub(crate) fn set_next_draw_outcome(&self, outcome: DrawOutcome) {
+        self.0.lock().next_draw_outcome = Some(outcome);
+    }
+
+    /// Applies an application's request to change the window's geometry and
+    /// notifies it from the foreground executor, as the native backends do.
+    fn change_bounds(&self, bounds: Bounds<Pixels>, display: Option<Rc<dyn PlatformDisplay>>) {
+        let (platform, size_changed, origin_changed, display_changed) = {
+            let mut lock = self.0.lock();
+            let display_changed = display.is_some_and(|display| {
+                let changed = lock.display.id() != display.id();
+                lock.display = display;
+                changed
+            });
+            let prev = std::mem::replace(&mut lock.bounds, bounds);
+            (
+                lock.platform.upgrade(),
+                prev.size != bounds.size,
+                prev.origin != bounds.origin,
+                display_changed,
+            )
+        };
+        if !(size_changed || origin_changed || display_changed) {
+            return;
+        }
+        let Some(platform) = platform else {
             return;
         };
-        drop(lock);
-        callback();
-        self.0.lock().appearance_change_callback = Some(callback);
+        let state = Rc::downgrade(&self.0);
+        platform
+            .foreground_executor()
+            .spawn(async move {
+                let Some(state) = state.upgrade() else {
+                    return;
+                };
+                if display_changed {
+                    let callback = state.lock().display_changed_callback.take();
+                    if let Some(mut callback) = callback {
+                        callback();
+                        state
+                            .lock()
+                            .display_changed_callback
+                            .get_or_insert(callback);
+                    }
+                }
+                if size_changed {
+                    let (size, scale, callback) = {
+                        let mut lock = state.lock();
+                        (
+                            lock.bounds.size,
+                            lock.scale_factor,
+                            lock.resize_callback.take(),
+                        )
+                    };
+                    if let Some(mut callback) = callback {
+                        callback(size, scale);
+                        state.lock().resize_callback.get_or_insert(callback);
+                    }
+                } else if origin_changed {
+                    let callback = state.lock().moved_callback.take();
+                    if let Some(mut callback) = callback {
+                        callback();
+                        state.lock().moved_callback.get_or_insert(callback);
+                    }
+                }
+            })
+            .detach();
     }
 
-    pub fn simulate_decorations_change(&self, decorations: Decorations) {
-        let mut lock = self.0.lock();
-        lock.decorations = decorations;
-        let Some(mut callback) = lock.appearance_change_callback.take() else {
+    fn report_size_later(&self) {
+        let Some(platform) = self.0.lock().platform.upgrade() else {
             return;
         };
-        drop(lock);
-        callback();
-        self.0.lock().appearance_change_callback = Some(callback);
-    }
-
-    /// Returns how many times this window's frame waker has been invoked.
-    pub fn frame_wake_count(&self) -> usize {
-        self.0.lock().frame_wake_count.get()
-    }
-
-    /// Delivers a frame request to the window, as the platform's frame source
-    /// would.
-    pub fn simulate_frame_request(&self, options: RequestFrameOptions) {
-        let mut lock = self.0.lock();
-        let Some(mut callback) = lock.request_frame_callback.take() else {
-            return;
-        };
-        drop(lock);
-        callback(options);
-        self.0.lock().request_frame_callback = Some(callback);
-    }
-
-    pub fn simulate_input(&mut self, event: PlatformInput) -> bool {
-        let mut lock = self.0.lock();
-        let Some(mut callback) = lock.input_callback.take() else {
-            return false;
-        };
-        drop(lock);
-        let result = callback(event);
-        self.0.lock().input_callback = Some(callback);
-        !result.propagate
-    }
-
-    pub fn external_drag_files(&self) -> Vec<(PathBuf, bool)> {
-        self.0.lock().external_drag_files.clone()
-    }
-
-    pub fn set_start_external_drag_result(&self, result: bool) {
-        self.0.lock().start_external_drag_result = result;
+        let window = self.clone();
+        platform
+            .foreground_executor()
+            .spawn(async move {
+                let size = window.bounds().size;
+                window.simulate_resize(size);
+            })
+            .detach();
     }
 }
 
@@ -447,11 +387,19 @@ impl PlatformWindow for TestWindow {
     }
 
     fn window_bounds(&self) -> WindowBounds {
-        WindowBounds::Windowed(self.bounds())
+        let state = self.0.lock();
+        if state.is_fullscreen {
+            WindowBounds::Fullscreen(state.bounds)
+        } else if state.is_maximized {
+            WindowBounds::Maximized(state.bounds)
+        } else {
+            WindowBounds::Windowed(state.bounds)
+        }
     }
 
     fn is_maximized(&self) -> bool {
-        false
+        let state = self.0.lock();
+        state.is_maximized && !state.is_fullscreen
     }
 
     fn content_size(&self) -> Size<Pixels> {
@@ -459,8 +407,27 @@ impl PlatformWindow for TestWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let mut lock = self.0.lock();
-        lock.bounds.size = size;
+        let origin = self.bounds().origin;
+        self.change_bounds(Bounds { origin, size }, None);
+    }
+
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
+        if self.is_fullscreen() || self.is_maximized() {
+            return;
+        }
+        let display = match display_id {
+            Some(display_id) => {
+                let platform = self.0.lock().platform.upgrade();
+                let Some(display) =
+                    platform.and_then(|p| p.displays().into_iter().find(|d| d.id() == display_id))
+                else {
+                    return;
+                };
+                Some(display)
+            }
+            None => None,
+        };
+        self.change_bounds(bounds, display);
     }
 
     fn scale_factor(&self) -> f32 {
@@ -476,15 +443,15 @@ impl PlatformWindow for TestWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        Point::default()
+        self.0.lock().mouse_position
     }
 
-    fn modifiers(&self) -> crate::Modifiers {
-        crate::Modifiers::default()
+    fn modifiers(&self) -> Modifiers {
+        self.0.lock().modifiers
     }
 
-    fn capslock(&self) -> crate::Capslock {
-        crate::Capslock::default()
+    fn capslock(&self) -> Capslock {
+        self.0.lock().capslock
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
@@ -521,16 +488,16 @@ impl PlatformWindow for TestWindow {
     }
 
     fn activate(&self) {
-        self.0
-            .lock()
-            .platform
-            .upgrade()
-            .unwrap()
-            .set_active_window(Some(self.clone()))
+        let state = self.0.lock();
+        if let Some(platform) = state.platform.upgrade()
+            && platform.window(state.handle).is_some()
+        {
+            platform.set_active_window(Some(state.handle));
+        }
     }
 
     fn is_active(&self) -> bool {
-        false
+        self.0.lock().is_active
     }
 
     fn visibility(&self) -> WindowVisibility {
@@ -538,19 +505,19 @@ impl PlatformWindow for TestWindow {
     }
 
     fn is_hovered(&self) -> bool {
-        false
+        self.0.lock().hovered
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
-        self.0.lock().background_appearance
+        WindowBackgroundAppearance::Opaque
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        // Only gpui's own tests toggle this, so other builds such as benchmarks skip the lock.
-        std::cfg_select! {
-            test => { self.0.lock().subpixel_rendering_supported }
-            _ => { false }
-        }
+        false
+    }
+
+    fn get_title(&self) -> String {
+        self.0.lock().title.clone().unwrap_or_default()
     }
 
     fn set_title(&mut self, title: &str) {
@@ -559,17 +526,65 @@ impl PlatformWindow for TestWindow {
 
     fn set_app_id(&mut self, _app_id: &str) {}
 
-    fn set_background_appearance(&self, background: WindowBackgroundAppearance) {
-        self.0.lock().background_appearance = background;
-    }
+    fn set_background_appearance(&self, _background: WindowBackgroundAppearance) {}
 
+    #[cfg(target_os = "macos")]
     fn set_edited(&mut self, edited: bool) {
         self.0.lock().edited = edited;
     }
 
+    #[cfg(target_os = "macos")]
     fn set_document_path(&self, path: Option<&std::path::Path>) {
         self.0.lock().document_path = path.map(|p| p.to_path_buf());
     }
+
+    #[cfg(target_os = "macos")]
+    fn toggle_simple_fullscreen(&self) {}
+
+    #[cfg(target_os = "macos")]
+    fn is_simple_fullscreen(&self) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_traffic_light_position(&self, _position: Point<Pixels>) {}
+
+    #[cfg(target_os = "macos")]
+    fn tabbed_windows(&self) -> Option<Vec<crate::SystemWindowTab>> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn tab_bar_visible(&self) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn on_move_tab_to_new_window(&self, _callback: Box<dyn FnMut()>) {}
+
+    #[cfg(target_os = "macos")]
+    fn on_merge_all_windows(&self, _callback: Box<dyn FnMut()>) {}
+
+    #[cfg(target_os = "macos")]
+    fn on_select_previous_tab(&self, _callback: Box<dyn FnMut()>) {}
+
+    #[cfg(target_os = "macos")]
+    fn on_select_next_tab(&self, _callback: Box<dyn FnMut()>) {}
+
+    #[cfg(target_os = "macos")]
+    fn on_toggle_tab_bar(&self, _callback: Box<dyn FnMut()>) {}
+
+    #[cfg(target_os = "macos")]
+    fn merge_all_windows(&self) {}
+
+    #[cfg(target_os = "macos")]
+    fn move_tab_to_new_window(&self) {}
+
+    #[cfg(target_os = "macos")]
+    fn toggle_window_tab_overview(&self) {}
+
+    #[cfg(target_os = "macos")]
+    fn set_tabbing_identifier(&self, _identifier: Option<String>) {}
 
     fn can_preview_files(&self) -> bool {
         true
@@ -583,34 +598,31 @@ impl PlatformWindow for TestWindow {
         self.0.lock().previewed_file = Some((path.to_path_buf(), dismiss_keystrokes));
     }
 
-    fn show_character_palette(&self) {
-        unimplemented!()
-    }
+    #[cfg(target_os = "macos")]
+    fn show_character_palette(&self) {}
 
     fn minimize(&self) {
-        unimplemented!()
+        self.0.lock().minimize_count += 1;
     }
 
+    /// Like [`Self::toggle_fullscreen`], keeps the bounds and reports a resize later.
     fn zoom(&self) {
-        unimplemented!()
+        {
+            let mut state = self.0.lock();
+            if state.is_fullscreen {
+                return;
+            }
+            state.is_maximized = !state.is_maximized;
+        }
+        self.report_size_later();
     }
 
     fn toggle_fullscreen(&self) {
-        let platform = {
-            let mut lock = self.0.lock();
-            lock.is_fullscreen = !lock.is_fullscreen;
-            lock.platform.upgrade()
-        };
-        if let Some(platform) = platform {
-            let mut window = self.clone();
-            platform
-                .foreground_executor()
-                .spawn(async move {
-                    let size = window.0.lock().bounds.size;
-                    window.simulate_resize(size);
-                })
-                .detach();
+        {
+            let mut state = self.0.lock();
+            state.is_fullscreen = !state.is_fullscreen;
         }
+        self.report_size_later();
     }
 
     fn is_fullscreen(&self) -> bool {
@@ -618,16 +630,12 @@ impl PlatformWindow for TestWindow {
     }
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
-        // Tests can inspect wakes without delivering a frame synchronously.
-        let frame_wake_count = self.0.lock().frame_wake_count.clone();
-        #[cfg(feature = "bench-support")]
-        let window = Rc::downgrade(&self.0);
+        let state = self.0.lock();
+        let frame_wake_count = state.frame_wake_count.clone();
+        let frame_scheduled = state.frame_scheduled.clone();
         Some(Rc::new(move || {
             frame_wake_count.set(frame_wake_count.get() + 1);
-            #[cfg(feature = "bench-support")]
-            if let Some(window) = window.upgrade() {
-                TestWindow(window).schedule_frame();
-            }
+            frame_scheduled.set(true);
         }))
     }
 
@@ -636,10 +644,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn schedule_frame(&self) {
-        let mut state = self.0.lock();
-        if !state.frame_callback_pending {
-            state.frame_scheduled = true;
-        }
+        self.0.lock().frame_scheduled.set(true);
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(crate::PlatformInput) -> DispatchEventResult>) {
@@ -725,23 +730,30 @@ impl PlatformWindow for TestWindow {
         self.0.lock().appearance_change_callback = Some(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
+    fn draw(&self, scene: &Scene) -> DrawOutcome {
         let scale_factor = self.scale_factor();
         let mut state = self.0.lock();
-        state.frame_callback_pending = true;
-        state.frame_scheduled = true;
+        state.draw_count += 1;
+        if let Some(outcome) = state.next_draw_outcome.take()
+            && outcome != DrawOutcome::Presented
+        {
+            return outcome;
+        }
+        // A successful presentation is followed by a compositor callback.
+        state.frame_scheduled.set(true);
         let device_size: Size<DevicePixels> = state.bounds.size.to_device_pixels(scale_factor);
         if let Some(renderer) = &mut state.renderer {
             renderer.render_scene(scene, device_size).warn_on_err();
         }
+        DrawOutcome::Presented
     }
 
-    fn sprite_atlas(&self) -> sync::Arc<dyn crate::PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.0.lock().sprite_atlas.clone()
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<RgbaImage> {
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<crate::BgraImage> {
         let scale_factor = self.scale_factor();
         let mut state = self.0.lock();
         let size = state.bounds.size;
@@ -753,21 +765,17 @@ impl PlatformWindow for TestWindow {
         }
     }
 
-    fn as_test(&mut self) -> Option<&mut TestWindow> {
-        Some(self)
-    }
-
     #[cfg(target_os = "windows")]
     fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND {
         unimplemented!()
     }
 
-    fn show_window_menu(&self, _position: Point<Pixels>) {
-        unimplemented!()
+    fn show_window_menu(&self, position: Point<Pixels>) {
+        self.0.lock().window_menu_position = Some(position);
     }
 
     fn start_window_move(&self) {
-        unimplemented!()
+        self.0.lock().window_move_count += 1;
     }
 
     fn can_start_external_drag(&self) -> bool {
@@ -792,5 +800,22 @@ impl PlatformWindow for TestWindow {
 
     fn window_decorations(&self) -> Decorations {
         self.0.lock().decorations
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn request_decorations(&self, _decorations: crate::WindowDecorations) {}
+
+    if_x11! {
+        fn map_window(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    if_wayland! {
+        fn set_exclusive_zone(&self, _zone: Pixels) {}
+
+        fn set_exclusive_edge(&self, _edge: crate::layer_shell::Anchor) {}
+
+        fn set_client_corner_radii(&self, _radii: crate::Corners<Pixels>) {}
     }
 }

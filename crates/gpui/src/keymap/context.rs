@@ -76,6 +76,12 @@ impl KeyContext {
             .chars()
             .take_while(|c| is_identifier_char(*c))
             .collect::<String>();
+        // Without a key nothing is consumed, and the rest would be parsed again forever.
+        if key.is_empty()
+            && let Some(next) = source.chars().next()
+        {
+            anyhow::bail!("unexpected character '{next:?}'");
+        }
         source = skip_whitespace(&source[key.len()..]);
         if let Some(suffix) = source.strip_prefix('=') {
             source = skip_whitespace(suffix);
@@ -203,7 +209,12 @@ impl fmt::Display for KeyBindingContextPredicate {
             Self::Descendant(parent, child) => write!(f, "{parent} > {child}"),
             Self::Not(pred) => match pred.as_ref() {
                 Self::Identifier(name) => write!(f, "!{name}"),
-                _ => write!(f, "!({pred})"),
+                Self::Equal(..)
+                | Self::NotEqual(..)
+                | Self::Descendant(..)
+                | Self::Not(_)
+                | Self::And(..)
+                | Self::Or(..) => write!(f, "!({pred})"),
             },
             Self::And(..) => self.fmt_joined(f, " && ", LogicalOperator::And, |node| {
                 matches!(node, Self::Or(..))
@@ -544,6 +555,19 @@ mod tests {
             expected
         );
         assert_eq!(KeyContext::parse(" baz foo = bar").unwrap(), expected);
+    }
+
+    #[test]
+    fn test_parse_context_rejects_unexpected_characters() {
+        for source in [
+            "Editor.main",
+            "Editor > Pane",
+            "extension=c++",
+            "!Editor",
+            "= visible",
+        ] {
+            assert!(KeyContext::parse(source).is_err(), "parsed {source:?}");
+        }
     }
 
     #[test]

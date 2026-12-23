@@ -1,5 +1,6 @@
 use std::{
     ops::Range,
+    rc::Rc,
     slice,
     sync::{
         Arc,
@@ -12,7 +13,7 @@ use anyhow::{Context, Result};
 use gpui::*;
 use gpui_util::ResultExt;
 use gpui_util::collections::FxHashMap;
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "headless-renderer"))]
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
 };
@@ -46,11 +47,36 @@ const LAYER_DEPTH: usize = 8;
 const IDLE_RELEASE: Duration = Duration::from_secs(2);
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
+/// Where a renderer's frames go.
+#[derive(Clone, Copy)]
+enum RenderTargetKind {
+    /// A swap chain presented to a window, through DirectComposition unless
+    /// `disable_direct_composition` is set.
+    Window {
+        hwnd: HWND,
+        disable_direct_composition: bool,
+    },
+    /// A texture that is read back or discarded, never presented.
+    #[cfg(any(test, feature = "headless-renderer"))]
+    Offscreen,
+}
+
+impl RenderTargetKind {
+    fn uses_direct_composition(&self) -> bool {
+        matches!(
+            self,
+            RenderTargetKind::Window {
+                disable_direct_composition: false,
+                ..
+            }
+        )
+    }
+}
+
 /// Renders GPUI scenes into a window using Direct3D 11.
 pub struct D3D11Renderer {
-    hwnd: HWND,
-    atlas: Arc<DirectXAtlas>,
-    devices: Option<DirectXRendererDevices>,
+    target: RenderTargetKind,
+    atlas: Rc<DirectXAtlas>,
     resources: Option<DirectXResources>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
@@ -69,10 +95,12 @@ pub struct D3D11Renderer {
 
     /// When the frame being drawn started, which stamps every offscreen target it touches.
     frame_time: Instant,
+    /// Declared last because dropping it flushes the context, which has to happen
+    /// after the fields above release their resources.
+    devices: Option<DirectXRendererDevices>,
 }
 
 /// Direct3D objects
-#[derive(Clone)]
 pub(crate) struct DirectXRendererDevices {
     pub(crate) adapter: IDXGIAdapter1,
     pub(crate) dxgi_factory: IDXGIFactory6,
@@ -85,7 +113,8 @@ pub(crate) struct DirectXRendererDevices {
 
 struct DirectXResources {
     // Direct3D rendering objects
-    swap_chain: IDXGISwapChain1,
+    /// `None` for offscreen renderers, which draw into a plain texture.
+    swap_chain: Option<IDXGISwapChain1>,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: Option<ID3D11Texture2D>,
@@ -328,6 +357,7 @@ struct DirectXRenderPipelines {
 }
 
 struct DirectXGlobalElements {
+    rasterizer: ID3D11RasterizerState,
     global_params_buffer: Option<ID3D11Buffer>,
     batch_params_buffer: Option<ID3D11Buffer>,
     sampler: Option<ID3D11SamplerState>,
@@ -389,6 +419,20 @@ impl DirectXRendererDevices {
     }
 }
 
+impl Drop for DirectXRendererDevices {
+    /// Lets D3D11 destroy the renderer's resources. The context keeps whatever it
+    /// has bound alive, and only destroys released objects at the next flush or
+    /// present, which may never come if no other window draws.
+    fn drop(&mut self) {
+        // SAFETY: the immediate context is still alive and each renderer binds
+        // its own pipeline state before drawing on this shared context.
+        unsafe {
+            self.device_context.ClearState();
+            self.device_context.Flush();
+        }
+    }
+}
+
 impl D3D11Renderer {
     pub(crate) fn new(
         hwnd: HWND,
@@ -400,31 +444,52 @@ impl D3D11Renderer {
         if disable_direct_composition {
             log::info!("Direct Composition is disabled.");
         }
+        Self::with_target(
+            RenderTargetKind::Window {
+                hwnd,
+                disable_direct_composition,
+            },
+            directx_devices,
+            font_rendering_params,
+            invalidate_devices,
+        )
+    }
 
-        let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
-            .context("Creating DirectX devices")?;
-        let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
+    /// Creates a renderer that draws into an offscreen texture instead of a window.
+    #[cfg(any(test, feature = "headless-renderer"))]
+    pub(crate) fn new_offscreen(
+        directx_devices: &DirectXDevices,
+        font_rendering_params: FontRenderingParams,
+    ) -> Result<Self> {
+        Self::with_target(
+            RenderTargetKind::Offscreen,
+            directx_devices,
+            font_rendering_params,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
 
-        let resources = DirectXResources::new(&devices, 1, 1, hwnd, disable_direct_composition)
-            .context("Creating DirectX resources")?;
+    fn with_target(
+        target: RenderTargetKind,
+        directx_devices: &DirectXDevices,
+        font_rendering_params: FontRenderingParams,
+        invalidate_devices: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let devices =
+            DirectXRendererDevices::new(directx_devices, !target.uses_direct_composition())
+                .context("Creating DirectX devices")?;
+        let atlas = Rc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
+
+        let resources =
+            DirectXResources::new(&devices, 1, 1, target).context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectX render pipelines")?;
-
-        let direct_composition = if disable_direct_composition {
-            None
-        } else {
-            let composition = DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), hwnd)
-                .context("Creating DirectComposition")?;
-            composition
-                .set_swap_chain(&resources.swap_chain)
-                .context("Setting swap chain for DirectComposition")?;
-            Some(composition)
-        };
+        let direct_composition = create_direct_composition(&devices, &resources, target)?;
 
         Ok(Self {
-            hwnd,
+            target,
             atlas,
             devices: Some(devices),
             resources: Some(resources),
@@ -441,8 +506,38 @@ impl D3D11Renderer {
     }
 
     /// Returns the atlas used to store sprites for this renderer.
-    pub fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    pub fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.atlas.clone()
+    }
+
+    #[cfg(feature = "bench-support")]
+    pub(crate) fn device_context(&self) -> &ID3D11DeviceContext {
+        &self
+            .devices
+            .as_ref()
+            .expect("offscreen renderers keep their devices")
+            .device_context
+    }
+
+    /// Submits recorded commands to the GPU without waiting for them.
+    #[cfg(any(test, feature = "headless-renderer"))]
+    pub(crate) fn flush(&self) {
+        if let Some(devices) = &self.devices {
+            unsafe { devices.device_context.Flush() };
+        }
+    }
+
+    /// Fails if the device was removed, which offscreen renderers don't recover from.
+    #[cfg(any(test, feature = "headless-renderer"))]
+    pub(crate) fn check_device(&self) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        unsafe { devices.device.GetDeviceRemovedReason() }
+            .context("DirectX device was lost during headless rendering")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render_target(&self) -> Option<ID3D11Texture2D> {
+        self.resources.as_ref()?.render_target.clone()
     }
 
     fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
@@ -494,6 +589,7 @@ impl D3D11Renderer {
                 Some(slice::from_ref(&resources.render_target_view)),
                 resources.depth_stencil_view.as_ref(),
             );
+            device_context.RSSetState(&self.globals.rasterizer);
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
             device_context
                 .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
@@ -1111,13 +1207,14 @@ impl D3D11Renderer {
     }
 
     fn present(&mut self) -> Result<()> {
-        let result = unsafe {
-            self.resources
-                .as_ref()
-                .expect("resources missing")
-                .swap_chain
-                .Present(0, DXGI_PRESENT(0))
-        };
+        let swap_chain = self
+            .resources
+            .as_ref()
+            .context("resources missing")?
+            .swap_chain
+            .as_ref()
+            .context("offscreen renderers have no swap chain to present")?;
+        let result = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
         result.ok().context("Presenting swap chain failed")
     }
 
@@ -1129,54 +1226,39 @@ impl D3D11Renderer {
     }
 
     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        let disable_direct_composition = self.direct_composition.is_none();
+        let target = self.target;
 
-        unsafe {
-            #[cfg(debug_assertions)]
-            if let Some(devices) = &self.devices {
-                report_live_objects(&devices.device)
-                    .context("Failed to report live objects after device lost")
-                    .log_err();
-            }
-
-            self.resources.take();
-            if let Some(devices) = &self.devices {
-                devices.device_context.OMSetRenderTargets(None, None);
-                devices.device_context.ClearState();
-                devices.device_context.Flush();
-                #[cfg(debug_assertions)]
-                report_live_objects(&devices.device)
-                    .context("Failed to report live objects after device lost")
-                    .log_err();
-            }
-
-            self.direct_composition.take();
-            self.devices.take();
+        #[cfg(debug_assertions)]
+        let old_device = self.devices.as_ref().map(|devices| devices.device.clone());
+        #[cfg(debug_assertions)]
+        if let Some(device) = &old_device {
+            report_live_objects(device)
+                .context("Failed to report live objects after device lost")
+                .log_err();
         }
 
-        let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
-            .context("Recreating DirectX devices")?;
-        let resources = DirectXResources::new(
-            &devices,
-            self.width,
-            self.height,
-            self.hwnd,
-            disable_direct_composition,
-        )
-        .context("Creating DirectX resources")?;
+        self.resources.take();
+        self.direct_composition.take();
+        self.devices.take();
+
+        #[cfg(debug_assertions)]
+        if let Some(device) = old_device {
+            report_live_objects(&device)
+                .context("Failed to report live objects after device lost")
+                .log_err();
+        }
+
+        let devices =
+            DirectXRendererDevices::new(directx_devices, !target.uses_direct_composition())
+                .context("Recreating DirectX devices")?;
+        let resources = DirectXResources::new(&devices, self.width, self.height, target)
+            .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectXGlobalElements")?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectXRenderPipelines")?;
 
-        let direct_composition = if disable_direct_composition {
-            None
-        } else {
-            let composition =
-                DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), self.hwnd)?;
-            composition.set_swap_chain(&resources.swap_chain)?;
-            Some(composition)
-        };
+        let direct_composition = create_direct_composition(&devices, &resources, target)?;
 
         self.atlas
             .handle_device_lost(&devices.device, &devices.device_context);
@@ -1207,31 +1289,21 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
-        self.render(scene, background_appearance)?;
+        self.render(scene, clear_color(background_appearance))?;
         let presented = self.present();
         self.release_targets_idle_at(self.frame_time);
         presented
     }
 
-    /// Clear the render target for `background_appearance` and encode every
+    /// Clear the render target to `clear_color` and encode every
     /// primitive batch of `scene` into it, without presenting. Shared by
     /// [`draw`](Self::draw) (which then presents) and
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
-    fn render(
-        &mut self,
-        scene: &Scene,
-        background_appearance: WindowBackgroundAppearance,
-    ) -> Result<()> {
+    pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
         self.frame_time = Instant::now();
         let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(
-            &match background_appearance {
-                WindowBackgroundAppearance::Opaque => [1.0f32; 4],
-                _ => [0.0f32; 4],
-            },
-            depth_scale,
-        )?;
+        self.pre_draw(&clear_color, depth_scale)?;
         self.upload_scene_buffers(scene)?;
 
         // Backdrops read what the frame has drawn so far, which the swap chain cannot be sampled
@@ -1471,13 +1543,13 @@ impl D3D11Renderer {
     /// the window need never be shown or visible (the macOS headless path
     /// goes through MetalRenderer; this is the Windows analogue). Draws into
     /// the existing render target, copies it into a `D3D11_USAGE_STAGING`
-    /// texture, maps it, and converts BGRA to RGBA.
+    /// texture, and reads back its BGRA pixels.
     #[cfg(any(test, feature = "test-support"))]
     pub fn render_to_image(
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
-    ) -> Result<image::RgbaImage> {
+    ) -> Result<gpui::BgraImage> {
         // A pending device-lost recovery (`skip_draws`) leaves the atlas holding
         // tile references from the previous device; drawing before the forced
         // re-render rebuilds them panics in `DirectXAtlasTextures::texture`.
@@ -1485,8 +1557,16 @@ impl D3D11Renderer {
             !self.skip_draws,
             "render_to_image unavailable while recovering from a lost device"
         );
-        self.render(scene, background_appearance)?;
+        self.render(scene, clear_color(background_appearance))?;
+        self.read_render_target(background_appearance)
+    }
 
+    /// Copies the render target into a CPU-readable texture and returns it as BGRA.
+    #[cfg(any(test, feature = "headless-renderer"))]
+    pub(crate) fn read_render_target(
+        &self,
+        background: WindowBackgroundAppearance,
+    ) -> Result<gpui::BgraImage> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let device = &devices.device;
         let context = &devices.device_context;
@@ -1537,12 +1617,11 @@ impl D3D11Renderer {
             }
             context.Unmap(&staging, 0);
         }
-        // The render target is BGRA; image::RgbaImage expects RGBA.
-        for px in pixels.chunks_exact_mut(4) {
-            px.swap(0, 2);
+        if background == WindowBackgroundAppearance::Opaque {
+            gpui::BgraImage::from_bgra(width, height, pixels)
+        } else {
+            gpui::BgraImage::from_premultiplied_bgra(width, height, pixels)
         }
-        image::RgbaImage::from_raw(width, height, pixels)
-            .context("Failed to build RgbaImage from staging readback")
     }
 
     fn set_viewport_depth_range(&self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {
@@ -1584,7 +1663,7 @@ impl D3D11Renderer {
         }
     }
 
-    fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
+    pub(crate) fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
         let width = new_size.width.0.max(1) as u32;
         let height = new_size.height.0.max(1) as u32;
         if self.width == width && self.height == height {
@@ -1604,17 +1683,18 @@ impl D3D11Renderer {
         // The app might have moved to a monitor that's attached to a different graphics device.
         // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
         // But here we just return the error, because we are handling device lost scenarios elsewhere.
-        unsafe {
-            resources
-                .swap_chain
-                .ResizeBuffers(
-                    BUFFER_COUNT as u32,
-                    width,
-                    height,
-                    RENDER_TARGET_FORMAT,
-                    DXGI_SWAP_CHAIN_FLAG(0),
-                )
-                .context("Failed to resize swap chain")?;
+        if let Some(swap_chain) = &resources.swap_chain {
+            unsafe {
+                swap_chain
+                    .ResizeBuffers(
+                        BUFFER_COUNT as u32,
+                        width,
+                        height,
+                        RENDER_TARGET_FORMAT,
+                        DXGI_SWAP_CHAIN_FLAG(0),
+                    )
+                    .context("Failed to resize swap chain")?;
+            }
         }
 
         resources.recreate_resources(devices, width, height)?;
@@ -1957,22 +2037,34 @@ impl D3D11Renderer {
 }
 
 impl DirectXResources {
-    pub fn new(
+    fn new(
         devices: &DirectXRendererDevices,
         width: u32,
         height: u32,
-        hwnd: HWND,
-        disable_direct_composition: bool,
+        target: RenderTargetKind,
     ) -> Result<Self> {
-        let swap_chain = if disable_direct_composition {
-            create_swap_chain(&devices.dxgi_factory, &devices.device, hwnd, width, height)?
-        } else {
-            create_swap_chain_for_composition(
+        let swap_chain = match target {
+            RenderTargetKind::Window {
+                hwnd,
+                disable_direct_composition: true,
+            } => Some(create_swap_chain(
+                &devices.dxgi_factory,
+                &devices.device,
+                hwnd,
+                width,
+                height,
+            )?),
+            RenderTargetKind::Window {
+                disable_direct_composition: false,
+                ..
+            } => Some(create_swap_chain_for_composition(
                 &devices.dxgi_factory,
                 &devices.device,
                 width,
                 height,
-            )?
+            )?),
+            #[cfg(any(test, feature = "headless-renderer"))]
+            RenderTargetKind::Offscreen => None,
         };
 
         let (
@@ -1981,13 +2073,11 @@ impl DirectXResources {
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
-        ) = create_resources(devices, &swap_chain, width, height)?;
-        let filters = FilterTargets::new(width, height);
-        set_rasterizer_state(&devices.device, &devices.device_context)?;
+        ) = create_resources(devices, swap_chain.as_ref(), width, height)?;
 
         Ok(Self {
             swap_chain,
-            filters,
+            filters: FilterTargets::new(width, height),
             render_target: Some(render_target),
             render_target_view,
             depth_stencil_texture,
@@ -2009,7 +2099,7 @@ impl DirectXResources {
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
-        ) = create_resources(devices, &self.swap_chain, width, height)?;
+        ) = create_resources(devices, self.swap_chain.as_ref(), width, height)?;
         // The offscreen targets are rebuilt at the new size by the first frame that needs them.
         self.filters = FilterTargets::new(width, height);
         self.render_target = Some(render_target);
@@ -2022,7 +2112,7 @@ impl DirectXResources {
 }
 
 impl DirectXRenderPipelines {
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
+    fn new(device: &ID3D11Device) -> Result<Self> {
         let backdrop_pipeline = PipelineState::new(
             device,
             "backdrop_pipeline",
@@ -2157,7 +2247,7 @@ impl DirectXRenderPipelines {
 }
 
 impl DirectComposition {
-    pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
+    fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
         let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
@@ -2169,7 +2259,7 @@ impl DirectComposition {
         })
     }
 
-    pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
+    fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
         unsafe {
             self.comp_visual.SetContent(swap_chain)?;
             self.comp_target.SetRoot(&self.comp_visual)?;
@@ -2180,7 +2270,7 @@ impl DirectComposition {
 }
 
 impl DirectXGlobalElements {
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
+    fn new(device: &ID3D11Device) -> Result<Self> {
         let global_params_buffer = create_constant_buffer::<GlobalParams>(device)?;
         let batch_params_buffer = create_constant_buffer::<BatchParams>(device)?;
 
@@ -2188,6 +2278,7 @@ impl DirectXGlobalElements {
         let filter_sampler = create_sampler(device, D3D11_TEXTURE_ADDRESS_CLAMP)?;
 
         Ok(Self {
+            rasterizer: create_rasterizer_state(device)?,
             global_params_buffer,
             batch_params_buffer,
             sampler,
@@ -2703,6 +2794,43 @@ impl Drop for D3D11Renderer {
     }
 }
 
+/// Attaches a window's composition swap chain to the window, if it uses DirectComposition.
+fn create_direct_composition(
+    devices: &DirectXRendererDevices,
+    resources: &DirectXResources,
+    target: RenderTargetKind,
+) -> Result<Option<DirectComposition>> {
+    let RenderTargetKind::Window {
+        hwnd,
+        disable_direct_composition: false,
+    } = target
+    else {
+        return Ok(None);
+    };
+    let dxgi_device = devices
+        .dxgi_device
+        .as_ref()
+        .context("DirectComposition needs a DXGI device")?;
+    let swap_chain = resources
+        .swap_chain
+        .as_ref()
+        .context("DirectComposition needs a swap chain")?;
+    let composition =
+        DirectComposition::new(dxgi_device, hwnd).context("Creating DirectComposition")?;
+    composition
+        .set_swap_chain(swap_chain)
+        .context("Setting swap chain for DirectComposition")?;
+    Ok(Some(composition))
+}
+
+/// The color a window's frame starts from before the scene is drawn.
+fn clear_color(background_appearance: WindowBackgroundAppearance) -> [f32; 4] {
+    match background_appearance {
+        WindowBackgroundAppearance::Opaque => [1.0f32; 4],
+        _ => [0.0f32; 4],
+    }
+}
+
 #[inline]
 fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
     Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
@@ -2768,7 +2896,7 @@ fn create_swap_chain(
 #[inline]
 fn create_resources(
     devices: &DirectXRendererDevices,
-    swap_chain: &IDXGISwapChain1,
+    swap_chain: Option<&IDXGISwapChain1>,
     width: u32,
     height: u32,
 ) -> Result<(
@@ -2779,7 +2907,7 @@ fn create_resources(
     D3D11_VIEWPORT,
 )> {
     let (render_target, render_target_view) =
-        create_render_target_and_its_view(swap_chain, &devices.device)?;
+        create_render_target_and_its_view(swap_chain, &devices.device, width, height)?;
     let (depth_stencil_texture, depth_stencil_view) = match DEPTH_PREPASS {
         true => {
             let (texture, view) =
@@ -2800,10 +2928,34 @@ fn create_resources(
 
 #[inline]
 fn create_render_target_and_its_view(
-    swap_chain: &IDXGISwapChain1,
+    swap_chain: Option<&IDXGISwapChain1>,
     device: &ID3D11Device,
+    width: u32,
+    height: u32,
 ) -> Result<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)> {
-    let render_target: ID3D11Texture2D = unsafe { swap_chain.GetBuffer(0) }?;
+    let render_target: ID3D11Texture2D = match swap_chain {
+        Some(swap_chain) => unsafe { swap_chain.GetBuffer(0) }?,
+        None => {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: RENDER_TARGET_FORMAT,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut texture = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+            texture.context("creating offscreen render target")?
+        }
+    };
     let mut render_target_view = None;
     unsafe { device.CreateRenderTargetView(&render_target, None, Some(&mut render_target_view))? };
     Ok((render_target, render_target_view))
@@ -2855,7 +3007,7 @@ fn create_depth_stencil_texture_and_view(
 }
 
 #[inline]
-fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
@@ -2868,13 +3020,10 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
-    let rasterizer_state = unsafe {
-        let mut state = None;
-        device.CreateRasterizerState(&desc, Some(&mut state))?;
-        state.unwrap()
-    };
-    unsafe { device_context.RSSetState(&rasterizer_state) };
-    Ok(())
+    let mut state = None;
+    // SAFETY: the descriptor and output slot are valid for the duration of the call.
+    unsafe { device.CreateRasterizerState(&desc, Some(&mut state))? };
+    state.context("Creating rasterizer state returned no state")
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
@@ -3511,7 +3660,9 @@ mod backdrop_mix {
                 .iter()
                 .map(|(scene, size, appearance)| {
                     renderer.resize(*size);
-                    renderer.render_to_image(scene, *appearance)
+                    renderer
+                        .render_to_image(scene, *appearance)
+                        .map(super::render_fixture::rgba)
                 })
                 .collect()
         })
@@ -3676,7 +3827,11 @@ mod backdrop_mix {
         let over = rounded(rect(22., 22., 38., 38.), 0.75);
         let (both, expected, alone) = with_test_renderer(|renderer| {
             renderer.resize(frame);
-            let mut draw = |scene| renderer.render_to_image(&scene, opaque);
+            let mut draw = |scene| {
+                renderer
+                    .render_to_image(&scene, opaque)
+                    .map(super::render_fixture::rgba)
+            };
             let first = draw(scene(stripes(), [under]))?;
             let painted = first.enumerate_pixels().map(|(x, y, pixel)| {
                 let [r, g, b, a] = pixel.0.map(|channel| channel as f32 / 255.);
