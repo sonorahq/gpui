@@ -76,6 +76,12 @@ impl KeyContext {
             .chars()
             .take_while(|c| is_identifier_char(*c))
             .collect::<String>();
+        // Without a key nothing is consumed, and the rest would be parsed again forever.
+        if key.is_empty()
+            && let Some(next) = source.chars().next()
+        {
+            anyhow::bail!("unexpected character '{next:?}'");
+        }
         source = skip_whitespace(&source[key.len()..]);
         if let Some(suffix) = source.strip_prefix('=') {
             source = skip_whitespace(suffix);
@@ -549,6 +555,19 @@ mod tests {
             expected
         );
         assert_eq!(KeyContext::parse(" baz foo = bar").unwrap(), expected);
+    }
+
+    #[test]
+    fn test_parse_context_rejects_unexpected_characters() {
+        for source in [
+            "Editor.main",
+            "Editor > Pane",
+            "extension=c++",
+            "!Editor",
+            "= visible",
+        ] {
+            assert!(KeyContext::parse(source).is_err(), "parsed {source:?}");
+        }
     }
 
     #[test]
