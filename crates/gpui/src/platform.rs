@@ -44,6 +44,10 @@ cfg_select! {
 #[expect(missing_docs)]
 pub mod layer_shell;
 
+mod headless;
+
+pub use headless::HeadlessWindows;
+
 /// Types for configuring parent-anchored popup windows such as menus, dropdowns and tooltips.
 pub mod popup;
 
@@ -390,7 +394,7 @@ cfg_select! {
 /// A display mode for [`App::request_windowing`] to switch to.
 #[derive(Clone, Debug)]
 pub enum WindowingRequest {
-    /// No display server. Windows lay out and handle input but draw nothing.
+    /// No display server. Windows lay out and run frames but show nothing.
     Headless,
     /// Connected to the display server that the environment names.
     Windowed(GraphicalEnvironment),
@@ -405,7 +409,7 @@ bitflags::bitflags! {
         const WAYLAND = 1 << 0;
         /// Connected to an X server.
         const X11 = 1 << 1;
-        /// No display server. Windows lay out and handle input but draw nothing.
+        /// No display server. Windows lay out and run frames but show nothing.
         const HEADLESS = 1 << 2;
     }
 }

@@ -25,14 +25,14 @@ use gpui_util::{ResultExt as _, new_std_command};
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
 use crate::linux::{
-    Backend, DisplayConnection, HeadlessConnection, LinuxDispatcher, PriorityQueueCalloopReceiver,
-    select_backend,
+    Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, select_backend,
 };
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GraphicalEnvironment, PathPromptOptions, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant,
-    Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, PathPromptOptions, Platform,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result,
+    RunnableVariant, Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes,
+    WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{BackgroundExecutor, Pixels, Point, px};
@@ -315,6 +315,12 @@ struct StartupEnvironment {
     wayland_socket: Option<std::os::unix::net::UnixStream>,
 }
 
+fn headless_connection(common: &RefCell<LinuxCommon>) -> DisplayConnection {
+    DisplayConnection::Headless(HeadlessWindows::new(
+        common.borrow().foreground_executor.clone(),
+    ))
+}
+
 impl LinuxPlatform {
     /// Creates the platform, headless until `run` connects it in its initial mode.
     pub(crate) fn new(allowed_modes: WindowingModes) -> Self {
@@ -327,6 +333,7 @@ impl LinuxPlatform {
         let event_loop = EventLoop::try_new().expect("failed to create Linux event loop");
         let (common, main_receiver, power_receiver) = LinuxCommon::new(event_loop.get_signal());
         let common = Rc::new(RefCell::new(common));
+        let connection = headless_connection(&common);
         let loop_handle = event_loop.handle();
         LinuxCommon::register_sources(&common, &loop_handle, main_receiver, power_receiver)
             .expect("failed to register Linux event sources");
@@ -334,7 +341,7 @@ impl LinuxPlatform {
             common,
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
-            connection: RefCell::new(DisplayConnection::Headless(HeadlessConnection::new())),
+            connection: RefCell::new(connection),
             clipboard_image_preferences: RefCell::default(),
             allowed_modes,
             initial_windowing: RefCell::new(None),
@@ -480,7 +487,7 @@ impl LinuxPlatform {
         } else {
             match mode {
                 WindowingRequest::Headless => {
-                    self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
+                    self.replace_connection(headless_connection(&self.common));
                     Ok(())
                 }
                 WindowingRequest::Windowed(environment) => {
@@ -552,7 +559,7 @@ impl LinuxPlatform {
 
 impl Drop for LinuxPlatform {
     fn drop(&mut self) {
-        self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
+        self.replace_connection(headless_connection(&self.common));
         #[cfg(feature = "x11")]
         crate::linux::wait_for_clipboard_handovers();
     }
@@ -769,7 +776,14 @@ impl Platform for LinuxPlatform {
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let window_bounds = options.window_bounds;
-        let window = self.connection.borrow().open_window(handle, options)?;
+        let appearance = self.window_appearance();
+        let connection = self.connection.borrow();
+        let window = connection.open_window(handle, options, appearance)?;
+        if connection.is_headless() {
+            // Headless windows open in the requested state.
+            return Ok(window);
+        }
+        drop(connection);
         match window_bounds {
             gpui::WindowBounds::Maximized(_) => window.zoom(),
             gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),

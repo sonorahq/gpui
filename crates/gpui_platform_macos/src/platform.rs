@@ -5,16 +5,20 @@ use crate::{
 };
 use anyhow::{Context as _, anyhow};
 use block2::RcBlock;
-use core_foundation::{runloop::CFRunLoopRun, string::CFStringRef};
+use core_foundation::{
+    runloop::{CFRunLoopGetMain, CFRunLoopRun, CFRunLoopStop},
+    string::CFStringRef,
+};
 use ctor::ctor;
 use dispatch2::DispatchQueue;
 use futures::channel::oneshot;
 use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardImagePreferences,
-    ClipboardItem, CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyBinding, Keymap, Menu,
-    MenuItem, OsMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType, Task, ThermalState,
-    WindowAppearance, WindowKind, WindowParams, WindowingRequest, popup::PopupNotSupportedError,
+    ClipboardItem, CursorStyle, ForegroundExecutor, GraphicalEnvironment, HeadlessWindows,
+    KeyBinding, Keymap, Menu, MenuItem, OsMenu, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType,
+    Task, ThermalState, WindowAppearance, WindowKind, WindowParams, WindowingRequest,
+    popup::PopupNotSupportedError,
 };
 use gpui_platform_apple::{
     keychain,
@@ -227,7 +231,8 @@ pub(crate) struct MacPlatformState {
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     renderer_context: renderer::Context,
-    headless: bool,
+    /// Opens the windows of a platform created headless, which never runs `NSApplication`.
+    headless_windows: Option<HeadlessWindows>,
     activation_policy: ActivationPolicy,
     application_created: bool,
     general_pasteboard: Option<Pasteboard>,
@@ -272,6 +277,14 @@ fn native_activation_policy(policy: ActivationPolicy) -> NSApplicationActivation
 }
 
 impl MacPlatform {
+    fn run_quit_callback(&self) {
+        let callback = self.0.lock().quit.take();
+        if let Some(mut callback) = callback {
+            callback();
+            self.0.lock().quit.get_or_insert(callback);
+        }
+    }
+
     pub fn new(headless: bool) -> Self {
         let marker = main_thread_marker().expect("Mac platform not created on main thread");
         let foreground_executor = ForegroundExecutor::new(Arc::new(AppleDispatcher::new()));
@@ -290,7 +303,7 @@ impl MacPlatform {
         };
 
         let state = Mutex::new(MacPlatformState {
-            headless,
+            headless_windows: headless.then(|| HeadlessWindows::new(foreground_executor.clone())),
             activation_policy: ActivationPolicy::Regular,
             application_created: false,
             text_system,
@@ -530,14 +543,17 @@ impl Platform for MacPlatform {
 
     fn run(&self, on_finish_launching: Box<dyn FnOnce()>) {
         let mut state = self.0.lock();
-        if state.headless {
+        if state.headless_windows.is_some() {
             drop(state);
             on_finish_launching();
+            // SAFETY: The platform is only created and run on the main thread.
             unsafe { CFRunLoopRun() };
-        } else {
-            state.finish_launching = Some(on_finish_launching);
-            drop(state);
+            // `quit` stopped the loop. There is no app delegate to report termination to.
+            self.run_quit_callback();
+            return;
         }
+        state.finish_launching = Some(on_finish_launching);
+        drop(state);
 
         unsafe {
             let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
@@ -587,11 +603,23 @@ impl Platform for MacPlatform {
         // this, we make quitting the application asynchronous so that we aren't holding borrows to
         // the app state on the stack when we actually terminate the app.
 
+        // Without `NSApplication` running, `terminate:` would exit without calling back.
+        let quit = if self.0.lock().headless_windows.is_some() {
+            stop_run_loop
+        } else {
+            terminate
+        };
+        // SAFETY: Neither function reads the context pointer.
         unsafe {
             DispatchQueue::main().exec_async_f(ptr::null_mut(), quit);
         }
 
-        extern "C" fn quit(_: *mut c_void) {
+        extern "C" fn stop_run_loop(_: *mut c_void) {
+            // SAFETY: The main run loop lives as long as the process.
+            unsafe { CFRunLoopStop(CFRunLoopGetMain()) };
+        }
+
+        extern "C" fn terminate(_: *mut c_void) {
             unsafe {
                 let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
                 let _: () = msg_send![app, terminate: ptr::null_mut::<AnyObject>()];
@@ -656,7 +684,7 @@ impl Platform for MacPlatform {
     fn set_activation_policy(&self, policy: ActivationPolicy) {
         let mut state = self.0.lock();
         state.activation_policy = policy;
-        let should_apply = state.application_created && !state.headless;
+        let should_apply = state.application_created && state.headless_windows.is_none();
         drop(state);
         if should_apply {
             unsafe {
@@ -672,7 +700,7 @@ impl Platform for MacPlatform {
 
     fn request_windowing(&self, request: WindowingRequest) -> Task<Result<()>> {
         let state = self.0.lock();
-        if state.headless {
+        if state.headless_windows.is_some() {
             return Task::ready(Err(anyhow!(
                 "a platform created headless has no application to switch windowing modes"
             )));
@@ -691,7 +719,7 @@ impl Platform for MacPlatform {
 
     fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
         let state = self.0.lock();
-        (!state.headless && state.activation_policy == ActivationPolicy::Regular)
+        (state.headless_windows.is_none() && state.activation_policy == ActivationPolicy::Regular)
             .then(GraphicalEnvironment::detect)
     }
 
@@ -722,12 +750,18 @@ impl Platform for MacPlatform {
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
+        if self.0.lock().headless_windows.is_some() {
+            return None;
+        }
         MacWindow::active_window(self.1)
     }
 
     // Returns the windows ordered front-to-back, meaning that the active
     // window is the first one in the returned vec.
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
+        if self.0.lock().headless_windows.is_some() {
+            return None;
+        }
         Some(MacWindow::ordered_windows())
     }
 
@@ -736,6 +770,12 @@ impl Platform for MacPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
+        // Read before locking: AppKit can call back into the platform.
+        let appearance = self.window_appearance();
+        if let Some(windows) = &self.0.lock().headless_windows {
+            return Ok(windows.open(options, appearance));
+        }
+
         // Native popups are not implemented on macOS yet. Rejecting lets callers fall back to
         // gpui's in-window popovers.
         if let WindowKind::AnchoredPopup(_) = options.kind {
@@ -1441,12 +1481,7 @@ extern "C-unwind" fn should_handle_reopen(
 
 extern "C-unwind" fn will_terminate(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let platform = unsafe { get_mac_platform(this) };
-    let mut lock = platform.0.lock();
-    if let Some(mut callback) = lock.quit.take() {
-        drop(lock);
-        callback();
-        platform.0.lock().quit.get_or_insert(callback);
-    }
+    platform.run_quit_callback();
 }
 
 extern "C-unwind" fn on_keyboard_layout_change(this: &AnyObject, _: Sel, _: *mut AnyObject) {

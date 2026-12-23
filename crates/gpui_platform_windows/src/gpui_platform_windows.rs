@@ -28,8 +28,8 @@ pub use gpui_renderer_d3d11::D3D11HeadlessRenderer;
 
 /// Returns a new DirectWrite text system, without a [`WindowsPlatform`].
 ///
-/// A headless [`WindowsPlatform`] shapes no text, so code that needs real text shaping without a
-/// window, such as tests and benchmarks, builds the text system directly.
+/// Code that needs only text shaping, such as tests and benchmarks, can use this without creating
+/// a platform and its message window.
 pub fn text_system() -> anyhow::Result<std::sync::Arc<dyn gpui::PlatformTextSystem>> {
     Ok(std::sync::Arc::new(
         direct_write::DirectWriteTextSystem::new()?,

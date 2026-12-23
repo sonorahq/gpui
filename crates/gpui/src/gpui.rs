@@ -266,7 +266,7 @@ pub use platform::{
     Autocapitalize, Capslock, ClipboardEntry, ClipboardItem, ClipboardReadError, ClipboardString,
     CursorStyle, CursorStyleIter, Decorations, DisplayChanges, DisplayEvent, DisplayId,
     DrawOutcome, DummyKeyboardMapper, FontData, FrameRequestSource, GenericFontFamily,
-    GraphicalEnvironment, HeadlessAtlas, InputHandler, InvalidKeystrokeError,
+    GraphicalEnvironment, HeadlessAtlas, HeadlessWindows, InputHandler, InvalidKeystrokeError,
     KEYSTROKE_PARSE_EXPECTED_MESSAGE, KeybindingKeystroke, Keystroke, KeystrokeDisplay,
     MAX_BUTTONS_PER_SIDE, Menu, MenuCommandState, MenuItem, Modifiers, NoopTextSystem,
     OperatingSystem, OsAction, OsMenu, PathPromptOptions, Platform, PlatformAtlas, PlatformDisplay,

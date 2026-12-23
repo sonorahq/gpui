@@ -43,11 +43,6 @@ fn test_platform_runs_headless_without_d3d11() -> anyhow::Result<()> {
         windowing.expect_err("windowing should fail").to_string(),
         "a platform created headless can't switch windowing modes",
     );
-    assert_eq!(
-        window
-            .expect_err("opening a window should fail")
-            .to_string(),
-        "cannot open windows while headless",
-    );
+    window.context("headless windows should open")?;
     Ok(())
 }

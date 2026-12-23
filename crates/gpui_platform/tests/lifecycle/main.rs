@@ -9,6 +9,7 @@ cfg_select! {
         use gpui_platform::application;
         #[path = "../desktop/mod.rs"]
         mod desktop;
+        mod headless;
         mod shutdown;
 
         fn main() {

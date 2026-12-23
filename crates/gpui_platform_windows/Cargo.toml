@@ -21,7 +21,7 @@ doctest = false
 [features]
 default = ["gpui/default", "d3d11", "windows-manifest"]
 windows-manifest = ["dep:embed-resource"]
-# Without a renderer, the Windows platform can run headless but cannot open windows.
+# Without a renderer, the Windows platform can only run headless, with windows that show nothing.
 d3d11 = ["dep:gpui_renderer_d3d11"]
 bench-support = ["gpui/bench-support", "headless-renderer", "gpui_renderer_d3d11?/bench-support"]
 test-support = ["gpui/test-support", "headless-renderer", "gpui_renderer_d3d11?/test-support"]

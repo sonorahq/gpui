@@ -18,6 +18,11 @@ pub fn application() -> gpui::Application {
     gpui::Application::with_platform(current_platform(false))
 }
 
+/// Returns an app that runs without a display server or GPU.
+///
+/// On Linux, macOS and Windows, its windows lay out, shape text and run frames on a timer, but
+/// show nothing and receive no input from the system. Send them input with
+/// [`gpui::Window::dispatch_event`]. iOS and the web have no headless mode and open real windows.
 pub fn headless() -> gpui::Application {
     gpui::Application::with_platform(current_platform(true))
 }
@@ -95,8 +100,7 @@ pub fn bench_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
 /// Returns a new instance of the current platform's real text system, built without a
 /// [`Platform`].
 ///
-/// Headless platforms may shape no text, and the macOS platform can only be created on the main
-/// thread, so tests and benchmarks that exercise text shaping use this instead of
+/// The macOS platform can only be created on the main thread, so tests and benchmarks that exercise text shaping use this instead of
 /// `current_platform(true).text_system()`.
 #[cfg(feature = "text-system")]
 pub fn current_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {

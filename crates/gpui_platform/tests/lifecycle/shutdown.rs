@@ -18,6 +18,7 @@ enum Scenario {
     QuitWithOpenWindows,
     LastWindowClosed,
     ExplicitQuit,
+    Headless,
 }
 
 impl Scenario {
@@ -26,6 +27,7 @@ impl Scenario {
             Self::QuitWithOpenWindows => "quit_releases_open_windows_and_awaits_observers",
             Self::LastWindowClosed => "closing_only_the_last_window_quits",
             Self::ExplicitQuit => "explicit_quit_allows_reopening_after_last_close",
+            Self::Headless => "headless_windows_draw_and_resize",
         }
     }
 }
@@ -35,6 +37,7 @@ pub(crate) fn run() {
         Scenario::QuitWithOpenWindows,
         Scenario::LastWindowClosed,
         Scenario::ExplicitQuit,
+        Scenario::Headless,
     ];
     if let Some(name) = env::var_os(CHILD) {
         let scenario = scenarios
@@ -42,6 +45,7 @@ pub(crate) fn run() {
             .find(|s| name == s.name())
             .expect("unknown scenario");
         let mode = match scenario {
+            Scenario::Headless => return crate::headless::run_child(COMPLETED),
             Scenario::LastWindowClosed => QuitMode::LastWindowClosed,
             Scenario::QuitWithOpenWindows | Scenario::ExplicitQuit => QuitMode::Explicit,
         };
@@ -61,7 +65,12 @@ pub(crate) fn run() {
             Trial::test(scenario.name(), move || {
                 async_io::block_on(run_child(scenario))
             })
-            .with_ignored_flag(desktop::skip_without_display())
+            .with_ignored_flag(match scenario {
+                Scenario::Headless => false,
+                Scenario::QuitWithOpenWindows
+                | Scenario::LastWindowClosed
+                | Scenario::ExplicitQuit => desktop::skip_without_display(),
+            })
         })
         .collect();
     libtest_mimic::run(&args, trials).exit();
@@ -143,6 +152,7 @@ async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
             (second, 0)
         }
         Scenario::QuitWithOpenWindows => (open(cx, hidden()).await, 2),
+        Scenario::Headless => unreachable!("runs in its own application"),
     };
     if !matches!(scenario, Scenario::QuitWithOpenWindows) {
         // Callbacks run before presentation. Keep the surviving or reopened
@@ -197,6 +207,7 @@ async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
                 window.on_next_frame(|_, _| {});
                 cx.quit();
             }
+            Scenario::Headless => unreachable!("runs in its own application"),
         })
         .unwrap();
 }
