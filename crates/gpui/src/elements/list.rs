@@ -1664,6 +1664,7 @@ impl Element for List {
         // div-based scroll containers.
         let list_state = self.state.clone();
         let height = bounds.size.height;
+        let viewport_size = bounds.size;
         let mut scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
@@ -1671,7 +1672,7 @@ impl Element for List {
                 list_state.0.borrow_mut().scroll(
                     &mut scroll_top,
                     height,
-                    event.delta.pixel_delta(px(20.)).y,
+                    event.delta.pixel_delta(px(20.), viewport_size).y,
                     current_view,
                     window,
                     cx,

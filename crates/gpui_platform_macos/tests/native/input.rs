@@ -32,7 +32,7 @@ impl Render for Probe {
             .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, _| {
                 let event = match event.delta {
                     ScrollDelta::Lines(delta) => Event::Wheel(event.position, event.source, delta),
-                    ScrollDelta::Pixels(_) => Event::PreciseScroll,
+                    ScrollDelta::Pixels(_) | ScrollDelta::Pages(_) => Event::PreciseScroll,
                 };
                 let _ = this.events.unbounded_send(event);
             }))

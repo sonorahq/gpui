@@ -195,7 +195,7 @@ impl Render for Probe {
                 let at = device_point(event.position, window.scale_factor());
                 let _ = this.events.unbounded_send(match event.delta {
                     ScrollDelta::Lines(lines) => Event::Scroll(at, event.source, lines),
-                    ScrollDelta::Pixels(_) => Event::PreciseScroll,
+                    ScrollDelta::Pixels(_) | ScrollDelta::Pages(_) => Event::PreciseScroll,
                 });
             }))
     }

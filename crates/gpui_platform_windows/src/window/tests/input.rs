@@ -1,12 +1,16 @@
 use super::{inspect_window_on, with_custom_title_bar};
-use crate::WindowsPlatform;
+use crate::{WindowsPlatform, system_settings::WheelScrollAmount};
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{
     App, Bounds, DispatchEventResult, InputHandler, MouseButton, Pixels, PlatformInput,
     PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection, Window, WindowBounds,
     point, px,
 };
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
 use windows::Win32::{
     Foundation::{LPARAM, POINT, WPARAM},
     Graphics::Gdi::ClientToScreen,
@@ -58,6 +62,13 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
     let (captured, released, events, scale) =
         with_custom_title_bar(|window, hwnd, _, platform| {
             let inner = platform.window_for_test(hwnd).unwrap();
+            let wheel_settings = &inner.system_settings.mouse_wheel_settings;
+            wheel_settings
+                .wheel_scroll_lines
+                .set(WheelScrollAmount::Units(3));
+            wheel_settings
+                .wheel_scroll_chars
+                .set(WheelScrollAmount::Units(3));
             let events = Rc::new(RefCell::new(Vec::new()));
             inner.state.callbacks.input.set(Some(Box::new({
                 let events = events.clone();
@@ -124,6 +135,78 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
         assert_eq!(axis.signum(), sign);
     }
     Ok(())
+}
+
+#[test]
+fn page_scroll_wheel_setting_scrolls_one_page() -> anyhow::Result<()> {
+    let (up, down) = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let delta = Rc::new(Cell::new(None));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let delta = delta.clone();
+            move |event| {
+                if let PlatformInput::Scroll(event) = event {
+                    delta.set(Some(event.delta));
+                }
+                DispatchEventResult {
+                    propagate: false,
+                    default_prevented: false,
+                }
+            }
+        })));
+        inner
+            .system_settings
+            .mouse_wheel_settings
+            .wheel_scroll_lines
+            .set(WheelScrollAmount::Page);
+        let notch = |steps: i16| WPARAM((steps as u16 as usize) << 16);
+        // SAFETY: The messages carry no pointers and target this live HWND.
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(notch(120)), Some(LPARAM(0)));
+        }
+        let up = delta.take();
+        // SAFETY: Same as above.
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(notch(-120)), Some(LPARAM(0)));
+        }
+        let down = delta.take();
+        (up, down)
+    })?;
+    assert!(
+        matches!(up, Some(ScrollDelta::Pages(delta)) if delta == point(0.0, 1.0)),
+        "expected one page up, got {up:?}"
+    );
+    assert!(
+        matches!(down, Some(ScrollDelta::Pages(delta)) if delta == point(0.0, -1.0)),
+        "expected one page down, got {down:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn wheel_scroll_delta_keeps_lines_and_uses_pages_for_pagescroll() {
+    use crate::window::events::wheel_scroll_delta;
+
+    assert!(matches!(
+        wheel_scroll_delta(true, 1.0, WheelScrollAmount::Page),
+        ScrollDelta::Pages(delta) if delta == point(1.0, 0.0)
+    ));
+    assert!(matches!(
+        wheel_scroll_delta(true, -1.0, WheelScrollAmount::Page),
+        ScrollDelta::Pages(delta) if delta == point(-1.0, 0.0)
+    ));
+    assert!(matches!(
+        wheel_scroll_delta(false, 2.0, WheelScrollAmount::Page),
+        ScrollDelta::Pages(delta) if delta == point(0.0, 2.0)
+    ));
+    assert!(matches!(
+        wheel_scroll_delta(true, 2.0, WheelScrollAmount::Units(3)),
+        ScrollDelta::Lines(delta) if delta == point(6.0, 0.0)
+    ));
+    assert!(matches!(
+        wheel_scroll_delta(false, 2.0, WheelScrollAmount::Units(3)),
+        ScrollDelta::Lines(delta) if delta == point(0.0, 6.0)
+    ));
 }
 
 #[test]

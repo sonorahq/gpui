@@ -8,8 +8,8 @@ use crate::{
     IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId,
     ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
-    PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement,
-    Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
+    PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Size, Style,
+    StyleRefinement, Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
     geometry::PrecisePixels, point, size, window::ElementMouseListener,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
@@ -3111,6 +3111,7 @@ impl Interactivity {
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
             let line_height = window.line_height();
+            let viewport_size = hitbox.bounds.size;
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
             let scroll_max = self.scroll_max;
@@ -3118,7 +3119,7 @@ impl Interactivity {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
-                    let mut delta = event.delta.pixel_delta(line_height);
+                    let mut delta = event.delta.pixel_delta(line_height, viewport_size);
 
                     if restrict_scroll_to_axis
                         && event.delta.precise()
@@ -3129,12 +3130,22 @@ impl Interactivity {
                             .filter(&mut delta, event.touch_phase);
                     }
 
+                    // Input redirected to the other axis moves by that axis's page size,
+                    // e.g. a vertical page over a horizontal strip.
+                    let redirected_delta = match event.delta {
+                        ScrollDelta::Pages(_) => event.delta.pixel_delta(
+                            line_height,
+                            size(viewport_size.height, viewport_size.width),
+                        ),
+                        ScrollDelta::Pixels(_) | ScrollDelta::Lines(_) => delta,
+                    };
+
                     let mut delta_x = match overflow.x {
                         Overflow::Scroll if !delta.x.is_zero() => delta.x,
                         Overflow::Scroll
                             if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll =>
                         {
-                            delta.y
+                            redirected_delta.y
                         }
                         Overflow::Visible
                         | Overflow::Clip
@@ -3146,7 +3157,7 @@ impl Interactivity {
                         Overflow::Scroll
                             if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
                         {
-                            delta.x
+                            redirected_delta.x
                         }
                         Overflow::Visible
                         | Overflow::Clip
@@ -6194,6 +6205,8 @@ mod tests {
         let mostly_y = ScrollDelta::Pixels(point(px(-4.), px(-10.)));
         let equal = ScrollDelta::Pixels(point(px(-8.), px(-8.)));
         let wheel = ScrollDelta::Lines(point(0., -1.));
+        let page_x = ScrollDelta::Pages(point(-1., 0.));
+        let page_y = ScrollDelta::Pages(point(0., -1.));
         check(
             || div().id("x").overflow_x_scroll(),
             &[
@@ -6201,6 +6214,7 @@ mod tests {
                 (vertical, point(-10., 0.)),
                 (mostly_y, point(-4., 0.)),
                 (wheel, point(-20., 0.)),
+                (page_x, point(-100., 0.)),
             ],
         );
         check(
@@ -6209,6 +6223,7 @@ mod tests {
                 (vertical, point(0., -10.)),
                 (horizontal, point(0., -10.)),
                 (mostly_x, point(0., -4.)),
+                (page_y, point(0., -100.)),
             ],
         );
         check(
@@ -6218,6 +6233,7 @@ mod tests {
                 (wheel, point(0., 0.)),
                 (mostly_y, point(0., 0.)),
                 (mostly_x, point(-10., 0.)),
+                (page_y, point(0., 0.)),
             ],
         );
         check(
@@ -6226,6 +6242,7 @@ mod tests {
                 (horizontal, point(0., 0.)),
                 (mostly_x, point(0., 0.)),
                 (wheel, point(0., -20.)),
+                (page_x, point(0., 0.)),
             ],
         );
         check(
@@ -6276,6 +6293,42 @@ mod tests {
                 expected.map(px),
                 "{phase:?} {delta:?}"
             );
+        }
+    }
+
+    #[gpui::test]
+    fn redirected_page_scroll_moves_by_the_scrolled_axis_extent(cx: &mut TestAppContext) {
+        struct Viewport {
+            build: fn() -> Stateful<Div>,
+        }
+
+        impl Render for Viewport {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                (self.build)().child(
+                    div()
+                        .flex_none()
+                        .size(px(2000.))
+                        .debug_selector(|| "content".into()),
+                )
+            }
+        }
+
+        let vertical_page = ScrollDelta::Pages(point(0., -1.));
+        let horizontal_page = ScrollDelta::Pages(point(-1., 0.));
+        let wide: fn() -> Stateful<Div> =
+            || div().id("wide").w(px(300.)).h(px(30.)).overflow_x_scroll();
+        let tall: fn() -> Stateful<Div> =
+            || div().id("tall").w(px(30.)).h(px(300.)).overflow_y_scroll();
+        for (build, delta, expected) in [
+            (wide, vertical_page, point(-300., 0.)),
+            (wide, horizontal_page, point(-300., 0.)),
+            (tall, horizontal_page, point(0., -300.)),
+            (tall, vertical_page, point(0., -300.)),
+        ] {
+            let (_, ref mut cx) = cx.add_window_view(|_, _| Viewport { build });
+            let before = cx.debug_bounds("content").unwrap().origin;
+            let after = scroll_content(cx, delta, TouchPhase::Moved);
+            assert_eq!(after - before, expected.map(px), "input: {delta:?}");
         }
     }
 
