@@ -188,6 +188,7 @@ gpui_scheduler = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 http_client = { workspace = true, features = ["test-support"] }
+libtest-mimic = "0.8.2"
 proptest.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
@@ -204,6 +205,11 @@ ignored = [
     "objc2",
     "objc2-metal",
 ]
+
+[[test]]
+name = "test_platform"
+path = "tests/test_platform/main.rs"
+harness = false
 
 [[example]]
 name = "native_view"
