@@ -7,11 +7,12 @@ use crate::{
     Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource, FileDropEvent,
     FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId, InspectorElementId,
     IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId,
-    ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
-    PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Size, Style,
-    StyleRefinement, Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
-    geometry::PrecisePixels, point, size, window::ElementMouseListener,
+    LongPressEvent, ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow,
+    ParentElement, PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Size,
+    Style, StyleRefinement, Styled, TooltipId, TouchDragEvent, Visibility, Window,
+    WindowControlArea, element::ElementBox, geometry::PrecisePixels, point, px, size,
+    window::ElementMouseListener,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -428,6 +429,64 @@ impl Interactivity {
         self.on_scroll(listener);
     }
 
+    /// Bind the given callback to touch drag gesture events during the bubble phase.
+    ///
+    /// Call [`Window::prevent_default`] when receiving [`crate::TouchPhase::Started`] to claim the
+    /// gesture as a touch drag; otherwise the touch may be recognized as a tap, long press, or
+    /// pan instead.
+    ///
+    /// The imperative API equivalent to [`InteractiveElement::on_touch_drag`].
+    ///
+    /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
+    pub fn on_touch_drag(
+        &mut self,
+        listener: impl Fn(&TouchDragEvent, &mut Window, &mut App) + 'static,
+    ) {
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<TouchDragEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                        (listener)(event, window, cx);
+                    }
+                },
+            ));
+    }
+
+    /// Bind the given callback to long press gesture events during the bubble phase.
+    ///
+    /// Call [`Window::capture_long_press`] and [`Window::prevent_default`] when receiving
+    /// [`crate::TouchPhase::Started`] to claim the long press and suppress the resulting tap.
+    ///
+    /// The imperative API equivalent to [`InteractiveElement::on_long_press`].
+    ///
+    /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
+    pub fn on_long_press(
+        &mut self,
+        listener: impl Fn(&LongPressEvent, &mut Window, &mut App) + 'static,
+    ) {
+        let captured_listener = Rc::new(Cell::new(false));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<LongPressEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    let deliver = captured_listener.get()
+                        || (phase == DispatchPhase::Bubble && hitbox.is_hovered(window));
+                    if !deliver {
+                        return;
+                    }
+                    (listener)(event, window, cx);
+                    if event.phase == crate::TouchPhase::Started && window.default_prevented() {
+                        captured_listener.set(true);
+                    }
+                    if matches!(
+                        event.phase,
+                        crate::TouchPhase::Ended | crate::TouchPhase::Cancelled
+                    ) {
+                        captured_listener.set(false);
+                    }
+                },
+            ));
+    }
+
     /// Bind the given callback to pinch gesture events during the bubble phase.
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
@@ -691,7 +750,86 @@ impl Interactivity {
                 constructor(value.downcast_ref().unwrap(), offset, window, cx).into()
             }),
             external_payload: None,
+            touch: false,
         });
+    }
+
+    /// Enable or disable starting this local drag from a direct touch gesture.
+    /// Mouse dragging remains unchanged.
+    pub fn touch_pin(&mut self, enabled: bool) {
+        if let Some(listener) = self
+            .drag_drop
+            .as_mut()
+            .and_then(|drag| drag.drag_listener.as_mut())
+        {
+            listener.touch = enabled;
+        } else {
+            debug_assert!(false, "touch_pin must be called after on_drag");
+        }
+    }
+
+    /// Automatically scroll this viewport while a local mouse or touch drag is held near its
+    /// top or bottom edge. This only responds while an active drag exists.
+    pub fn edge_swell(&mut self, scroll: ScrollHandle) {
+        let position = Rc::new(RefCell::new(None::<(Point<Pixels>, Bounds<Pixels>)>));
+        let scheduled = Rc::new(Cell::new(false));
+        let schedule: Rc<dyn Fn(&mut Window, &mut App)> = {
+            let position = position.clone();
+            let schedule: Rc<RefCell<Option<Rc<dyn Fn(&mut Window, &mut App)>>>> =
+                Rc::new(RefCell::new(None));
+            let schedule_for_frame = schedule.clone();
+            let callback = move |window: &mut Window, _cx: &mut App| {
+                if scheduled.replace(true) {
+                    return;
+                }
+                let position = position.clone();
+                let scheduled = scheduled.clone();
+                let scroll = scroll.clone();
+                let schedule_for_frame = schedule_for_frame.clone();
+                window.on_next_frame(move |window, cx| {
+                    scheduled.set(false);
+                    if !cx.has_active_drag() {
+                        position.borrow_mut().take();
+                        return;
+                    }
+                    let Some((position, bounds)) = *position.borrow() else {
+                        return;
+                    };
+                    let band = px(48.);
+                    let delta = if position.y < bounds.top() + band {
+                        Some(px(6.))
+                    } else if position.y > bounds.bottom() - band {
+                        Some(px(-6.))
+                    } else {
+                        None
+                    };
+                    let Some(delta) = delta else { return };
+                    let offset = scroll.offset();
+                    let max = scroll.max_offset();
+                    let y = (offset.y + delta).max(-max.y).min(Pixels::ZERO);
+                    if y == offset.y {
+                        return;
+                    }
+                    scroll.set_offset(point(offset.x, y));
+                    window.refresh();
+                    if let Some(schedule) = schedule_for_frame.borrow().as_ref() {
+                        schedule(window, cx);
+                    }
+                });
+            };
+            *schedule.borrow_mut() = Some(Rc::new(callback));
+            schedule.borrow().as_ref().unwrap().clone()
+        };
+        let update = position;
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<MouseMoveEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Capture && cx.has_active_drag() {
+                        *update.borrow_mut() = Some((event.position, window.hitbox_bounds(hitbox)));
+                        schedule(window, cx);
+                    }
+                },
+            ));
     }
 
     /// Registers a callback resolving a payload to offer the platform if a drag started by this
@@ -1136,6 +1274,33 @@ pub trait InteractiveElement: Sized {
         listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_scroll(listener)
+    }
+
+    /// Bind the given callback to touch drag gesture events during the bubble phase.
+    /// Call [`Window::prevent_default`] when receiving [`crate::TouchPhase::Started`] to claim the drag.
+    /// The fluent API equivalent to [`Interactivity::on_touch_drag`].
+    ///
+    /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
+    fn on_touch_drag(
+        mut self,
+        listener: impl Fn(&TouchDragEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity().on_touch_drag(listener);
+        self
+    }
+
+    /// Bind the given callback to long press gesture events during the bubble phase.
+    /// Claim the long press with [`Window::capture_long_press`] and [`Window::prevent_default`]
+    /// when receiving [`crate::TouchPhase::Started`].
+    /// The fluent API equivalent to [`Interactivity::on_long_press`].
+    ///
+    /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
+    fn on_long_press(
+        mut self,
+        listener: impl Fn(&LongPressEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity().on_long_press(listener);
+        self
     }
 
     /// Bind the given callback to pinch gesture events during the bubble phase.
@@ -1738,6 +1903,15 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// exits the viewport. Must be called after [`Self::on_drag`], with the same dragged value
     /// type `T`.
     /// The fluent API equivalent to [`Interactivity::external_drag_payload`].
+    /// Enable or disable starting this drag from a direct touch gesture.
+    /// This does not affect ordinary mouse dragging.
+    fn touch_pin(mut self, enabled: bool) -> Self {
+        self.interactivity().touch_pin(enabled);
+        self
+    }
+
+    /// Registers a callback resolving a payload to offer the platform if a drag started by this
+    /// element leaves the window.
     fn external_drag_payload<T>(
         mut self,
         resolver: impl Fn(&T, &mut Window, &mut App) -> Option<ExternalDragPayload> + 'static,
@@ -1845,6 +2019,7 @@ pub(crate) struct DragListener {
     value: Arc<dyn Any>,
     render: Box<dyn Fn(&dyn Any, Point<Pixels>, &mut Window, &mut App) -> AnyView + 'static>,
     external_payload: Option<ExternalDragPayloadResolver>,
+    touch: bool,
 }
 
 type ExternalDragPayloadResolver =
@@ -2701,7 +2876,7 @@ impl Interactivity {
             }
         }
 
-        let (mut drag_listener, drop_listeners, can_drop_predicate) = self
+        let (drag_listener, drop_listeners, can_drop_predicate) = self
             .drag_drop
             .as_mut()
             .map(|drag| {
@@ -2772,6 +2947,7 @@ impl Interactivity {
                 });
 
                 if drag_listener.is_some() {
+                    let drag_listener = Rc::new(RefCell::new(drag_listener));
                     let clicked_state = element_state
                         .clicked_state
                         .get_or_insert_with(Default::default)
@@ -2779,6 +2955,48 @@ impl Interactivity {
                     let drag_cursor_style = self.base_style.mouse_cursor;
                     let pending_mouse_down = pending_mouse_down.clone();
                     let hitbox = hitbox.clone();
+                    let touch_listener = drag_listener.clone();
+                    let touch_hitbox = hitbox.clone();
+                    window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Bubble
+                            || event.phase != crate::TouchPhase::Started
+                            || !touch_hitbox.is_hovered(window)
+                            || cx.has_active_drag()
+                        {
+                            return;
+                        }
+                        let mut touch_listener = touch_listener.borrow_mut();
+                        if !touch_listener
+                            .as_ref()
+                            .is_some_and(|listener| listener.touch)
+                        {
+                            return;
+                        }
+                        let Some(listener) = touch_listener.take() else {
+                            return;
+                        };
+                        let cursor_offset =
+                            event.position - window.hitbox_bounds(&touch_hitbox).origin;
+                        let drag =
+                            (listener.render)(listener.value.as_ref(), cursor_offset, window, cx);
+                        let external_payload_source =
+                            listener.external_payload.map(|external_payload| {
+                                let value = listener.value.clone();
+                                Box::new(move |window: &mut Window, cx: &mut App| {
+                                    external_payload(value.as_ref(), window, cx)
+                                }) as ExternalDragPayloadSource
+                            });
+                        cx.start_local_drag(AnyDrag {
+                            view: drag,
+                            value: listener.value,
+                            cursor_offset,
+                            cursor_style: drag_cursor_style,
+                            external_payload_source,
+                        });
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        window.refresh();
+                    });
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
                             return;
@@ -2788,7 +3006,7 @@ impl Interactivity {
                         if let Some(mouse_down) = pending_mouse_down.clone()
                             && !cx.has_active_drag()
                             && (event.position - mouse_down.position).magnitude() > DRAG_THRESHOLD
-                            && let Some(listener) = drag_listener.take()
+                            && let Some(listener) = drag_listener.borrow_mut().take()
                             && mouse_down.button == MouseButton::Left
                         {
                             *clicked_state.borrow_mut() = ElementClickedState::default();
