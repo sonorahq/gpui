@@ -7,11 +7,12 @@ use crate::{
     Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource, FileDropEvent,
     FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId, InspectorElementId,
     IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId,
-    ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
-    PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Size, Style,
-    StyleRefinement, Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
-    geometry::PrecisePixels, point, size, window::ElementMouseListener,
+    LongPressEvent, ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow,
+    ParentElement, PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Size,
+    Style, StyleRefinement, Styled, TooltipId, TouchDragEvent, Visibility, Window,
+    WindowControlArea, element::ElementBox, geometry::PrecisePixels, point, size,
+    window::ElementMouseListener,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -426,6 +427,51 @@ impl Interactivity {
         listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
     ) {
         self.on_scroll(listener);
+    }
+
+    /// Bind the given callback to touch drag gesture events during the bubble phase.
+    ///
+    /// Call [`Window::prevent_default`] when receiving [`crate::TouchPhase::Started`] to claim the
+    /// gesture as a touch drag; otherwise the touch may be recognized as a tap, long press, or
+    /// pan instead.
+    ///
+    /// The imperative API equivalent to [`InteractiveElement::on_touch_drag`].
+    ///
+    /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
+    pub fn on_touch_drag(
+        &mut self,
+        listener: impl Fn(&TouchDragEvent, &mut Window, &mut App) + 'static,
+    ) {
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<TouchDragEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                        (listener)(event, window, cx);
+                    }
+                },
+            ));
+    }
+
+    /// Bind the given callback to long press gesture events during the bubble phase.
+    ///
+    /// Call [`Window::capture_long_press`] and [`Window::prevent_default`] when receiving
+    /// [`crate::TouchPhase::Started`] to claim the long press and suppress the resulting tap.
+    ///
+    /// The imperative API equivalent to [`InteractiveElement::on_long_press`].
+    ///
+    /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
+    pub fn on_long_press(
+        &mut self,
+        listener: impl Fn(&LongPressEvent, &mut Window, &mut App) + 'static,
+    ) {
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<LongPressEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                        (listener)(event, window, cx);
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to pinch gesture events during the bubble phase.
@@ -1136,6 +1182,33 @@ pub trait InteractiveElement: Sized {
         listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_scroll(listener)
+    }
+
+    /// Bind the given callback to touch drag gesture events during the bubble phase.
+    /// Call [`Window::prevent_default`] when receiving [`crate::TouchPhase::Started`] to claim the drag.
+    /// The fluent API equivalent to [`Interactivity::on_touch_drag`].
+    ///
+    /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
+    fn on_touch_drag(
+        mut self,
+        listener: impl Fn(&TouchDragEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity().on_touch_drag(listener);
+        self
+    }
+
+    /// Bind the given callback to long press gesture events during the bubble phase.
+    /// Claim the long press with [`Window::capture_long_press`] and [`Window::prevent_default`]
+    /// when receiving [`crate::TouchPhase::Started`].
+    /// The fluent API equivalent to [`Interactivity::on_long_press`].
+    ///
+    /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
+    fn on_long_press(
+        mut self,
+        listener: impl Fn(&LongPressEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity().on_long_press(listener);
+        self
     }
 
     /// Bind the given callback to pinch gesture events during the bubble phase.

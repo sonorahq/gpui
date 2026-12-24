@@ -66,8 +66,8 @@ use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
-    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
-    WindowVisibility, point, px,
+    RequestFrameOptions, ScrollDelta, Size, TouchEvent, TouchId, TouchPhase, WindowButtonLayout,
+    WindowParams, WindowVisibility, point, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -247,7 +247,12 @@ pub(crate) struct X11ClientState {
 
     pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
 
+    active_touches: FxHashMap<(xinput::DeviceId, u32), TouchId>,
+    touch_sources: FxHashSet<xinput::DeviceId>,
+    next_touch_id: u64,
+
     pub(crate) supports_xinput_gestures: bool,
+    pub(crate) supports_xinput_touch: bool,
 
     pub(crate) common: Rc<RefCell<LinuxCommon>>,
     pub(crate) clipboard: Clipboard,
@@ -421,10 +426,13 @@ impl X11Connection {
         );
         let supports_xinput_gestures = xinput_version.major_version > 2
             || (xinput_version.major_version == 2 && xinput_version.minor_version >= 4);
+        let supports_xinput_touch = xinput_version.major_version > 2
+            || (xinput_version.major_version == 2 && xinput_version.minor_version >= 2);
         log::info!(
-            "XInput version: {}.{}, gesture support: {}",
+            "XInput version: {}.{}, touch support: {}, gesture support: {}",
             xinput_version.major_version,
             xinput_version.minor_version,
+            supports_xinput_touch,
             supports_xinput_gestures,
         );
 
@@ -586,7 +594,12 @@ impl X11Connection {
 
                 pointer_device_states,
 
+                active_touches: FxHashMap::default(),
+                touch_sources: FxHashSet::default(),
+                next_touch_id: 1,
+
                 supports_xinput_gestures,
+                supports_xinput_touch,
 
                 clipboard,
                 clipboard_item: None,
@@ -919,6 +932,45 @@ impl X11Client {
             .windows
             .get(&win)
             .map(|window_reference| window_reference.window.clone())
+    }
+
+    fn handle_touch_event(&self, event: xinput::TouchBeginEvent, phase: TouchPhase) {
+        let Some(window) = self.get_window(event.event) else {
+            return;
+        };
+        let mut state = self.0.borrow_mut();
+        let key = (event.sourceid, event.detail);
+        let touch_id = match phase {
+            TouchPhase::Started => {
+                let touch_id = TouchId(state.next_touch_id);
+                state.next_touch_id += 1;
+                state.active_touches.insert(key, touch_id);
+                state.touch_sources.insert(event.sourceid);
+                touch_id
+            }
+            TouchPhase::Moved | TouchPhase::Ended => {
+                let Some(touch_id) = state.active_touches.get(&key).copied() else {
+                    return;
+                };
+                if phase == TouchPhase::Ended {
+                    state.active_touches.remove(&key);
+                }
+                touch_id
+            }
+            TouchPhase::Cancelled => return,
+        };
+        let position = point(
+            px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
+            px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
+        );
+        state.modifiers = modifiers_from_xinput_info(event.mods);
+        drop(state);
+        window.handle_input(PlatformInput::Touch(TouchEvent {
+            id: touch_id,
+            phase,
+            position,
+            ..Default::default()
+        }));
     }
 
     fn handle_event(&self, event: Event) -> Option<()> {
@@ -1285,9 +1337,25 @@ impl X11Client {
                 drop(state);
                 window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
             }
+            Event::XinputTouchBegin(event) => {
+                self.handle_touch_event(event, TouchPhase::Started);
+            }
+            Event::XinputTouchUpdate(event) => {
+                self.handle_touch_event(event, TouchPhase::Moved);
+            }
+            Event::XinputTouchEnd(event) => {
+                self.handle_touch_event(event, TouchPhase::Ended);
+            }
             Event::XinputButtonPress(event) => {
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
+                if event
+                    .flags
+                    .contains(xinput::PointerEventFlags::POINTER_EMULATED)
+                    && state.touch_sources.contains(&event.sourceid)
+                {
+                    return Some(());
+                }
 
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
@@ -1367,6 +1435,13 @@ impl X11Client {
             Event::XinputButtonRelease(event) => {
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
+                if event
+                    .flags
+                    .contains(xinput::PointerEventFlags::POINTER_EMULATED)
+                    && state.touch_sources.contains(&event.sourceid)
+                {
+                    return Some(());
+                }
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
 
@@ -1392,6 +1467,13 @@ impl X11Client {
             Event::XinputMotion(event) => {
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
+                if event
+                    .flags
+                    .contains(xinput::PointerEventFlags::POINTER_EMULATED)
+                    && state.touch_sources.contains(&event.sourceid)
+                {
+                    return Some(());
+                }
                 state.restore_cursor_after_hide();
                 if window.is_blocked() {
                     // We want to set the cursor to the default arrow
@@ -1751,6 +1833,7 @@ impl X11Client {
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu.take();
         let supports_xinput_gestures = state.supports_xinput_gestures;
+        let supports_xinput_touch = state.supports_xinput_touch;
         let is_bgr = state
             .resource_database
             .get_string("Xft.rgba", "Xft.Rgba")
@@ -1772,6 +1855,7 @@ impl X11Client {
             appearance,
             parent_window,
             supports_xinput_gestures,
+            supports_xinput_touch,
             is_bgr,
         )?;
         check_reply(
