@@ -11,7 +11,7 @@ use crate::{
     MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow,
     ParentElement, PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Size,
     Style, StyleRefinement, Styled, TooltipId, TouchDragEvent, Visibility, Window,
-    WindowControlArea, element::ElementBox, geometry::PrecisePixels, point, size,
+    WindowControlArea, element::ElementBox, geometry::PrecisePixels, point, px, size,
     window::ElementMouseListener,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
@@ -737,7 +737,71 @@ impl Interactivity {
                 constructor(value.downcast_ref().unwrap(), offset, window, cx).into()
             }),
             external_payload: None,
+            touch: false,
         });
+    }
+
+    /// Enable or disable starting this local drag from a direct touch gesture.
+    /// Mouse dragging remains unchanged.
+    pub fn touch_pin(&mut self, enabled: bool) {
+        if let Some(listener) = self
+            .drag_drop
+            .as_mut()
+            .and_then(|drag| drag.drag_listener.as_mut())
+        {
+            listener.touch = enabled;
+        } else {
+            debug_assert!(false, "touch_pin must be called after on_drag");
+        }
+    }
+
+    /// Automatically scroll this viewport while a local mouse or touch drag is held near its
+    /// top or bottom edge. This only responds while an active drag exists.
+    pub fn edge_swell(&mut self, scroll: ScrollHandle) {
+        let position = Rc::new(RefCell::new(None::<(Point<Pixels>, Bounds<Pixels>)>));
+        let frame_position = position.clone();
+        let schedule = Rc::new(Cell::new(false));
+        let frame_schedule = schedule.clone();
+        let drive = move |window: &mut Window| {
+            if frame_schedule.replace(true) {
+                return;
+            }
+            let scroll = scroll.clone();
+            let position = frame_position.clone();
+            let schedule = frame_schedule.clone();
+            window.on_next_frame(move |_, _| {
+                schedule.set(false);
+                let Some((position, bounds)) = *position.borrow() else {
+                    return;
+                };
+                let band = px(48.);
+                let delta = if position.y < bounds.top() + band {
+                    Some(px(6.))
+                } else if position.y > bounds.bottom() - band {
+                    Some(px(-6.))
+                } else {
+                    None
+                };
+                if let Some(delta) = delta {
+                    let offset = scroll.offset();
+                    let max = scroll.max_offset();
+                    let y = (offset.y + delta).max(-max.y).min(Pixels::ZERO);
+                    if y != offset.y {
+                        scroll.set_offset(point(offset.x, y));
+                    }
+                }
+            });
+        };
+        let update = position.clone();
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<MouseMoveEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Capture && cx.has_active_drag() {
+                        *update.borrow_mut() = Some((event.position, window.hitbox_bounds(hitbox)));
+                        drive(window);
+                    }
+                },
+            ));
     }
 
     /// Registers a callback resolving a payload to offer the platform if a drag started by this
@@ -1811,6 +1875,15 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// exits the viewport. Must be called after [`Self::on_drag`], with the same dragged value
     /// type `T`.
     /// The fluent API equivalent to [`Interactivity::external_drag_payload`].
+    /// Enable or disable starting this drag from a direct touch gesture.
+    /// This does not affect ordinary mouse dragging.
+    fn touch_pin(mut self, enabled: bool) -> Self {
+        self.interactivity().touch_pin(enabled);
+        self
+    }
+
+    /// Registers a callback resolving a payload to offer the platform if a drag started by this
+    /// element leaves the window.
     fn external_drag_payload<T>(
         mut self,
         resolver: impl Fn(&T, &mut Window, &mut App) -> Option<ExternalDragPayload> + 'static,
@@ -1918,6 +1991,7 @@ pub(crate) struct DragListener {
     value: Arc<dyn Any>,
     render: Box<dyn Fn(&dyn Any, Point<Pixels>, &mut Window, &mut App) -> AnyView + 'static>,
     external_payload: Option<ExternalDragPayloadResolver>,
+    touch: bool,
 }
 
 type ExternalDragPayloadResolver =
@@ -2845,11 +2919,53 @@ impl Interactivity {
                 });
 
                 if drag_listener.is_some() {
+                    let drag_listener = Rc::new(RefCell::new(drag_listener));
                     let clicked_state = element_state
                         .clicked_state
                         .get_or_insert_with(Default::default)
                         .clone();
                     let drag_cursor_style = self.base_style.mouse_cursor;
+                    let pending_mouse_down = pending_mouse_down.clone();
+                    let hitbox = hitbox.clone();
+                    let touch_listener = drag_listener.clone();
+                    let touch_hitbox = hitbox.clone();
+                    window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Bubble
+                            || event.phase != crate::TouchPhase::Started
+                        {
+                            return;
+                        }
+                        let mut touch_listener = touch_listener.borrow_mut();
+                        if !touch_listener
+                            .as_ref()
+                            .is_some_and(|listener| listener.touch)
+                        {
+                            return;
+                        }
+                        let Some(listener) = touch_listener.take() else {
+                            return;
+                        };
+                        let cursor_offset =
+                            event.position - window.hitbox_bounds(&touch_hitbox).origin;
+                        let drag =
+                            (listener.render)(listener.value.as_ref(), cursor_offset, window, cx);
+                        let external_payload_source =
+                            listener.external_payload.map(|external_payload| {
+                                let value = listener.value.clone();
+                                Box::new(move |window: &mut Window, cx: &mut App| {
+                                    external_payload(value.as_ref(), window, cx)
+                                }) as ExternalDragPayloadSource
+                            });
+                        cx.start_local_drag(AnyDrag {
+                            view: drag,
+                            value: listener.value,
+                            cursor_offset,
+                            cursor_style: drag_cursor_style,
+                            external_payload_source,
+                        });
+                        window.prevent_default();
+                        window.refresh();
+                    });
                     let pending_mouse_down = pending_mouse_down.clone();
                     let hitbox = hitbox.clone();
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
@@ -2861,7 +2977,7 @@ impl Interactivity {
                         if let Some(mouse_down) = pending_mouse_down.clone()
                             && !cx.has_active_drag()
                             && (event.position - mouse_down.position).magnitude() > DRAG_THRESHOLD
-                            && let Some(listener) = drag_listener.take()
+                            && let Some(listener) = drag_listener.borrow_mut().take()
                             && mouse_down.button == MouseButton::Left
                         {
                             *clicked_state.borrow_mut() = ElementClickedState::default();
