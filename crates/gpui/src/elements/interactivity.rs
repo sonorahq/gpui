@@ -464,11 +464,24 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&LongPressEvent, &mut Window, &mut App) + 'static,
     ) {
+        let captured_listener = Rc::new(Cell::new(false));
         self.mouse_listeners
             .push(ElementMouseListener::new::<LongPressEvent>(
                 move |event, phase, hitbox, window, cx| {
-                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                        (listener)(event, window, cx);
+                    let deliver = captured_listener.get()
+                        || (phase == DispatchPhase::Bubble && hitbox.is_hovered(window));
+                    if !deliver {
+                        return;
+                    }
+                    (listener)(event, window, cx);
+                    if event.phase == crate::TouchPhase::Started && window.default_prevented() {
+                        captured_listener.set(true);
+                    }
+                    if matches!(
+                        event.phase,
+                        crate::TouchPhase::Ended | crate::TouchPhase::Cancelled
+                    ) {
+                        captured_listener.set(false);
                     }
                 },
             ));
@@ -759,46 +772,61 @@ impl Interactivity {
     /// top or bottom edge. This only responds while an active drag exists.
     pub fn edge_swell(&mut self, scroll: ScrollHandle) {
         let position = Rc::new(RefCell::new(None::<(Point<Pixels>, Bounds<Pixels>)>));
-        let frame_position = position.clone();
-        let schedule = Rc::new(Cell::new(false));
-        let frame_schedule = schedule.clone();
-        let drive = move |window: &mut Window| {
-            if frame_schedule.replace(true) {
-                return;
-            }
-            let scroll = scroll.clone();
-            let position = frame_position.clone();
-            let schedule = frame_schedule.clone();
-            window.on_next_frame(move |_, _| {
-                schedule.set(false);
-                let Some((position, bounds)) = *position.borrow() else {
+        let scheduled = Rc::new(Cell::new(false));
+        let schedule: Rc<dyn Fn(&mut Window, &mut App)> = {
+            let position = position.clone();
+            let schedule: Rc<RefCell<Option<Rc<dyn Fn(&mut Window, &mut App)>>>> =
+                Rc::new(RefCell::new(None));
+            let schedule_for_frame = schedule.clone();
+            let callback = move |window: &mut Window, _cx: &mut App| {
+                if scheduled.replace(true) {
                     return;
-                };
-                let band = px(48.);
-                let delta = if position.y < bounds.top() + band {
-                    Some(px(6.))
-                } else if position.y > bounds.bottom() - band {
-                    Some(px(-6.))
-                } else {
-                    None
-                };
-                if let Some(delta) = delta {
+                }
+                let position = position.clone();
+                let scheduled = scheduled.clone();
+                let scroll = scroll.clone();
+                let schedule_for_frame = schedule_for_frame.clone();
+                window.on_next_frame(move |window, cx| {
+                    scheduled.set(false);
+                    if !cx.has_active_drag() {
+                        position.borrow_mut().take();
+                        return;
+                    }
+                    let Some((position, bounds)) = *position.borrow() else {
+                        return;
+                    };
+                    let band = px(48.);
+                    let delta = if position.y < bounds.top() + band {
+                        Some(px(6.))
+                    } else if position.y > bounds.bottom() - band {
+                        Some(px(-6.))
+                    } else {
+                        None
+                    };
+                    let Some(delta) = delta else { return };
                     let offset = scroll.offset();
                     let max = scroll.max_offset();
                     let y = (offset.y + delta).max(-max.y).min(Pixels::ZERO);
-                    if y != offset.y {
-                        scroll.set_offset(point(offset.x, y));
+                    if y == offset.y {
+                        return;
                     }
-                }
-            });
+                    scroll.set_offset(point(offset.x, y));
+                    window.refresh();
+                    if let Some(schedule) = schedule_for_frame.borrow().as_ref() {
+                        schedule(window, cx);
+                    }
+                });
+            };
+            *schedule.borrow_mut() = Some(Rc::new(callback));
+            schedule.borrow().as_ref().unwrap().clone()
         };
-        let update = position.clone();
+        let update = position;
         self.mouse_listeners
             .push(ElementMouseListener::new::<MouseMoveEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Capture && cx.has_active_drag() {
                         *update.borrow_mut() = Some((event.position, window.hitbox_bounds(hitbox)));
-                        drive(window);
+                        schedule(window, cx);
                     }
                 },
             ));
@@ -2848,7 +2876,7 @@ impl Interactivity {
             }
         }
 
-        let (mut drag_listener, drop_listeners, can_drop_predicate) = self
+        let (drag_listener, drop_listeners, can_drop_predicate) = self
             .drag_drop
             .as_mut()
             .map(|drag| {
@@ -2932,6 +2960,8 @@ impl Interactivity {
                     window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
                         if phase != DispatchPhase::Bubble
                             || event.phase != crate::TouchPhase::Started
+                            || !touch_hitbox.is_hovered(window)
+                            || cx.has_active_drag()
                         {
                             return;
                         }
@@ -2964,10 +2994,9 @@ impl Interactivity {
                             external_payload_source,
                         });
                         window.prevent_default();
+                        cx.stop_propagation();
                         window.refresh();
                     });
-                    let pending_mouse_down = pending_mouse_down.clone();
-                    let hitbox = hitbox.clone();
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
                             return;

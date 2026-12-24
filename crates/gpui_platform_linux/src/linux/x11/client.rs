@@ -935,11 +935,14 @@ impl X11Client {
     }
 
     fn handle_touch_event(&self, event: xinput::TouchBeginEvent, phase: TouchPhase) {
+        let key = (event.sourceid, event.detail);
         let Some(window) = self.get_window(event.event) else {
+            if phase == TouchPhase::Ended {
+                self.0.borrow_mut().active_touches.remove(&key);
+            }
             return;
         };
         let mut state = self.0.borrow_mut();
-        let key = (event.sourceid, event.detail);
         let touch_id = match phase {
             TouchPhase::Started => {
                 let touch_id = TouchId(state.next_touch_id);
@@ -960,8 +963,8 @@ impl X11Client {
             TouchPhase::Cancelled => return,
         };
         let position = point(
-            px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-            px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
+            px(event.event_x as f32 / 65536.0 / state.scale_factor),
+            px(event.event_y as f32 / 65536.0 / state.scale_factor),
         );
         state.modifiers = modifiers_from_xinput_info(event.mods);
         drop(state);
