@@ -1490,6 +1490,86 @@ mod tests {
         assert_eq!(moved, refreshed(cx));
     }
 
+    /// A list taller than the window it stands in, which comes in zoomed out a little.
+    struct Entering {
+        list: Entity<List>,
+        zoomed: bool,
+    }
+
+    impl Render for Entering {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .when(self.zoomed, |this| this.layer_scale(0.9))
+                .child(self.list.clone())
+        }
+    }
+
+    #[crate::test]
+    fn a_movable_cached_view_painted_in_a_scaled_layer_keeps_what_lies_past_the_window(
+        cx: &mut TestAppContext,
+    ) {
+        let scroll = crate::ScrollHandle::new();
+        let handle = scroll.clone();
+        let window = cx.open_window(size(px(200.), px(75.)), |_, cx| {
+            let rows = [red(), green(), blue(), red(), green(), blue()]
+                .into_iter()
+                .map(|color| {
+                    cx.new(|_| Row {
+                        color,
+                        across: true,
+                        renders: 0,
+                    })
+                })
+                .collect();
+            Entering {
+                list: cx.new(|_| List {
+                    rows,
+                    scroll: handle,
+                    wrapped: true,
+                }),
+                zoomed: true,
+            }
+        });
+        let root = window.root(cx).expect("the window has a root");
+        let drawn = |cx: &mut TestAppContext| -> Vec<String> {
+            cx.update_window(window.into(), |_, window, _| {
+                let quads = &window.rendered_frame.scene.quads;
+                quads
+                    .iter()
+                    .map(|quad| format!("{:?} {:?}", quad.bounds, quad.content_mask))
+                    .collect()
+            })
+            .expect("the window is open")
+        };
+
+        root.update(cx, |root, cx| {
+            root.zoomed = false;
+            cx.notify();
+        });
+        cx.run_frame();
+        // The second row stands across the window's bottom edge and the third below it.
+        root.update(cx, |root, cx| {
+            scroll.set_offset(crate::point(px(0.), px(-40.)));
+            root.list.update(cx, |_, cx| cx.notify());
+        });
+        let row = root.read_with(cx, |root, cx| root.list.read(cx).rows[1].clone());
+        let before = row.read_with(cx, |row, _| row.renders);
+        cx.run_frame();
+        assert_eq!(
+            row.read_with(cx, |row, _| row.renders),
+            before,
+            "the row replays moved"
+        );
+        let moved = drawn(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .expect("the window is open");
+        assert_eq!(moved, drawn(cx));
+    }
+
     #[crate::test]
     fn a_movable_cached_view_replays_moved_as_it_would_render(cx: &mut TestAppContext) {
         scroll_a_list(false, false, cx);

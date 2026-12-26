@@ -5065,8 +5065,9 @@ impl Window {
             size: self.viewport_size + self.backdrop_overscan_pixels(),
         };
         match self.content_mask_stack.last() {
-            // A mask an ancestor carried past the edges stops at them inside a scaled layer.
-            Some(mask) if self.goes_past_no_edge() => ContentMask {
+            // A mask an ancestor carried past the edges stops at them inside a scaled layer. A
+            // movable view keeps what it draws past them, to replay it once it moves into view.
+            Some(mask) if self.goes_past_no_edge() && self.movable_clip.is_none() => ContentMask {
                 bounds: mask.bounds.intersect(&frame),
             },
             Some(mask) => *mask,
