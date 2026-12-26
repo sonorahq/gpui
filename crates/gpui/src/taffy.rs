@@ -230,10 +230,6 @@ struct CachedNode {
     /// The last frame its element requested the node in. A frame that only kept it laid nothing
     /// out, so an animation's motion carries on only from a frame that laid it out.
     laid_out: u64,
-    /// The scope the node was last handed out in and its ordinal there, which tell whether it is
-    /// still in use, see [`LayoutCache::requested`].
-    scope: PathHash,
-    ordinal: usize,
     /// Whether `stretch_auto_size_to_fill` changed the Taffy style since it was converted.
     stretched: bool,
     /// Where the node was placed in the latest frame that placed it.
@@ -288,17 +284,6 @@ struct LayoutCache {
     fresh: usize,
     /// Scale factor Taffy's cached device-pixel styles and measurements were computed at.
     scale_factor: Option<f32>,
-}
-
-impl LayoutCache {
-    /// Whether the node `id`, cached as `node`, belongs to the tree of this frame: an element
-    /// requested it, or a cached view that was reused still holds the scope it is in.
-    fn requested(&self, id: NodeId, node: &CachedNode) -> bool {
-        self.scopes.get(&node.scope).is_some_and(|scope| {
-            (scope.frame != self.frame || node.ordinal < scope.requested)
-                && scope.nodes.get(node.ordinal) == Some(&id)
-        })
-    }
 }
 
 impl Default for LayoutCache {
@@ -651,8 +636,6 @@ impl TaffyLayoutEngine {
                 let node = CachedNode {
                     style,
                     laid_out: frame,
-                    scope: hash,
-                    ordinal,
                     stretched: false,
                     placed: None,
                     before: None,
@@ -672,8 +655,6 @@ impl TaffyLayoutEngine {
 
         let node = &mut cache.nodes[node_key(id)];
         node.laid_out = frame;
-        node.scope = hash;
-        node.ordinal = ordinal;
         self.note_pixel_snap(id.into(), snap);
         id
     }
@@ -780,14 +761,14 @@ impl TaffyLayoutEngine {
         //
 
         // A node computed as a root may still be attached to a parent from an earlier
-        // frame that no element requested in this one. Its layout must not be relative to
-        // that parent.
+        // frame that no element requested in this one, kept for a cached view or until the
+        // frame ends. Its layout must not be relative to that parent.
         let cache = &self.cache;
         if let Some(parent) = self.taffy.parent(id.0)
             && cache
                 .nodes
                 .get(node_key(parent))
-                .is_none_or(|node| !cache.requested(parent, node))
+                .is_none_or(|node| node.laid_out != cache.frame)
         {
             self.taffy.remove_child(parent, id.0).expect(EXPECT_MESSAGE);
         }
@@ -2484,6 +2465,30 @@ mod tests {
                         .debug_selector(|| "root".into())
                         .into_any_element()
                 }),
+            ],
+        );
+    }
+
+    #[crate::test]
+    fn root_is_detached_from_a_parent_whose_scope_was_not_requested(cx: &mut TestAppContext) {
+        // The element keeps its node through its ID while nothing requests the scope its old
+        // parent is in, which is still kept until the frame ends.
+        let named = || {
+            div()
+                .id("named")
+                .size(px(50.))
+                .debug_selector(|| "named".into())
+        };
+        assert_frames_match_uncached(
+            cx,
+            vec![
+                frame(move |_| {
+                    div()
+                        .p(px(10.))
+                        .child(div().p(px(7.)).child(named()))
+                        .into_any_element()
+                }),
+                frame(move |_| named().into_any_element()),
             ],
         );
     }
