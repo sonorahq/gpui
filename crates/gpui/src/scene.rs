@@ -1399,7 +1399,8 @@ impl From<SubpixelSprite> for Primitive {
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
     pub order: DrawOrder,
-    pub pad: u32,
+    /// How far the corners are smoothed from circular arcs towards a squircle, from 0 to 1.
+    pub corner_smoothing: f32,
     pub tile: AtlasTile,
     pub grayscale: PaddedBool32,
     pub opacity: f32,

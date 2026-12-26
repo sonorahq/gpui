@@ -640,7 +640,8 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
     alpha = 0.;
   } else if (shadow.blur_radius == 0.) {
     float distance = quad_sdf(input.position.xy, shadow.shape_bounds,
-                              shadow.shape_corner_radii, 0.0);
+                              shadow.shape_corner_radii,
+                              shadow.element_corner_smoothing);
     alpha = saturate(0.5 - distance);
   } else {
     float2 origin = float2(shadow.shape_bounds.origin.x, shadow.shape_bounds.origin.y);
@@ -829,7 +830,8 @@ fragment float4 polychrome_sprite_fragment(
     color.b = grayscale;
   }
   float distance =
-      quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii, 0.0);
+      quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii,
+               sprite.corner_smoothing);
   color.a *= input.opacity * saturate(0.5 - distance);
   return color;
 }

@@ -386,10 +386,11 @@ impl Element for Img {
                         .get_bounds(bounds, data.size(layout_state.frame_index));
                     let corner_radii = style.corner_radii.to_pixels(window.rem_size());
                     window
-                        .paint_image(
+                        .paint_smooth_image(
                             bounds,
                             new_bounds,
                             corner_radii,
+                            style.corner_smoothing,
                             data,
                             layout_state.frame_index,
                             self.style.grayscale,
@@ -972,6 +973,37 @@ mod tests {
             )
         });
         assert_eq!(corner_radius, Some(expected_corner_radius));
+    }
+
+    #[gpui::test]
+    fn an_image_keeps_its_smoothed_corners(cx: &mut TestAppContext) {
+        let mut window = cx.add_empty_window();
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            div()
+                .child(
+                    img(ImageSource::Render(test_image_with_size(20, 20)))
+                        .size(px(40.))
+                        .rounded(px(8.)),
+                )
+                .child(
+                    img(ImageSource::Render(test_image_with_size(20, 20)))
+                        .size(px(40.))
+                        .rounded(px(8.))
+                        .squircle(),
+                )
+                .into_any_element()
+        });
+
+        let smoothings = window.update(|window, _| {
+            window
+                .rendered_frame
+                .scene
+                .polychrome_sprites
+                .iter()
+                .map(|sprite| sprite.corner_smoothing)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(smoothings, [0., 1.]);
     }
 
     #[gpui::test]

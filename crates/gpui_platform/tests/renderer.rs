@@ -471,7 +471,7 @@ fn sprite_scene(tile: AtlasTile, side: f32) -> Scene {
     let mut scene = Scene::default();
     scene.insert_primitive(PolychromeSprite {
         order: 0,
-        pad: 0,
+        corner_smoothing: 0.,
         tile,
         grayscale: false.into(),
         opacity: 1.0,
