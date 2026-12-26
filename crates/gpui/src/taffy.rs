@@ -166,6 +166,9 @@ pub(crate) struct TaffyLayoutEngine {
     /// Whether a length that kept its fractions rounded onto the grid this frame. The edges that
     /// moves stay where they were drawn and settle from there, rather than jumping with it.
     landing: bool,
+    /// Time since the previous frame, clamped to at least [`SHORTEST_FRAME`], which paces both
+    /// the hold after motion stops and easing onto the grid.
+    elapsed: Duration,
     /// How much of its distance to the grid an easing edge keeps this frame.
     ease: f32,
     /// The nodes with an edge an animation moved lately, drawn off the grid where it moved, and
@@ -236,8 +239,8 @@ struct CachedNode {
     placed: Option<Placed>,
     /// Where it was placed in the frame before that, which tells whether its edges move.
     before: Option<Placed>,
-    /// For how many more frames the authored lengths an animation changed keep their fractions.
-    springing: u8,
+    /// For how long the authored lengths an animation changed keep their fractions.
+    springing: Duration,
     /// Which authored lengths keep their fractions while `springing` lasts, as `Loose` bits.
     loose: u32,
 }
@@ -246,14 +249,17 @@ struct CachedNode {
 #[derive(Clone, Copy)]
 struct Placed {
     frame: u64,
-    near: Point<f32>,
-    far: Point<f32>,
+    /// Unrounded edges in device pixels: left, top, right, bottom.
+    edges: [f32; 4],
+    /// Where each edge stood when its motion state last updated, so slow motion whose per-frame
+    /// step is below `MOTION_SLACK` accumulates across frames.
+    anchor: [f32; 4],
     /// Whether each edge was drawn off the grid, where an animation moved it, across and down at
     /// its origin and then across and down at the far corner.
     gliding: [bool; 4],
-    /// For how many more frames each edge holds where it was drawn before it eases onto the
-    /// grid, counted from when an animation last moved it.
-    hold: [u8; 4],
+    /// For how long each edge holds where it was drawn before it eases onto the grid, counted
+    /// from when an animation last moved it.
+    hold: [Duration; 4],
     /// How far each edge was drawn from where layout put it, in device pixels.
     offset: [f32; 4],
 }
@@ -319,10 +325,10 @@ const WHOLE_SLACK: f32 = 1e-3;
 /// How far in device pixels an edge has to move from one frame to the next to count as moving,
 /// which leaves out the error layout arithmetic leaves in it.
 const MOTION_SLACK: f32 = 1e-3;
-/// How many frames a length an animation changed keeps its fractions, and an edge it moved holds
-/// off the grid, after it last changed. The slow tail of a spring may move only every few frames,
-/// and rounding in between would make it tremble by up to half a pixel.
-pub(crate) const SETTLE_FRAMES: u8 = 8;
+/// How long a length an animation changed keeps its fractions, and an edge it moved holds off
+/// the grid, after it last moved. Measured in time so slow spring tails hold equally long at
+/// 60 Hz and high refresh rates.
+pub(crate) const SETTLE_HOLD: Duration = Duration::from_millis(128);
 /// How fast an edge that stopped eases onto the grid: the distance left shrinks by a factor of
 /// e in this long, so the last half pixel takes about a tenth of a second at any frame rate.
 const LANDING: Duration = Duration::from_millis(40);
@@ -348,6 +354,7 @@ impl TaffyLayoutEngine {
             grid_shifts: FxHashMap::default(),
             motion: false,
             landing: false,
+            elapsed: SHORTEST_FRAME,
             ease: 0.,
             gliding: FxHashMap::default(),
             unsettled: FxHashSet::default(),
@@ -363,8 +370,9 @@ impl TaffyLayoutEngine {
     pub(crate) fn set_motion(&mut self, motion: bool, elapsed: Duration) {
         self.motion = motion;
         self.landing = false;
-        let elapsed = elapsed.max(SHORTEST_FRAME).as_secs_f32();
-        self.ease = (-elapsed / LANDING.as_secs_f32()).exp();
+        let elapsed = elapsed.max(SHORTEST_FRAME);
+        self.elapsed = elapsed;
+        self.ease = (-elapsed.as_secs_f32() / LANDING.as_secs_f32()).exp();
     }
 
     /// Whether `id` has an edge an animation moved lately and was placed off the grid, so what it
@@ -550,6 +558,7 @@ impl TaffyLayoutEngine {
         let taffy = &mut self.taffy;
         let cache = &mut self.cache;
         let motion = self.motion;
+        let elapsed = self.elapsed;
 
         let frame = cache.frame;
         let hash = scope;
@@ -589,17 +598,21 @@ impl TaffyLayoutEngine {
             // left alone keep rounding.
             let continuous = node.laid_out + 1 == frame && same;
             let changed = match motion && continuous && snapping {
-                true => node.style.changed_lengths(style, rem_size, scale_factor),
+                true => node
+                    .style
+                    .changed_lengths(style, rem_size, scale_factor, node.loose),
                 false => 0,
             };
             let was = node.springing;
             (node.springing, node.loose) = match (continuous && snapping, changed) {
-                (false, _) => (0, 0),
-                (true, 0) if was > 1 => (was - 1, node.loose),
-                (true, 0) => (0, 0),
-                (true, changed) => (SETTLE_FRAMES, node.loose | changed),
+                (false, _) => (Duration::ZERO, 0),
+                (true, 0) => match was.saturating_sub(elapsed) {
+                    Duration::ZERO => (Duration::ZERO, 0),
+                    left => (left, node.loose),
+                },
+                (true, changed) => (SETTLE_HOLD, node.loose | changed),
             };
-            let landed = continuous && snapping && was > 0 && node.springing == 0;
+            let landed = continuous && snapping && !was.is_zero() && node.springing.is_zero();
             let grid = Grid::new(scale_factor, Some(snapping)).loosen(node.loose);
             if node.stretched || !node.style.matches(style, rem_size, grid) {
                 node.style = LayoutStyle::new(style, rem_size, grid);
@@ -628,7 +641,7 @@ impl TaffyLayoutEngine {
                 node.stretched = false;
                 node.placed = None;
                 node.before = None;
-                node.springing = 0;
+                node.springing = Duration::ZERO;
                 node.loose = 0;
                 id
             } else {
@@ -639,7 +652,7 @@ impl TaffyLayoutEngine {
                     stretched: false,
                     placed: None,
                     before: None,
-                    springing: 0,
+                    springing: Duration::ZERO,
                     loose: 0,
                 };
                 cache.nodes.insert(node_key(id), node);
@@ -1070,14 +1083,9 @@ impl TaffyLayoutEngine {
         ];
         let shifts = [shift.x, shift.y];
         let rest = |edge: usize| round_half_toward_zero(edges[edge]) - edges[edge];
-        // An edge an animation carries to where it rests on the grid, as one a scroll moves by
-        // whole pixels on a frame something else animates, is drawn where it rests and so does
-        // not glide, which leaves the view drawing it free to replay.
         let eased: [Option<f32>; 4] = std::array::from_fn(|edge| match shifts[edge % 2] {
             Some(_) => None,
-            None => moved
-                .offset(edge, rest(edge), self.ease)
-                .filter(|offset| (offset - rest(edge)).abs() > MOTION_SLACK),
+            None => moved.offset(edge, rest(edge), self.ease),
         });
         let gliding = eased.map(|offset| offset.is_some());
         let offset: [f32; 4] = std::array::from_fn(|edge| match shifts[edge % 2] {
@@ -1085,13 +1093,12 @@ impl TaffyLayoutEngine {
             None => eased[edge].unwrap_or_else(|| rest(edge)),
         });
         let settled = [settling.x, settling.y, settling.x, settling.y];
-        self.record(
-            id,
-            edges,
-            std::array::from_fn(|edge| gliding[edge] || settled[edge]),
-            moved.hold,
-            offset,
-        );
+        let recorded_gliding = std::array::from_fn(|edge| gliding[edge] || settled[edge]);
+        let anchor = std::array::from_fn(|edge| match recorded_gliding[edge] {
+            false if moved.edges[edge] == Edge::Settling => edges[edge],
+            _ => moved.anchor[edge],
+        });
+        self.record(id, edges, anchor, recorded_gliding, moved.hold, offset);
         let near = Point {
             x: gliding[0].then_some(offset[0]),
             y: gliding[1].then_some(offset[1]),
@@ -1129,51 +1136,84 @@ impl TaffyLayoutEngine {
     /// node that was not laid out in the last frame rests.
     fn moved(&mut self, id: LayoutId, near: Point<f32>, far: Point<f32>) -> Moved {
         let frame = self.cache.frame;
-        let (motion, landing) = (self.motion, self.landing);
+        let (motion, landing, elapsed) = (self.motion, self.landing, self.elapsed);
+        let now = [near.x, near.y, far.x, far.y];
         let Some(node) = self.cache.nodes.get_mut(node_key(id.0)) else {
-            return Moved::default();
+            return Moved {
+                anchor: now,
+                ..Moved::default()
+            };
         };
         if node.placed.is_some_and(|placed| placed.frame != frame) {
             node.before = node.placed.take();
         }
-        let springing = node.springing > 0;
+        let springing = !node.springing.is_zero();
         let Some(before) = node.before.filter(|before| before.frame + 1 == frame) else {
             return Moved {
                 springing,
+                anchor: now,
                 ..Moved::default()
             };
         };
-        let now = [near.x, near.y, far.x, far.y];
-        let was = [before.near.x, before.near.y, before.far.x, before.far.y];
         let mut moved = Moved {
             springing,
             carry: before.offset,
+            anchor: now,
             ..Moved::default()
         };
         for edge in 0..4 {
-            let step = now[edge] - was[edge];
-            let moves = step.abs() > MOTION_SLACK;
+            let step = now[edge] - before.edges[edge];
+            let drift = now[edge] - before.anchor[edge];
+            let rest_now = round_half_toward_zero(now[edge]) - now[edge];
             let (gliding, hold) = (before.gliding[edge], before.hold[edge]);
+            // A resting edge carried by whole device pixels, as a list scroll moves on a frame
+            // something else animates, stays on the grid so its view remains free to replay.
+            let whole_from_rest = !gliding
+                && drift.round() != 0.
+                && (drift - drift.round()).abs() <= WHOLE_SLACK
+                && (before.offset[edge] - rest_now).abs() <= MOTION_SLACK;
+            let crossed_half = step != 0. && (before.offset[edge] - rest_now).abs() > 0.5;
+            let moves = match gliding {
+                true => drift.abs() > MOTION_SLACK,
+                false => !whole_from_rest && (drift.abs() > MOTION_SLACK || crossed_half),
+            };
             // Lengths rounding onto the grid move an edge by a pixel at most, and the edge stays
             // where it was drawn and settles from there. Another animation moving it on the same
             // frame loses that step, so what it keeps is bounded and never adds up.
             let kept = before.offset[edge] - step;
             let lands = landing
-                && moves
+                && (gliding || !whole_from_rest)
+                && (step.abs() > MOTION_SLACK || (gliding && step != 0.))
                 && step.abs() <= 1. + MOTION_SLACK
                 && kept.abs() <= 1.5 + MOTION_SLACK;
-            (moved.edges[edge], moved.hold[edge]) = match (lands, motion && moves) {
-                (true, _) => {
-                    moved.carry[edge] = kept;
-                    (Edge::Held, 0)
-                }
-                (false, true) => (Edge::Held, SETTLE_FRAMES),
-                // an edge holds while its lengths keep their fractions, so the two settle together
-                _ if gliding && springing => (Edge::Held, hold.saturating_sub(1)),
-                _ if gliding && hold > 0 => (Edge::Held, hold - 1),
-                _ if gliding => (Edge::Settling, 0),
-                _ => (Edge::Resting, 0),
-            };
+            (moved.edges[edge], moved.hold[edge], moved.anchor[edge]) =
+                match (lands, motion && moves) {
+                    (true, _) => {
+                        moved.carry[edge] = kept;
+                        (Edge::Held, Duration::ZERO, now[edge])
+                    }
+                    (false, true) => (Edge::Held, SETTLE_HOLD, now[edge]),
+                    // an edge holds while its lengths keep their fractions, so the two settle together
+                    _ if gliding && springing => (
+                        Edge::Held,
+                        hold.saturating_sub(elapsed),
+                        before.anchor[edge],
+                    ),
+                    _ if gliding && !hold.is_zero() => (
+                        Edge::Held,
+                        hold.saturating_sub(elapsed),
+                        before.anchor[edge],
+                    ),
+                    _ if gliding => (Edge::Settling, Duration::ZERO, before.anchor[edge]),
+                    _ => (
+                        Edge::Resting,
+                        Duration::ZERO,
+                        match !motion || whole_from_rest {
+                            true => now[edge],
+                            false => before.anchor[edge],
+                        },
+                    ),
+                };
         }
         moved
     }
@@ -1184,16 +1224,17 @@ impl TaffyLayoutEngine {
         &mut self,
         id: LayoutId,
         edges: [f32; 4],
+        anchor: [f32; 4],
         gliding: [bool; 4],
-        hold: [u8; 4],
+        hold: [Duration; 4],
         offset: [f32; 4],
     ) {
         let frame = self.cache.frame;
         if let Some(node) = self.cache.nodes.get_mut(node_key(id.0)) {
             node.placed = Some(Placed {
                 frame,
-                near: crate::point(edges[0], edges[1]),
-                far: crate::point(edges[2], edges[3]),
+                edges,
+                anchor,
                 gliding,
                 hold,
                 offset,
@@ -1386,13 +1427,15 @@ impl Unrounded {
 #[derive(Clone, Copy, Default)]
 struct Moved {
     edges: [Edge; 4],
-    /// For how many more frames each edge holds after this one.
-    hold: [u8; 4],
+    /// For how long each edge holds after this frame.
+    hold: [Duration; 4],
     /// Whether the node's authored lengths still keep their fractions.
     springing: bool,
     /// How far from layout each edge was drawn in the last frame, or for an edge a landing length
     /// moved, how far it has to be drawn to stay where it was.
     carry: [f32; 4],
+    /// Reference edge positions to record for slow-drift accumulation.
+    anchor: [f32; 4],
 }
 
 /// What an edge does this frame.
@@ -1620,19 +1663,23 @@ impl Loose {
     const FLEX_BASIS: u32 = 1 << 20;
 
     /// The bits of the sides of `edges` that differ from `was` by other than whole device pixels
-    /// of `(rem_size, scale_factor)`, from `first` on.
+    /// of `(rem_size, scale_factor)`, from `first` on. A length already in `loose` refreshes on
+    /// any change so motion passing through an integer pixel-per-frame speed stays loose.
     fn edges<T: PartialEq + Clone + Debug + Default + Step>(
         edges: &Edges<T>,
         was: &Edges<T>,
         first: u32,
+        loose: u32,
         (rem_size, scale_factor): (Pixels, f32),
     ) -> u32 {
-        let moved = |now: &T, was: &T| now != was && !now.steps_whole(was, rem_size, scale_factor);
+        let moved = |now: &T, was: &T, bit: u32| {
+            now != was && (loose & bit != 0 || !now.steps_whole(was, rem_size, scale_factor))
+        };
         [
-            moved(&edges.top, &was.top),
-            moved(&edges.right, &was.right),
-            moved(&edges.bottom, &was.bottom),
-            moved(&edges.left, &was.left),
+            moved(&edges.top, &was.top, first),
+            moved(&edges.right, &was.right, first << 1),
+            moved(&edges.bottom, &was.bottom, first << 2),
+            moved(&edges.left, &was.left, first << 3),
         ]
         .into_iter()
         .enumerate()
@@ -1646,14 +1693,17 @@ impl Loose {
         size: &Size<T>,
         was: &Size<T>,
         first: u32,
+        loose: u32,
         (rem_size, scale_factor): (Pixels, f32),
     ) -> u32 {
-        let moved = |now: &T, was: &T| now != was && !now.steps_whole(was, rem_size, scale_factor);
-        let width = match moved(&size.width, &was.width) {
+        let moved = |now: &T, was: &T, bit: u32| {
+            now != was && (loose & bit != 0 || !now.steps_whole(was, rem_size, scale_factor))
+        };
+        let width = match moved(&size.width, &was.width, first) {
             true => first,
             false => 0,
         };
-        let height = match moved(&size.height, &was.height) {
+        let height = match moved(&size.height, &was.height, first << 1) {
             true => first << 1,
             false => 0,
         };
@@ -1663,16 +1713,16 @@ impl Loose {
 
 /// A length that can tell whether it moved from another by whole device pixels.
 trait Step {
-    /// Whether the length differs from `was` by a whole number of device pixels at
-    /// `scale_factor`, so it keeps its fraction and rounds where it did, only moved. A length
-    /// that is or was a fraction of the parent or `auto` never does.
+    /// Whether the length differs from `was` by a non-zero whole number of device pixels at
+    /// `scale_factor` (or zero device pixels), so it keeps its fraction and rounds where it did,
+    /// only moved. Sub-pixel steps below `WHOLE_SLACK` are not whole-pixel steps.
     fn steps_whole(&self, was: &Self, rem_size: Pixels, scale_factor: f32) -> bool;
 }
 
 impl Step for AbsoluteLength {
     fn steps_whole(&self, was: &Self, rem_size: Pixels, scale_factor: f32) -> bool {
         let step = (self.to_pixels(rem_size) - was.to_pixels(rem_size)).0 * scale_factor;
-        (step - step.round()).abs() <= MOTION_SLACK
+        step == 0. || (step.round() != 0. && (step - step.round()).abs() <= WHOLE_SLACK)
     }
 }
 
@@ -1891,23 +1941,42 @@ impl LayoutStyle {
     /// by other than whole device pixels, as `Loose` bits. A length that moves by whole device
     /// pixels, as a sticky offset a scroll moves does, keeps its fraction and rounds as before,
     /// so it has nothing to keep.
-    fn changed_lengths(&self, style: &Style, rem_size: Pixels, scale_factor: f32) -> u32 {
+    fn changed_lengths(
+        &self,
+        style: &Style,
+        rem_size: Pixels,
+        scale_factor: f32,
+        loose: u32,
+    ) -> u32 {
         let grid = (rem_size, scale_factor);
         let basis = match self.flex_basis != style.flex_basis
-            && !style
-                .flex_basis
-                .steps_whole(&self.flex_basis, rem_size, scale_factor)
+            && (loose & Loose::FLEX_BASIS != 0
+                || !style
+                    .flex_basis
+                    .steps_whole(&self.flex_basis, rem_size, scale_factor))
         {
             true => Loose::FLEX_BASIS,
             false => 0,
         };
-        Loose::size(&style.size, &self.size, Loose::SIZE, grid)
-            | Loose::size(&style.min_size, &self.min_size, Loose::MIN_SIZE, grid)
-            | Loose::size(&style.max_size, &self.max_size, Loose::MAX_SIZE, grid)
-            | Loose::edges(&style.inset, &self.inset, Loose::INSET, grid)
-            | Loose::edges(&style.margin, &self.margin, Loose::MARGIN, grid)
-            | Loose::edges(&style.padding, &self.padding, Loose::PADDING, grid)
-            | Loose::size(&style.gap, &self.gap, Loose::GAP, grid)
+        Loose::size(&style.size, &self.size, Loose::SIZE, loose, grid)
+            | Loose::size(
+                &style.min_size,
+                &self.min_size,
+                Loose::MIN_SIZE,
+                loose,
+                grid,
+            )
+            | Loose::size(
+                &style.max_size,
+                &self.max_size,
+                Loose::MAX_SIZE,
+                loose,
+                grid,
+            )
+            | Loose::edges(&style.inset, &self.inset, Loose::INSET, loose, grid)
+            | Loose::edges(&style.margin, &self.margin, Loose::MARGIN, loose, grid)
+            | Loose::edges(&style.padding, &self.padding, Loose::PADDING, loose, grid)
+            | Loose::size(&style.gap, &self.gap, Loose::GAP, loose, grid)
             | basis
     }
 
@@ -3008,7 +3077,7 @@ mod tests {
         engine.set_motion(true, Duration::from_millis(16));
         let again = engine.request_layout(scope, &style(10.5), px(16.), 1., true, &[]);
         assert_eq!(again, id, "the kept node is found again");
-        assert_eq!(engine.cache.nodes[node_key(id.0)].springing, 0);
+        assert_eq!(engine.cache.nodes[node_key(id.0)].springing, Duration::ZERO);
     }
 
     #[crate::test]
@@ -3205,9 +3274,10 @@ mod tests {
         // moved by a fraction of a pixel, it moves by exactly that much
         let moved = draw(10.2, 20.2, true);
         assert!(near(moved, (10.2, 30.4)), "{moved:?}");
+        let hold_frames = (SETTLE_HOLD.as_millis() / frame.as_millis()) as usize;
         // it holds while its lengths keep their fractions, and when they round onto the grid it
         // stays where it was drawn rather than jumping with them
-        for frame in 0..SETTLE_FRAMES {
+        for frame in 0..hold_frames {
             let now = draw(10.2, 20.2, true);
             assert!(near(now, moved), "{frame}: {now:?}");
         }
@@ -3228,7 +3298,7 @@ mod tests {
             );
         }
         assert_eq!(draw(10.2, 20.2, true), (10.0, 30.0));
-        for _ in 0..SETTLE_FRAMES {
+        for _ in 0..hold_frames {
             draw(10.2, 20.2, false);
         }
         // nothing asked for this frame, so a change jumps to whole pixels
@@ -3355,5 +3425,341 @@ mod tests {
         // it rounds where it stands, rather than gliding in from the place of the box it took
         // the node of
         assert_eq!(draw(), Some(3.0));
+    }
+
+    const REFRESH_RATES_HZ: [u32; 4] = [60, 120, 180, 240];
+
+    fn frame_duration(hz: u32) -> Duration {
+        Duration::from_nanos(1_000_000_000 / hz as u64)
+    }
+
+    #[test]
+    fn slow_spring_tail_across_half_pixel_does_not_jump_at_any_refresh_rate() {
+        let spring = crate::SpringConfig::new(
+            (std::f32::consts::TAU / 0.38).powi(2),
+            2. * (1. - 0.12) * (std::f32::consts::TAU / 0.38),
+            1.,
+        );
+        for hz in REFRESH_RATES_HZ {
+            let dt = frame_duration(hz);
+            for scale in [1.0f32, 1.25] {
+                let mut engine = TaffyLayoutEngine::new();
+                let parent_scope = PathHash::EMPTY.extend(&ElementId::Name("parent".into()));
+                let child_scope = PathHash::EMPTY.extend(&ElementId::Name("bar".into()));
+                let mut state = crate::SpringState {
+                    position: 0.,
+                    velocity: 0.,
+                };
+                let mut prev_bottom: Option<f32> = None;
+                let mut max_jump = 0.0f32;
+                let mut jump_info = None;
+                let frames = (hz as usize) * 2;
+                let stop_frame = hz as usize;
+
+                for frame in 0..frames {
+                    let animating = frame > 0 && frame < stop_frame;
+                    if frame > 0 {
+                        engine.set_motion(animating, dt);
+                    }
+                    if animating {
+                        state = spring.step(state, 0.4, dt.as_secs_f32());
+                    } else if frame >= stop_frame {
+                        state.position = 0.4;
+                        state.velocity = 0.;
+                    }
+                    let side = if state.position <= 0.4 {
+                        state.position / 0.4
+                    } else {
+                        1. + 2. * ((state.position - 0.4) / 0.6)
+                    };
+                    let child_style = Style {
+                        position: crate::Position::Absolute,
+                        inset: Edges {
+                            top: px(-side / scale).into(),
+                            left: px(0.).into(),
+                            right: px(0.).into(),
+                            bottom: Length::Auto,
+                        },
+                        size: Size {
+                            width: Length::Auto,
+                            height: px((4. + 2. * side) / scale).into(),
+                        },
+                        ..Style::default()
+                    };
+                    let child =
+                        engine.request_layout(child_scope, &child_style, px(16.), scale, true, &[]);
+                    // Parent sits on a half device pixel (100.5 dp), matching a centred row in an
+                    // odd-height bar.
+                    let parent_style = Style {
+                        position: crate::Position::Absolute,
+                        inset: Edges {
+                            top: px(100.5 / scale).into(),
+                            left: px(0.).into(),
+                            right: Length::Auto,
+                            bottom: Length::Auto,
+                        },
+                        size: Size {
+                            width: px(400.).into(),
+                            height: px(4. / scale).into(),
+                        },
+                        ..Style::default()
+                    };
+                    let parent = engine.request_layout(
+                        parent_scope,
+                        &parent_style,
+                        px(16.),
+                        scale,
+                        false,
+                        &[child],
+                    );
+                    engine
+                        .taffy
+                        .compute_layout(
+                            parent.0,
+                            taffy::Size {
+                                width: TaffyAvailableSpace::Definite(800. * scale),
+                                height: TaffyAvailableSpace::Definite(600. * scale),
+                            },
+                        )
+                        .unwrap();
+                    let bottom_dp = engine.layout_bounds(child, scale).bottom().0 * scale;
+                    if let Some(was) = prev_bottom {
+                        let jump = (bottom_dp - was).abs();
+                        if jump > max_jump {
+                            max_jump = jump;
+                            jump_info = Some((frame, was, bottom_dp, side));
+                        }
+                    }
+                    prev_bottom = Some(bottom_dp);
+                    if frame == frames - 1 {
+                        assert!(
+                            !engine.gliding(child),
+                            "{hz} Hz @{scale}x should have landed"
+                        );
+                        assert!(
+                            !engine.unsettled(child),
+                            "{hz} Hz @{scale}x should be settled"
+                        );
+                        assert!(
+                            (bottom_dp - 105.0).abs() < 1e-4,
+                            "{hz} Hz @{scale}x landed at {bottom_dp}, expected 105.0"
+                        );
+                    }
+                    engine.clear();
+                }
+
+                // Max single-frame spring step at 60 Hz is ~0.25 dp; a snap across 105.5 would
+                // jump by ~1.0 dp.
+                let limit = 0.35 * (60.0 / hz as f32).max(0.25);
+                assert!(
+                    max_jump < limit,
+                    "{hz} Hz @{scale}x jumped {max_jump:.4} dp (limit {limit:.4}) at {jump_info:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn slow_creep_below_motion_slack_glides_across_half_pixel_at_any_refresh_rate() {
+        for hz in REFRESH_RATES_HZ {
+            let dt = frame_duration(hz);
+            // Both starting at a whole pixel and creeping across 100.5, and starting right on
+            // 100.5 and creeping across it at 0.0004 dp/frame (below MOTION_SLACK).
+            for (start_width, frames) in [(210.0f32, 1600usize), (211.0f32, 400usize)] {
+                let mut engine = TaffyLayoutEngine::new();
+                let root_scope = PathHash::EMPTY.extend(&ElementId::Name("root".into()));
+                let child_scope = PathHash::EMPTY.extend(&ElementId::Name("child".into()));
+                let mut prev_left: Option<f32> = None;
+                let mut max_jump = 0.0f32;
+                for frame in 0..frames {
+                    if frame > 0 {
+                        engine.set_motion(true, dt);
+                    }
+                    let child_style = Style {
+                        size: Size {
+                            width: px(10.).into(),
+                            height: px(10.).into(),
+                        },
+                        ..Style::default()
+                    };
+                    let child =
+                        engine.request_layout(child_scope, &child_style, px(16.), 1., true, &[]);
+                    let parent_width = start_width + frame as f32 * 0.0008;
+                    let root_style = Style {
+                        display: crate::Display::Flex,
+                        justify_content: Some(crate::JustifyContent::Center),
+                        size: Size {
+                            width: px(parent_width).into(),
+                            height: px(40.).into(),
+                        },
+                        ..Style::default()
+                    };
+                    let root =
+                        engine.request_layout(root_scope, &root_style, px(16.), 1., true, &[child]);
+                    engine
+                        .taffy
+                        .compute_layout(
+                            root.0,
+                            taffy::Size {
+                                width: TaffyAvailableSpace::Definite(800.),
+                                height: TaffyAvailableSpace::Definite(600.),
+                            },
+                        )
+                        .unwrap();
+                    let left = engine.layout_bounds(child, 1.).left().0;
+                    if let Some(was) = prev_left {
+                        max_jump = max_jump.max((left - was).abs());
+                    }
+                    prev_left = Some(left);
+                    engine.clear();
+                }
+                assert!(
+                    max_jump < 0.01,
+                    "{hz} Hz slow creep from {start_width} jumped {max_jump:.4} dp across half pixel"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn landing_time_is_governed_by_duration_across_refresh_rates() {
+        let mut hold_times = Vec::new();
+        let mut land_times = Vec::new();
+        for hz in REFRESH_RATES_HZ {
+            let dt = frame_duration(hz);
+            let mut engine = TaffyLayoutEngine::new();
+            let scope = PathHash::EMPTY.extend(&ElementId::Name("box".into()));
+            let draw = |engine: &mut TaffyLayoutEngine, left: f32, motion: bool| {
+                engine.set_motion(motion, dt);
+                let style = Style {
+                    position: crate::Position::Absolute,
+                    inset: Edges {
+                        left: px(left).into(),
+                        top: px(10.).into(),
+                        right: Length::Auto,
+                        bottom: Length::Auto,
+                    },
+                    size: Size {
+                        width: px(20.).into(),
+                        height: px(10.).into(),
+                    },
+                    ..Style::default()
+                };
+                let id = engine.request_layout(scope, &style, px(16.), 1., true, &[]);
+                engine
+                    .taffy
+                    .compute_layout(
+                        id.0,
+                        taffy::Size {
+                            width: TaffyAvailableSpace::Definite(800.),
+                            height: TaffyAvailableSpace::Definite(600.),
+                        },
+                    )
+                    .unwrap();
+                let x = engine.layout_bounds(id, 1.).left().0;
+                let unsettled = engine.unsettled(id);
+                engine.clear();
+                (x, unsettled)
+            };
+
+            draw(&mut engine, 10.0, true);
+            let (moved, _) = draw(&mut engine, 10.4, true);
+            assert!((moved - 10.4).abs() < 1e-4);
+
+            let mut elapsed = Duration::ZERO;
+            let mut hold_end = None;
+            let mut land_end = None;
+            for _ in 0..(hz * 2) {
+                elapsed += dt;
+                let (x, unsettled) = draw(&mut engine, 10.4, false);
+                if hold_end.is_none() && (x - moved).abs() > 1e-4 {
+                    hold_end = Some(elapsed);
+                }
+                if !unsettled {
+                    assert_eq!(x, 10.0, "{hz} Hz did not land on whole pixel");
+                    land_end = Some(elapsed);
+                    break;
+                }
+            }
+            let hold_end = hold_end.expect("edge should start easing");
+            let land_end = land_end.expect("edge should settle");
+            assert!(
+                hold_end >= SETTLE_HOLD && hold_end <= SETTLE_HOLD + dt * 2,
+                "{hz} Hz hold ended at {hold_end:?}, expected ~{SETTLE_HOLD:?}"
+            );
+            hold_times.push((hz, hold_end));
+            land_times.push((hz, land_end));
+        }
+
+        let min_land = land_times.iter().map(|(_, t)| *t).min().unwrap();
+        let max_land = land_times.iter().map(|(_, t)| *t).max().unwrap();
+        assert!(
+            max_land.saturating_sub(min_land) <= Duration::from_millis(35),
+            "landing times diverged across refresh rates: hold={hold_times:?}, land={land_times:?}"
+        );
+    }
+
+    #[crate::test]
+    fn window_idles_after_gliding_edges_land_at_any_refresh_rate(cx: &mut TestAppContext) {
+        for hz in REFRESH_RATES_HZ {
+            let dt = frame_duration(hz);
+            let at = Rc::new(Cell::new((10.0, 20.0, true)));
+            let window = cx.open_window(size(px(800.), px(600.)), {
+                let at = at.clone();
+                move |_, _| Slide { at }
+            });
+            cx.executor().run_until_parked();
+            let handle = AnyWindowHandle::from(window);
+            let tick = |cx: &mut TestAppContext| {
+                cx.executor().advance_clock(dt);
+                let pending = cx
+                    .update_window(handle, |_, window, _| {
+                        window.next_frame_callbacks.borrow().len()
+                    })
+                    .unwrap();
+                let delivered = cx
+                    .platform()
+                    .expect_window(handle)
+                    .simulate_scheduled_frame();
+                assert!(delivered || pending == 0);
+                cx.executor().run_until_parked();
+                let (bounds, motion_state, after_pending) = cx
+                    .update_window(handle, |_, window, _| {
+                        (
+                            window.rendered_frame.debug_bounds["moving"],
+                            window.motion_state(),
+                            window.next_frame_callbacks.borrow().len(),
+                        )
+                    })
+                    .unwrap();
+                (bounds, motion_state, pending, after_pending)
+            };
+
+            at.set((10.0, 20.0, true));
+            tick(cx);
+            at.set((10.35, 20.35, true));
+            let (moved, _, _, _) = tick(cx);
+            assert!((moved.left().0 - 10.35).abs() < 1e-4);
+
+            // Stop animating and let the window settle on its own.
+            at.set((10.35, 20.35, false));
+            let mut settled_in = None;
+            for step in 1..=(hz as usize * 2) {
+                let (bounds, motion_state, _, after_pending) = tick(cx);
+                if after_pending == 0 {
+                    assert_eq!(bounds.left().0, 10.5, "{hz} Hz scale-2 resting left");
+                    assert_eq!(bounds.right().0, 31.0, "{hz} Hz scale-2 resting right");
+                    assert_eq!(motion_state, (false, false));
+                    settled_in = Some(step);
+                    break;
+                }
+            }
+            assert!(settled_in.is_some(), "{hz} Hz window never idled");
+            // One more check: no further frame callbacks are scheduled once idle.
+            let (_, _, pending, after_pending) = tick(cx);
+            assert_eq!((pending, after_pending), (0, 0), "{hz} Hz woke while idle");
+            cx.update_window(handle, |_, window, _| window.remove_window())
+                .unwrap();
+        }
     }
 }

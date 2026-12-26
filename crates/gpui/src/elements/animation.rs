@@ -545,7 +545,7 @@ mod tests {
 
     use crate::{
         Animation, Context, InteractiveElement, Pixels, Render, SpringAnimation, SpringConfig,
-        TestAppContext, WindowHandle, div, prelude::*, px, size, taffy::SETTLE_FRAMES,
+        TestAppContext, WindowHandle, div, prelude::*, px, size, taffy::SETTLE_HOLD,
     };
 
     use super::*;
@@ -666,8 +666,8 @@ mod tests {
     }
 
     /// The most frames a box a spring stopped moving may still ask for: its lengths hold their
-    /// fractions, then its edges take a few frames to ease onto the grid.
-    const SETTLED: usize = SETTLE_FRAMES as usize + 8;
+    /// fractions for `SETTLE_HOLD`, then its edges ease onto the grid.
+    const SETTLED: usize = (SETTLE_HOLD.as_millis() as usize / 16) + 8;
 
     /// Draws the frames a box the spring moved asks for while it settles onto the pixel grid,
     /// and answers how many there were before it asked for none.
