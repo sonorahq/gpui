@@ -5935,7 +5935,7 @@ impl Window {
         )? {
             self.rendered_frame.insert_primitive(PolychromeSprite {
                 order: 0,
-                pad: 0,
+                corner_smoothing: 0.,
                 grayscale: false.into(),
                 bounds,
                 corner_radii: Default::default(),
@@ -6057,6 +6057,31 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
+        self.paint_smooth_image(
+            bounds,
+            image_bounds,
+            corner_radii,
+            0.,
+            data,
+            frame_index,
+            grayscale,
+        )
+    }
+
+    /// [`Window::paint_image`] with corners smoothed by `corner_smoothing`, from 0 for circular
+    /// arcs to 1 for a squircle. See [`crate::Styled::corner_smoothing`].
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_smooth_image(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        corner_smoothing: f32,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let visible_bounds = bounds.intersect(&image_bounds);
@@ -6146,7 +6171,7 @@ impl Window {
 
         self.rendered_frame.insert_primitive(PolychromeSprite {
             order: 0,
-            pad: 0,
+            corner_smoothing: corner_smoothing.clamp(0., 1.),
             grayscale: grayscale.into(),
             bounds: visible_bounds_snapped,
             content_mask,

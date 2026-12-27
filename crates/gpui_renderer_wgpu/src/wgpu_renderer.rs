@@ -7177,7 +7177,7 @@ mod tests {
         scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::black()));
         scene.insert_primitive(PolychromeSprite {
             order: 0,
-            pad: 0,
+            corner_smoothing: 0.,
             tile: black,
             grayscale: false.into(),
             opacity: 1.,

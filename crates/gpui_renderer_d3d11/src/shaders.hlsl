@@ -1055,7 +1055,8 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
     if (shadow.shape_bounds.size.x <= 0. || shadow.shape_bounds.size.y <= 0.) {
         alpha = 0.;
     } else if (shadow.blur_radius == 0.) {
-        float distance = quad_sdf(input.position.xy, shadow.shape_bounds, shadow.shape_corner_radii, 0.0);
+        float distance = quad_sdf(input.position.xy, shadow.shape_bounds, shadow.shape_corner_radii,
+                                  shadow.element_corner_smoothing);
         alpha = saturate(0.5 - distance);
     } else {
         float2 center = shadow.shape_bounds.origin + shadow.shape_bounds.size / 2.;
@@ -1486,7 +1487,7 @@ float4 subpixel_sprite_layered_fragment(MonochromeSpriteFragmentInput input): SV
 
 struct PolychromeSprite {
     uint order;
-    uint pad;
+    float corner_smoothing;
     AtlasTile tile;
     uint grayscale;
     float opacity;
@@ -1536,7 +1537,8 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     if (sprite.grayscale != 0u) {
         color.rgb = dot(color.rgb, GRAYSCALE_FACTORS);
     }
-    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii, 0.0);
+    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii,
+                              sprite.corner_smoothing);
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }

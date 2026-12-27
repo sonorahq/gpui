@@ -1231,7 +1231,7 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
         alpha = 0.0;
     } else if (shadow.blur_radius == 0.0) {
         let distance = quad_sdf(input.position.xy, shadow.shape_bounds, shadow.shape_corner_radii,
-            0.0);
+            shadow.element_corner_smoothing);
         alpha = saturate(0.5 - distance);
     } else {
         let center = shadow.shape_bounds.origin + shadow.shape_bounds.size / 2.0;
@@ -1556,7 +1556,7 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
 
 struct PolychromeSprite {
     order: u32,
-    pad: u32,
+    corner_smoothing: f32,
     tile: AtlasTile,
     grayscale: u32,
     opacity: f32,
@@ -1578,6 +1578,7 @@ struct PolySpriteVarying {
     @location(4) @interpolate(flat) bounds: vec4<f32>,
     @location(5) @interpolate(flat) corner_radii: vec4<f32>,
     @location(6) @interpolate(flat) grayscale: u32,
+    @location(7) @interpolate(flat) corner_smoothing: f32,
 }
 
 // The texture coordinates of the centers of a tile's first and last texels. Sampling between
@@ -1604,6 +1605,7 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.tile_texel_centers = tile_texel_centers(sprite.tile);
     out.bounds = vec4<f32>(sprite.bounds.origin, sprite.bounds.size);
     out.corner_radii = corners_to_vec4(sprite.corner_radii);
+    out.corner_smoothing = sprite.corner_smoothing;
     out.grayscale = sprite.grayscale;
     return out;
 }
@@ -1622,7 +1624,7 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
     }
     let distance = quad_sdf(input.position.xy, Bounds(input.bounds.xy, input.bounds.zw),
-        vec4_to_corners(input.corner_radii), 0.0);
+        vec4_to_corners(input.corner_radii), input.corner_smoothing);
     return blend_color(color, input.opacity * saturate(0.5 - distance));
 }
 
