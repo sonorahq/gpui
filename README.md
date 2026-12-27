@@ -50,6 +50,8 @@ the GPU-accelerated UI framework behind Zed. Everything below works on wgpu, Met
   - `App::hide_cursor` hides the cursor until the mouse moves
   - Window controls keep their hitboxes in cached views
   - Explicitly sized images keep their size
+  - `WindowOptions::content_above_child_windows` leaves the layer below a window's content to a
+    backdrop the app draws itself on Windows
   - Wayland edges kept off half device pixels, and better fractional scaling
 
 - **Profiling and debugging**

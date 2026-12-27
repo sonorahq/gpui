@@ -231,6 +231,7 @@ impl WindowsWindowState {
     fn new(
         hwnd: HWND,
         graphics: &WindowGraphics,
+        content_above_child_windows: bool,
         restore: Option<Restore>,
         display: WindowsDisplay,
         min_size: Option<Size<Pixels>>,
@@ -242,7 +243,7 @@ impl WindowsWindowState {
             monitor_dpi / USER_DEFAULT_SCREEN_DPI as f32
         };
         let restore_from_minimized = None;
-        let renderer = graphics.create_renderer(hwnd)?;
+        let renderer = graphics.create_renderer(hwnd, content_above_child_windows)?;
         let callbacks = Callbacks::default();
         let input_handler = None;
         let pending_surrogate = None;
@@ -565,6 +566,7 @@ impl WindowsWindowInner {
         let state = WindowsWindowState::new(
             hwnd,
             &context.graphics,
+            context.content_above_child_windows,
             context.restore,
             context.display,
             context.min_size,
@@ -827,6 +829,7 @@ struct WindowCreateContext {
     resources: Rc<WindowResources>,
     appearance: WindowAppearance,
     graphics: WindowGraphics,
+    content_above_child_windows: bool,
     modal_owner: Option<HWND>,
     border_offset: WindowBorderOffset,
     restore: Option<Restore>,
@@ -1001,6 +1004,7 @@ impl WindowResources {
             resources: self.clone(),
             appearance,
             graphics,
+            content_above_child_windows: params.content_above_child_windows,
             modal_owner,
             border_offset,
             restore,
@@ -3439,6 +3443,7 @@ mod tests {
                     kind: WindowKind::Normal,
                     is_movable: true,
                     app_owns_titlebar_drag: false,
+                    content_above_child_windows: false,
                     is_resizable: true,
                     is_minimizable: true,
                     focus: false,

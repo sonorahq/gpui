@@ -53,16 +53,19 @@ impl D3D11Session {
         !self.disable_direct_composition
     }
 
-    /// Creates the renderer for a window with the platform's font preferences.
+    /// Creates the renderer for a window with the platform's font preferences. It draws below the
+    /// window's child windows, or above them with `above_child_windows`.
     pub fn create_renderer(
         &self,
         hwnd: HWND,
+        above_child_windows: bool,
         font_params: FontRenderingParams,
     ) -> Result<D3D11Renderer> {
         D3D11Renderer::new(
             hwnd,
             &self.devices,
             self.disable_direct_composition,
+            above_child_windows,
             font_params,
             self.invalidate_devices.clone(),
         )

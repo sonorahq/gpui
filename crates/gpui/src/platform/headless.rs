@@ -503,6 +503,7 @@ mod tests {
                 kind: WindowKind::Normal,
                 is_movable: true,
                 app_owns_titlebar_drag: false,
+                content_above_child_windows: false,
                 is_resizable: true,
                 is_minimizable: true,
                 focus: false,

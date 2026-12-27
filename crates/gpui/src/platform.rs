@@ -3159,6 +3159,11 @@ pub struct WindowOptions {
     /// Leave this `false` for windows that rely on AppKit's native titlebar dragging.
     pub app_owns_titlebar_drag: bool,
 
+    /// Whether the window's content is drawn above its native child windows instead of below them.
+    /// The layer below them is then free for a backdrop the app draws itself. Only has an effect
+    /// on Windows.
+    pub content_above_child_windows: bool,
+
     /// The minimum frame interval at all times, a frame rate cap for this window only.
     ///
     /// Defaults to `None`, no limit.
@@ -3250,6 +3255,10 @@ pub struct WindowParams {
     )]
     pub app_owns_titlebar_drag: bool,
 
+    /// Whether the content is drawn above native child windows (Windows only)
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub content_above_child_windows: bool,
+
     /// Whether the window should be resizable by the user
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
     pub is_resizable: bool,
@@ -3339,6 +3348,7 @@ impl Default for WindowOptions {
             kind: WindowKind::Normal,
             is_movable: true,
             app_owns_titlebar_drag: false,
+            content_above_child_windows: false,
             frame_interval: None,
             inactive_frame_interval: Some(Duration::from_micros(33_333)),
             low_power_frame_interval: Some(Duration::from_micros(33_333)),

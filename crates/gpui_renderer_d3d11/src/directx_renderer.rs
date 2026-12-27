@@ -55,6 +55,7 @@ enum RenderTargetKind {
     Window {
         hwnd: HWND,
         disable_direct_composition: bool,
+        above_child_windows: bool,
     },
     /// A texture that is read back or discarded, never presented.
     #[cfg(any(test, feature = "headless-renderer"))]
@@ -438,6 +439,7 @@ impl D3D11Renderer {
         hwnd: HWND,
         directx_devices: &DirectXDevices,
         disable_direct_composition: bool,
+        above_child_windows: bool,
         font_rendering_params: FontRenderingParams,
         invalidate_devices: Arc<AtomicBool>,
     ) -> Result<Self> {
@@ -448,6 +450,7 @@ impl D3D11Renderer {
             RenderTargetKind::Window {
                 hwnd,
                 disable_direct_composition,
+                above_child_windows,
             },
             directx_devices,
             font_rendering_params,
@@ -2047,6 +2050,7 @@ impl DirectXResources {
             RenderTargetKind::Window {
                 hwnd,
                 disable_direct_composition: true,
+                ..
             } => Some(create_swap_chain(
                 &devices.dxgi_factory,
                 &devices.device,
@@ -2247,9 +2251,11 @@ impl DirectXRenderPipelines {
 }
 
 impl DirectComposition {
-    fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
+    /// A window has one composition target below its child windows and one above them. The content
+    /// takes one, and the app may draw on the other.
+    fn new(dxgi_device: &IDXGIDevice, hwnd: HWND, above_child_windows: bool) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
-        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
+        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, above_child_windows) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
 
         Ok(Self {
@@ -2803,6 +2809,7 @@ fn create_direct_composition(
     let RenderTargetKind::Window {
         hwnd,
         disable_direct_composition: false,
+        above_child_windows,
     } = target
     else {
         return Ok(None);
@@ -2815,8 +2822,8 @@ fn create_direct_composition(
         .swap_chain
         .as_ref()
         .context("DirectComposition needs a swap chain")?;
-    let composition =
-        DirectComposition::new(dxgi_device, hwnd).context("Creating DirectComposition")?;
+    let composition = DirectComposition::new(dxgi_device, hwnd, above_child_windows)
+        .context("Creating DirectComposition")?;
     composition
         .set_swap_chain(swap_chain)
         .context("Setting swap chain for DirectComposition")?;
@@ -3524,7 +3531,7 @@ fn level_size(viewport: &D3D11_VIEWPORT, shrink: u32) -> (u32, u32) {
 mod render_fixture;
 
 #[cfg(test)]
-fn with_test_renderer<T>(f: impl FnOnce(&mut D3D11Renderer) -> Result<T>) -> Result<T> {
+fn with_test_window<T>(f: impl FnOnce(HWND) -> Result<T>) -> Result<T> {
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::w;
     let hwnd = unsafe {
@@ -3543,7 +3550,16 @@ fn with_test_renderer<T>(f: impl FnOnce(&mut D3D11Renderer) -> Result<T>) -> Res
             None,
         )?
     };
-    let result = (|| {
+    let result = f(hwnd);
+    unsafe {
+        DestroyWindow(hwnd)?;
+    }
+    result
+}
+
+#[cfg(test)]
+fn with_test_renderer<T>(f: impl FnOnce(&mut D3D11Renderer) -> Result<T>) -> Result<T> {
+    with_test_window(|hwnd| {
         let devices = DirectXDevices::new()?;
         let font_rendering_params = FontRenderingParams {
             gamma_ratios: gpui::get_gamma_correction_ratios(1.8),
@@ -3555,15 +3571,30 @@ fn with_test_renderer<T>(f: impl FnOnce(&mut D3D11Renderer) -> Result<T>) -> Res
             hwnd,
             &devices,
             true,
+            false,
             font_rendering_params,
             Arc::new(AtomicBool::new(false)),
         )?;
         f(&mut renderer)
-    })();
-    unsafe {
-        DestroyWindow(hwnd)?;
+    })
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn only_content_above_child_windows_leaves_room_for_a_backdrop() -> anyhow::Result<()> {
+    for above_child_windows in [false, true] {
+        with_test_window(|hwnd| {
+            let devices = DirectXDevices::new()?;
+            let dxgi_device = devices.device.cast::<IDXGIDevice>()?;
+            let _content = DirectComposition::new(&dxgi_device, hwnd, above_child_windows)?;
+
+            let app = get_comp_device(&dxgi_device)?;
+            let backdrop = unsafe { app.CreateTargetForHwnd(hwnd, false) };
+            assert_eq!(backdrop.is_ok(), above_child_windows);
+            Ok(())
+        })?;
     }
-    result
+    Ok(())
 }
 
 #[cfg(test)]
