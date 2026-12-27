@@ -1306,16 +1306,29 @@ pub(super) fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
 
 #[cfg(feature = "wayland")]
 pub(super) const PIPE_READ_TIMEOUT: Duration = Duration::from_secs(4);
+/// The most bytes taken from another program's clipboard or drag, enough for a large picture.
+#[cfg(feature = "wayland")]
+const PIPE_READ_LIMIT: usize = 256 * 1024 * 1024;
 
+/// Reads `fd` until the other program closes it. It gives up after `timeout` without a byte, after twice
+/// that in all and past [`PIPE_READ_LIMIT`], since a paste waits for it on the main thread and the other
+/// program can write a byte now and then for ever.
 #[cfg(feature = "wayland")]
 pub(super) fn read_fd_with_timeout(
     mut fd: filedescriptor::FileDescriptor,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
     fd.set_non_blocking(true)?;
+    let started = std::time::Instant::now();
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
+        if started.elapsed() > timeout * 2 {
+            anyhow::bail!("timed out reading a pipe that never ends");
+        }
+        if buffer.len() > PIPE_READ_LIMIT {
+            anyhow::bail!("refused more than {PIPE_READ_LIMIT} bytes from a pipe");
+        }
         let mut poll_fds = [filedescriptor::pollfd {
             fd: fd.as_raw_fd(),
             events: filedescriptor::POLLIN,
@@ -1960,6 +1973,22 @@ mod tests {
                 err.to_string().contains("timed out"),
                 "unexpected error: {err}"
             );
+        }
+
+        #[test]
+        fn times_out_when_writer_never_ends() {
+            let pipe = filedescriptor::Pipe::new().unwrap();
+            let writer = std::thread::spawn({
+                let mut write = pipe.write;
+                move || {
+                    while write.write_all(b"x").is_ok() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            });
+            let error = read_fd_with_timeout(pipe.read, Duration::from_millis(50)).unwrap_err();
+            writer.join().unwrap();
+            assert!(error.to_string().contains("timed out"));
         }
 
         #[test]
