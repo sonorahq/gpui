@@ -134,7 +134,14 @@ impl SvgRenderer {
             font: &SvgFonts(&self.text_system),
             image_href: usvg::ImageHrefResolver {
                 resolve_data: Box::new(|mime, bytes, options, resolvers| {
+                    if is_gzip(&bytes) {
+                        return None;
+                    }
                     let image = resolve_data(mime, bytes, options, resolvers)?;
+                    if !fits_in_memory(&image) {
+                        log::warn!("svg: leaving out an image larger than an SVG may hold");
+                        return None;
+                    }
                     if !matches!(image, usvg::ImageKind::SVG(_)) {
                         contains_raster_image.store(true, Ordering::Relaxed);
                     }
@@ -375,6 +382,36 @@ impl ParsedSvg {
         convert_to_bgra(&mut bytes);
         Ok((requested_size, bytes))
     }
+}
+
+/// Whether `bytes` are gzip, which usvg unpacks without a limit.
+fn is_gzip(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x1f, 0x8b])
+}
+
+/// Whether the pixels of an image embedded in an SVG are few enough to decode. The decoders
+/// allocate what the header claims before they read a pixel, and an allocation that fails
+/// aborts the process.
+#[cfg(feature = "image")]
+fn fits_in_memory(image: &usvg::ImageKind) -> bool {
+    const MAX_PIXELS: u64 = 8192 * 8192;
+
+    let (format, data) = match image {
+        usvg::ImageKind::JPEG(data) => (image::ImageFormat::Jpeg, data),
+        usvg::ImageKind::PNG(data) => (image::ImageFormat::Png, data),
+        usvg::ImageKind::GIF(data) => (image::ImageFormat::Gif, data),
+        usvg::ImageKind::WEBP(data) => (image::ImageFormat::WebP, data),
+        usvg::ImageKind::SVG(_) => return true,
+    };
+    image::ImageReader::with_format(std::io::Cursor::new(data.as_slice()), format)
+        .into_dimensions()
+        .is_ok_and(|(width, height)| u64::from(width) * u64::from(height) <= MAX_PIXELS)
+}
+
+/// Without the `image` feature no embedded image is ever decoded.
+#[cfg(not(feature = "image"))]
+fn fits_in_memory(_: &usvg::ImageKind) -> bool {
+    true
 }
 
 fn rasterize_image(tree: &usvg::Tree, size: SvgSize) -> Result<RenderImage, usvg::Error> {
@@ -665,6 +702,19 @@ mod tests {
             ])
             .unwrap();
         renderer
+    }
+
+    /// A PNG of 45 bytes whose header claims a picture of petabytes.
+    #[test]
+    fn an_embedded_image_that_claims_too_much_is_left_out() {
+        let renderer = test_renderer();
+        let png = "iVBORw0KGgoAAAANSUhEUgAPQkB/////CAYAAAAmIq/zAAAAAElEQVQ1rwYe";
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image width="8" height="8" href="data:image/png;base64,{png}"/></svg>"#
+        );
+        assert!(renderer.render_single_frame(svg.as_bytes(), 1.).is_ok());
+        let parsed = renderer.parse_svg(svg.as_bytes()).unwrap();
+        assert!(!parsed.contains_raster_image);
     }
 
     #[test]
