@@ -613,8 +613,9 @@ struct QuadVarying {
     @location(5) @interpolate(flat) bounds: vec4<f32>,
     @location(6) @interpolate(flat) corner_radii: vec4<f32>,
     @location(7) @interpolate(flat) border_widths: vec4<f32>,
-    // The gradient angle or pattern height, and the two color stops' percentages.
-    @location(8) @interpolate(flat) background_params: vec3<f32>,
+    // The gradient angle or pattern height, the two color stops' percentages and how far the
+    // corners are smoothed.
+    @location(8) @interpolate(flat) background_params: vec4<f32>,
     // The background's color space and the border style.
     @location(9) @interpolate(flat) styles: vec2<u32>,
 }
@@ -649,8 +650,9 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.corner_radii = corners_to_vec4(quad.corner_radii);
     out.border_widths = vec4<f32>(quad.border_widths.top, quad.border_widths.right,
         quad.border_widths.bottom, quad.border_widths.left);
-    out.background_params = vec3<f32>(quad.background.gradient_angle_or_pattern_height,
-        quad.background.colors[0].percentage, quad.background.colors[1].percentage);
+    out.background_params = vec4<f32>(quad.background.gradient_angle_or_pattern_height,
+        quad.background.colors[0].percentage, quad.background.colors[1].percentage,
+        quad.corner_smoothing);
     out.styles = vec2<u32>(quad.background.color_space, quad.border_style);
     return out;
 }
@@ -667,6 +669,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     quad.border_widths = Edges(input.border_widths.x, input.border_widths.y,
         input.border_widths.z, input.border_widths.w);
     quad.border_style = input.styles.y;
+    quad.corner_smoothing = input.background_params.w;
     quad.background.tag = input.background_tag;
     quad.background.color_space = input.styles.x;
     quad.background.gradient_angle_or_pattern_height = input.background_params.x;

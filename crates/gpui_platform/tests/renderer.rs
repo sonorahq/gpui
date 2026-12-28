@@ -166,6 +166,28 @@ fn quads_draw_with_distinct_colors() -> Result<()> {
     Ok(())
 }
 
+/// A smoothed corner leaves the edge further along than an arc of the same radius, so it cuts a
+/// pixel that the arc still covers.
+#[test]
+fn smoothed_quads_start_their_corners_further_along_the_edge() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut corner_pixel = |smoothing| -> Result<[u8; 4]> {
+        let mut quad = solid_quad(0., 0., 256., 256., gpui::red());
+        quad.corner_radii = Corners::all(ScaledPixels(64.));
+        quad.corner_smoothing = smoothing;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 256., 256., gpui::white()));
+        scene.insert_primitive(quad);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(256, 256))?;
+        Ok(rgba_pixel(&image, 53, 1))
+    };
+
+    assert_color(corner_pixel(0.)?, RED);
+    assert_color(corner_pixel(1.)?, WHITE);
+    Ok(())
+}
+
 #[test]
 fn images_have_each_requested_size() -> Result<()> {
     let mut renderer = headless_renderer()?;
