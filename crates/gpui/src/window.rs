@@ -90,6 +90,7 @@ mod movable;
 mod native_view;
 mod overlay;
 mod pacing;
+mod pointer;
 mod prompts;
 mod replay;
 mod snapping;
@@ -1340,6 +1341,8 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    /// Whether the pointer has left the window since `mouse_position` was last set.
+    pointer_left: bool,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -2552,6 +2555,7 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            pointer_left: false,
             modifiers,
             capslock,
             scale_factor,
@@ -4171,7 +4175,7 @@ impl Window {
             .records
             .reconcile_native_view_hitboxes(&kept)
         {
-            self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+            self.mouse_hit_test = self.hit_test_pointer();
         }
 
         self.redraw_for_overscan();
@@ -4410,7 +4414,7 @@ impl Window {
         self.prepaint_deferred_draws(overlay_deferred_start, cx);
 
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        self.mouse_hit_test = self.hit_test_pointer();
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
@@ -6839,6 +6843,8 @@ impl Window {
             self.refresh();
         }
 
+        self.note_pointer_return(&event);
+
         cx.propagate();
         // Handlers may set this to true by calling `prevent_default`.
         self.default_prevented = false;
@@ -6978,6 +6984,7 @@ impl Window {
         } else if let Some(touch_event) = event.touch_event() {
             self.dispatch_touch_event(touch_event, cx);
         }
+        self.note_pointer_exit(&event);
         if self
             .scroll_coast
             .as_ref()
@@ -7179,7 +7186,7 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        self.mouse_hit_test = self.hit_test_pointer();
         self.notify_moved_views(cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -8646,7 +8653,7 @@ impl Window {
         self.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
         self.prepaint_deferred_draws(0, cx);
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        self.mouse_hit_test = self.hit_test_pointer();
 
         self.invalidator.set_phase(DrawPhase::Paint);
         self.rendered_frame.scene.clear();
