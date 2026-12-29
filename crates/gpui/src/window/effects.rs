@@ -111,7 +111,7 @@ impl Window {
     }
 
     /// How far past the right and bottom edges the frame is drawn, in logical pixels. Nothing
-    /// is inside a scaled layer.
+    /// is inside a scaled layer, unless it asks for it with `scale_past_edges`.
     pub(crate) fn backdrop_overscan_pixels(&self) -> Size<Pixels> {
         if self.backdrops.past_edges.suppressed > 0 {
             return Size::default();
@@ -123,7 +123,7 @@ impl Window {
         )
     }
 
-    /// Whether a scaled layer is being painted, inside which nothing goes past the edges.
+    /// Whether a scaled layer that keeps its content inside the edges is being painted.
     pub(super) fn goes_past_no_edge(&self) -> bool {
         self.backdrops.past_edges.suppressed > 0
     }
@@ -320,6 +320,7 @@ impl Window {
             assert!(opacity.is_finite(), "layer opacity must be finite");
         }
         let grows_from = filter.scale_origin;
+        let scale_past_edges = filter.scale_past_edges;
         let element_bounds = bounds.scale(scale_factor);
         // An unclipped layer leaves its clip empty, so siblings with the same effects still
         // compare equal and share one composite.
@@ -369,9 +370,9 @@ impl Window {
             element_bounds.dilate(ScaledPixels(filter.blur * BLUR_REACH + reach));
         // A layer reaching an edge holds what its content draws past it too, unless it fades
         // out towards that edge. A scaled one could carry the overscan back into the window, so
-        // nothing inside it goes past the edges.
-        let scaled = filter.scales();
-        if scaled {
+        // nothing inside it goes past the edges unless the element asks for it.
+        let held = filter.scales() && !scale_past_edges;
+        if held {
             self.backdrops.past_edges.suppressed += 1;
         } else if self.backdrops.past_edges.suppressed == 0 {
             let width = (self.viewport_size.width.0 * scale_factor).round();
@@ -404,7 +405,7 @@ impl Window {
         });
         let result = f(self);
         self.rendered_frame.pop_filter();
-        if scaled {
+        if held {
             self.backdrops.past_edges.suppressed -= 1;
         }
         result
@@ -822,6 +823,72 @@ mod tests {
             }
         })
         .unwrap();
+    }
+
+    #[crate::test]
+    fn test_a_scaled_layer_goes_past_the_edge_only_when_asked(cx: &mut TestAppContext) {
+        const PAGE: crate::Hsla = crate::Hsla {
+            h: 0.6,
+            s: 0.5,
+            l: 0.5,
+            a: 1.,
+        };
+
+        struct ScaledPageView {
+            past_edges: bool,
+        }
+
+        impl Render for ScaledPageView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let page = div().size_full().layer_scale(0.99);
+                let page = match self.past_edges {
+                    true => page.layer_scale_past_edges(),
+                    false => page,
+                };
+                div()
+                    .size_full()
+                    .relative()
+                    .child(page.child(div().size_full().bg(PAGE)))
+                    // a frosted bar along the bottom edge, which draws the frame past it
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(20.))
+                            .backdrop_blur(px(12.)),
+                    )
+            }
+        }
+
+        for past_edges in [false, true] {
+            let window = cx.add_window(|_, _| ScaledPageView { past_edges });
+            // The first frame finds the backdrop and the next one draws with the overscan.
+            for _ in 0..2 {
+                cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+            }
+            cx.update_window(window.into(), |_, window, _| {
+                let overscan = window.backdrops.overscan().height.0 as f32;
+                assert!(overscan > 0.);
+                let height = (window.viewport_size.height.0 * window.scale_factor()).round();
+                let page_bottom = window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .filter(|quad| quad.background.as_solid() == Some(PAGE))
+                    .map(|quad| quad.bounds.intersect(&quad.content_mask.bounds).bottom().0)
+                    .fold(0., f32::max);
+                let expected = match past_edges {
+                    true => height + overscan,
+                    false => height,
+                };
+                assert_eq!(page_bottom, expected);
+            })
+            .unwrap();
+        }
     }
 
     #[crate::test]
