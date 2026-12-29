@@ -2,7 +2,7 @@ use cosmic_text::{
     FontSystem,
     fontdb::{Database, FaceInfo, ID, Source},
 };
-use gpui_util::collections::FxHashSet;
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use std::path::Path;
 
 /// The installed fonts, kept out of cosmic-text's database until a family is asked for by name or
@@ -12,6 +12,9 @@ pub(crate) struct SystemFonts {
     pub(crate) catalog: Database,
     activated: FxHashSet<ID>,
     looked_up: FxHashSet<char>,
+    /// The family fontconfig prefers for the characters a set of fonts has. Its order depends on
+    /// a character only through that set, and sorting the fonts takes about a millisecond.
+    families: FxHashMap<fontconfig::Coverage, Option<String>>,
 }
 
 impl SystemFonts {
@@ -23,6 +26,7 @@ impl SystemFonts {
             catalog,
             activated: FxHashSet::default(),
             looked_up: FxHashSet::default(),
+            families: FxHashMap::default(),
         };
         (font_system, fonts)
     }
@@ -50,22 +54,38 @@ impl SystemFonts {
             if ch.is_ascii() || !self.looked_up.insert(ch) || loaded_has(ch) {
                 continue;
             }
-            let mut family = None;
-            fontconfig::fonts_with(ch, |path, index| {
-                // fontdb files a font reached through a symlink under the link's target
-                let face = face_at(&self.catalog, path, index).or_else(|| {
-                    let target = std::fs::canonicalize(path).ok()?;
-                    face_at(&self.catalog, &target, index)
-                });
-                family = face
-                    .and_then(|face| face.families.first())
-                    .map(|f| f.0.clone());
-                family.is_some()
-            });
+            let Some(coverage) = fontconfig::coverage(ch) else {
+                continue;
+            };
+            let family = match self.families.get(&coverage) {
+                Some(family) => family.clone(),
+                None => {
+                    let family = self.preferred_family(ch);
+                    self.families.insert(coverage, family.clone());
+                    family
+                }
+            };
             if let Some(family) = family {
                 self.activate_family(&family, font_system);
             }
         }
+    }
+
+    /// The family of the first installed font with `ch` in fontconfig's order of preference.
+    fn preferred_family(&self, ch: char) -> Option<String> {
+        let mut family = None;
+        fontconfig::fonts_with(ch, |path, index| {
+            // fontdb files a font reached through a symlink under the link's target
+            let face = face_at(&self.catalog, path, index).or_else(|| {
+                let target = std::fs::canonicalize(path).ok()?;
+                face_at(&self.catalog, &target, index)
+            });
+            family = face
+                .and_then(|face| face.families.first())
+                .map(|f| f.0.clone());
+            family.is_some()
+        });
+        family
     }
 }
 
@@ -79,6 +99,42 @@ fn face_at<'a>(catalog: &'a Database, path: &Path, index: u32) -> Option<&'a Fac
 mod fontconfig {
     use fontconfig_sys::{self as fc, constants::*};
     use std::{ffi::CStr, os::unix::ffi::OsStrExt as _, path::Path, ptr};
+
+    /// Which of the installed fonts have a character, one bit for each.
+    pub(super) type Coverage = Vec<u64>;
+
+    /// The fonts that have `ch`, or `None` when there are none.
+    pub(super) fn coverage(ch: char) -> Option<Coverage> {
+        let mut coverage = Coverage::new();
+        let mut position = 0;
+        // SAFETY: the reference keeps the configuration alive, which owns both font sets and
+        // everything read from them. A null set is skipped.
+        unsafe {
+            let config = fc::FcConfigReference(ptr::null_mut());
+            for kind in [fc::FcSetSystem, fc::FcSetApplication] {
+                let set = fc::FcConfigGetFonts(config, kind);
+                if set.is_null() {
+                    continue;
+                }
+                for i in 0..usize::try_from((*set).nfont).unwrap_or(0) {
+                    if position % 64 == 0 {
+                        coverage.push(0);
+                    }
+                    let font = *(*set).fonts.add(i);
+                    let mut charset = ptr::null_mut();
+                    if fc::FcPatternGetCharSet(font, FC_CHARSET.as_ptr(), 0, &mut charset)
+                        == fc::FcResultMatch
+                        && fc::FcCharSetHasChar(charset, ch as u32) != 0
+                    {
+                        coverage[position / 64] |= 1 << (position % 64);
+                    }
+                    position += 1;
+                }
+            }
+            fc::FcConfigDestroy(config);
+        }
+        coverage.iter().any(|word| *word != 0).then_some(coverage)
+    }
 
     /// Calls `pick` with the file and face index of each installed font that has `ch`, in
     /// fontconfig's order of preference, until it returns true.
@@ -123,5 +179,38 @@ mod fontconfig {
 
 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 mod fontconfig {
+    pub(super) type Coverage = Vec<u64>;
+
+    pub(super) fn coverage(_: char) -> Option<Coverage> {
+        None
+    }
+
     pub(super) fn fonts_with(_: char, _: impl FnMut(&std::path::Path, u32) -> bool) {}
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn characters_in_the_same_fonts_share_one_font_sort() {
+        let (mut font_system, mut fonts) = SystemFonts::split();
+        let characters = (0x100..0x600).chain(0x4E00..0x5000);
+        let text: String = characters.filter_map(char::from_u32).collect();
+        fonts.cover(&text, &mut font_system, |_| false);
+
+        let covered: Vec<_> = text
+            .chars()
+            .filter_map(|ch| Some((ch, fontconfig::coverage(ch)?)))
+            .collect();
+        let sets: FxHashSet<_> = covered.iter().map(|(_, coverage)| coverage).collect();
+        assert_eq!(fonts.families.len(), sets.len());
+        for (ch, coverage) in covered.iter().step_by(7) {
+            assert_eq!(
+                fonts.families[coverage],
+                fonts.preferred_family(*ch),
+                "{ch}"
+            );
+        }
+    }
 }
