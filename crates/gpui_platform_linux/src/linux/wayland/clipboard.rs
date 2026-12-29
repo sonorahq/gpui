@@ -2,10 +2,11 @@ use std::{
     fs::File,
     io::{ErrorKind, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    time::{Duration, Instant},
 };
 
 use calloop::{LoopHandle, PostAction};
-use filedescriptor::Pipe;
+use filedescriptor::{FileDescriptor, Pipe};
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
@@ -21,6 +22,9 @@ pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
 
 const MAX_IMAGE_READ_ATTEMPTS: usize = 9;
+
+/// How long a paste waits on the main thread for the other program, over every type it offers.
+const PASTE_TIMEOUT: Duration = PIPE_READ_TIMEOUT.saturating_mul(2);
 
 pub(crate) struct Clipboard {
     connection: Connection,
@@ -77,7 +81,23 @@ impl<T: ReceiveData> DataOffer<T> {
         self.mime_types.iter().any(|t| t == mime_type)
     }
 
-    fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
+    /// Reads the offer as text, or else as an image, and gives up at `deadline`.
+    fn read(
+        &self,
+        connection: &Connection,
+        preferences: &ClipboardImagePreferences,
+        deadline: Instant,
+    ) -> Option<ClipboardItem> {
+        self.read_text(connection, deadline)
+            .or_else(|| self.read_image(connection, preferences, deadline))
+    }
+
+    fn read_bytes(
+        &self,
+        connection: &Connection,
+        mime_type: &str,
+        deadline: Instant,
+    ) -> Option<Vec<u8>> {
         let pipe = Pipe::new().ok()?;
         self.inner.receive_data(mime_type.to_string(), unsafe {
             // SAFETY: The write end stays open through the receive request.
@@ -88,7 +108,9 @@ impl<T: ReceiveData> DataOffer<T> {
 
         connection.flush().ok()?;
 
-        match read_fd_with_timeout(fd, PIPE_READ_TIMEOUT) {
+        // The read takes up to twice its timeout.
+        let timeout = deadline.saturating_duration_since(Instant::now()) / 2;
+        match read_fd_with_timeout(fd, timeout.min(PIPE_READ_TIMEOUT)) {
             Ok(bytes) => Some(bytes),
             Err(err) => {
                 log::error!("error reading clipboard pipe: {err:?}");
@@ -97,13 +119,13 @@ impl<T: ReceiveData> DataOffer<T> {
         }
     }
 
-    fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
+    fn read_text(&self, connection: &Connection, deadline: Instant) -> Option<ClipboardItem> {
         let mime_type = self.mime_types.iter().find(|&mime_type| {
             ALLOWED_TEXT_MIME_TYPES
                 .iter()
                 .any(|&allowed| allowed == mime_type)
         })?;
-        let bytes = self.read_bytes(connection, mime_type)?;
+        let bytes = self.read_bytes(connection, mime_type, deadline)?;
         let text_content = match String::from_utf8(bytes) {
             Ok(content) => content,
             Err(e) => {
@@ -123,6 +145,7 @@ impl<T: ReceiveData> DataOffer<T> {
         &self,
         connection: &Connection,
         preferences: &ClipboardImagePreferences,
+        deadline: Instant,
     ) -> Option<ClipboardItem> {
         let mut candidates = self
             .mime_types
@@ -135,7 +158,7 @@ impl<T: ReceiveData> DataOffer<T> {
             .take(MAX_IMAGE_READ_ATTEMPTS)
             .find_map(|(format, mime)| {
                 let bytes = self
-                    .read_bytes(connection, mime)
+                    .read_bytes(connection, mime, deadline)
                     .filter(|bytes| !bytes.is_empty())?;
                 Some(Image::from_bytes(format, bytes).into())
             })
@@ -239,9 +262,8 @@ impl Clipboard {
             return self.contents.clone();
         }
 
-        let item = offer
-            .read_text(&self.connection)
-            .or_else(|| offer.read_image(&self.connection, preferences))?;
+        let deadline = Instant::now() + PASTE_TIMEOUT;
+        let item = offer.read(&self.connection, preferences, deadline)?;
 
         self.cached_read = Some(item.clone());
         Some(item)
@@ -260,15 +282,22 @@ impl Clipboard {
             return self.primary_contents.clone();
         }
 
-        let item = offer
-            .read_text(&self.connection)
-            .or_else(|| offer.read_image(&self.connection, preferences))?;
+        let deadline = Instant::now() + PASTE_TIMEOUT;
+        let item = offer.read(&self.connection, preferences, deadline)?;
 
         self.cached_primary_read = Some(item.clone());
         Some(item)
     }
 
+    /// Writes `bytes` to `fd` from the event loop, as fast as the other program reads them.
     pub(super) fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
+        // The other program made the pipe, and a blocking write would wait for it to read. The
+        // flag belongs to the pipe, so setting it on a duplicate is enough.
+        if let Err(err) = FileDescriptor::dup(&fd).and_then(|mut pipe| pipe.set_non_blocking(true))
+        {
+            log::error!("error preparing clipboard pipe: {err:?}");
+            return;
+        }
         let mut written = 0;
         self.loop_handle
             .insert_source(
@@ -301,7 +330,13 @@ impl Clipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixStream;
+    use std::{
+        cell::RefCell,
+        os::{
+            fd::{FromRawFd as _, IntoRawFd as _},
+            unix::net::UnixStream,
+        },
+    };
 
     #[test]
     fn an_image_is_offered_in_its_own_format_and_text_as_text() {
@@ -334,8 +369,54 @@ mod tests {
         let jxl = ImageFormat::from_mime_type("image/jxl").unwrap();
         let preferences = ClipboardImagePreferences::new(&[jxl]);
         assert_eq!(
-            offer.read_image(&connection, &preferences),
+            offer.read_image(&connection, &preferences, Instant::now() + PASTE_TIMEOUT),
             Some(Image::from_bytes(ImageFormat::PNG, b"png".to_vec()).into())
         );
+    }
+
+    #[test]
+    fn a_silent_program_is_given_up_on_once_for_all_it_offers() {
+        /// Keeps every pipe it is given open and never writes.
+        #[derive(Default)]
+        struct Silent(RefCell<Vec<OwnedFd>>);
+
+        impl ReceiveData for Silent {
+            fn receive_data(&self, _: String, fd: BorrowedFd<'_>) {
+                self.0.borrow_mut().push(fd.try_clone_to_owned().unwrap());
+            }
+        }
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut offer = DataOffer::new(Silent::default());
+        for mime_type in ["UTF8_STRING", "image/png", "image/jpeg", "image/webp"] {
+            offer.add_mime_type(mime_type.into());
+        }
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(400);
+        let preferences = ClipboardImagePreferences::new(&[]);
+        assert_eq!(offer.read(&connection, &preferences, deadline), None);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(offer.inner.0.borrow().len(), 4);
+    }
+
+    #[test]
+    fn a_reader_that_stalls_does_not_hold_the_event_loop() {
+        let pipe = Pipe::new().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (client, _server) = UnixStream::pair().unwrap();
+            let connection = Connection::from_socket(client).unwrap();
+            let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+            let clipboard = Clipboard::new(connection, event_loop.handle());
+            // SAFETY: The write end is handed over and nothing else closes it.
+            let write = unsafe { OwnedFd::from_raw_fd(pipe.write.into_raw_fd()) };
+            clipboard.send_bytes(write, vec![0; 1024 * 1024]);
+            event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+            done.send(()).unwrap();
+        });
+        let returned = finished.recv_timeout(Duration::from_secs(5));
+        drop(pipe.read);
+        returned.expect("the event loop waited for the reader");
     }
 }
