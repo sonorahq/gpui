@@ -634,6 +634,15 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Lets a layer scaled by [`Self::layer_scale`] draw on past the window's right and bottom
+    /// edges, so a backdrop blur near them reads the layer's content rather than what lies under
+    /// it. A layer that shrinks away from an edge then shows a little of that content inside the
+    /// window, without rounded corners, so this suits a page and not a floating panel.
+    fn layer_scale_past_edges(mut self) -> Self {
+        self.style().filter.get_or_insert_default().scale_past_edges = true;
+        self
+    }
+
     /// Fades this element and its subtree as one composited image, where [`Self::opacity`] fades
     /// each primitive on its own, so overlapping children do not show through each other.
     ///

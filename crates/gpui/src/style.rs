@@ -498,6 +498,9 @@ pub struct LayerFilter {
     /// `(0, 0)` is its top left corner, `(1, 1)` its bottom right. Defaults to
     /// the centre.
     pub scale_origin: Option<Point<f32>>,
+    /// Let a scaled layer draw on past the window's right and bottom edges, for the backdrops
+    /// that blur what lies there. A layer that is not scaled always does.
+    pub scale_past_edges: bool,
     /// Clip the layer to the element's bounds and its rounded corners. An element without
     /// rounded corners paints as it would without the layer.
     pub clip_corners: bool,
