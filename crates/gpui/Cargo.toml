@@ -23,7 +23,7 @@ workspace = true
 [features]
 default = ["font-kit", "wayland", "x11", "image"]
 image = [
-    "dep:image", "image/bmp", "image/dds", "image/exr", "image/ff",
+    "dep:image", "image/bmp", "image/dds", "image/ff",
     "image/gif", "image/hdr", "image/ico", "image/jpeg", "image/png",
     "image/pnm", "image/qoi", "image/rayon", "image/tga", "image/tiff",
     "image/webp", "resvg/raster-images",
