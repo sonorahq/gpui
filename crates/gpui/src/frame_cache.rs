@@ -1,13 +1,15 @@
-//! What the renderers share to keep what they filtered between frames: keys that spell out what a
-//! part of a frame draws, and the caches of blurred layers and of the blurs under backdrops. Nothing here draws or knows
-//! a graphics API.
+//! What the renderers share to filter less: keys that spell out what a part of a frame draws, the
+//! caches of blurred layers and of the blurs under backdrops, and the stacks of backdrops one
+//! blur serves. Nothing here draws or knows a graphics API.
 
 use gpui::{Bounds, DrawOrder, LayerEffect, ScaledPixels, Scene, TransformationMatrix, point};
 use smallvec::SmallVec;
 
 pub mod backdrops;
+pub mod flat;
 pub mod layer_clips;
 pub mod layers;
+pub mod stacks;
 
 /// Finds the innermost layer that holds each of a run of draw orders that only grow, in one sweep
 /// over the scene's layers, which are sorted by where they open. `Scene::filtered` answers the
