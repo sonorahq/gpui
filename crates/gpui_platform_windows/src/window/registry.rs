@@ -5,11 +5,12 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use gpui::{FrameRequestSource, PlatformFrameSignal};
 use gpui_util::ResultExt;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
@@ -19,9 +20,16 @@ use windows::Win32::{
 };
 
 use crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
-use crate::vsync_worker::VsyncWorker;
-use crate::window::{WindowsWindowInner, is_cloaked, is_shown_and_not_minimized};
+use crate::vsync_worker::{Pace, VsyncWorker};
+use crate::window::{WindowsWindowInner, cover, is_cloaked, is_shown_and_not_minimized};
 use crate::wrapper::SafeHwnd;
+
+/// How long a window that draws can stay covered before it is noticed.
+const COVER_CHECK_WHILE_DRAWING: Duration = Duration::from_millis(250);
+
+/// The least time between two looks at a covered window while another one keeps the worker at the
+/// pace of the display.
+const UNCOVER_CHECK_AT_VSYNC: Duration = Duration::from_millis(10);
 
 /// Keeps UI and vsync entries in registration order. Only the UI thread
 /// can resolve a registered HWND to its Rust window.
@@ -37,6 +45,7 @@ impl WindowRegistry {
             vsync: Arc::new(VsyncWindows {
                 windows: RwLock::default(),
                 validation_number,
+                find_covered: !cfg!(test),
             }),
         })
     }
@@ -55,6 +64,8 @@ impl WindowRegistry {
             frame_signal: window.state.frame_signal.clone(),
             frame_requested: window.state.frame_requested.clone(),
             presentable: AtomicBool::new(false),
+            covered: window.state.covered.clone(),
+            cover_checked: Mutex::new(None),
         });
         Ok(())
     }
@@ -170,6 +181,21 @@ fn thread_windows() -> Option<Vec<HWND>> {
 pub(crate) struct VsyncWindows {
     windows: RwLock<SmallVec<[VsyncWindow; 4]>>,
     validation_number: usize,
+    /// Off in tests, which show windows without raising them above the windows of the desktop
+    /// they run on.
+    find_covered: bool,
+}
+
+/// What there is to see of a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    /// Nothing, since it is not shown or is minimized. A window message tells when that ends.
+    Hidden,
+    /// Nothing, since the compositor keeps it off the screen, as on another virtual desktop.
+    Cloaked,
+    /// Nothing, since opaque windows lie over all of it.
+    Covered,
+    Visible,
 }
 
 struct VsyncWindow {
@@ -177,6 +203,45 @@ struct VsyncWindow {
     frame_signal: Arc<PlatformFrameSignal>,
     frame_requested: Arc<AtomicBool>,
     presentable: AtomicBool,
+    covered: Arc<AtomicBool>,
+    /// When the window was last checked for being covered.
+    cover_checked: Mutex<Option<Instant>>,
+}
+
+impl VsyncWindow {
+    /// What there is to see of the window now. Windows above it are ignored unless `find_covered`.
+    fn look(&self, find_covered: bool) -> Seen {
+        let hwnd = self.handle.as_raw();
+        let seen = if !is_shown_and_not_minimized(hwnd) {
+            Seen::Hidden
+        } else if is_cloaked(hwnd) {
+            Seen::Cloaked
+        } else if find_covered && self.check_covered() {
+            Seen::Covered
+        } else {
+            Seen::Visible
+        };
+        self.covered.store(seen == Seen::Covered, Ordering::Relaxed);
+        seen
+    }
+
+    /// Whether other windows hide all of this one, which is shown. The windows above it are only
+    /// looked at while it wants a frame, and not again until some time has passed, which is
+    /// shorter for a covered window so it draws again soon after it is uncovered.
+    fn check_covered(&self) -> bool {
+        let covered = self.covered.load(Ordering::Relaxed);
+        let interval = match covered {
+            true => UNCOVER_CHECK_AT_VSYNC,
+            false => COVER_CHECK_WHILE_DRAWING,
+        };
+        let mut checked = self.cover_checked.lock();
+        let recent = checked.is_some_and(|at| at.elapsed() < interval);
+        if recent || (!covered && !self.frame_requested.load(Ordering::Relaxed)) {
+            return covered;
+        }
+        *checked = Some(Instant::now());
+        cover::is_covered(self.handle.as_raw())
+    }
 }
 
 impl VsyncWindows {
@@ -189,15 +254,16 @@ impl VsyncWindows {
     }
 
     /// Invalidate each presentable window that requested a frame or just
-    /// became presentable. Return whether any window needs the compositor
-    /// clock: an invalidated window may request another frame, and a visible,
-    /// cloaked window can uncloak without a window message.
+    /// became presentable. Return when to scan again: with the display after an
+    /// invalidated window, which may request another frame, and soon while a
+    /// window is cloaked or covered, since either can end without a window
+    /// message.
     pub(crate) fn request_frames(
         &self,
         worker: &VsyncWorker,
         signal_at: Option<gpui_scheduler::Instant>,
         signal_source: FrameRequestSource,
-    ) -> bool {
+    ) -> Pace {
         self.request_frames_with(worker, signal_at, signal_source, |hwnd| {
             // SAFETY: The HWND remains registered and invalidation does not force synchronous paint.
             unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE) }.ok()
@@ -210,17 +276,18 @@ impl VsyncWindows {
         signal_at: Option<gpui_scheduler::Instant>,
         signal_source: FrameRequestSource,
         mut invalidate: impl FnMut(HWND) -> windows_core::Result<()>,
-    ) -> bool {
+    ) -> Pace {
         let windows = self.windows.read();
         // A new graphics session may have registered windows while we waited.
         if worker.is_stopped() {
-            return false;
+            return Pace::Idle;
         }
         let mut needs_vsync = false;
+        let mut unseen = false;
         for window in windows.iter() {
             let hwnd = window.handle.as_raw();
-            let shown = is_shown_and_not_minimized(hwnd);
-            let presentable = shown && !is_cloaked(hwnd);
+            let seen = window.look(self.find_covered);
+            let presentable = seen == Seen::Visible;
             let was_presentable = window.presentable.swap(presentable, Ordering::Relaxed);
             if was_presentable != presentable {
                 // SAFETY: The read lock keeps the HWND registered. The message carries no pointers.
@@ -235,7 +302,9 @@ impl VsyncWindows {
                 .log_err();
             }
             if !presentable {
-                needs_vsync |= shown;
+                // Whether the window waits for a frame says nothing here, since an app that is told
+                // its window cannot be seen may stop asking for any.
+                unseen |= matches!(seen, Seen::Cloaked | Seen::Covered);
                 window.frame_signal.take();
                 continue;
             }
@@ -254,6 +323,10 @@ impl VsyncWindows {
                 window.frame_requested.store(true, Ordering::Release);
             }
         }
-        needs_vsync
+        match (needs_vsync, unseen) {
+            (true, _) => Pace::Vsync,
+            (false, true) => Pace::Unseen,
+            (false, false) => Pace::Idle,
+        }
     }
 }
