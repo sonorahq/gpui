@@ -100,6 +100,10 @@ pub struct D3D11Renderer {
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
 
+    /// Whether the window still shows the swap chain before the current one, which is handed over
+    /// with the first frame it holds, however many frames fail until then.
+    unattached: bool,
+
     /// When the frame being drawn started, which stamps every offscreen target it touches.
     frame_time: Instant,
     /// Declared last because dropping it flushes the context, which has to happen
@@ -531,6 +535,7 @@ impl D3D11Renderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            unattached: false,
             frame_time: Instant::now(),
         })
     }
@@ -1640,6 +1645,7 @@ impl D3D11Renderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
+        self.unattached = false;
         self.skip_draws = true;
         Ok(())
     }
@@ -1655,12 +1661,11 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
-        let replaced =
-            self.match_opacity(background_appearance == WindowBackgroundAppearance::Opaque)?;
+        self.match_opacity(background_appearance == WindowBackgroundAppearance::Opaque)?;
         self.render(scene, clear_color(background_appearance))?;
         let presented = self.present();
         // The window keeps showing the old swap chain until the new one holds a frame.
-        if replaced
+        if self.unattached
             && let Some(composition) = &self.direct_composition
             && let Some(swap_chain) = self
                 .resources
@@ -1668,25 +1673,25 @@ impl D3D11Renderer {
                 .and_then(|resources| resources.swap_chain.as_ref())
         {
             composition.set_swap_chain(swap_chain)?;
+            self.unattached = false;
         }
         self.release_targets_idle_at(self.frame_time);
         presented
     }
 
     /// Replaces the swap chain when the window starts or stops being see-through, since a swap
-    /// chain keeps its alpha mode for life. Returns whether it did, and then the new one still has
-    /// to be handed to DirectComposition.
-    fn match_opacity(&mut self, opaque: bool) -> Result<bool> {
+    /// chain keeps its alpha mode for life. The new one is `unattached` until it holds a frame.
+    fn match_opacity(&mut self, opaque: bool) -> Result<()> {
         let RenderTargetKind::Window {
             hwnd,
             disable_direct_composition: false,
             opaque: was_opaque,
         } = self.target
         else {
-            return Ok(false);
+            return Ok(());
         };
         if was_opaque == opaque {
-            return Ok(false);
+            return Ok(());
         }
         let target = RenderTargetKind::Window {
             hwnd,
@@ -1704,7 +1709,8 @@ impl D3D11Renderer {
         }
         self.resources = Some(resources);
         self.target = target;
-        Ok(true)
+        self.unattached = true;
+        Ok(())
     }
 
     /// Clear the render target to `clear_color` and encode every
