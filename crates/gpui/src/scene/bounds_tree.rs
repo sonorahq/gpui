@@ -864,6 +864,25 @@ impl BoundsTree {
         ordering
     }
 
+    /// Inserts bounds that hold `depth` orderings of their own, as [`BoundsTree::insert`] does
+    /// for one, and returns the lowest. `max_kind` is drawn last in the highest of them, and
+    /// `max_shared_kind` is what the lowest may share the ordering of.
+    pub(super) fn insert_run(
+        &mut self,
+        new_bounds: Bounds<ScaledPixels>,
+        depth: u32,
+        max_kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+    ) -> u32 {
+        let new_bounds = NodeBounds::from_bounds(&new_bounds);
+        let covered = self.find_max_key(&new_bounds).map(|(key, _)| key);
+        let lowest = self
+            .layers
+            .lifted_run(self.ordering_over(covered, max_shared_kind), depth);
+        self.store(new_bounds, Key::new(lowest + depth - 1, max_kind));
+        lowest
+    }
+
     /// Stores bounds under `key`, keeping the highest key and the scene's extent current.
     fn store(&mut self, new_bounds: NodeBounds, key: Key) {
         let is_new_max = match &self.max_leaf {

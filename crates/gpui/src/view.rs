@@ -519,9 +519,12 @@ fn request_layout_view(
                 (layout_id, None)
             }
             _ => {
-                let mut element = render(window, cx);
-                let layout_id = element.request_layout(window, cx);
-                (layout_id, Some(element))
+                let changed = !window.only_scrolled();
+                window.drawing_asked(entity_id, changed, |window| {
+                    let mut element = render(window, cx);
+                    let layout_id = element.request_layout(window, cx);
+                    (layout_id, Some(element))
+                })
             }
         }
     })

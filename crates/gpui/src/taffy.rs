@@ -4000,6 +4000,45 @@ mod tests {
     }
 
     #[crate::test]
+    fn a_view_settling_onto_the_grid_does_not_notify_its_observers(cx: &mut TestAppContext) {
+        let at = Rc::new(Cell::new((10.0, 20.0, true)));
+        let window = cx.open_window(size(px(800.), px(600.)), {
+            let at = at.clone();
+            move |_, _| Slide { at }
+        });
+        let handle = AnyWindowHandle::from(window);
+        let notified = Rc::new(Cell::new(0));
+        let slide = window.root(cx).expect("the window has a root");
+        let _observer = cx.update(|cx| {
+            let notified = notified.clone();
+            cx.observe(&slide, move |_, _| notified.set(notified.get() + 1))
+        });
+        let tick = |cx: &mut TestAppContext| {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.platform()
+                .expect_window(handle)
+                .simulate_scheduled_frame();
+            cx.executor().run_until_parked();
+            cx.update_window(handle, |_, window, _| {
+                window.rendered_frame.debug_bounds["moving"].left().0
+            })
+            .expect("the window is open")
+        };
+
+        tick(cx);
+        at.set((10.35, 20.35, true));
+        assert!((tick(cx) - 10.35).abs() < 1e-4);
+        at.set((10.35, 20.35, false));
+        // This is the last frame the animation asked for.
+        tick(cx);
+        notified.set(0);
+
+        let frames = (1..120).find(|_| tick(cx) == 10.5);
+        assert!(frames.is_some(), "it draws on until it lands");
+        assert_eq!(notified.get(), 0);
+    }
+
+    #[crate::test]
     fn window_idles_after_gliding_edges_land_at_any_refresh_rate(cx: &mut TestAppContext) {
         for hz in REFRESH_RATES_HZ {
             let dt = frame_duration(hz);

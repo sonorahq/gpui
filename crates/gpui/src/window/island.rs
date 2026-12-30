@@ -382,6 +382,7 @@ impl Window {
         let contained = !nodes.is_empty() && nodes.iter().all(|&node| self.islands.stand_at(node));
         if contained {
             self.dirty_views.insert(view);
+            self.asked_views.insert(view);
         }
         contained
     }

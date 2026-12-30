@@ -8,7 +8,11 @@ use super::{
     frame_records::{FrameRecordId, FrameRecords},
     *,
 };
-use crate::{Primitive, scene::shift::Shift};
+use crate::{
+    Primitive,
+    scene::{run::Run, shift::Shift},
+};
+use std::cell::OnceCell;
 
 /// Where a record inside a movable view stands.
 pub(super) struct Placed {
@@ -21,6 +25,9 @@ pub(super) struct Placed {
     clip: ContentMask<Pixels>,
     shift: Shift,
     carried: Option<Carried>,
+    /// The drawing order inside the record, worked out the first time it is painted moved, or
+    /// `None` when it has to be painted piece by piece.
+    run: OnceCell<Option<Run>>,
 }
 
 /// What a move has to know of what a record drew, worked out by the first move.
@@ -75,6 +82,9 @@ impl WindowEdges {
             })
     }
 }
+
+/// How long no scroll event may arrive before a scroll counts as at rest.
+const SCROLL_REST: Duration = Duration::from_millis(100);
 
 /// The mask a movable view draws under, which cuts nothing.
 const UNCLIPPED: ContentMask<Pixels> = ContentMask {
@@ -246,6 +256,19 @@ impl FrameRecords {
         self.placed.get(id).map(|placed| &placed.shift)
     }
 
+    /// The [`Run`] of a record that stands somewhere other than where it painted `operations`.
+    pub(super) fn moved_run<C>(
+        &self,
+        id: FrameRecordId,
+        operations: &[PaintOperation<C>],
+    ) -> Option<&Run> {
+        let placed = self.placed.get(id)?;
+        if placed.shift.device == Point::default() {
+            return None;
+        }
+        placed.run.get_or_init(|| Run::of(operations)).as_ref()
+    }
+
     pub(super) fn is_moved(&self, id: FrameRecordId) -> bool {
         self.shift(id)
             .is_some_and(|shift| shift.logical != Point::default())
@@ -365,6 +388,7 @@ impl Window {
                 clip,
                 shift,
                 carried: None,
+                run: OnceCell::new(),
             },
         );
     }
@@ -471,6 +495,53 @@ impl Window {
             .moved_views_at(self.mouse_position);
         for view in views {
             cx.notify(view);
+        }
+    }
+
+    /// [`Self::notify_moved_views`] once the scroll under way has rested for [`SCROLL_REST`]. The
+    /// frame a scroll event asks for moves the views on again, so rendering them for each event
+    /// would only be undone.
+    pub(super) fn notify_moved_views_at_rest(&mut self, cx: &mut App) {
+        let waiting = self
+            .scrolled_at
+            .replace(cx.background_executor().now())
+            .is_some();
+        if waiting {
+            return;
+        }
+        let handle = self.handle;
+        cx.spawn(async move |cx| {
+            let mut wait = SCROLL_REST;
+            while !wait.is_zero() {
+                cx.background_executor().timer(wait).await;
+                let Ok(left) = handle.update(cx, |_, window, cx| {
+                    let now = cx.background_executor().now();
+                    let left = window.scrolled_at.map_or(Duration::ZERO, |at| {
+                        SCROLL_REST.saturating_sub(now.saturating_duration_since(at))
+                    });
+                    if left.is_zero() {
+                        window.scrolled_at = None;
+                        window.notify_moved_views(cx);
+                    }
+                    left
+                }) else {
+                    return;
+                };
+                wait = left;
+            }
+        })
+        .detach();
+    }
+
+    /// Renders the moved views under the pointer that still wait for a scroll to rest, so a press
+    /// in the middle of one reaches listeners that know where they stand.
+    pub(super) fn settle_moved_views(&mut self, cx: &mut App) {
+        if self.scrolled_at.is_none() {
+            return;
+        }
+        self.notify_moved_views(cx);
+        if self.invalidator.is_dirty() {
+            self.draw(cx).clear(cx);
         }
     }
 

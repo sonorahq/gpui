@@ -215,15 +215,22 @@ impl Window {
 
     /// Whatever an animation left off the grid draws again until it lands on the grid, so it
     /// settles right after rather than whenever the window next draws. Those frames are not
-    /// motion, so what they move as it lands does not glide again.
+    /// motion, so what they move as it lands does not glide again. The observers of
+    /// the views are not notified, since nothing in the views changed.
     pub(super) fn settle_motion(&mut self) {
         let unsettled: Vec<EntityId> = self.snapping.unsettled_views.drain().collect();
         for view in unsettled {
-            self.on_next_frame(move |_, cx| cx.notify(view));
+            self.on_next_frame(move |window, _| window.draw_again(view));
         }
         if mem::take(&mut self.snapping.unsettled_window) {
             self.on_next_frame(|window, _| window.refresh());
         }
+    }
+
+    /// Draws `view` again on the next frame without notifying its observers.
+    fn draw_again(&mut self, view: EntityId) {
+        self.invalidator.insert_view(view);
+        self.dirty_window();
     }
 
     pub(super) fn note_animation_frame(&self) {
