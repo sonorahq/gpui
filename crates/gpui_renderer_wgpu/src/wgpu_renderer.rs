@@ -1,4 +1,5 @@
 use crate::backdrop_cache::{self, BackdropCache, KeyScratch};
+use crate::hidden::{self, Covered};
 use crate::layer_cache::{self, Group, LayerCache, Plan};
 #[cfg(not(target_family = "wasm"))]
 use crate::present_thread::PresentThread;
@@ -981,6 +982,11 @@ struct WgpuRendererCore {
     backdrop_scratch: KeyScratch,
     /// The batches of the frame being recorded, kept between frames for their allocation.
     batches: Vec<PrimitiveBatch>,
+    /// The large quads of the frame being recorded that others cover, kept for its allocation.
+    covered: Vec<Covered>,
+    /// Draws every quad whole, so tests can compare frames that leave hidden parts out.
+    #[cfg(test)]
+    uncut: bool,
     /// Blurs every run of backdrops on its own, so tests can compare stacked ones.
     #[cfg(test)]
     unstacked: bool,
@@ -3287,6 +3293,9 @@ impl WgpuRendererCore {
             backdrop_key: Vec::new(),
             backdrop_scratch: KeyScratch::default(),
             batches: Vec::new(),
+            covered: Vec::new(),
+            #[cfg(test)]
+            uncut: false,
             #[cfg(test)]
             unstacked: false,
         }
@@ -3447,6 +3456,12 @@ impl WgpuRendererCore {
         batches.clear();
         batches.extend(scene.batches());
         self.prepare_texture_bind_groups(&batches);
+        let mut covered = std::mem::take(&mut self.covered);
+        hidden::find(scene, &batches, self.frame_size, &mut covered);
+        #[cfg(test)]
+        if self.uncut {
+            covered.clear();
+        }
         let mut groups = std::mem::take(&mut self.layer_groups);
         let mut plans = std::mem::take(&mut self.layer_plans);
         plans.clear();
@@ -3935,6 +3950,17 @@ impl WgpuRendererCore {
                             }
                             _ => {}
                         }
+                        if let PrimitiveBatch::Quads(range) = &batch
+                            && stack.is_empty()
+                        {
+                            self.draw_uncovered(
+                                &instance_bindings.quads,
+                                range.clone(),
+                                &covered,
+                                &mut pass,
+                            );
+                            continue;
+                        }
                         self.draw_batch(
                             batch,
                             &instance_bindings,
@@ -4066,6 +4092,7 @@ impl WgpuRendererCore {
         self.layer_groups = groups;
         self.layer_plans = plans;
         self.batches = batches;
+        self.covered = covered;
         self.settle_instance_data(instance_offset, now);
 
         Ok(())
@@ -5433,6 +5460,32 @@ impl WgpuRendererCore {
             0..4,
             instances.first_instance + range.start..instances.first_instance + range.end,
         );
+    }
+
+    /// Draws a run of quads into the frame, the `covered` ones only where they still show.
+    fn draw_uncovered(
+        &self,
+        quads: &InstanceBinding,
+        range: Range<usize>,
+        covered: &[Covered],
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        let pipeline = &self.resources().pipelines.quads;
+        let first = covered.partition_point(|covered| covered.quad < range.start);
+        let mut from = range.start;
+        for Covered { quad, parts } in covered[first..]
+            .iter()
+            .take_while(|covered| covered.quad < range.end)
+        {
+            self.draw_instances(quads, pipeline, instance_range(from..*quad), pass);
+            for [left, top, width, height] in parts {
+                pass.set_scissor_rect(*left, *top, *width, *height);
+                self.draw_instances(quads, pipeline, instance_range(*quad..*quad + 1), pass);
+            }
+            pass.set_scissor_rect(0, 0, self.frame_size.0, self.frame_size.1);
+            from = *quad + 1;
+        }
+        self.draw_instances(quads, pipeline, instance_range(from..range.end), pass);
     }
 
     /// The pipeline of a custom shader, compiled the first time a frame draws it. `None` means
@@ -7515,6 +7568,47 @@ mod tests {
         assert!(veil.runs[0].0 < veil.runs[1].0);
         assert_eq!(StackedBlur::for_sigmas([0.5, 1.25]), None);
         assert_eq!(StackedBlur::for_sigmas([12., 1.]), None);
+    }
+
+    /// Leaving out what opaque quads cover changes no pixel, beside their smoothed corners, their
+    /// edges off the grid and a backdrop that reads what they cover afterwards.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hidden_parts_of_quads_leave_no_trace() -> anyhow::Result<()> {
+        let size = device_size(400, 300);
+        for backdrop in [false, true] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 400., 300., gpui::red()));
+            scene.insert_primitive(solid_quad(0., 30., 400., 270., gpui::blue()));
+            if backdrop {
+                let bounds = solid_quad(0., 100., 400., 60., gpui::red()).bounds;
+                scene.insert_primitive(gpui::Backdrop {
+                    blur: 6.,
+                    opacity: 0.5,
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    saturation: 1.,
+                    ..Default::default()
+                });
+            }
+            let mut page = solid_quad(60.5, 30.25, 339.5, 269.75, gpui::green());
+            page.corner_radii = Corners::all(ScaledPixels(18.));
+            page.corner_smoothing = 1.;
+            scene.insert_primitive(page);
+            scene.insert_primitive(solid_quad(0., 40., 60.5, 260., gpui::white().opacity(0.5)));
+            scene.finish();
+            let mut uncut = WgpuHeadlessRenderer::new()?;
+            uncut.core.uncut = true;
+            let mut cut = WgpuHeadlessRenderer::new()?;
+            let expected = uncut.render_scene_to_image(&scene, size)?;
+            let actual = cut.render_scene_to_image(&scene, size)?;
+            assert!(!cut.core.covered.is_empty(), "the ground is covered");
+            assert!(
+                actual == expected,
+                "backdrop {backdrop}: a hidden part showed"
+            );
+        }
+        Ok(())
     }
 
     /// Runs of backdrops stacked into a band that blurs ever more look as they do when each run

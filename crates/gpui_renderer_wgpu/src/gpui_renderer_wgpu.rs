@@ -3,6 +3,7 @@
 mod backdrop_cache;
 mod colr;
 mod cosmic_text_system;
+mod hidden;
 mod layer_cache;
 #[cfg(not(target_family = "wasm"))]
 mod present_thread;
