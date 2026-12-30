@@ -83,6 +83,9 @@ impl WindowEdges {
     }
 }
 
+/// How long no scroll event may arrive before a scroll counts as at rest.
+const SCROLL_REST: Duration = Duration::from_millis(100);
+
 /// The mask a movable view draws under, which cuts nothing.
 const UNCLIPPED: ContentMask<Pixels> = ContentMask {
     bounds: Bounds {
@@ -492,6 +495,53 @@ impl Window {
             .moved_views_at(self.mouse_position);
         for view in views {
             cx.notify(view);
+        }
+    }
+
+    /// [`Self::notify_moved_views`] once the scroll under way has rested for [`SCROLL_REST`]. The
+    /// frame a scroll event asks for moves the views on again, so rendering them for each event
+    /// would only be undone.
+    pub(super) fn notify_moved_views_at_rest(&mut self, cx: &mut App) {
+        let waiting = self
+            .scrolled_at
+            .replace(cx.background_executor().now())
+            .is_some();
+        if waiting {
+            return;
+        }
+        let handle = self.handle;
+        cx.spawn(async move |cx| {
+            let mut wait = SCROLL_REST;
+            while !wait.is_zero() {
+                cx.background_executor().timer(wait).await;
+                let Ok(left) = handle.update(cx, |_, window, cx| {
+                    let now = cx.background_executor().now();
+                    let left = window.scrolled_at.map_or(Duration::ZERO, |at| {
+                        SCROLL_REST.saturating_sub(now.saturating_duration_since(at))
+                    });
+                    if left.is_zero() {
+                        window.scrolled_at = None;
+                        window.notify_moved_views(cx);
+                    }
+                    left
+                }) else {
+                    return;
+                };
+                wait = left;
+            }
+        })
+        .detach();
+    }
+
+    /// Renders the moved views under the pointer that still wait for a scroll to rest, so a press
+    /// in the middle of one reaches listeners that know where they stand.
+    pub(super) fn settle_moved_views(&mut self, cx: &mut App) {
+        if self.scrolled_at.is_none() {
+            return;
+        }
+        self.notify_moved_views(cx);
+        if self.invalidator.is_dirty() {
+            self.draw(cx).clear(cx);
         }
     }
 
