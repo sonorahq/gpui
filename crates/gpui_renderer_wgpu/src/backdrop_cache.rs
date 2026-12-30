@@ -21,14 +21,16 @@ pub(crate) enum Plan {
     Reuse,
 }
 
-/// One kept blur: which part of the kept target holds it and what it was made from.
+/// One kept blur: which part of the frame its run's kept target holds and what it was made from.
 struct Entry {
     /// Everything the blur follows from. An entry is reused only for equal bytes, so a colliding
     /// hash never shows the wrong surface.
     key: Vec<u8>,
+    /// The run of backdrops whose kept target holds the copy.
+    run: usize,
     /// How many times smaller than the frame the kept target is, as a power of two.
     level: usize,
-    /// The texels of the kept target the copy holds: left, top, width and height.
+    /// The texels of the frame at that level the copy holds: left, top, width and height.
     region: [u32; 4],
     /// Whether the frame being recorded reused or recorded the entry.
     used: bool,
@@ -141,6 +143,7 @@ impl BackdropCache {
         };
         let hash = last.hash;
         if let Some(entry) = self.entries.get_mut(&hash)
+            && entry.run == run
             && entry.level == level
             && entry.region == region
             && (last.matches || entry.key == key)
@@ -167,8 +170,8 @@ impl BackdropCache {
         }
     }
 
-    /// Keeps the copy just made of `region` of the kept target `level` for the `run`th run of
-    /// backdrops, dropping every entry the copy wrote over.
+    /// Keeps the copy just made of `region` of blur level `level` in the kept target of the `run`th
+    /// run of backdrops, dropping the entry the copy wrote over.
     pub(crate) fn insert(
         &mut self,
         run: usize,
@@ -180,12 +183,12 @@ impl BackdropCache {
         if let Some(run) = self.runs.get_mut(run) {
             run.matches = run.hash == hash;
         }
-        self.entries
-            .retain(|_, entry| entry.level != level || !overlaps(entry.region, region));
+        self.entries.retain(|_, entry| entry.run != run);
         self.entries.insert(
             hash,
             Entry {
                 key,
+                run,
                 level,
                 region,
                 used: true,
@@ -204,14 +207,22 @@ impl BackdropCache {
         self.entries.retain(|_, entry| entry.used);
     }
 
-    /// Drops every entry, as when the kept targets are released or the frame changes size.
+    /// Drops the entry of the `run`th run of backdrops, whose kept target is being released.
+    pub(crate) fn forget(&mut self, run: usize) {
+        self.entries.retain(|_, entry| entry.run != run);
+        if let Some(run) = self.runs.get_mut(run) {
+            run.matches = false;
+        }
+    }
+
+    /// Drops every entry, as when every kept target is released or the frame changes size.
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.runs.clear();
     }
 }
 
-/// Whether two regions of one target share a texel.
+/// Whether two rectangles share a texel.
 pub(crate) fn overlaps(a: [u32; 4], b: [u32; 4]) -> bool {
     a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
 }

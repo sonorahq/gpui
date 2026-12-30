@@ -276,14 +276,15 @@ pub(crate) fn filter_chain(scene: &Scene, index: usize, chain: &mut SmallVec<[us
     chain.reverse();
 }
 
-/// The span a group composites through: the union of its layers' clips, as `record_frame` grows
+/// The span a group composites through: the union of its layers' `clips`, as `record_frame` grows
 /// it while siblings merge.
-pub(crate) fn group_clip(scene: &Scene, group: &[usize]) -> Bounds<ScaledPixels> {
-    let mut members = group.iter().map(|index| scene.effects[*index]);
-    let first = members.next().map(|layer| layer.destination_clip());
-    members.fold(first.unwrap_or_default(), |span, layer| {
-        span.union(&layer.destination_clip())
-    })
+pub(crate) fn group_clip(clips: &[Bounds<ScaledPixels>], group: &[usize]) -> Bounds<ScaledPixels> {
+    group
+        .iter()
+        .map(|index| clips[*index])
+        .filter(|clip| !clip.is_empty())
+        .reduce(|span, clip| span.union(&clip))
+        .unwrap_or_default()
 }
 
 /// Writes into `key` everything a group's blurred result follows from: the area `blurred` the

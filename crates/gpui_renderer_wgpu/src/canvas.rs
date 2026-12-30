@@ -1,0 +1,344 @@
+//! Offscreen targets that hold only the part of the frame their filters draw and read, and the
+//! passes that draw into them. A shader keeps working in the frame's coordinates: the viewport
+//! places the frame around the target and the globals say where the target starts.
+
+use crate::globals::{Globals, Window};
+use smallvec::SmallVec;
+use std::ops::{Deref, DerefMut};
+
+/// The sides of a target are rounded up to this many texels, so one outlives small changes of
+/// what it holds.
+const STEP: u32 = 64;
+
+/// The most separate places [`pack`] gives to the contents of one target.
+const MOST_PLACES: usize = 6;
+
+/// Texels left free between two places in a target, which a bilinear tap at an edge can touch.
+const GAP: u32 = 2;
+
+/// The area two contents may waste by sharing a place, so a column of rows takes one place.
+const SPARE: u64 = 64 * 1024;
+
+/// A view a pass draws into or samples, and the part of the frame it holds.
+#[derive(Clone)]
+pub(crate) struct Canvas {
+    pub(crate) view: wgpu::TextureView,
+    /// The texel of the frame the view's first texel holds, in the view's own texels.
+    pub(crate) origin: [i32; 2],
+    /// The view's size in texels.
+    pub(crate) size: (u32, u32),
+    /// The size of the whole frame in the view's texels.
+    pub(crate) frame: (u32, u32),
+    /// How many times the frame is halved in the view.
+    pub(crate) level: usize,
+    /// Whether the view holds several parts of the frame, each at a place of its own that the
+    /// draws which use it name.
+    pub(crate) packed: bool,
+}
+
+impl Canvas {
+    /// A view that holds the whole frame at full size.
+    pub(crate) fn whole(view: wgpu::TextureView, frame: (u32, u32)) -> Self {
+        Self {
+            view,
+            origin: [0, 0],
+            size: frame,
+            frame,
+            level: 0,
+            packed: false,
+        }
+    }
+
+    /// The canvas as the contents placed at `origin` in it see it.
+    pub(crate) fn at(&self, origin: [i32; 2]) -> Self {
+        match self.packed {
+            true => Self {
+                origin,
+                ..self.clone()
+            },
+            false => self.clone(),
+        }
+    }
+
+    /// The window of a draw into this canvas that samples `source`.
+    pub(crate) fn sampling(&self, source: &Self) -> Window {
+        Window {
+            origin: self.origin,
+            source_origin: source.origin,
+            source_level: source.level,
+        }
+    }
+
+    /// The window of draws into this canvas that sample no other.
+    pub(crate) fn window(&self) -> Window {
+        Window {
+            origin: self.origin,
+            ..Window::default()
+        }
+    }
+
+    /// Where a texel of the frame lies in the view.
+    pub(crate) fn texel(&self, x: u32, y: u32) -> wgpu::Origin3d {
+        wgpu::Origin3d {
+            x: (x as i32 - self.origin[0]).max(0) as u32,
+            y: (y as i32 - self.origin[1]).max(0) as u32,
+            z: 0,
+        }
+    }
+}
+
+/// A pass into a [`Canvas`]. Its scissors are given in texels of the frame.
+pub(crate) struct CanvasPass<'a> {
+    pass: wgpu::RenderPass<'a>,
+    origin: [i32; 2],
+    size: (u32, u32),
+    frame: (u32, u32),
+    globals: Globals,
+    /// Whether the pass has a viewport of its own rather than the one it began with.
+    placed: bool,
+}
+
+impl<'a> CanvasPass<'a> {
+    /// Takes over a pass that has just begun, with the globals of the canvas's window.
+    pub(crate) fn new(pass: wgpu::RenderPass<'a>, canvas: &Canvas, globals: Globals) -> Self {
+        let mut pass = Self {
+            pass,
+            origin: canvas.origin,
+            size: canvas.size,
+            frame: canvas.frame,
+            globals: globals.clone(),
+            placed: false,
+        };
+        pass.place(canvas.origin, globals);
+        pass
+    }
+
+    /// Moves the draws that follow to another place in the canvas. Scissors set before it stay
+    /// where they were.
+    pub(crate) fn place(&mut self, origin: [i32; 2], globals: Globals) {
+        self.origin = origin;
+        self.placed |= origin != [0, 0] || self.size != self.frame;
+        if self.placed {
+            self.depth_range(0., 1.);
+        }
+        self.globals = globals;
+        self.renderer_globals();
+    }
+
+    /// Lays the frame around the canvas, with depths between `near` and `far`.
+    pub(crate) fn depth_range(&mut self, near: f32, far: f32) {
+        self.pass.set_viewport(
+            -self.origin[0] as f32,
+            -self.origin[1] as f32,
+            self.frame.0 as f32,
+            self.frame.1 as f32,
+            near,
+            far,
+        );
+    }
+
+    pub(crate) fn renderer_globals(&mut self) {
+        self.pass.set_bind_group(0, &self.globals.renderer, &[]);
+    }
+
+    pub(crate) fn shader_globals(&mut self) {
+        self.pass.set_bind_group(0, &self.globals.shader, &[]);
+    }
+
+    /// The window of a draw in this pass that samples `source`.
+    pub(crate) fn sampling(&self, source: &Canvas) -> Window {
+        Window {
+            origin: self.origin,
+            source_origin: source.origin,
+            source_level: source.level,
+        }
+    }
+
+    /// Cuts the draws that follow to a rectangle of the frame: left, top, width and height.
+    pub(crate) fn scissor(&mut self, [left, top, width, height]: [u32; 4]) {
+        let [x, y] = self.origin;
+        let clamp = |at: i64, most: u32| at.clamp(0, i64::from(most)) as u32;
+        let (left, top) = (
+            i64::from(left) - i64::from(x),
+            i64::from(top) - i64::from(y),
+        );
+        let right = clamp(left + i64::from(width), self.size.0);
+        let bottom = clamp(top + i64::from(height), self.size.1);
+        let (left, top) = (clamp(left, self.size.0), clamp(top, self.size.1));
+        self.pass
+            .set_scissor_rect(left, top, right - left, bottom - top);
+    }
+
+    /// Lets the draws that follow cover the whole canvas again.
+    pub(crate) fn unscissor(&mut self) {
+        self.pass.set_scissor_rect(0, 0, self.size.0, self.size.1);
+    }
+}
+
+impl<'a> Deref for CanvasPass<'a> {
+    type Target = wgpu::RenderPass<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.pass
+    }
+}
+
+impl DerefMut for CanvasPass<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.pass
+    }
+}
+
+/// The size of the target that holds a part of the frame as large as `part`.
+pub(crate) fn roomy(part: (u32, u32), frame: (u32, u32)) -> (u32, u32) {
+    (
+        part.0.max(1).next_multiple_of(STEP).min(frame.0.max(1)),
+        part.1.max(1).next_multiple_of(STEP).min(frame.1.max(1)),
+    )
+}
+
+/// Places contents that lie apart in the frame close together in one target. Returns the size
+/// they take and the origin of each, in the order given. Contents that share texels of the frame
+/// share a place, and so do neighbours. `frame` is the size of the frame, which the target never
+/// outgrows.
+pub(crate) fn pack(contents: &[[u32; 4]], frame: (u32, u32)) -> ((u32, u32), Vec<[i32; 2]>) {
+    let area = |part: [u32; 4]| u64::from(part[2]) * u64::from(part[3]);
+    let empty = |part: [u32; 4]| part[2] == 0 || part[3] == 0;
+    let mut places: SmallVec<[[u32; 4]; MOST_PLACES]> = SmallVec::new();
+    for content in contents.iter().copied().filter(|content| !empty(*content)) {
+        let wasted = |place: [u32; 4]| {
+            area(union(place, content)).saturating_sub(area(place) + area(content))
+        };
+        let nearest = (0..places.len()).min_by_key(|index| wasted(places[*index]));
+        match nearest {
+            Some(index) if wasted(places[index]) <= SPARE || places.len() == MOST_PLACES => {
+                places[index] = union(places[index], content);
+            }
+            _ => places.push(content),
+        }
+        // A place that grew can run into another, and a content must lie in one of them.
+        while let Some((one, other)) = touching(&places) {
+            places[one] = union(places[one], places[other]);
+            places.swap_remove(other);
+        }
+    }
+
+    let across = places.iter().fold((0, 0), |(width, height), place| {
+        (width + place[2] + GAP, height.max(place[3]))
+    });
+    let down = places.iter().fold((0, 0), |(width, height), place| {
+        (width.max(place[2]), height + place[3] + GAP)
+    });
+    let pixels = |size: (u32, u32)| u64::from(size.0) * u64::from(size.1);
+    let fits = |size: (u32, u32)| size.0 <= frame.0 && size.1 <= frame.1;
+    let size = [across, down]
+        .into_iter()
+        .filter(|size| fits(*size))
+        .min_by_key(|size| pixels(*size));
+    let Some(size) = size.filter(|size| *size != (0, 0)) else {
+        let whole = match places.is_empty() {
+            true => (1, 1),
+            false => frame,
+        };
+        return (whole, vec![[0, 0]; contents.len()]);
+    };
+    let mut taken = 0;
+    let origins: SmallVec<[[i32; 2]; MOST_PLACES]> = places
+        .iter()
+        .map(|place| {
+            let at = match size == across {
+                true => [taken, 0],
+                false => [0, taken],
+            };
+            taken += GAP
+                + match size == across {
+                    true => place[2],
+                    false => place[3],
+                };
+            [
+                place[0] as i32 - at[0] as i32,
+                place[1] as i32 - at[1] as i32,
+            ]
+        })
+        .collect();
+    let of = |content: &[u32; 4]| {
+        places
+            .iter()
+            .position(|place| union(*place, *content) == *place)
+            .map_or([0, 0], |index| origins[index])
+    };
+    (size, contents.iter().map(of).collect())
+}
+
+/// Two places that share a texel, the lower index first.
+fn touching(places: &[[u32; 4]]) -> Option<(usize, usize)> {
+    (0..places.len()).find_map(|one| {
+        (one + 1..places.len())
+            .find(|other| crate::backdrop_cache::overlaps(places[one], places[*other]))
+            .map(|other| (one, other))
+    })
+}
+
+/// The smallest rectangle that holds both, as left, top, width and height.
+fn union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    let (left, top) = (a[0].min(b[0]), a[1].min(b[1]));
+    let right = (a[0] + a[2]).max(b[0] + b[2]);
+    let bottom = (a[1] + a[3]).max(b[1] + b[3]);
+    [left, top, right - left, bottom - top]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pack;
+    use crate::backdrop_cache::overlaps;
+
+    const FRAME: (u32, u32) = (2656, 1536);
+
+    /// Where each content lands in the target.
+    fn placed(contents: &[[u32; 4]]) -> ((u32, u32), Vec<[u32; 4]>) {
+        let (size, origins) = pack(contents, FRAME);
+        let placed = contents
+            .iter()
+            .zip(origins)
+            .map(|([left, top, width, height], [x, y])| {
+                [
+                    (*left as i32 - x) as u32,
+                    (*top as i32 - y) as u32,
+                    *width,
+                    *height,
+                ]
+            })
+            .collect::<Vec<_>>();
+        for [left, top, width, height] in &placed {
+            assert!(left + width <= size.0 && top + height <= size.1);
+        }
+        (size, placed)
+    }
+
+    #[test]
+    fn far_parts_sit_side_by_side() {
+        let sidebar = [2240, 40, 320, 1400];
+        let bar = [900, 1380, 700, 60];
+        let (size, placed) = placed(&[sidebar, bar]);
+        assert!(!overlaps(placed[0], placed[1]));
+        assert!(size.0 * size.1 < 1100 * 1410, "{size:?} is wasteful");
+    }
+
+    #[test]
+    fn rows_of_a_column_keep_their_places_to_each_other() {
+        let rows: Vec<_> = (0..12).map(|row| [2240, 100 + row * 70, 320, 76]).collect();
+        let (size, placed) = placed(&rows);
+        assert!(size.0 <= 322, "{size:?} is wider than the column");
+        for pair in placed.windows(2) {
+            assert_eq!(pair[1][0], pair[0][0], "rows stay in line");
+            assert_eq!(pair[1][1] - pair[0][1], 70, "rows keep their overlap");
+        }
+    }
+
+    #[test]
+    fn contents_too_large_to_move_keep_the_frame() {
+        let (size, origins) = pack(&[[0, 0, 2656, 1536], [40, 40, 90, 90]], FRAME);
+        assert_eq!((size, origins), (FRAME, vec![[0, 0]; 2]));
+        assert_eq!(pack(&[[0, 0, 0, 0]], FRAME).0, (1, 1));
+    }
+}
