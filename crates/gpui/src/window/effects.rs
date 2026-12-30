@@ -612,7 +612,8 @@ impl Frame {
         for operation in operations {
             match operation {
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive),
-                PaintOperation::AnimatedSprite(sprite, animation) => {
+                PaintOperation::AnimatedSprite(animated) => {
+                    let (sprite, animation) = *animated;
                     self.insert_animated_sprite(sprite, animation)
                 }
                 PaintOperation::StartLayer | PaintOperation::FlatLayer(_) => self.push_layer(),

@@ -49,13 +49,14 @@
 
 use crate::{
     Action, App, DispatchPhase, EntityId, FocusId, KeyBinding, KeyContext, Keymap, Keystroke,
-    ModifiersChangedEvent, Window, action::ActionRegistry,
+    ModifiersChangedEvent, Window, action::ActionRegistry, spares::Spares,
 };
 use gpui_util::collections::FxHashMap;
 use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
     cell::RefCell,
+    mem,
     rc::Rc,
 };
 
@@ -80,6 +81,7 @@ pub(crate) struct DispatchTree {
     pending_updates: Vec<PendingDispatchUpdate>,
     keymap: Rc<RefCell<Keymap>>,
     action_registry: Rc<ActionRegistry>,
+    spare_action_listeners: Spares<DispatchActionListener>,
 }
 
 enum PendingDispatchUpdate {
@@ -291,6 +293,7 @@ impl DispatchTree {
             pending_updates: Vec::new(),
             keymap,
             action_registry,
+            spare_action_listeners: Spares::default(),
         }
     }
 
@@ -415,6 +418,7 @@ impl DispatchTree {
     /// obsolete nodes from the previous frame.
     pub(crate) fn publish(&mut self, root_node: Option<DispatchNodeId>) {
         self.root_node = root_node;
+        self.spare_action_listeners.trim();
         for update in self.pending_updates.drain(..) {
             match update {
                 PendingDispatchUpdate::Focus(focus_id, node_id) => {
@@ -442,12 +446,17 @@ impl DispatchTree {
         }
     }
 
+    /// Frees the buffers kept for the listeners of the next frames.
+    pub(crate) fn compact(&mut self) {
+        self.spare_action_listeners.clear();
+    }
+
     /// Clears paint-phase listeners and key context on `ids` while preserving prepaint
     /// structure (`parent`, `focus_id`, `view_id`) for hidden cached records.
     pub(crate) fn clear_paint_state(&mut self, ids: impl IntoIterator<Item = DispatchNodeId>) {
         for id in ids {
             if let Some(node) = self.nodes.get_mut(id.0) {
-                node.clear_paint_state();
+                node.clear_paint_state(&mut self.spare_action_listeners);
             }
         }
     }
@@ -464,7 +473,7 @@ impl DispatchTree {
             if let Some(view_id) = node.view_id {
                 Self::remove_lookup_entry(&mut self.view_node_ids, &view_id, id);
             }
-            node.clear_paint_state();
+            node.clear_paint_state(&mut self.spare_action_listeners);
             node.focus_id = None;
             node.view_id = None;
             node.parent = None;
@@ -500,12 +509,14 @@ impl DispatchTree {
         action_type: TypeId,
         listener: Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Window, &mut App)>,
     ) {
-        self.active_node()
-            .action_listeners
-            .push(DispatchActionListener {
+        let active_node_id = self.active_node_id().unwrap();
+        self.spare_action_listeners.push(
+            &mut self.nodes[active_node_id.0].action_listeners,
+            DispatchActionListener {
                 action_type,
                 listener,
-            });
+            },
+        );
     }
 
     pub(crate) fn focus_contains(&self, parent: FocusId, child: FocusId) -> bool {
@@ -822,9 +833,9 @@ impl DispatchTree {
 }
 
 impl DispatchNode {
-    fn clear_paint_state(&mut self) {
+    fn clear_paint_state(&mut self, spare_action_listeners: &mut Spares<DispatchActionListener>) {
         self.key_listeners.clear();
-        self.action_listeners.clear();
+        spare_action_listeners.give(mem::take(&mut self.action_listeners));
         self.modifiers_changed_listeners.clear();
         self.context = None;
     }
