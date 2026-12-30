@@ -6678,9 +6678,7 @@ impl Window {
 
         self.rendered_frame
             .records
-            .current()
-            .mouse_listeners
-            .push(AnyMouseListener::Window(Box::new(
+            .push_mouse_listener(AnyMouseListener::Window(Box::new(
                 move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
                     if let Some(event) = event.downcast_ref() {
                         listener(event, phase, window, cx)
@@ -6698,9 +6696,7 @@ impl Window {
         listener.hitbox = Some(hitbox.clone());
         self.rendered_frame
             .records
-            .current()
-            .mouse_listeners
-            .push(AnyMouseListener::Element(listener));
+            .push_mouse_listener(AnyMouseListener::Element(listener));
     }
 
     /// Register a key event listener on this node for the next frame. The type of event
