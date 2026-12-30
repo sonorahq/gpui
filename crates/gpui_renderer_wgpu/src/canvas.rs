@@ -4,7 +4,7 @@
 
 use crate::globals::{Globals, Window};
 use smallvec::SmallVec;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Range};
 
 /// The sides of a target are rounded up to this many texels, so one outlives small changes of
 /// what it holds.
@@ -15,6 +15,9 @@ const MOST_PLACES: usize = 6;
 
 /// Texels left free between two places in a target, which a bilinear tap at an edge can touch.
 const GAP: u32 = 2;
+
+/// The most parts of the frame a pass remembers drawing over before it takes all of it for drawn.
+pub(crate) const MOST_DRAWN: usize = 16;
 
 /// The area two contents may waste by sharing a place, so a column of rows takes one place.
 const SPARE: u64 = 64 * 1024;
@@ -96,11 +99,41 @@ pub(crate) struct CanvasPass<'a> {
     globals: Globals,
     /// Whether the pass has a viewport of its own rather than the one it began with.
     placed: bool,
+    /// The part of the frame draws are cut to, as left, top, width and height.
+    cut: Option<[u32; 4]>,
+    ground: Option<Ground>,
+    /// The parts of the frame drawn over since the pass cleared it, as left, top, width and height.
+    drawn: SmallVec<[[u32; 4]; MOST_DRAWN]>,
+}
+
+/// What a pass cleared its canvas to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Ground {
+    Clear,
+    Black,
+}
+
+impl Ground {
+    /// The ground a pass that begins with `load` draws on. `None` for one that goes on over what
+    /// an earlier pass drew, or clears to a colour nothing here knows.
+    pub(crate) fn of(load: wgpu::LoadOp<wgpu::Color>) -> Option<Self> {
+        match load {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) => Some(Self::Clear),
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK) => Some(Self::Black),
+            _ => None,
+        }
+    }
 }
 
 impl<'a> CanvasPass<'a> {
-    /// Takes over a pass that has just begun, with the globals of the canvas's window.
-    pub(crate) fn new(pass: wgpu::RenderPass<'a>, canvas: &Canvas, globals: Globals) -> Self {
+    /// Takes over a pass that has just begun, with the globals of the canvas's window and the
+    /// ground it cleared the canvas to.
+    pub(crate) fn new(
+        pass: wgpu::RenderPass<'a>,
+        canvas: &Canvas,
+        globals: Globals,
+        ground: Option<Ground>,
+    ) -> Self {
         let mut pass = Self {
             pass,
             origin: canvas.origin,
@@ -108,14 +141,53 @@ impl<'a> CanvasPass<'a> {
             frame: canvas.frame,
             globals: globals.clone(),
             placed: false,
+            cut: None,
+            ground: None,
+            drawn: SmallVec::new(),
         };
         pass.place(canvas.origin, globals);
+        pass.ground = ground;
         pass
     }
 
+    /// Draws with the bindings in hand, over the whole scissor as far as [`Self::bare`] knows.
+    pub(crate) fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
+        self.cover(self.cut);
+        self.pass.draw(vertices, instances);
+    }
+
+    /// Draws as [`Self::draw`] does, for instances that reach no further than `parts`.
+    pub(crate) fn draw_within(
+        &mut self,
+        parts: impl IntoIterator<Item = [u32; 4]>,
+        vertices: Range<u32>,
+        instances: Range<u32>,
+    ) {
+        for part in parts {
+            self.cover(Some(part));
+        }
+        self.pass.draw(vertices, instances);
+    }
+
+    /// The ground a part of the frame still shows, given as left, top, width and height. `None`
+    /// once anything may have been drawn there.
+    pub(crate) fn bare(&self, part: [u32; 4]) -> Option<Ground> {
+        self.ground
+            .filter(|_| !self.drawn.iter().any(|drawn| overlap(*drawn, part)))
+    }
+
+    /// Marks a part of the frame as drawn over, or all of it.
+    pub(crate) fn cover(&mut self, part: Option<[u32; 4]>) {
+        match part {
+            Some(part) if self.drawn.len() < MOST_DRAWN => self.drawn.push(part),
+            _ => self.ground = None,
+        }
+    }
+
     /// Moves the draws that follow to another place in the canvas. Scissors set before it stay
-    /// where they were.
+    /// where they were. Nothing counts as bare after it, since the frame lies elsewhere.
     pub(crate) fn place(&mut self, origin: [i32; 2], globals: Globals) {
+        self.ground = None;
         self.origin = origin;
         self.placed |= origin != [0, 0] || self.size != self.frame;
         if self.placed {
@@ -156,6 +228,7 @@ impl<'a> CanvasPass<'a> {
 
     /// Cuts the draws that follow to a rectangle of the frame: left, top, width and height.
     pub(crate) fn scissor(&mut self, [left, top, width, height]: [u32; 4]) {
+        self.cut = Some([left, top, width, height]);
         let [x, y] = self.origin;
         let clamp = |at: i64, most: u32| at.clamp(0, i64::from(most)) as u32;
         let (left, top) = (
@@ -171,6 +244,7 @@ impl<'a> CanvasPass<'a> {
 
     /// Lets the draws that follow cover the whole canvas again.
     pub(crate) fn unscissor(&mut self) {
+        self.cut = None;
         self.pass.set_scissor_rect(0, 0, self.size.0, self.size.1);
     }
 }
@@ -187,6 +261,13 @@ impl DerefMut for CanvasPass<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.pass
     }
+}
+
+fn overlap(one: [u32; 4], other: [u32; 4]) -> bool {
+    let along = |axis: usize| {
+        one[axis] < other[axis] + other[axis + 2] && other[axis] < one[axis] + one[axis + 2]
+    };
+    along(0) && along(1)
 }
 
 /// The size of the target that holds a part of the frame as large as `part`.
