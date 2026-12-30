@@ -53,7 +53,9 @@ use crate::system_notifications::SystemNotificationState;
 use crate::util::{get_window_long, load_cursor, set_window_long, system_appearance};
 use crate::vsync::VSyncProvider;
 use crate::vsync_worker::VsyncWorker;
-use crate::window::{Activation, WindowRegistry, WindowResources, WindowsWindowInner};
+use crate::window::{
+    Activation, UNSEEN_CHECK_INTERVAL, WindowRegistry, WindowResources, WindowsWindowInner,
+};
 use crate::wrapper::SafeHwnd;
 use gpui::*;
 
@@ -440,7 +442,18 @@ impl WindowsPlatform {
             .spawn(move |_| async move {
                 let vsync_provider = VSyncProvider::new();
                 worker.run(
-                    || vsync_provider.wait_for_vsync(),
+                    || {
+                        let unseen = all_windows
+                            .upgrade()
+                            .is_some_and(|windows| windows.only_unseen());
+                        match unseen {
+                            true => {
+                                worker.nap(UNSEEN_CHECK_INTERVAL);
+                                gpui::FrameRequestSource::LocalSchedule
+                            }
+                            false => vsync_provider.wait_for_vsync(),
+                        }
+                    },
                     device_monitor,
                     |at, source| Some(all_windows.upgrade()?.request_frames(&worker, at, source)),
                 );

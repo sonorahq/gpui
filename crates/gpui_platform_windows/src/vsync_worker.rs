@@ -49,6 +49,12 @@ impl VsyncWorker {
         Some(generation)
     }
 
+    /// Waits for `timeout` in place of a vblank, or until the worker is woken.
+    pub(crate) fn nap(&self, timeout: Duration) {
+        let seen = *self.generation.lock();
+        self.wait_while_idle(seen, timeout);
+    }
+
     fn wait_while_idle(&self, seen: u64, timeout: Duration) -> WaitTimeoutResult {
         self.changed.wait_while_for(
             &mut self.generation.lock(),

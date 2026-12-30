@@ -5,11 +5,12 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use gpui::{FrameRequestSource, PlatformFrameSignal};
 use gpui_util::ResultExt;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
@@ -20,8 +21,19 @@ use windows::Win32::{
 
 use crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
 use crate::vsync_worker::VsyncWorker;
-use crate::window::{WindowsWindowInner, is_cloaked, is_shown_and_not_minimized};
+use crate::window::{WindowsWindowInner, cover, is_cloaked, is_shown_and_not_minimized};
 use crate::wrapper::SafeHwnd;
+
+/// How often the vsync worker looks at windows that want a frame while none of them can be seen.
+/// This is how long a window that is uncovered shows its last frame.
+pub(crate) const UNSEEN_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How long a window that draws can stay covered before it is noticed.
+const COVER_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The least time between two looks at a covered window while another one keeps the worker at the
+/// pace of the display.
+const COVERED_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Keeps UI and vsync entries in registration order. Only the UI thread
 /// can resolve a registered HWND to its Rust window.
@@ -37,6 +49,8 @@ impl WindowRegistry {
             vsync: Arc::new(VsyncWindows {
                 windows: RwLock::default(),
                 validation_number,
+                only_unseen: AtomicBool::new(false),
+                find_covered: !cfg!(test),
             }),
         })
     }
@@ -55,6 +69,8 @@ impl WindowRegistry {
             frame_signal: window.state.frame_signal.clone(),
             frame_requested: window.state.frame_requested.clone(),
             presentable: AtomicBool::new(false),
+            covered: window.state.covered.clone(),
+            cover_checked: Mutex::new(None),
         });
         Ok(())
     }
@@ -170,6 +186,11 @@ fn thread_windows() -> Option<Vec<HWND>> {
 pub(crate) struct VsyncWindows {
     windows: RwLock<SmallVec<[VsyncWindow; 4]>>,
     validation_number: usize,
+    /// Whether the last scan found windows waiting for a frame and none that can be seen.
+    only_unseen: AtomicBool,
+    /// Off in tests, which show windows without raising them above the windows of the desktop
+    /// they run on.
+    find_covered: bool,
 }
 
 struct VsyncWindow {
@@ -177,6 +198,31 @@ struct VsyncWindow {
     frame_signal: Arc<PlatformFrameSignal>,
     frame_requested: Arc<AtomicBool>,
     presentable: AtomicBool,
+    covered: Arc<AtomicBool>,
+    /// When the window was last checked for being covered.
+    cover_checked: Mutex<Option<Instant>>,
+}
+
+impl VsyncWindow {
+    /// Whether other windows hide all of this one, which is shown. The windows above it are only
+    /// looked at while it wants a frame, and not again until some time has passed, which is
+    /// shorter for a covered window so it draws again soon after it is uncovered.
+    fn check_covered(&self) -> bool {
+        let covered = self.covered.load(Ordering::Relaxed);
+        let interval = match covered {
+            true => COVERED_CHECK_INTERVAL,
+            false => COVER_CHECK_INTERVAL,
+        };
+        let mut checked = self.cover_checked.lock();
+        let recent = checked.is_some_and(|at| at.elapsed() < interval);
+        if recent || (!covered && !self.frame_requested.load(Ordering::Relaxed)) {
+            return covered;
+        }
+        *checked = Some(Instant::now());
+        let covered = cover::is_covered(self.handle.as_raw());
+        self.covered.store(covered, Ordering::Relaxed);
+        covered
+    }
 }
 
 impl VsyncWindows {
@@ -188,10 +234,17 @@ impl VsyncWindows {
             .any(|window| window.handle.as_raw() == hwnd)
     }
 
+    /// Whether every window waiting for a frame is cloaked or covered, so the
+    /// next scan can come later than the next vblank.
+    pub(crate) fn only_unseen(&self) -> bool {
+        self.only_unseen.load(Ordering::Relaxed)
+    }
+
     /// Invalidate each presentable window that requested a frame or just
     /// became presentable. Return whether any window needs the compositor
     /// clock: an invalidated window may request another frame, and a visible,
-    /// cloaked window can uncloak without a window message.
+    /// cloaked window can uncloak without a window message. The same goes for a
+    /// covered window that waits for a frame.
     pub(crate) fn request_frames(
         &self,
         worker: &VsyncWorker,
@@ -217,10 +270,16 @@ impl VsyncWindows {
             return false;
         }
         let mut needs_vsync = false;
+        let mut unseen = false;
         for window in windows.iter() {
             let hwnd = window.handle.as_raw();
             let shown = is_shown_and_not_minimized(hwnd);
-            let presentable = shown && !is_cloaked(hwnd);
+            let uncloaked = shown && !is_cloaked(hwnd);
+            let covered = uncloaked && self.find_covered && window.check_covered();
+            if !uncloaked {
+                window.covered.store(false, Ordering::Relaxed);
+            }
+            let presentable = uncloaked && !covered;
             let was_presentable = window.presentable.swap(presentable, Ordering::Relaxed);
             if was_presentable != presentable {
                 // SAFETY: The read lock keeps the HWND registered. The message carries no pointers.
@@ -235,7 +294,10 @@ impl VsyncWindows {
                 .log_err();
             }
             if !presentable {
-                needs_vsync |= shown;
+                unseen |= match covered {
+                    true => window.frame_requested.load(Ordering::Relaxed),
+                    false => shown,
+                };
                 window.frame_signal.take();
                 continue;
             }
@@ -254,6 +316,8 @@ impl VsyncWindows {
                 window.frame_requested.store(true, Ordering::Release);
             }
         }
-        needs_vsync
+        self.only_unseen
+            .store(unseen && !needs_vsync, Ordering::Relaxed);
+        needs_vsync || unseen
     }
 }
