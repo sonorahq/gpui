@@ -4,6 +4,7 @@ mod backdrop_cache;
 mod canvas;
 mod colr;
 mod cosmic_text_system;
+mod frame_encoder;
 mod globals;
 mod hidden;
 mod layer_cache;

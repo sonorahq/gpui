@@ -1,5 +1,6 @@
 use crate::backdrop_cache::{self, BackdropCache, KeyScratch};
 use crate::canvas::{self, Canvas, CanvasPass};
+use crate::frame_encoder::FrameEncoder;
 use crate::globals::{FrameGlobals, GammaParams, GlobalParams, Globals, ShaderGlobals, Window};
 use crate::hidden::{self, Covered};
 use crate::layer_cache::{self, Group, LayerCache, Plan};
@@ -2110,7 +2111,7 @@ impl WgpuRendererCore {
     /// globals to it.
     fn resume_pass<'a>(
         &mut self,
-        encoder: &'a mut wgpu::CommandEncoder,
+        encoder: &'a mut FrameEncoder,
         label: &str,
         target: &Canvas,
         load: wgpu::LoadOp<wgpu::Color>,
@@ -2121,7 +2122,7 @@ impl WgpuRendererCore {
     /// Begins a pass into `target` whose draws go through `window`.
     fn begin_pass<'a>(
         &mut self,
-        encoder: &'a mut wgpu::CommandEncoder,
+        encoder: &'a mut FrameEncoder,
         label: &str,
         target: &Canvas,
         load: wgpu::LoadOp<wgpu::Color>,
@@ -2248,7 +2249,7 @@ impl WgpuRendererCore {
     /// there instead of at the frame, so nothing under that layer reaches the blur.
     fn backdrop_source(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         frame: &Canvas,
         depth: usize,
         root: Option<usize>,
@@ -2302,7 +2303,7 @@ impl WgpuRendererCore {
     /// into a full-size target of its own.
     fn blur_source(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         source: &Canvas,
         spare: bool,
         sigma: f32,
@@ -2331,7 +2332,7 @@ impl WgpuRendererCore {
     /// since the pass down reads that far above and below it.
     fn gaussian_blur(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         source: &Canvas,
         spare: bool,
         sigma: f32,
@@ -2372,7 +2373,7 @@ impl WgpuRendererCore {
     /// grown by the kernel, since the pass down reads that far above and below it.
     fn gaussian_across(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         source: &Canvas,
         sigma: f32,
         clip: Option<Bounds<ScaledPixels>>,
@@ -2434,7 +2435,7 @@ impl WgpuRendererCore {
     /// `spare` source.
     fn pyramid_blur(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         source: &Canvas,
         spare: bool,
         pyramid: Pyramid,
@@ -2534,7 +2535,7 @@ impl WgpuRendererCore {
     /// backdrop pipeline samples.
     fn soft_blur(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         source: &Canvas,
         soft: SoftBlur,
         clip: Option<Bounds<ScaledPixels>>,
@@ -2613,7 +2614,7 @@ impl WgpuRendererCore {
     /// runs sample, which stay in the level targets.
     fn stacked_blur(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         source: &Canvas,
         stacked: &StackedBlur,
         clip: Bounds<ScaledPixels>,
@@ -2757,7 +2758,7 @@ impl WgpuRendererCore {
     /// The target is loaded rather than cleared, since the pass writes every texel it covers.
     fn fullscreen_pass(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         label: &str,
         pipeline: &wgpu::RenderPipeline,
         source: &Canvas,
@@ -3584,12 +3585,12 @@ impl WgpuRendererCore {
         // Quad depths rely on a quad's instance index being its index in `scene.quads`.
         debug_assert!(!DEPTH_PREPASS || instance_bindings.quads.first_instance == 0);
 
-        let mut encoder =
-            self.resources()
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("main_encoder"),
-                });
+        // Encoders of frames the GPU is done with come back on a poll, and this frame then takes
+        // those instead of opening new ones.
+        if let Err(error) = self.resources.device.poll(wgpu::PollType::Poll) {
+            warn!("polling the device before a frame failed: {error:?}");
+        }
+        let mut encoder = FrameEncoder::new(&self.resources.device);
 
         self.draw_lifted(
             &mut encoder,
@@ -4190,9 +4191,7 @@ impl WgpuRendererCore {
 
         self.upload_staged();
         self.resources.globals.upload(&self.resources.queue);
-        self.resources()
-            .queue
-            .submit(std::iter::once(encoder.finish()));
+        self.resources().queue.submit(encoder.finish());
 
         let now = self.frame_time;
         self.resources_mut().release_targets_idle_at(now);
@@ -4212,7 +4211,7 @@ impl WgpuRendererCore {
     /// of the composite. `depth` is the layer's own nesting depth.
     fn close_layer(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         layer: LayerEffect,
         clip: Bounds<ScaledPixels>,
         reach: Bounds<ScaledPixels>,
@@ -4263,7 +4262,7 @@ impl WgpuRendererCore {
     /// for one. Returns what [`Self::close_layer`] returns.
     fn finish_layer(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         layer: LayerEffect,
         clip: Bounds<ScaledPixels>,
         reach: Bounds<ScaledPixels>,
@@ -4292,7 +4291,7 @@ impl WgpuRendererCore {
     /// layer cache under `hash`.
     fn keep_layer(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         blurred: &Canvas,
         hash: u64,
         key: Vec<u8>,
@@ -4665,7 +4664,7 @@ impl WgpuRendererCore {
     /// and leaves its plan drawn.
     fn draw_lifted(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         scene: &Scene,
         batches: &[PrimitiveBatch],
         bindings: &InstanceBindings,
@@ -4698,7 +4697,7 @@ impl WgpuRendererCore {
     /// blurs.
     fn draw_lift_slot(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         scene: &Scene,
         batches: &[PrimitiveBatch],
         bindings: &InstanceBindings,
@@ -4858,7 +4857,7 @@ impl WgpuRendererCore {
     /// `source` once for each of `draws`, with its parameters and within its scissor.
     fn lift_pass(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         label: &str,
         pipeline: &wgpu::RenderPipeline,
         source: &Canvas,
@@ -4893,7 +4892,7 @@ impl WgpuRendererCore {
     /// with a draw for each group.
     fn lift_pyramids(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         lifted: &[Lifted],
         slot: usize,
         deepest: usize,
@@ -5248,7 +5247,7 @@ impl WgpuRendererCore {
     /// `hash`.
     fn keep_backdrop(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         blurred: &Canvas,
         run: usize,
         hash: u64,
