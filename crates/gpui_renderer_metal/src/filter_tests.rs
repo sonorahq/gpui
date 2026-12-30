@@ -325,3 +325,94 @@ fn a_blur_over_a_video_runs_on_every_frame() -> Result<()> {
     );
     Ok(())
 }
+
+/// Prints how long the GPU takes for a page with blurs and layers, with what the renderer saves on
+/// them and without. It checks nothing, since a shared machine's times vary.
+#[test]
+#[ignore = "prints GPU times and checks nothing"]
+fn gpu_times() -> Result<()> {
+    use objc2_metal::MTLCommandBuffer as _;
+
+    const FRAMES: usize = 60;
+    let frame = size(DevicePixels(2560), DevicePixels(1600));
+    let full = rect(0., 0., 2560., 1600.);
+    let ground = |shift: f32| {
+        let rows = (0..40).map(move |row| {
+            let color = [rgb(0xff8040), rgb(0x40c0ff), rgb(0x80ff80)][row % 3];
+            quad(rect(100. + shift, row as f32 * 40., 1800., 24.), color)
+        });
+        std::iter::once(quad(full, rgb(0x203040))).chain(rows)
+    };
+    // Four runs over the top of the page, as under a pinned head.
+    let head = |shift: f32| {
+        let strips = [3., 6., 12., 25.]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(run, sigma)| {
+                (0..20 - 4 * run)
+                    .map(move |at| backdrop(rect(0., at as f32 * 12., 2560., 12.), sigma, 0.8))
+            });
+        scene(ground(shift), strips)
+    };
+    // A page in a layer that fades at its top, and rows that are blurred as layers.
+    let layers = |shift: f32| {
+        let mut scene = Scene::default();
+        let fades = Filter {
+            fade_top: 80.,
+            ..Filter::default()
+        };
+        scene.push_filter(full, full.center(), full, fades);
+        for row in ground(shift) {
+            scene.insert_primitive(row);
+        }
+        scene.pop_filter();
+        for row in 0..6 {
+            let blurs = Filter {
+                blur: 2. + row as f32,
+                ..Filter::default()
+            };
+            scene.push_filter(full, full.center(), full, blurs);
+            let place = rect(200. + shift, 300. + row as f32 * 120., 1200., 60.);
+            scene.insert_primitive(quad(place, rgb(0xffffff)));
+            scene.pop_filter();
+        }
+        scene.finish();
+        scene
+    };
+    let time = |plain: bool, moves: bool, page: &dyn Fn(f32) -> Scene| -> Result<f64> {
+        let mut headless = MetalHeadlessRenderer::new()?;
+        let renderer = &mut headless.renderer;
+        let mut times = Vec::new();
+        for index in 0..FRAMES + 10 {
+            if index == 1 {
+                renderer.kept_backdrops.unstacked = plain;
+                renderer.masks_all = plain;
+            }
+            let shift = match moves {
+                true => index as f32,
+                false => 0.,
+            };
+            let command_buffer = renderer.render_scene(&page(shift), frame)?;
+            command_buffer.waitUntilCompleted();
+            if index >= 10 {
+                times.push((command_buffer.GPUEndTime() - command_buffer.GPUStartTime()) * 1000.);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        Ok(times[FRAMES / 2])
+    };
+    for round in 0..3 {
+        for (name, page) in [
+            ("head", &head as &dyn Fn(f32) -> Scene),
+            ("layers", &layers as &dyn Fn(f32) -> Scene),
+        ] {
+            println!(
+                "round {round} {name}: plain {:.2} ms, moving {:.2} ms, still {:.2} ms",
+                time(true, true, page)?,
+                time(false, true, page)?,
+                time(false, false, page)?,
+            );
+        }
+    }
+    Ok(())
+}
