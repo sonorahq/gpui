@@ -863,13 +863,19 @@ impl MetalRenderer {
             )
         })?;
         let mut surface_textures = Vec::new();
-        let command_buffer = self.draw_primitives_to_texture(
+        let drawn = self.draw_primitives_to_texture(
             scene,
             &instance_bindings,
             texture,
             viewport_size,
             &mut surface_textures,
-        )?;
+        );
+        if drawn.is_err() {
+            // A failed frame is never sent to the GPU, so what it meant to keep holds nothing.
+            self.kept_backdrops = KeptBackdrops::default();
+            self.kept_layers = KeptLayers::default();
+        }
+        let command_buffer = drawn?;
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let used = writer.offset;
@@ -3948,6 +3954,11 @@ mod tests {
 
     /// A video frame of 16 by 16 pixels whose every byte is `level`.
     pub(super) fn video_frame(level: u8) -> CFRetained<CVPixelBuffer> {
+        video_frame_in(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, level)
+    }
+
+    /// `video_frame` in another pixel format with two planes.
+    pub(super) fn video_frame_in(format: u32, level: u8) -> CFRetained<CVPixelBuffer> {
         // SAFETY: Both keys are immutable CoreVideo constants available on our deployment targets.
         let keys = unsafe {
             [
@@ -3969,7 +3980,7 @@ mod tests {
                     None,
                     16,
                     16,
-                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                    format,
                     Some(attributes.as_opaque()),
                     ptr::NonNull::from(&mut image_buffer),
                 )

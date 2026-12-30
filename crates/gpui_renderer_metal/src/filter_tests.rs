@@ -2,13 +2,16 @@
 //! device.
 
 use super::{
-    MetalHeadlessRenderer, MetalRenderer, render_fixture, render_fixture::rgba, tests::video_frame,
+    MetalHeadlessRenderer, MetalRenderer, render_fixture,
+    render_fixture::rgba,
+    tests::{video_frame, video_frame_in},
 };
 use anyhow::Result;
 use gpui::{
     Backdrop, Bounds, ContentMask, Corners, DevicePixels, Filter, Hsla, PaintSurface, Quad,
     ScaledPixels, Scene, Size, point, rgb, size,
 };
+use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 
 const FULL: Size<DevicePixels> = Size {
     width: DevicePixels(160),
@@ -323,6 +326,40 @@ fn a_blur_over_a_video_runs_on_every_frame() -> Result<()> {
         frames.iter().all(|(_, blurred)| *blurred),
         "a kept blur stood over a video"
     );
+    Ok(())
+}
+
+/// A frame that fails is never sent to the GPU, so the next one draws from nothing it meant to keep.
+#[test]
+fn a_failed_frame_keeps_no_blur() -> Result<()> {
+    let page = |fails: bool| {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(rect(0., 0., 160., 160.), rgb(0x204060)));
+        scene.insert_primitive(quad(rect(20., 20., 20., 20.), rgb(0xffc040)));
+        scene.insert_primitive(backdrop(rect(10., 10., 60., 60.), 4., 1.));
+        if fails {
+            // Over the backdrop, so the frame fails after it drew the blur.
+            let bounds = rect(30., 30., 16., 16.);
+            scene.insert_primitive(PaintSurface {
+                order: 0,
+                bounds,
+                content_mask: ContentMask { bounds },
+                image_buffer: video_frame_in(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 128),
+            });
+        }
+        scene.finish();
+        scene
+    };
+    let mut headless = MetalHeadlessRenderer::new()?;
+    let renderer = &mut headless.renderer;
+    let first = rgba(renderer.render_scene_to_image(&page(false), FULL)?);
+    assert!(renderer.render_scene_to_image(&page(true), FULL).is_err());
+    let after = rgba(renderer.render_scene_to_image(&page(false), FULL)?);
+    assert!(
+        renderer.kept_backdrops.blurs(),
+        "a blur came from a failed frame"
+    );
+    assert_eq!(widest(&first, &after), 0, "the frame after it differs");
     Ok(())
 }
 
