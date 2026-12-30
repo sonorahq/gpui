@@ -115,7 +115,10 @@ impl WindowImageAtlasCache {
             Entry::Occupied(entry) => entry.get().drop_requested,
             Entry::Vacant(_) => false,
         };
-        let only_copy = data.as_bytes(params.frame_index).is_none();
+        // The caller of `move_image_to_atlas` may hold an image without pixels while an element
+        // paints the one it was made from.
+        let only_copy = data.as_bytes(params.frame_index).is_none()
+            || matches!(&entry, Entry::Occupied(entry) if entry.get().only_copy);
         entry.insert_entry(ResidentImageTile {
             params,
             texture_id: tile.texture_id,
@@ -352,7 +355,8 @@ impl App {
     /// Frees the pixels of a still image a window drew lately, whose atlas tile becomes the only
     /// copy and stays until the image is dropped. Returns the image to draw from now on, which
     /// the caller has to put wherever it keeps `image`. It is `None` when no atlas holds the
-    /// pixels, and while there are several windows, since each has an atlas of its own.
+    /// pixels, while there are several windows, since each has an atlas of its own, and while
+    /// the window is being updated.
     ///
     /// Check [`Window::image_is_lost`] before drawing the returned image, and load it again then.
     pub fn move_image_to_atlas(&mut self, image: &RenderImage) -> Option<Arc<RenderImage>> {
@@ -365,7 +369,8 @@ impl App {
             .take_pixels(image, window.sprite_atlas.as_ref())
     }
 
-    /// The images the last frame of any window drew.
+    /// The images the last frame of any window drew. A window that is being updated is left out,
+    /// so what frees every other image has to call this outside of one, as from [`App::defer`].
     pub fn drawn_images(&self) -> FxHashSet<ImageId> {
         self.windows
             .values()
@@ -744,6 +749,35 @@ mod tests {
             window.draw(cx).clear(cx);
             assert!(!window.has_image_frame_atlas_entry(id, 0));
         });
+    }
+
+    #[gpui::test]
+    fn a_moved_image_outlives_a_paint_of_the_old_one(cx: &mut TestAppContext) {
+        let image = make_test_render_image(1, 16, 16);
+        let (view, ref mut cx) = cx.add_window_view(|_, _| AtlasTestView {
+            image: Some(image.clone()),
+            frame_index: Rc::default(),
+            cached_child: None,
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let moved = view
+            .update(cx, |_, cx| cx.move_image_to_atlas(&image))
+            .expect("the tile holds the pixels");
+        // Another element still holds the image with its pixels and paints it once more.
+        view.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        view.update(cx, |view, cx| {
+            view.image = None;
+            cx.notify();
+        });
+        drop(image);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.executor().advance_clock(INACTIVE_IMAGE_KEPT);
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(!cx.update(|window, _| window.image_is_lost(&moved)));
     }
 
     #[gpui::test]
