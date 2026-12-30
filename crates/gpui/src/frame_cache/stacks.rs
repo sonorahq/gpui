@@ -62,6 +62,7 @@ impl StackedBlur {
         (!runs.is_empty()).then_some(Self { runs })
     }
 
+    /// The last level of the chain the blur draws from.
     pub fn deepest(&self) -> usize {
         self.runs.last().map_or(0, |(level, _)| *level)
     }
