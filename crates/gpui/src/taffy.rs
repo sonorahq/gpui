@@ -1192,17 +1192,18 @@ impl TaffyLayoutEngine {
             (0, node.slid.x, node.resized.x),
             (1, node.slid.y, node.resized.y),
         ] {
-            let (near, far) = (axis, axis + 2);
-            let (carried, driven) =
-                around.map_or((0., 0.), |around| (around.step[near], around.driven[near]));
-            moved.driven[near] = match slid {
-                true => driven + moved.step[near] - carried,
-                false => driven,
-            };
-            moved.driven[far] = match resized {
-                true => moved.driven[near] + moved.step[far] - moved.step[near],
-                false => moved.driven[near],
-            };
+            let [near, far] = [axis, axis + 2];
+            [moved.driven[near], moved.driven[far]] = driven_steps(
+                [moved.step[near], moved.step[far]],
+                around.map(|around| {
+                    [near, far].map(|edge| Carry {
+                        step: around.step[edge],
+                        driven: around.driven[edge],
+                    })
+                }),
+                slid,
+                resized,
+            );
         }
         for edge in 0..4 {
             let step = moved.step[edge];
@@ -1489,6 +1490,54 @@ struct Moved {
     step: [f32; 4],
     /// How much of `step` an animation asked for, rather than lengths rounding onto the grid.
     driven: [f32; 4],
+}
+
+/// How far an edge of the box around a node moved in one frame, and how much of that an
+/// animation asked for, in device pixels.
+#[derive(Clone, Copy, Default)]
+struct Carry {
+    step: f32,
+    driven: f32,
+}
+
+/// How much of the `steps` a node's near and far edges took along an axis an animation asked for.
+/// `around` is what the same edges of the box around the node did. `slid` says that the node's
+/// own insets or margins changed, and `resized` that its own size did. An edge that kept its
+/// place is never told to have moved.
+fn driven_steps(
+    steps: [f32; 2],
+    around: Option<[Carry; 2]>,
+    slid: bool,
+    resized: bool,
+) -> [f32; 2] {
+    let around = around.unwrap_or_default();
+    // A node anchored to the far side of a box that changes size moves with that side.
+    let carry = |step: f32| match around.map(|edge| (step - edge.step).abs() <= MOTION_SLACK) {
+        [false, true] => around[1],
+        _ => around[0],
+    };
+    // `wanted` as far as the edge really moved that way.
+    let within = |wanted: f32, moved: f32| match wanted * moved > 0. {
+        true => wanted.abs().min(moved.abs()).copysign(moved),
+        false => 0.,
+    };
+    let carries = steps.map(carry);
+    let own = [steps[0] - carries[0].step, steps[1] - carries[1].step];
+    let grown = match resized {
+        true => steps[1] - steps[0],
+        false => 0.,
+    };
+    let near = carries[0].driven
+        + match slid {
+            true => own[0],
+            false => within(-grown, own[0]),
+        };
+    let far = carries[1].driven
+        + match slid || resized {
+            true => within(near + grown - carries[1].driven, own[1]),
+            false => 0.,
+        };
+    [near, far]
 }
 
 /// What an edge does this frame.
@@ -3855,6 +3904,55 @@ mod tests {
                 }
             }
             engine.clear();
+        }
+    }
+
+    #[test]
+    fn an_edge_that_stands_still_is_not_driven() {
+        let none = Carry::default();
+        // (steps, around, slid, resized, driven)
+        let cases = [
+            // a header a scroll moves, and what stands in it
+            ([0.8, 0.8], [none; 2], true, false, [0.8, 0.8]),
+            (
+                [0.8, 0.8],
+                [Carry {
+                    step: 0.8,
+                    driven: 0.8,
+                }; 2],
+                false,
+                false,
+                [0.8, 0.8],
+            ),
+            // a box that grows from its left, from its right and from its middle
+            ([0., 0.25], [none; 2], false, true, [0., 0.25]),
+            ([-0.25, 0.], [none; 2], false, true, [-0.25, 0.]),
+            ([-0.125, 0.125], [none; 2], false, true, [-0.125, 0.125]),
+            // a box held by both insets, one of which moves
+            ([0.25, 0.], [none; 2], true, false, [0.25, 0.]),
+            // a box anchored to the still right side of one that shrinks from its left
+            (
+                [0., 0.],
+                [
+                    Carry {
+                        step: 0.25,
+                        driven: 0.25,
+                    },
+                    none,
+                ],
+                false,
+                false,
+                [0., 0.],
+            ),
+            // a neighbour's length rounding onto the grid
+            ([0.4, 0.4], [none; 2], false, false, [0., 0.]),
+        ];
+        for (steps, around, slid, resized, expected) in cases {
+            assert_eq!(
+                driven_steps(steps, Some(around), slid, resized),
+                expected,
+                "{steps:?} slid {slid} resized {resized}"
+            );
         }
     }
 
