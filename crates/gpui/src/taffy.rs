@@ -1511,10 +1511,19 @@ fn driven_steps(
     resized: bool,
 ) -> [f32; 2] {
     let around = around.unwrap_or_default();
-    // A node anchored to the far side of a box that changes size moves with that side.
-    let carry = |step: f32| match around.map(|edge| (step - edge.step).abs() <= MOTION_SLACK) {
-        [false, true] => around[1],
-        _ => around[0],
+    // Inside a box that changes size an edge moves with the side it is anchored to, or by a share
+    // of both when it is centered.
+    let grown_around = around[1].step - around[0].step;
+    let carry = |step: f32| match grown_around.abs() > MOTION_SLACK {
+        true => {
+            let share = ((step - around[0].step) / grown_around).clamp(0., 1.);
+            let between = |near: f32, far: f32| near + (far - near) * share;
+            Carry {
+                step: between(around[0].step, around[1].step),
+                driven: between(around[0].driven, around[1].driven),
+            }
+        }
+        false => around[0],
     };
     // `wanted` as far as the edge really moved that way.
     let within = |wanted: f32, moved: f32| match wanted * moved > 0. {
@@ -1537,7 +1546,11 @@ fn driven_steps(
             true => within(near + grown - carries[1].driven, own[1]),
             false => 0.,
         };
-    [near, far]
+    let moved = |edge: usize, driven: f32| match steps[edge].abs() > MOTION_SLACK {
+        true => driven,
+        false => 0.,
+    };
+    [moved(0, near), moved(1, far)]
 }
 
 /// What an edge does this frame.
@@ -3943,6 +3956,36 @@ mod tests {
                 false,
                 false,
                 [0., 0.],
+            ),
+            // a box centered in one that grows both ways, and in one that shrinks from its left
+            (
+                [0., 0.],
+                [
+                    Carry {
+                        step: -0.5,
+                        driven: -0.5,
+                    },
+                    Carry {
+                        step: 0.5,
+                        driven: 0.5,
+                    },
+                ],
+                false,
+                false,
+                [0., 0.],
+            ),
+            (
+                [0.25, 0.25],
+                [
+                    Carry {
+                        step: 0.5,
+                        driven: 0.5,
+                    },
+                    none,
+                ],
+                false,
+                false,
+                [0.25, 0.25],
             ),
             // a neighbour's length rounding onto the grid
             ([0.4, 0.4], [none; 2], false, false, [0., 0.]),
