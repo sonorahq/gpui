@@ -1089,6 +1089,17 @@ fn fs_opaque_quad(input: OpaqueQuadVarying) -> @location(0) vec4<f32> {
     return input.color;
 }
 
+// Covers the whole target with an opaque quad's colour, for the scissor to keep to the pixels the
+// quad fills. Those take the colour as it is, so the pipeline neither shades nor blends them.
+@vertex
+fn vs_fill(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> OpaqueQuadVarying {
+    let quad = load_quad(instance_id);
+    var out = OpaqueQuadVarying();
+    out.position = target_corner(vertex_id);
+    out.color = blend_color(hsla_to_rgba(quad.background.solid), 1.0);
+    return out;
+}
+
 // --- shadows --- //
 
 struct Shadow {

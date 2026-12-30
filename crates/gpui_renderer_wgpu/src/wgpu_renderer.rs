@@ -156,6 +156,8 @@ struct WgpuPipelines {
     blurred: wgpu::RenderPipeline,
     quads: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
+    /// The pixels an opaque quad fills with its colour alone, see [`Covered::filled`].
+    fills: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
     path_tiles: wgpu::RenderPipeline,
     underlines: wgpu::RenderPipeline,
@@ -1992,6 +1994,23 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        let fills = create_pipeline(
+            "fills",
+            "vs_fill",
+            "fs_opaque_quad",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(wgpu::ColorTargetState {
+                format: surface_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            false,
+            &shader_module,
+        );
+
         let shadows = create_pipeline(
             "shadows",
             "vs_shadow",
@@ -2132,6 +2151,7 @@ impl WgpuRendererCore {
             blurred,
             quads,
             opaque_quads,
+            fills,
             shadows,
             path_tiles,
             underlines,
@@ -5663,7 +5683,7 @@ impl WgpuRendererCore {
         );
     }
 
-    /// Draws a run of quads into the frame, the `covered` ones only where they still show.
+    /// Draws a run of quads into the frame, the `covered` ones in their parts.
     fn draw_uncovered(
         &self,
         quads: &InstanceBinding,
@@ -5671,17 +5691,25 @@ impl WgpuRendererCore {
         covered: &[Covered],
         pass: &mut CanvasPass<'_>,
     ) {
-        let pipeline = &self.resources().pipelines.quads;
+        let pipelines = &self.resources().pipelines;
+        let pipeline = &pipelines.quads;
         let first = covered.partition_point(|covered| covered.quad < range.start);
         let mut from = range.start;
-        for Covered { quad, parts } in covered[first..]
+        for Covered {
+            quad,
+            filled,
+            parts,
+        } in covered[first..]
             .iter()
             .take_while(|covered| covered.quad < range.end)
         {
             self.draw_instances(quads, pipeline, instance_range(from..*quad), pass);
-            for part in parts {
-                pass.scissor(*part);
-                self.draw_instances(quads, pipeline, instance_range(*quad..*quad + 1), pass);
+            let one = instance_range(*quad..*quad + 1);
+            for (pipeline, parts) in [(&pipelines.fills, filled), (pipeline, parts)] {
+                for part in parts {
+                    pass.scissor(*part);
+                    self.draw_instances(quads, pipeline, one.clone(), pass);
+                }
             }
             pass.unscissor();
             from = *quad + 1;

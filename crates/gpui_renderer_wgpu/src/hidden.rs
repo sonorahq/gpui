@@ -1,4 +1,5 @@
-//! Finds the parts of large quads that an opaque quad drawn later covers, which need not be drawn.
+//! Finds the parts of large quads that an opaque quad drawn later covers, which need not be drawn,
+//! and the parts an opaque quad fills with its colour alone, which need no blending.
 //! A window lays its ground, its chrome and its page over one another, each about as large as the
 //! window. Nothing here draws or knows a graphics API.
 
@@ -21,20 +22,23 @@ type Edges = [u32; 4];
 /// A rectangle of whole device pixels: left, top, width and height.
 pub(crate) type Part = [u32; 4];
 
-/// A large quad that is partly or wholly covered.
+/// A large quad that is drawn in parts.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Covered {
     /// The index of the quad in the scene.
     pub quad: usize,
-    /// The parts of the frame it still shows in, which share no pixel. Empty for one that is
-    /// hidden altogether.
+    /// The parts of the frame it shows its colour in and nothing else, neither edge nor what lies
+    /// under it.
+    pub filled: SmallVec<[Part; 4]>,
+    /// The other parts it still shows in. No two parts share a pixel, and a quad that is hidden
+    /// altogether has none of either.
     pub parts: SmallVec<[Part; 4]>,
 }
 
-/// Lists the large quads of a frame of `size` that opaque ones drawn after them cover, by their
-/// index, into `covered`. A backdrop reads what lies under it when it is drawn, so only quads
-/// drawn before the next backdrop count as covers. What a layer holds is drawn elsewhere and
-/// neither covers nor is covered.
+/// Lists the large quads of a frame of `size` that opaque ones drawn after them cover, or that are
+/// opaque themselves, by their index, into `covered`. A backdrop reads what lies under it when it
+/// is drawn, so only quads drawn before the next backdrop count as covers. What a layer holds is
+/// drawn elsewhere and neither covers nor is covered.
 pub(crate) fn find(
     scene: &Scene,
     batches: &[PrimitiveBatch],
@@ -72,16 +76,29 @@ pub(crate) fn find(
                     parts = left;
                 }
             }
+            let solid = opaque(quad, size);
+            let fill = match area(solid[0]) >= area(solid[1]) {
+                true => solid[0],
+                false => solid[1],
+            };
+            let mut filled = SmallVec::new();
+            if area(fill) >= least {
+                filled = parts
+                    .iter()
+                    .map(|part| shared(*part, fill))
+                    .filter(|part| area(*part) > 0)
+                    .map(sized)
+                    .collect();
+                parts = parts.iter().flat_map(|part| cut(*part, fill)).collect();
+            }
             if parts[..] != [whole] {
                 covered.push(Covered {
                     quad: index,
-                    parts: parts
-                        .into_iter()
-                        .map(|[left, top, right, bottom]| [left, top, right - left, bottom - top])
-                        .collect(),
+                    filled,
+                    parts: parts.into_iter().map(sized).collect(),
                 });
             }
-            for cover in opaque(quad, size) {
+            for cover in solid {
                 if area(cover) >= least && covers.len() < MOST_COVERS {
                     covers.push(cover);
                 }
@@ -171,16 +188,25 @@ fn area([left, top, right, bottom]: Edges) -> u32 {
     right.saturating_sub(left) * bottom.saturating_sub(top)
 }
 
+/// The rectangle two share, whose area is zero when they share none.
+fn shared(part: Edges, other: Edges) -> Edges {
+    [
+        part[0].max(other[0]),
+        part[1].max(other[1]),
+        part[2].min(other[2]),
+        part[3].min(other[3]),
+    ]
+}
+
+fn sized([left, top, right, bottom]: Edges) -> Part {
+    [left, top, right - left, bottom - top]
+}
+
 /// What is left of `part` without `cover`: a strip above and below it, and what lies beside it
 /// between those.
 fn cut(part: Edges, cover: Edges) -> SmallVec<[Edges; 4]> {
     let [left, top, right, bottom] = part;
-    let shared = [
-        left.max(cover[0]),
-        top.max(cover[1]),
-        right.min(cover[2]),
-        bottom.min(cover[3]),
-    ];
+    let shared = shared(part, cover);
     if area(shared) == 0 {
         return smallvec![part];
     }
@@ -242,17 +268,22 @@ mod tests {
         let page = quad(100., 40.5, 300., 259.5, gpui::black());
         let side = quad(0., 40., 100., 260., gpui::red());
         let covered = found([ground, side, page], None);
-        assert_eq!(covered.len(), 1);
+        assert_eq!(covered.len(), 3);
         // The page covers its first row of pixels only in part.
         assert_eq!(covered[0].quad, 0);
-        assert_eq!(covered[0].parts[..], [[0, 0, 400, 40], [100, 40, 300, 1]]);
+        assert_eq!(covered[0].filled[..], [[0, 0, 400, 40], [100, 40, 300, 1]]);
+        assert!(covered[0].parts.is_empty());
+        assert_eq!(covered[2].filled[..], [[100, 41, 300, 259]]);
+        assert_eq!(covered[2].parts[..], [[100, 40, 300, 1]]);
     }
 
     #[test]
     fn corners_borders_and_clear_quads_cover_nothing_they_let_through() {
         let ground = quad(0., 0., 400., 300., gpui::white());
         let clear = quad(0., 0., 400., 300., gpui::white().opacity(0.99));
-        assert!(found([ground, clear], None).is_empty());
+        let covered = found([ground, clear], None);
+        assert_eq!(covered.len(), 1);
+        assert_eq!(covered[0].filled[..], [[0, 0, 400, 300]]);
 
         let mut round = quad(0., 0., 400., 300., gpui::black());
         round.corner_radii = Corners::all(ScaledPixels(20.));
@@ -260,7 +291,7 @@ mod tests {
         let covered = found([ground, round], None);
         let corner = 32;
         assert_eq!(
-            covered[0].parts[..],
+            covered[0].filled[..],
             [
                 [0, 0, corner, corner],
                 [400 - corner, 0, corner, corner],
@@ -268,18 +299,26 @@ mod tests {
                 [400 - corner, 300 - corner, corner, corner],
             ]
         );
+        assert_eq!(covered[1].filled[..], [[corner, 0, 400 - 2 * corner, 300]]);
+        assert_eq!(
+            covered[1].parts[..],
+            [[0, 0, corner, 300], [400 - corner, 0, corner, 300]]
+        );
 
         let mut framed = quad(0., 0., 400., 300., gpui::black());
         framed.border_widths = gpui::Edges::all(ScaledPixels(2.));
         let covered = found([ground, framed], None);
-        assert_eq!(covered[0].parts.len(), 4);
+        assert_eq!(covered[0].filled.len(), 4);
+        assert_eq!(covered[1].filled[..], [[2, 2, 396, 296]]);
     }
 
     #[test]
     fn a_backdrop_still_finds_what_it_blurs() {
         let ground = quad(0., 0., 400., 300., gpui::white());
         let page = quad(0., 0., 400., 300., gpui::black());
-        assert!(found([ground, page], Some(0)).is_empty());
-        assert_eq!(found([ground, page], Some(1))[0].parts.len(), 0);
+        let shown = found([ground, page], Some(0));
+        assert_eq!(shown[0].filled[..], [[0, 0, 400, 300]]);
+        let hidden = found([ground, page], Some(1));
+        assert!(hidden[0].filled.is_empty() && hidden[0].parts.is_empty());
     }
 }
