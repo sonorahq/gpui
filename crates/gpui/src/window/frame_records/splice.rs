@@ -1,7 +1,7 @@
 //! Drawing one record again inside records the frame reuses, as an island does.
 
 use super::{Child, FrameRecordId, FrameRecords};
-use crate::scene::PaintOperation;
+use crate::scene::{PaintOperation, run::Kept};
 use smallvec::SmallVec;
 use std::mem;
 
@@ -79,6 +79,7 @@ impl FrameRecords {
             .find(|operation| matches!(operation, PaintOperation::Child(id) if *id == old));
         if let (Some(place), Some(new)) = (place, new) {
             *place = new;
+            record.kept = Kept::default();
         }
     }
 

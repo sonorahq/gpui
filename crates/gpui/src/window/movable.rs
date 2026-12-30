@@ -8,11 +8,7 @@ use super::{
     frame_records::{FrameRecordId, FrameRecords},
     *,
 };
-use crate::{
-    Primitive,
-    scene::{run::Run, shift::Shift},
-};
-use std::cell::OnceCell;
+use crate::{Primitive, scene::shift::Shift};
 
 /// Where a record inside a movable view stands.
 pub(super) struct Placed {
@@ -25,9 +21,6 @@ pub(super) struct Placed {
     clip: ContentMask<Pixels>,
     shift: Shift,
     carried: Option<Carried>,
-    /// The drawing order inside the record, worked out the first time it is painted moved, or
-    /// `None` when it has to be painted piece by piece.
-    run: OnceCell<Option<Run>>,
 }
 
 /// What a move has to know of what a record drew, worked out by the first move.
@@ -256,19 +249,6 @@ impl FrameRecords {
         self.placed.get(id).map(|placed| &placed.shift)
     }
 
-    /// The [`Run`] of a record that stands somewhere other than where it painted `operations`.
-    pub(super) fn moved_run<C>(
-        &self,
-        id: FrameRecordId,
-        operations: &[PaintOperation<C>],
-    ) -> Option<&Run> {
-        let placed = self.placed.get(id)?;
-        if placed.shift.device == Point::default() {
-            return None;
-        }
-        placed.run.get_or_init(|| Run::of(operations)).as_ref()
-    }
-
     pub(super) fn is_moved(&self, id: FrameRecordId) -> bool {
         self.shift(id)
             .is_some_and(|shift| shift.logical != Point::default())
@@ -388,7 +368,6 @@ impl Window {
                 clip,
                 shift,
                 carried: None,
-                run: OnceCell::new(),
             },
         );
     }

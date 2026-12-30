@@ -1,9 +1,30 @@
-//! Placing what a moved view painted in the drawing order as one, not primitive by primitive.
+//! Placing what a replayed view painted in the drawing order as one, not primitive by primitive.
 
 use super::*;
+use std::cell::{Cell, OnceCell};
 
-/// The drawing order inside what a view painted, worked out once and kept while the view only
-/// moves. It holds for a view that is not cut by the mask around it.
+/// The [`Run`] of a record's operations, worked out once the record is replayed.
+#[derive(Default)]
+pub(crate) struct Kept {
+    /// Whether the operations have been painted before.
+    painted: Cell<bool>,
+    run: OnceCell<Option<Run>>,
+}
+
+impl Kept {
+    /// The run of `operations`, which the caller has to change only together with a fresh `Kept`.
+    /// Answers `None` where they have to be painted piece by piece, and the first time around
+    /// unless they `moved`, since most of what a view paints anew is never painted again.
+    pub(crate) fn run<C>(&self, operations: &[PaintOperation<C>], moved: bool) -> Option<&Run> {
+        if !self.painted.replace(true) && !moved {
+            return None;
+        }
+        self.run.get_or_init(|| Run::of(operations)).as_ref()
+    }
+}
+
+/// The drawing order inside what a view painted, worked out once and kept while the view is
+/// replayed. It holds for a view that is not cut by the mask around it.
 #[derive(Debug)]
 pub(crate) struct Run {
     /// The order of each primitive the view painted, counted from 1, or 0 for one its own masks
@@ -17,6 +38,8 @@ pub(crate) struct Run {
     max_kind: PrimitiveKind,
     /// The highest kind under the run that its lowest order can share the order of.
     max_shared_kind: PrimitiveKind,
+    /// What the backdrops in the run read of the frame, and the order of the highest of them.
+    reach: Option<(Bounds<ScaledPixels>, DrawOrder)>,
 }
 
 impl Run {
@@ -30,6 +53,7 @@ impl Run {
             depth: 0,
             max_kind: PrimitiveKind::Shadow,
             max_shared_kind: PrimitiveKind::NativeView,
+            reach: None,
         };
         let mut operations = operations.iter();
         while let Some(operation) = operations.next() {
@@ -40,12 +64,28 @@ impl Run {
                         run.orders.push(0);
                         continue;
                     }
-                    if primitive.is_fixed() || primitive.reach(bounds).is_some() {
+                    if primitive.is_fixed() {
                         return None;
                     }
                     let kind = primitive.kind();
                     let shared = kind.max_shared_kind();
-                    let order = tree.insert(bounds, kind, shared);
+                    let order = match primitive.reach(bounds) {
+                        Some(reach) => {
+                            let order = tree.insert_reaching(
+                                bounds,
+                                reach,
+                                kind,
+                                shared,
+                                PrimitiveKind::Backdrop,
+                            );
+                            run.reach = Some(match run.reach {
+                                Some((all, highest)) => (all.join(&reach), highest.max(order)),
+                                None => (reach, order),
+                            });
+                            order
+                        }
+                        None => tree.insert(bounds, kind, shared),
+                    };
                     run.note(order, bounds, kind, shared);
                     run.orders.push(u16::try_from(order).ok()?);
                 }
@@ -108,25 +148,31 @@ impl Run {
 }
 
 impl Scene {
-    /// Paints `operations`, which `run` was worked out from, carried along by `shift`. Answers
-    /// false and paints nothing where the mask around the view cuts into them, or where a layer
-    /// or a span being drawn has to see each of them.
+    /// Paints `operations`, which `run` was worked out from, carried along by `shift` when the
+    /// view is a movable one. Answers false and paints nothing where the mask around the view cuts
+    /// into them, or where a layer or a span being drawn has to see each of them.
     pub(crate) fn replay_run<C>(
         &mut self,
         operations: &[PaintOperation<C>],
         run: &Run,
-        shift: &shift::Shift,
+        shift: Option<&shift::Shift>,
     ) -> bool {
-        let bounds = shift.bounds(run.bounds);
-        if !self.layer_stack.is_empty()
-            || self.spans.is_open()
-            || bounds.intersect(&shift.clip) != bounds
-        {
+        if !self.layer_stack.is_empty() || self.spans.is_open() {
             return false;
         }
-        let first =
-            self.primitive_bounds
-                .insert_run(bounds, run.depth, run.max_kind, run.max_shared_kind);
+        let moved = |bounds| shift.map_or(bounds, |shift| shift.bounds(bounds));
+        let bounds = moved(run.bounds);
+        if shift.is_some_and(|shift| bounds.intersect(&shift.clip) != bounds) {
+            return false;
+        }
+        let reach = run.reach.map(|(reach, highest)| (moved(reach), highest));
+        let first = self.primitive_bounds.insert_run(
+            bounds,
+            reach,
+            run.depth,
+            run.max_kind,
+            run.max_shared_kind,
+        );
         let mut orders = run.orders.iter();
         for operation in operations {
             if let PaintOperation::Primitive(primitive) = operation
@@ -134,7 +180,10 @@ impl Scene {
                 && order > 0
             {
                 let order = first + DrawOrder::from(order) - 1;
-                self.push_primitive(&shift.primitive(primitive), order);
+                match shift {
+                    Some(shift) => self.push_primitive(&shift.primitive(primitive), order),
+                    None => self.push_primitive(primitive, order),
+                }
             }
         }
         true
@@ -207,8 +256,8 @@ mod tests {
             unreachable!()
         };
         scene.insert_primitive(under);
-        assert!(scene.replay_run(&operations, &run, &shift(20.)));
-        assert!(scene.replay_run(&operations, &run, &shift(50.)));
+        assert!(scene.replay_run(&operations, &run, Some(&shift(20.))));
+        assert!(scene.replay_run(&operations, &run, Some(&shift(50.))));
         let quads: Vec<_> = scene.quads.iter().map(|quad| quad.order).collect();
         let shadows: Vec<_> = scene.shadows.iter().map(|shadow| shadow.order).collect();
         let [under, free, landed] = quads[..] else {
@@ -234,7 +283,47 @@ mod tests {
         let operations = [quad(bounds(0., 0., 20., 10.))];
         let run = Run::of(&operations).unwrap();
         let mut scene = Scene::default();
-        assert!(!scene.replay_run(&operations, &run, &shift(95.)));
+        assert!(!scene.replay_run(&operations, &run, Some(&shift(95.))));
         assert_eq!(scene.len(), 0);
+    }
+
+    /// A backdrop that blurs two pixels around it.
+    fn backdrop(at: Bounds<ScaledPixels>) -> PaintOperation {
+        PaintOperation::Primitive(Primitive::Backdrop(Backdrop {
+            bounds: at,
+            content_mask: ContentMask {
+                bounds: bounds(0., 0., 100., 100.),
+            },
+            blur: 2.,
+            ..Backdrop::default()
+        }))
+    }
+
+    #[test]
+    fn a_run_of_backdrops_stands_between_what_it_blurs_and_what_comes_after() {
+        let operations = [
+            backdrop(bounds(0., 20., 50., 4.)),
+            backdrop(bounds(0., 24., 50., 4.)),
+            quad(bounds(0., 20., 50., 8.)),
+        ];
+        let kept = Kept::default();
+        assert!(kept.run(&operations, false).is_none(), "painted once");
+        let run = kept.run(&operations, false).expect("painted again");
+        let mut scene = Scene::default();
+        let insert = |scene: &mut Scene, operation| {
+            let PaintOperation::Primitive(primitive) = operation else {
+                unreachable!()
+            };
+            scene.insert_primitive(primitive);
+        };
+        // Neither quad touches a backdrop, but both lie in what they read.
+        insert(&mut scene, quad(bounds(0., 18.5, 50., 1.)));
+        assert!(scene.replay_run(&operations, run, None));
+        insert(&mut scene, quad(bounds(0., 28.5, 50., 1.)));
+        let [read, tint, after] = [0, 1, 2].map(|ix| scene.quads[ix].order);
+        let [first, second] = [0, 1].map(|ix| scene.backdrops[ix].order);
+        assert_eq!(first, second, "the backdrops blur in one batch");
+        assert!(read < first, "what they read is drawn before them");
+        assert!(tint >= first && after >= first, "the rest is drawn after");
     }
 }

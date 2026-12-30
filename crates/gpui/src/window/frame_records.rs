@@ -17,10 +17,10 @@ use super::{
 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
 use crate::{Bounds, Pixels};
 use crate::{
-    MonochromeSprite, NativeViewId, Scene, SharedString, WindowControlArea,
+    MonochromeSprite, NativeViewId, Point, Scene, SharedString, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
-    scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation},
+    scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation, run::Kept},
 };
 use gpui_util::collections::{FxBuildHasher, FxHashSet};
 use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
@@ -128,6 +128,8 @@ pub(crate) struct FrameRecord {
     heard: Heard,
     /// Primitives, layers, and [`PaintOperation::Child`] markers in exact paint order.
     pub(crate) paint_operations: Vec<PaintOperation<FrameRecordId>>,
+    /// The drawing order inside `paint_operations`.
+    kept: Kept,
     pub(crate) dispatch_nodes: Vec<DispatchNodeId>,
     pub(crate) element_states: Vec<ElementStateId>,
     pub(crate) layout_scopes: Vec<PathHash>,
@@ -530,6 +532,7 @@ impl FrameRecords {
         record.mouse_listeners.clear();
         record.heard = Heard::default();
         record.paint_operations.clear();
+        record.kept = Kept::default();
         freed
             .cleared_paint_dispatch_nodes
             .extend(record.dispatch_nodes.iter().copied());
@@ -550,6 +553,7 @@ impl FrameRecords {
         record.mouse_listeners.clear();
         record.heard = Heard::default();
         record.paint_operations.clear();
+        record.kept = Kept::default();
         record.dispatch_nodes.clear();
         record.element_states.clear();
         record.layout_scopes.clear();
@@ -991,17 +995,16 @@ impl FrameRecords {
             return;
         };
         let mut paint_child = |scene: &mut Scene, child| self.flatten_record(child, scene);
-        match self.shift(id) {
-            Some(shift) => {
-                let operations = &record.paint_operations;
-                let whole = self
-                    .moved_run(id, operations)
-                    .is_some_and(|run| scene.replay_run(operations, run, shift));
-                if !whole {
-                    scene.replay_shifted(operations, shift, &mut paint_child);
-                }
-            }
-            None => scene.replay_operations(&record.paint_operations, &mut paint_child),
+        let (operations, shift) = (&record.paint_operations, self.shift(id));
+        let moved = shift.is_some_and(|shift| shift.device != Point::default());
+        if let Some(run) = record.kept.run(operations, moved)
+            && scene.replay_run(operations, run, shift)
+        {
+            return;
+        }
+        match shift {
+            Some(shift) => scene.replay_shifted(operations, shift, &mut paint_child),
+            None => scene.replay_operations(operations, &mut paint_child),
         }
     }
 
