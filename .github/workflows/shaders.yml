@@ -46,12 +46,6 @@ jobs:
         with:
           name: render-fixture-metal
           path: ${{ runner.temp }}/render-fixture
-      # Without the validation layers, which slow the GPU down. The runner is a virtual machine, so
-      # these times only compare with each other.
-      - run: >-
-          cargo test --package gpui_platform_apple --package gpui_platform_macos --package gpui_renderer_metal
-          gpu_times -- --ignored --nocapture
-        if: always()
 
   hlsl:
     runs-on: windows-latest
