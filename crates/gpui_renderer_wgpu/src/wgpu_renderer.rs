@@ -8715,6 +8715,65 @@ mod tests {
         Ok(())
     }
 
+    /// Wide blurs of different depths share their passes over the blur levels and still draw as
+    /// each does alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_lifts_blurs_of_every_depth() -> anyhow::Result<()> {
+        let size = device_size(1600, 400);
+        let frame = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: gpui::size(ScaledPixels(1600.), ScaledPixels(400.)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 1600.0, 400.0, gpui::white()));
+        for (x, blur) in [(80.0, 5.0), (400.0, 10.0), (1000.0, 17.0)] {
+            let square = Bounds {
+                origin: point(ScaledPixels(x), ScaledPixels(180.)),
+                size: gpui::size(ScaledPixels(40.), ScaledPixels(40.)),
+            };
+            let source = square.dilate(ScaledPixels(blur * 3.));
+            let filter = gpui::Filter {
+                blur,
+                ..Default::default()
+            };
+            scene.push_filter(source, source.center(), frame, filter);
+            scene.insert_primitive(solid_quad(x, 180.0, 40.0, 40.0, gpui::blue()));
+            scene.pop_filter();
+        }
+        scene.finish();
+        for software in [false, true] {
+            let mut drawn =
+                WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, software)?;
+            drawn.core.unlifted = true;
+            let mut lifted =
+                WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, software)?;
+            let expected = drawn.render_scene_to_image(&scene, size)?;
+            let actual = lifted.render_scene_to_image(&scene, size)?;
+            let mut depths: Vec<usize> = lifted
+                .core
+                .lifts
+                .iter()
+                .flatten()
+                .filter_map(|(lift, slot, _)| match lift {
+                    Lift::Pyramid(pyramid) if *slot == 0 => Some(pyramid.levels),
+                    _ => None,
+                })
+                .collect();
+            depths.sort_unstable();
+            depths.dedup();
+            assert!(
+                depths.len() > 1,
+                "software {software}: blurs of different depths share a slot, {depths:?}"
+            );
+            assert!(
+                actual == expected,
+                "software {software}: lifted blurs draw as drawn ones"
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn headless_renderer_reuses_target_for_same_size() -> anyhow::Result<()> {
