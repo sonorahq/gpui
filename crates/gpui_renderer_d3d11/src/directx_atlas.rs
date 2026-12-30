@@ -44,10 +44,13 @@ struct DirectXAtlasTextures {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    next_generation: u64,
 }
 
 struct DirectXAtlasTexture {
     id: AtlasTextureId,
+    /// Tells the texture apart from every earlier one that had its id.
+    generation: u64,
     dedicated: bool,
     is_image: bool,
     byte_size: usize,
@@ -66,6 +69,7 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
+            next_generation: 0,
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         DirectXAtlas {
@@ -85,6 +89,13 @@ impl DirectXAtlas {
         let state = self.state.borrow();
         let texture = state.backend.texture(id)?;
         Some(texture.view.clone())
+    }
+
+    /// The generation of the texture behind `id`, or `None` when there is no such texture. A
+    /// texture that takes over a freed id gets a generation of its own.
+    pub(crate) fn generation(&self, id: AtlasTextureId) -> Option<u64> {
+        let state = self.state.borrow();
+        Some(state.backend.texture(id)?.generation)
     }
 
     pub(crate) fn handle_device_lost(
@@ -283,6 +294,8 @@ impl DirectXAtlasTextures {
         }
         let texture = texture.unwrap();
 
+        let generation = self.next_generation;
+        self.next_generation += 1;
         let texture_list = match kind {
             AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
             AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
@@ -304,6 +317,7 @@ impl DirectXAtlasTextures {
                 index: index.unwrap_or(texture_list.textures.len()) as u32,
                 kind,
             },
+            generation,
             dedicated,
             is_image,
             byte_size,

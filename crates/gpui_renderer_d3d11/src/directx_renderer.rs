@@ -36,6 +36,7 @@ use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+use crate::kept_backdrops::{KeptBackdrops, blurred_area};
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 /// How deeply filtered layers can nest before the innermost ones stop being filtered. Each depth
@@ -124,6 +125,8 @@ struct DirectXResources {
 
     // Offscreen targets the frame blurs and masks through
     filters: FilterTargets,
+    /// The blurs under backdrops kept from the frames before.
+    backdrops: KeptBackdrops,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
@@ -132,7 +135,7 @@ struct DirectXResources {
 /// A texture the renderer can both draw into and sample from.
 #[derive(Clone)]
 struct RenderTexture {
-    _texture: ID3D11Texture2D,
+    texture: ID3D11Texture2D,
     view: Option<ID3D11RenderTargetView>,
     source: Option<ID3D11ShaderResourceView>,
 }
@@ -1097,10 +1100,17 @@ impl D3D11Renderer {
         if self.scissor(clip, 1)?.is_none() {
             return Ok(());
         }
-        let reach = clip.dilate(BlurPasses::for_sigma(sigma).source_margin());
-        let frame = self.backdrop_source(stack.len(), root, Some(reach))?;
-        let blurred = self.blur_source(frame, None, sigma, Some(clip), None)?;
-        self.resume_target(stack, mirrored)?;
+        let blurred = match self.restore_backdrop(first)? {
+            Some(kept) => kept,
+            None => {
+                let reach = clip.dilate(BlurPasses::for_sigma(sigma).source_margin());
+                let frame = self.backdrop_source(stack.len(), root, Some(reach))?;
+                let blurred = self.blur_source(frame, None, sigma, Some(clip), None)?;
+                self.keep_backdrop(first)?;
+                self.resume_target(stack, mirrored)?;
+                blurred
+            }
+        };
 
         let (_, device_context, sampler, batch_params) = self.pipeline_handles()?;
         self.pipelines.backdrop_pipeline.draw_range_with_texture(
@@ -1111,6 +1121,61 @@ impl D3D11Renderer {
             slice::from_ref(&Some(sampler)),
             first as u32,
             count as u32,
+        )
+    }
+
+    /// Decides which runs of backdrops of the frame blur and which use a kept blur.
+    fn plan_backdrops(&mut self, scene: &Scene) -> Result<()> {
+        let mut backdrops = std::mem::take(
+            &mut self
+                .resources
+                .as_mut()
+                .context("resources missing")?
+                .backdrops,
+        );
+        let planned = backdrops.plan(
+            scene,
+            |bounds| self.scissor(bounds, 1),
+            |id| self.atlas.generation(id),
+        );
+        self.resources
+            .as_mut()
+            .context("resources missing")?
+            .backdrops = backdrops;
+        planned
+    }
+
+    /// Puts the blur kept for the run of backdrops starting at `first` back where a finished blur
+    /// stands, and returns that target. `None` when the run has to blur.
+    fn restore_backdrop(
+        &mut self,
+        first: usize,
+    ) -> Result<Option<Option<ID3D11ShaderResourceView>>> {
+        let blurred = self.filter_target(FilterTarget::Level(0))?;
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        let restored = resources.backdrops.restore(
+            &devices.device_context,
+            first,
+            &blurred.texture,
+            self.frame_time,
+        );
+        Ok(restored.then_some(blurred.source))
+    }
+
+    /// Keeps the finished blur of the run of backdrops starting at `first`, if the frame planned
+    /// to.
+    fn keep_backdrop(&mut self, first: usize) -> Result<()> {
+        let blurred = self.filter_target(FilterTarget::Level(0))?;
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        resources.backdrops.record(
+            &devices.device,
+            &devices.device_context,
+            first,
+            &blurred.texture,
+            RENDER_TARGET_FORMAT,
+            self.frame_time,
         )
     }
 
@@ -1357,7 +1422,12 @@ impl D3D11Renderer {
 
         // Backdrops read what the frame has drawn so far, which the swap chain cannot be sampled
         // from, so a frame carrying them is drawn offscreen and blitted back at the end.
-        let mirrored = !scene.backdrops.is_empty();
+        // Blurs kept from an earlier frame are drawn without reading this one.
+        self.plan_backdrops(scene)?;
+        let mirrored = self
+            .resources
+            .as_ref()
+            .is_some_and(|resources| resources.backdrops.blurs());
         if mirrored {
             let cleared = self.filter_target(FilterTarget::Frame)?.view;
             let devices = self.devices.as_ref().context("devices missing")?;
@@ -1501,14 +1571,7 @@ impl D3D11Renderer {
                 }
                 PrimitiveBatch::Backdrops(range) => {
                     let backdrops = &scene.backdrops[range.clone()];
-                    let sigma = backdrops
-                        .iter()
-                        .fold(0., |widest: f32, backdrop| widest.max(backdrop.blur));
-                    if let Some(clip) = backdrops
-                        .iter()
-                        .map(|backdrop| backdrop.bounds.intersect(&backdrop.content_mask.bounds))
-                        .reduce(|union, bounds| union.union(&bounds))
-                    {
+                    if let Some((clip, sigma)) = blurred_area(backdrops) {
                         let root = stack
                             .iter()
                             .rposition(|index| scene.effects[*index].filter.dims());
@@ -1556,6 +1619,9 @@ impl D3D11Renderer {
         if mirrored {
             self.blit_frame()?;
         }
+        if let Some(resources) = self.resources.as_mut() {
+            resources.backdrops.finish();
+        }
 
         self.discard_depth_buffer();
         Ok(())
@@ -1581,6 +1647,7 @@ impl D3D11Renderer {
             return;
         };
         resources.filters.release_idle(now);
+        resources.backdrops.release_idle(now, IDLE_RELEASE);
     }
 
     /// One filter target, created if no frame has drawn through it since it was last released.
@@ -2136,6 +2203,7 @@ impl DirectXResources {
         Ok(Self {
             swap_chain,
             filters: FilterTargets::new(width, height),
+            backdrops: KeptBackdrops::default(),
             render_target: Some(render_target),
             render_target_view,
             depth_stencil_texture,
@@ -2160,6 +2228,7 @@ impl DirectXResources {
         ) = create_resources(devices, self.swap_chain.as_ref(), width, height)?;
         // The offscreen targets are rebuilt at the new size by the first frame that needs them.
         self.filters = FilterTargets::new(width, height);
+        self.backdrops = KeptBackdrops::default();
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
         self.depth_stencil_texture = depth_stencil_texture;
@@ -3198,7 +3267,7 @@ fn create_render_texture(device: &ID3D11Device, width: u32, height: u32) -> Resu
     }
 
     Ok(RenderTexture {
-        _texture: texture,
+        texture,
         view,
         source,
     })
@@ -3865,6 +3934,51 @@ mod backdrop_mix {
         let frame = size(DevicePixels(64), DevicePixels(64));
         let images = render(&[(scene, frame, WindowBackgroundAppearance::Opaque)])?;
         assert_eq!(images[0].get_pixel(32, 32).0, [255, 0, 0, 255]);
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn kept_blurs_draw_what_a_fresh_blur_would() -> Result<()> {
+        let full = rect(0., 0., 64., 64.);
+        let frame = size(DevicePixels(64), DevicePixels(64));
+        // A narrow blur, a wide one stacked on it and a separate one, over a ground that moves.
+        let stacked = |shift: f32| {
+            let under = std::iter::once(quad(full, rgb(0x204060).into()))
+                .chain(std::iter::once(quad(
+                    rect(8. + shift, 10., 20., 12.),
+                    rgb(0xffc040).into(),
+                )))
+                .chain(std::iter::once(quad(
+                    rect(40., 44., 8., 12.),
+                    rgb(0x40ff80).into(),
+                )));
+            let backdrops = [
+                backdrop(rect(0., 0., 64., 30.), 2., 0.7, full),
+                backdrop(rect(0., 0., 64., 20.), 9., 0.8, full),
+                backdrop(rect(30., 40., 30., 20.), 4., 1., full),
+            ];
+            scene(under, backdrops)
+        };
+        let opaque = WindowBackgroundAppearance::Opaque;
+        let shifts = [0., 0., 0., 0., 5., 5., 5.];
+        let (kept, blurred) = with_test_renderer(|renderer| {
+            renderer.resize(frame);
+            let mut images = Vec::new();
+            let mut blurred = Vec::new();
+            for shift in shifts {
+                images.push(super::render_fixture::rgba(
+                    renderer.render_to_image(&stacked(shift), opaque)?,
+                ));
+                let resources = renderer.resources.as_ref().context("resources missing")?;
+                blurred.push(resources.backdrops.blurs());
+            }
+            Ok((images, blurred))
+        })?;
+        assert_eq!(blurred, [true, true, false, false, true, true, false]);
+        for (shift, image) in shifts.into_iter().zip(&kept) {
+            let fresh = render(&[(stacked(shift), frame, opaque)])?;
+            assert!(*image == fresh[0], "a kept blur differs at shift {shift}");
+        }
         Ok(())
     }
 
