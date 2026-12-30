@@ -3587,7 +3587,7 @@ impl WgpuRendererCore {
             .backdrop_plans
             .iter()
             .any(|planned| !matches!(planned.plan, backdrop_cache::Plan::Reuse))
-            || overscanned;
+            || (DEPTH_PREPASS && overscanned);
         let main_view = match mirrored {
             true => self.filter_view(FilterTarget::Frame),
             // Only a blur reads the overscan, so the window's part of the frame is all there is
