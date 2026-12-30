@@ -4,8 +4,9 @@
 
 use super::{Innermost, unit};
 use gpui::{
-    Backdrop, BlurPasses, Bounds, DrawOrder, LayerEffect, MonochromeSprite, PaintedPath,
-    PolychromeSprite, Quad, ScaledPixels, Scene, ShaderQuad, Shadow, SubpixelSprite, Underline,
+    Backdrop, BlurPasses, Bounds, DrawOrder, LayerEffect, MonochromeSprite, PaintNativeView,
+    PaintSurface, PaintedPath, PolychromeSprite, Quad, ScaledPixels, Scene, ShaderQuad, Shadow,
+    SubpixelSprite, Underline,
 };
 
 /// Fills `clips` with the part of the frame each of the scene's layers lands in, by its index: its
@@ -66,6 +67,8 @@ pub fn find(scene: &Scene, clips: &mut Vec<Bounds<ScaledPixels>>) {
     gather_plain!(scene.underlines, Underline);
     gather_plain!(scene.polychrome_sprites, PolychromeSprite);
     gather_plain!(scene.backdrops, Backdrop);
+    gather_plain!(scene.surfaces, PaintSurface);
+    gather_plain!(scene.native_views, PaintNativeView);
     gather_turned!(scene.monochrome_sprites, MonochromeSprite);
     gather_turned!(scene.subpixel_sprites, SubpixelSprite);
     gather!(&scene.paths, PaintedPath::order, |path: &PaintedPath| Some(

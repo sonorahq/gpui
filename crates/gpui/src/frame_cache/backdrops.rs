@@ -225,7 +225,7 @@ pub fn overlaps(a: [u32; 4], b: [u32; 4]) -> bool {
 /// of each earlier run of backdrops by the order its run starts at, `None` for one that had none.
 /// Collects the atlas textures its sprites sample into `scratch.textures`, whose generations the
 /// caller adds. Returns false when the run cannot be kept: it lies inside a layer, or what it
-/// covers includes a path or an earlier run without a key.
+/// covers includes a path, a surface, a native view or an earlier run without a key.
 pub fn write_key(
     scene: &Scene,
     order: DrawOrder,
@@ -342,6 +342,26 @@ pub fn write_key(
         };
         touches(reach, path.bounds(), path.bounds())
     }) {
+        return false;
+    }
+    let shows = |order: DrawOrder, bounds, mask| {
+        let reach = match scene.filtered(order) {
+            Some(layer) => reach.get(layer).copied().unwrap_or(Reach::All),
+            None => Reach::Within(region),
+        };
+        touches(reach, bounds, mask)
+    };
+    let surfaces = scene.surfaces.partition_point(|item| item.order < order);
+    let views = scene
+        .native_views
+        .partition_point(|item| item.order < order);
+    if scene.surfaces[..surfaces]
+        .iter()
+        .any(|item| shows(item.order, item.bounds, item.content_mask.bounds))
+        || scene.native_views[..views]
+            .iter()
+            .any(|item| shows(item.order, item.bounds, item.content_mask.bounds))
+    {
         return false;
     }
 
