@@ -62,9 +62,6 @@ struct Run {
 /// spares a frame that scrolls what lies under it from building a key it cannot use.
 const SETTLING: u32 = 2;
 const RESAMPLE: u32 = 8;
-/// A run that kept changing for this many frames is keyed only every `RARELY` frames.
-const SETTLED: u32 = 32;
-const RARELY: u32 = 32;
 
 /// How much of a layer's contents can reach the pixels a backdrop blurs.
 #[derive(Clone, Copy)]
@@ -112,14 +109,11 @@ impl BackdropCache {
     }
 
     /// Whether the frame keys the `run`th run of backdrops. A run whose key keeps changing is
-    /// keyed only every few frames, and more rarely the longer it does.
+    /// keyed only every few frames.
     pub fn keys(&self, run: usize) -> bool {
-        let every = match self.runs.get(run).map_or(0, |run| run.changes) {
-            ..SETTLING => return true,
-            ..SETTLED => RESAMPLE,
-            _ => RARELY,
-        };
-        self.frame.is_multiple_of(every)
+        self.runs
+            .get(run)
+            .is_none_or(|run| run.changes < SETTLING || self.frame.is_multiple_of(RESAMPLE))
     }
 
     /// Decides what the frame does with the `run`th run of backdrops, whose key is `key`, its blur
