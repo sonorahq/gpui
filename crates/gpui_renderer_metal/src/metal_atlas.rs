@@ -1,5 +1,6 @@
 use anyhow::{Context as _, Result, ensure};
 use etagere::AtlasAllocator;
+use gpui::frame_cache::Backend;
 use gpui::{
     AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
     AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
@@ -46,6 +47,13 @@ impl Drop for MetalAtlasFrameGuard {
 pub struct MetalAtlas {
     state: RefCell<AtlasState<MetalAtlasTextures>>,
     glyphs_invalidated: AtlasInvalidationFlag,
+}
+
+impl Backend for MetalAtlas {
+    /// A texture that takes over a freed id gets a generation of its own.
+    fn generation(&self, id: AtlasTextureId) -> Option<u64> {
+        Some(self.state.borrow().backend.texture(id)?.generation)
+    }
 }
 
 impl MetalAtlas {
