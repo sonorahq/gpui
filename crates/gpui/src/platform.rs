@@ -1486,6 +1486,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         draw_start.map(|start| (start, Instant::now()))
     }
     fn schedule_frame(&self) {}
+    /// Has the tick under way end on the display's next frame even though it draws nothing. Only
+    /// a platform that hears of the display's frames through its own commits needs it.
+    fn skip_frame(&self) {}
     /// Whether presenting an unchanged frame keeps the display at its full refresh rate, so the
     /// window goes on presenting for a moment after high-rate input. A compositor that only
     /// repaints for new content gains nothing from it.
