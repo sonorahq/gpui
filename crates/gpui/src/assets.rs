@@ -215,7 +215,14 @@ pub struct RenderImage {
     /// The parsed SVG this image was rasterized from, if any, so it can be
     /// rasterized again at the size it is painted at.
     pub(crate) svg: Option<Arc<ParsedSvg>>,
-    data: SmallVec<[ImageFrame; 1]>,
+    data: ImageData,
+}
+
+/// Where the pixels of a [`RenderImage`] are.
+enum ImageData {
+    Held(SmallVec<[ImageFrame; 1]>),
+    /// Only in the atlas of a window, which holds a still image of this size.
+    InAtlas(Size<DevicePixels>),
 }
 
 impl PartialEq for RenderImage {
@@ -243,7 +250,7 @@ impl RenderImage {
             id: ImageId::next(),
             scale_factor: 1.0,
             svg: None,
-            data,
+            data: ImageData::Held(data),
         }
     }
 
@@ -254,17 +261,45 @@ impl RenderImage {
         Self::from_frames(std::iter::repeat_n(frame, frame_count))
     }
 
-    /// Convert this image into a byte slice.
+    /// The same still image without its pixels, for once a window's atlas holds them.
+    pub(crate) fn without_pixels(&self) -> Self {
+        Self {
+            id: self.id,
+            scale_factor: self.scale_factor,
+            svg: None,
+            data: ImageData::InAtlas(self.size(0)),
+        }
+    }
+
+    /// Whether the image gave up its pixels to the atlas of a window. See
+    /// [`App::move_image_to_atlas`](crate::App::move_image_to_atlas).
+    pub(crate) fn is_only_in_atlas(&self) -> bool {
+        matches!(self.data, ImageData::InAtlas(_))
+    }
+
+    /// The frames whose pixels the image holds itself.
+    fn frames(&self) -> &[ImageFrame] {
+        match &self.data {
+            ImageData::Held(frames) => frames,
+            ImageData::InAtlas(_) => &[],
+        }
+    }
+
+    /// Convert this image into a byte slice. An image that gave up its pixels to the atlas, see
+    /// [`App::move_image_to_atlas`](crate::App::move_image_to_atlas), has none.
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
-        self.data.get(frame_index).map(ImageFrame::as_bytes)
+        self.frames().get(frame_index).map(ImageFrame::as_bytes)
     }
 
     /// Get the size of this image, in pixels.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
-        self.data
-            .get(frame_index)
-            .map(ImageFrame::size)
-            .unwrap_or_default()
+        match &self.data {
+            ImageData::Held(frames) => frames
+                .get(frame_index)
+                .map(ImageFrame::size)
+                .unwrap_or_default(),
+            ImageData::InAtlas(size) => *size,
+        }
     }
 
     /// Get the size of this image, in pixels for display, adjusted for the scale factor.
@@ -275,7 +310,7 @@ impl RenderImage {
 
     /// Get the delay of this frame from the previous
     pub fn frame_duration(&self, frame_index: usize) -> Duration {
-        self.data
+        self.frames()
             .get(frame_index)
             .map(|frame| frame.delay)
             .unwrap_or(Duration::from_millis(100))
@@ -283,7 +318,10 @@ impl RenderImage {
 
     /// Get the number of frames for this image.
     pub fn frame_count(&self) -> usize {
-        self.data.len()
+        match &self.data {
+            ImageData::Held(frames) => frames.len(),
+            ImageData::InAtlas(_) => 1,
+        }
     }
 }
 
@@ -291,7 +329,7 @@ impl fmt::Debug for RenderImage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImageData")
             .field("id", &self.id)
-            .field("size", &self.data.first().map(ImageFrame::size))
+            .field("size", &(self.frame_count() > 0).then(|| self.size(0)))
             .finish()
     }
 }
