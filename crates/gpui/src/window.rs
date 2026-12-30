@@ -84,6 +84,7 @@ mod dispatch;
 mod effects;
 mod focus;
 mod frame_records;
+mod heard;
 mod image_atlas;
 mod island;
 mod movable;
@@ -107,6 +108,7 @@ use frame_records::{
     FrameRecordsCheckpoint, FreedRecords,
 };
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
+use heard::Heard;
 pub use native_view::NativeView;
 use native_view::NativeViewState;
 pub(crate) use replay::{CachedViewOptions, Stand};
@@ -555,6 +557,8 @@ impl ElementMouseListener {
             callback: move |event: &dyn Any,
                             phase,
                             hitbox: &Hitbox,
+    /// The type of the event the callback hears.
+    event: TypeId,
                             window: &mut Window,
                             cx: &mut App| {
                 if let Some(event) = event.downcast_ref() {
@@ -564,6 +568,7 @@ impl ElementMouseListener {
         })
     }
 }
+            event: TypeId::of::<E>(),
 
 impl AnyMouseListener {
     fn dispatch(
@@ -6676,17 +6681,16 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
-        self.rendered_frame
-            .records
-            .current()
-            .mouse_listeners
-            .push(AnyMouseListener::Window(Box::new(
+        self.rendered_frame.records.push_mouse_listener(
+            TypeId::of::<Event>(),
+            AnyMouseListener::Window(Box::new(
                 move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
                     if let Some(event) = event.downcast_ref() {
                         listener(event, phase, window, cx)
                     }
                 },
-            )));
+            )),
+        );
     }
 
     pub(crate) fn on_element_mouse_event(
@@ -6698,9 +6702,7 @@ impl Window {
         listener.hitbox = Some(hitbox.clone());
         self.rendered_frame
             .records
-            .current()
-            .mouse_listeners
-            .push(AnyMouseListener::Element(listener));
+            .push_mouse_listener(listener.event, AnyMouseListener::Element(listener));
     }
 
     /// Register a key event listener on this node for the next frame. The type of event
@@ -7201,11 +7203,12 @@ impl Window {
 
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
         // special purposes, such as detecting events outside of a given Bounds.
-        self.dispatch_mouse_listeners_capture(root, event, cx);
+        let kind = Heard::event(event.type_id());
+        self.dispatch_mouse_listeners_capture(root, event, kind, cx);
 
         // Bubble phase, where most normal handlers do their work.
         if cx.is_propagating() {
-            self.dispatch_mouse_listeners_bubble(root, event, cx);
+            self.dispatch_mouse_listeners_bubble(root, event, kind, cx);
         }
 
         if event.is::<MouseUpEvent>() {
@@ -7250,7 +7253,7 @@ impl Window {
                     }
                 }
                 start = end;
-                self.dispatch_mouse_listeners_capture(child.record, event, cx);
+                self.dispatch_mouse_listeners_capture(child.record, event, kind, cx);
                 if !cx.is_propagating() {
                     break 'dispatch;
                 }
@@ -7262,8 +7265,20 @@ impl Window {
                 }
             }
         }
+        kind: Heard,
         self.rendered_frame
             .records
+        if !self.rendered_frame.records.hears(record_id, kind) {
+            let mut child_ix = 0;
+            while let Some(child) = self.rendered_frame.records.paint_child(record_id, child_ix) {
+                self.dispatch_mouse_listeners_capture(child.record, event, kind, cx);
+                if !cx.is_propagating() {
+                    return;
+                }
+                child_ix += 1;
+            }
+            return;
+        }
             .restore_mouse_listeners(record_id, listeners);
     }
 
@@ -7293,7 +7308,7 @@ impl Window {
                     }
                 }
                 end = start;
-                self.dispatch_mouse_listeners_bubble(child.record, event, cx);
+                self.dispatch_mouse_listeners_bubble(child.record, event, kind, cx);
                 if !cx.is_propagating() {
                     break 'dispatch;
                 }
@@ -7305,8 +7320,23 @@ impl Window {
                 }
             }
         }
+        kind: Heard,
         self.rendered_frame
             .records
+        if !self.rendered_frame.records.hears(record_id, kind) {
+            let count = self.rendered_frame.records.paint_child_count(record_id);
+            for child_ix in (0..count).rev() {
+                let Some(child) = self.rendered_frame.records.paint_child(record_id, child_ix)
+                else {
+                    return;
+                };
+                self.dispatch_mouse_listeners_bubble(child.record, event, kind, cx);
+                if !cx.is_propagating() {
+                    return;
+                }
+            }
+            return;
+        }
             .restore_mouse_listeners(record_id, listeners);
     }
 

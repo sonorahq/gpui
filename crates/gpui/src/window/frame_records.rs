@@ -11,6 +11,7 @@
 use super::{
     AnyMouseListener, CursorStyleRequest, Hitbox, HitboxId, ImageTileKey, PlatformInputHandler,
     TooltipRequest,
+    heard::Heard,
     tab_stop::{TabStopMap, TabStopOperation},
 };
 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
@@ -29,7 +30,7 @@ pub(super) use splice::Cursor;
 
 pub(super) type SparseMap<V> = SparseSecondaryMap<FrameRecordId, V, FxBuildHasher>;
 use smallvec::SmallVec;
-use std::{cell::Cell, mem, ops::ControlFlow, rc::Rc};
+use std::{any::TypeId, cell::Cell, mem, ops::ControlFlow, rc::Rc};
 
 new_key_type! {
     /// Generational identifier for a [`FrameRecord`] within a [`FrameRecords`] store.
@@ -123,6 +124,8 @@ pub(crate) struct OuterGroupBinding {
 pub(crate) struct FrameRecord {
     pub(crate) hitboxes: Vec<Hitbox>,
     pub(crate) mouse_listeners: Vec<AnyMouseListener>,
+    /// The events `mouse_listeners` hear.
+    heard: Heard,
     /// Primitives, layers, and [`PaintOperation::Child`] markers in exact paint order.
     pub(crate) paint_operations: Vec<PaintOperation<FrameRecordId>>,
     pub(crate) dispatch_nodes: Vec<DispatchNodeId>,
@@ -525,6 +528,7 @@ impl FrameRecords {
         record.painted = false;
         record.has_outer_groups = false;
         record.mouse_listeners.clear();
+        record.heard = Heard::default();
         record.paint_operations.clear();
         freed
             .cleared_paint_dispatch_nodes
@@ -544,6 +548,7 @@ impl FrameRecords {
         }
         record.hitboxes.clear();
         record.mouse_listeners.clear();
+        record.heard = Heard::default();
         record.paint_operations.clear();
         record.dispatch_nodes.clear();
         record.element_states.clear();
@@ -1318,6 +1323,20 @@ impl FrameRecords {
         }
     }
 
+    /// Adds a listener to the current record that hears `event`.
+    pub(crate) fn push_mouse_listener(&mut self, event: TypeId, listener: AnyMouseListener) {
+        let record = self.current();
+        record.mouse_listeners.push(listener);
+        record.heard.add(Heard::event(event));
+    }
+
+    /// Whether any listener of the record `id` itself hears one of `events`.
+    pub(crate) fn hears(&self, id: FrameRecordId, events: Heard) -> bool {
+        self.records
+            .get(id)
+            .is_some_and(|record| record.heard.any_of(events))
+    }
+
     /// Takes the mouse listeners of `id` and its paint child count so listeners can run with
     /// mutable access to [`super::Window`], then put back via [`Self::restore_mouse_listeners`].
     pub(crate) fn take_mouse_listeners(
@@ -1327,6 +1346,12 @@ impl FrameRecords {
         let record = self.records.get_mut(id)?;
         let child_count = record.paint_children.len();
         Some((mem::take(&mut record.mouse_listeners), child_count))
+    }
+
+    pub(crate) fn paint_child_count(&self, id: FrameRecordId) -> usize {
+        self.records
+            .get(id)
+            .map_or(0, |record| record.paint_children.len())
     }
 
     pub(crate) fn paint_child(&self, id: FrameRecordId, index: usize) -> Option<Child> {
