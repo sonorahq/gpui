@@ -4515,6 +4515,9 @@ mod backdrop_mix {
             let apart = draw(true, 1)?.remove(0).0;
             let frames = draw(false, 4)?;
             let stacked = &frames[0].0;
+            let runs = sigmas.len();
+            super::render_fixture::save(&format!("band_{runs}_apart"), &apart)?;
+            super::render_fixture::save(&format!("band_{runs}_stacked"), stacked)?;
             let widest = apart
                 .as_raw()
                 .iter()

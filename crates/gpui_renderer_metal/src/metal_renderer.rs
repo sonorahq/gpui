@@ -3901,7 +3901,7 @@ mod tests {
     use gpui::Point;
     use objc2_core_foundation::{CFBoolean, CFDictionary, CFType};
     use objc2_core_video::{
-        CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
+        CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
         CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
         CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
         kCVPixelBufferMetalCompatibilityKey,
@@ -3946,8 +3946,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn render_core_video_surface() {
+    /// A video frame of 16 by 16 pixels whose every byte is `level`.
+    pub(super) fn video_frame(level: u8) -> CFRetained<CVPixelBuffer> {
         // SAFETY: Both keys are immutable CoreVideo constants available on our deployment targets.
         let keys = unsafe {
             [
@@ -3987,14 +3987,19 @@ mod tests {
                 let bytes = CVPixelBufferGetBaseAddressOfPlane(&image_buffer, plane).cast::<u8>();
                 let length = CVPixelBufferGetBytesPerRowOfPlane(&image_buffer, plane)
                     * CVPixelBufferGetHeightOfPlane(&image_buffer, plane);
-                slice::from_raw_parts_mut(bytes, length).fill(128);
+                slice::from_raw_parts_mut(bytes, length).fill(level);
             }
             assert_eq!(
                 CVPixelBufferUnlockBaseAddress(&image_buffer, CVPixelBufferLockFlags::empty()),
                 kCVReturnSuccess
             );
         }
+        image_buffer
+    }
 
+    #[test]
+    fn render_core_video_surface() {
+        let image_buffer = video_frame(128);
         let bounds = Bounds {
             origin: Point::default(),
             size: size(ScaledPixels(16.0), ScaledPixels(16.0)),
@@ -4083,6 +4088,11 @@ fn render_fixture_cases() -> anyhow::Result<()> {
     use gpui::PlatformHeadlessRenderer as _;
     let mut renderer = MetalHeadlessRenderer::new()?;
     render_fixture::run("", &[], |scene, size| {
-        renderer.render_scene_to_image(scene, size)
+        let first = renderer.render_scene_to_image(scene, size)?;
+        // The second frame keeps its blurs and the third draws from them.
+        renderer.render_scene_to_image(scene, size)?;
+        let kept = renderer.render_scene_to_image(scene, size)?;
+        anyhow::ensure!(first == kept, "a frame drawn from kept blurs differs");
+        Ok(kept)
     })
 }

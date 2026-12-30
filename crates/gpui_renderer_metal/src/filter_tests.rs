@@ -1,11 +1,13 @@
 //! Tests of the blurs and layers that are kept, stacked or drawn in part. All of them need a Metal
 //! device.
 
-use super::{MetalHeadlessRenderer, MetalRenderer, render_fixture::rgba};
+use super::{
+    MetalHeadlessRenderer, MetalRenderer, render_fixture, render_fixture::rgba, tests::video_frame,
+};
 use anyhow::Result;
 use gpui::{
-    Backdrop, Bounds, ContentMask, Corners, DevicePixels, Filter, Hsla, Quad, ScaledPixels, Scene,
-    Size, point, rgb, size,
+    Backdrop, Bounds, ContentMask, Corners, DevicePixels, Filter, Hsla, PaintSurface, Quad,
+    ScaledPixels, Scene, Size, point, rgb, size,
 };
 
 const FULL: Size<DevicePixels> = Size {
@@ -57,7 +59,8 @@ fn scene(
 }
 
 /// Draws `scenes` one after another with one renderer and returns what `ask` said after each frame
-/// next to its image.
+/// next to its image. `prepare` runs after an empty frame of the same size, since the first frame of
+/// a size resets what decides about kept blurs.
 fn draw<T>(
     prepare: impl FnOnce(&mut MetalRenderer),
     scenes: impl IntoIterator<Item = Scene>,
@@ -66,6 +69,7 @@ fn draw<T>(
 ) -> Result<Vec<(image::RgbaImage, T)>> {
     let mut headless = MetalHeadlessRenderer::new()?;
     let renderer = &mut headless.renderer;
+    renderer.render_scene_to_image(&scene([], []), size)?;
     prepare(renderer);
     scenes
         .into_iter()
@@ -119,55 +123,74 @@ fn kept_blurs_draw_what_a_fresh_blur_would() -> Result<()> {
     Ok(())
 }
 
+/// The page under the bands of the stack tests, striped in full contrast, and the strips of a band
+/// that blurs by `sigmas` over it, each run as strong as `strength` says for its place across.
+fn band(sigmas: &[f32], strength: &dyn Fn(usize, f32) -> f32) -> Scene {
+    const STRIPS: usize = 40;
+    let ground = quad(rect(0., 0., 480., 400.), rgb(0xffffff));
+    let stripes = (0..480).step_by(30).enumerate().flat_map(|(index, x)| {
+        let color = [rgb(0xff0000), rgb(0x0000ff), rgb(0x00ff00)][index % 3];
+        [
+            quad(rect(x as f32, 60., 15., 280.), color),
+            quad(rect(x as f32, 100., 26., 4.), rgb(0x000000)),
+        ]
+    });
+    let mut strips = Vec::new();
+    for (run, sigma) in sigmas.iter().enumerate() {
+        for strip in 0..STRIPS {
+            let across = 1. - (strip as f32 + 0.5) / STRIPS as f32;
+            let opacity = strength(run, across);
+            if opacity > 0. {
+                let bounds = rect(0., 40. + 5. * strip as f32, 480., 5.);
+                strips.push(backdrop(bounds, *sigma, opacity));
+            }
+        }
+    }
+    scene(std::iter::once(ground).chain(stripes), strips)
+}
+
 /// Runs of backdrops stacked into a band that blurs ever more look as they do when each run blurs
 /// the frame on its own, and as they did once the band stands still and is kept.
 #[test]
 fn stacked_backdrops_look_like_runs_blurred_apart() -> Result<()> {
-    const STRIPS: usize = 40;
     let step = |at: f32| at.clamp(0., 1.).powi(2) * (3. - 2. * at.clamp(0., 1.));
-    let band = || {
-        let ground = quad(rect(0., 0., 480., 400.), rgb(0xffffff));
-        let stripes = (0..480).step_by(30).enumerate().flat_map(|(index, x)| {
-            let color = [rgb(0xff0000), rgb(0x0000ff), rgb(0x00ff00)][index % 3];
-            [
-                quad(rect(x as f32, 60., 15., 280.), color),
-                quad(rect(x as f32, 100., 26., 4.), rgb(0x000000)),
-            ]
-        });
-        let mut strips = Vec::new();
-        for (run, sigma) in [3.125, 6.25, 12.5, 25.].into_iter().enumerate() {
-            for strip in 0..STRIPS {
-                let across = 1. - (strip as f32 + 0.5) / STRIPS as f32;
-                let opacity = step((across - 0.2 * run as f32) / 0.4);
-                if opacity > 0. {
-                    let bounds = rect(0., 40. + 5. * strip as f32, 480., 5.);
-                    strips.push(backdrop(bounds, sigma, opacity));
-                }
-            }
-        }
-        scene(std::iter::once(ground).chain(stripes), strips)
-    };
+    let deepening = move |depth: usize, across: f32| step((across - 0.2 * depth as f32) / 0.4);
+    let steep = |across: f32| 1. - (1. - across.clamp(0., 1.)).powf(2.5);
+    // The band under a page's pinned head and the one under the fullscreen controls.
+    let bands: [(&[f32], &dyn Fn(usize, f32) -> f32); 2] = [
+        (&[3.125, 6.25, 12.5, 25.], &deepening),
+        (&[5., 15.], &move |run, across| match run {
+            0 => steep(across * 3.),
+            _ => steep(across),
+        }),
+    ];
     let frame = size(DevicePixels(480), DevicePixels(400));
     let blurs = |renderer: &MetalRenderer| renderer.kept_backdrops.blurs();
-    let apart = draw(
-        |renderer| renderer.kept_backdrops.unstacked = true,
-        [band()],
-        frame,
-        blurs,
-    )?;
-    let frames = draw(|_| (), [band(), band(), band(), band()], frame, blurs)?;
-    let differs = widest(&apart[0].0, &frames[0].0);
-    assert!(differs > 0, "the stack was blurred run by run");
-    // Stripes of full contrast right at the sharp edge of the band are the worst case.
-    assert!(differs <= 20, "stacked runs differ by {differs}/255");
-    for (index, (image, _)) in frames.iter().enumerate().skip(1) {
-        let moved = widest(&frames[0].0, image);
-        assert!(
-            moved <= 1,
-            "frame {index} of a still stack moved by {moved}"
-        );
+    for (sigmas, strength) in bands {
+        let apart = draw(
+            |renderer| renderer.kept_backdrops.unstacked = true,
+            [band(sigmas, strength)],
+            frame,
+            blurs,
+        )?;
+        let still = (0..4).map(|_| band(sigmas, strength));
+        let frames = draw(|_| (), still, frame, blurs)?;
+        let runs = sigmas.len();
+        render_fixture::save(&format!("band_{runs}_apart"), &apart[0].0)?;
+        render_fixture::save(&format!("band_{runs}_stacked"), &frames[0].0)?;
+        let differs = widest(&apart[0].0, &frames[0].0);
+        assert!(differs > 0, "the stack was blurred run by run");
+        // Stripes of full contrast right at the sharp edge of the band are the worst case.
+        assert!(differs <= 20, "{runs} stacked runs differ by {differs}/255");
+        for (index, (image, _)) in frames.iter().enumerate().skip(1) {
+            let moved = widest(&frames[0].0, image);
+            assert!(
+                moved <= 1,
+                "frame {index} of a still stack moved by {moved}"
+            );
+        }
+        assert!(!frames[3].1, "a still stack is kept");
     }
-    assert!(!frames[3].1, "a still stack is kept");
     Ok(())
 }
 
@@ -269,5 +292,36 @@ fn kept_layers_draw_what_a_fresh_blur_would() -> Result<()> {
         let differs = widest(image, &fresh(rows(shift))?);
         assert_eq!(differs, 0, "a kept layer differs at shift {shift}");
     }
+    Ok(())
+}
+
+/// A video draws a new picture without the scene changing, so a blur over one is never kept.
+#[test]
+fn a_blur_over_a_video_runs_on_every_frame() -> Result<()> {
+    let video = video_frame(128);
+    let watched = || {
+        let bounds = rect(0., 0., 160., 160.);
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(bounds, rgb(0x204060)));
+        scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds: rect(20., 20., 100., 100.),
+            content_mask: ContentMask { bounds },
+            image_buffer: video.clone(),
+        });
+        scene.insert_primitive(backdrop(rect(40., 40., 60., 60.), 4., 1.));
+        scene.finish();
+        scene
+    };
+    let frames = draw(
+        |_| (),
+        [(); 4].map(|_| watched()),
+        FULL,
+        |renderer| renderer.kept_backdrops.blurs(),
+    )?;
+    assert!(
+        frames.iter().all(|(_, blurred)| *blurred),
+        "a kept blur stood over a video"
+    );
     Ok(())
 }
