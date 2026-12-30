@@ -294,8 +294,9 @@ pub(crate) fn group_clip(clips: &[Bounds<ScaledPixels>], group: &[usize]) -> Bou
 /// composite runs every frame. Every vertical place is written less `rise`, so a group the caller
 /// lets rise is keyed apart from where it stands. Collects the atlas textures its sprites sample
 /// into `textures`, whose generations the caller adds. Returns false for a group that cannot be
-/// kept: one that does not blur, is scaled, or holds something drawn from more than its instance
-/// data (backdrops, custom shaders, paths, surfaces and native views).
+/// kept: one that does not blur, unless it holds a custom shader, which can cost as much to draw as
+/// a blur, one that is scaled and blurs, or one that holds something drawn from more than its
+/// instance data (backdrops, paths, surfaces and native views).
 pub(crate) fn write_key(
     scene: &Scene,
     group: &[usize],
@@ -311,12 +312,16 @@ pub(crate) fn write_key(
     };
     let first = scene.effects[*first];
     let (start, end) = (first.start, scene.effects[*last].end);
-    if !first.filter.blurs() || first.filter.scales() || end <= start {
+    let shaders = within_range(&scene.shaders, |item| item.order, start, end);
+    let costly = match first.filter.blurs() {
+        true => !first.filter.scales(),
+        false => !shaders.is_empty(),
+    };
+    if !costly || end <= start {
         return false;
     }
     let within = |order: DrawOrder| (start..end).contains(&order);
     if !(within_range(&scene.backdrops, |item| item.order, start, end).is_empty()
-        && within_range(&scene.shaders, |item| item.order, start, end).is_empty()
         && within_range(&scene.paths, |item| item.order(), start, end).is_empty()
         && within_range(&scene.surfaces, |item| item.order, start, end).is_empty()
         && within_range(&scene.native_views, |item| item.order, start, end).is_empty())
@@ -346,6 +351,12 @@ pub(crate) fn write_key(
         }
     }
 
+    push(key, &(shaders.len() as u32));
+    for shader in shaders {
+        let mut plain = *shader;
+        plain.order -= start;
+        push(key, &plain);
+    }
     let shadows = within_range(&scene.shadows, |item| item.order, start, end);
     push(key, &(shadows.len() as u32));
     for shadow in shadows {
@@ -443,6 +454,7 @@ pub(crate) fn rises(scene: &Scene, group: &[usize]) -> bool {
         .take_while(|(_, layer)| (start..end).contains(&layer.start))
         .any(|(index, _)| !group.contains(&(layers + index)));
     !nested
+        && within_range(&scene.shaders, |item| item.order, start, end).is_empty()
         && within_range(&scene.shadows, |item| item.order, start, end).is_empty()
         && within_range(&scene.underlines, |item| item.order, start, end).is_empty()
         && within_range(&scene.polychrome_sprites, |item| item.order, start, end).is_empty()

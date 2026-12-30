@@ -4804,10 +4804,10 @@ impl WgpuRendererCore {
                 (Lift::Folded(_), Some(across)) => {
                     self.keep_layer(encoder, &across.at(lifted.origin), hash, key, region)
                 }
-                (Lift::Gaussian(_) | Lift::Pyramid(_), _) => {
+                (Lift::Plain | Lift::Gaussian(_) | Lift::Pyramid(_), _) => {
                     self.keep_layer(encoder, &target.at(lifted.origin), hash, key, region)
                 }
-                _ => {}
+                (Lift::Folded(_), None) => {}
             }
         }
         Ok(())
@@ -7252,6 +7252,77 @@ mod tests {
         assert_pixel(&image, 1, 1, RED);
         assert_pixel(&image, 28, 16, RED);
         assert_pixel(&image, 56, 16, RED);
+        Ok(())
+    }
+
+    /// A scaled layer that holds a custom shader is kept while the shader's time stands still,
+    /// drawn again once it moves, and looks the same either way.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_keeps_layers_of_still_shaders() -> anyhow::Result<()> {
+        let shader = gpui::Shader::new(gpui::ShaderSource::new(
+            "still",
+            "fn shade(input: ShaderInput) -> vec4<f32> {
+                 return vec4<f32>(input.uv, fract(input.time), 1.0);
+             }",
+        ))?;
+        let area = |x: f32, y: f32, width: f32, height: f32| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: gpui::size(ScaledPixels(width), ScaledPixels(height)),
+        };
+        let frame = area(0., 0., 240., 200.);
+        let scene = |time: f32| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 240., 200., gpui::white()));
+            for (bounds, scale) in [
+                (area(20., 10., 40., 30.), 3.),
+                (area(180., 150., 30., 30.), 1.),
+            ] {
+                let filter = gpui::Filter {
+                    scale,
+                    fade_top: 4.,
+                    ..Default::default()
+                };
+                scene.push_filter(bounds, bounds.center(), frame, filter);
+                scene.insert_primitive(gpui::ShaderQuad {
+                    order: 0,
+                    shader: shader.id(),
+                    opacity: 1.,
+                    time,
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    corner_radii: Corners::all(ScaledPixels(6.)),
+                    scale_factor: 1.,
+                    pad: [0; 3],
+                    params: [0.; 16],
+                    colors: [[0.; 4]; 4],
+                });
+                scene.pop_filter();
+            }
+            scene.finish();
+            scene
+        };
+        let size = device_size(240, 200);
+        let reused = |renderer: &WgpuHeadlessRenderer| {
+            let plans = renderer.core.layer_plans.iter();
+            plans
+                .filter(|plan| matches!(plan, Plan::Reuse { .. }))
+                .count()
+        };
+        for unlifted in [false, true] {
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            renderer.core.unlifted = unlifted;
+            for (time, kept) in [(0.2, 0), (0.2, 0), (0.2, 2), (0.6, 0)] {
+                let image = renderer.render_scene_to_image(&scene(time), size)?;
+                let fresh =
+                    WgpuHeadlessRenderer::new()?.render_scene_to_image(&scene(time), size)?;
+                assert_eq!(reused(&renderer), kept, "unlifted {unlifted}, time {time}");
+                assert!(
+                    image == fresh,
+                    "unlifted {unlifted}, time {time}: looks the same"
+                );
+            }
+        }
         Ok(())
     }
 
