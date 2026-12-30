@@ -4,6 +4,7 @@ use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
 use gpui::BgraImage;
 use gpui::frame_cache::{
+    flat::{flat_part, split},
     kept_backdrops::{KeptBackdrops, KeptBlur, blurred_area},
     kept_layers::KeptLayers,
     stacks::{Stack, StackedBlur, texel},
@@ -207,6 +208,11 @@ pub struct MetalRenderer {
     clear_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     composite_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     masked_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// Draws the pixels of a composite that show one texel of the layer each.
+    flat_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// Draws every pixel of a composite through the mask, so tests can compare flat ones.
+    #[cfg(test)]
+    masks_all: bool,
     /// A pipeline per custom shader, built from its MSL translation the first time a frame draws
     /// it. A shader that failed to build is kept as `None`, so it is not built again every frame.
     custom_pipeline_states:
@@ -521,6 +527,15 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
             FilterBlend::Over,
         )?;
+        let flat_pipeline_state = build_filter_pipeline_state(
+            &device,
+            &library,
+            "flat",
+            "filter_vertex",
+            "layer_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            FilterBlend::Over,
+        )?;
 
         let depth_write_state = build_depth_stencil_state(&device, true)?;
         let depth_test_state = build_depth_stencil_state(&device, false)?;
@@ -568,6 +583,9 @@ impl MetalRenderer {
             clear_pipeline_state,
             composite_pipeline_state,
             masked_pipeline_state,
+            flat_pipeline_state,
+            #[cfg(test)]
+            masks_all: false,
             custom_pipeline_states: FxHashMap::default(),
             depth_write_state,
             depth_test_state,
@@ -1910,14 +1928,9 @@ impl MetalRenderer {
         let Some(within) = Self::scissor(shown, onto_size, 1) else {
             return;
         };
-        let masked = layer.filter.masks();
-        encoder.setRenderPipelineState(match masked {
-            true => &self.masked_pipeline_state,
-            false => &self.composite_pipeline_state,
-        });
         let params = mask_params(layer, open, place);
-        // SAFETY: The layer texture and the copied viewport and mask parameters match the mask
-        // shader's slots. Metal retains the texture until the pass completes.
+        // SAFETY: The layer texture and the copied viewport and mask parameters match the slots of
+        // the mask and layer shaders. Metal retains the texture until the pass completes.
         unsafe {
             encoder.setFragmentTexture_atIndex(Some(source), FilterInputIndex::Source as usize);
             encoder.setFragmentBytes_length_atIndex(
@@ -1931,10 +1944,40 @@ impl MetalRenderer {
                 FilterInputIndex::Params as usize,
             );
         }
-        encoder.setScissorRect(within);
-        // SAFETY: `filter_vertex` builds the four strip vertices from their ids and reads no buffer.
-        unsafe {
-            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
+        let flat = match layer.filter.transforms() || layer.filter.rounds() {
+            true => None,
+            false => params.flat(),
+        };
+        #[cfg(test)]
+        let flat = flat.filter(|_| !self.masks_all);
+        let [left, top, width, height] = texels(within);
+        let [flat, rest @ ..] = split([left, top, left + width, top + height], flat);
+        let masks = match layer.filter.masks() {
+            true => &self.masked_pipeline_state,
+            false => &self.composite_pipeline_state,
+        };
+        let parts = std::iter::once((flat, &self.flat_pipeline_state))
+            .chain(rest.into_iter().map(|part| (part, masks)));
+        for ([left, top, right, bottom], pipeline) in parts {
+            if right <= left || bottom <= top {
+                continue;
+            }
+            encoder.setRenderPipelineState(pipeline);
+            encoder.setScissorRect(MTLScissorRect {
+                x: left as usize,
+                y: top as usize,
+                width: (right - left) as usize,
+                height: (bottom - top) as usize,
+            });
+            // SAFETY: `filter_vertex` builds the four strip vertices from their ids and reads no
+            // buffer.
+            unsafe {
+                encoder.drawPrimitives_vertexStart_vertexCount(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                );
+            }
         }
         encoder.setScissorRect(whole_scissor(onto_size));
     }
@@ -3109,6 +3152,37 @@ pub struct MaskParams {
     /// Where the sampled texture starts in the frame and how much of the frame it holds, in pixels.
     pub texture_origin: [f32; 2],
     pub texture_size: [f32; 2],
+}
+
+impl MaskParams {
+    /// The pixels of a layer that is neither moved, scaled nor rounded which show one texel of it
+    /// each, dimmed alike, as left, top, right and bottom in the frame. `None` when the layer has no
+    /// such pixels.
+    fn flat(&self) -> Option<[u32; 4]> {
+        let edges = |bounds: Bounds<ScaledPixels>| {
+            [
+                bounds.left().0,
+                bounds.top().0,
+                bounds.right().0,
+                bounds.bottom().0,
+            ]
+        };
+        let ([left, top], [width, height]) = (self.texture_origin, self.texture_size);
+        flat_part(
+            [
+                edges(self.source_bounds),
+                [left, top, left + width, top + height],
+            ],
+            edges(self.fade_bounds),
+            [
+                self.fade_left,
+                self.fade_top,
+                self.fade_right,
+                self.fade_bottom,
+            ],
+            None,
+        )
+    }
 }
 
 const _: () = {

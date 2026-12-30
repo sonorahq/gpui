@@ -1799,6 +1799,16 @@ fragment float4 mask_fragment(
          coverage * fade * (1.0 - params->dim);
 }
 
+// `mask_fragment` for the pixels nothing scales, fades or rounds, which each show one texel of the
+// layer. Most of a frame's composites are such pixels and the mask costs several times the read.
+fragment float4 layer_fragment(
+    FilterFragmentInput input [[stage_in]],
+    constant MaskParams *params [[buffer(FilterInputIndex_Params)]],
+    texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
+  float2 texture_origin = float2(params->texture_origin[0], params->texture_origin[1]);
+  return source.read(uint2(input.position.xy - texture_origin)) * (1.0 - params->dim);
+}
+
 bool has_rounded_corners(Corners_ScaledPixels corner_radii) {
   return corner_radii.top_left != 0.0 || corner_radii.top_right != 0.0 ||
          corner_radii.bottom_right != 0.0 || corner_radii.bottom_left != 0.0;
