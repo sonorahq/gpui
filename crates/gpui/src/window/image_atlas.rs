@@ -1,11 +1,14 @@
 use super::frame_records::FrameRecords;
 use crate::{
-    AtlasKey, AtlasTextureId, AtlasTile, DevicePixels, ImageId, ParsedSvg, PlatformAtlas,
+    App, AtlasKey, AtlasTextureId, AtlasTile, DevicePixels, ImageId, ParsedSvg, PlatformAtlas,
     RenderImage, RenderImageParams, Size, Window,
 };
 use anyhow::Result;
 use gpui_scheduler::Instant;
-use gpui_util::{ResultExt, collections::FxHashMap};
+use gpui_util::{
+    ResultExt,
+    collections::{FxHashMap, FxHashSet},
+};
 use std::{borrow::Cow, collections::hash_map::Entry, sync::Arc, time::Duration};
 
 pub(super) const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
@@ -56,6 +59,9 @@ struct ResidentImageTile {
     last_used_at: Option<Instant>,
     drop_requested: bool,
     animation_over_budget: bool,
+    /// Whether the tile holds the only pixels of its image, which keeps it for as long as the
+    /// image lives.
+    only_copy: bool,
 }
 
 #[derive(Default)]
@@ -109,6 +115,7 @@ impl WindowImageAtlasCache {
             Entry::Occupied(entry) => entry.get().drop_requested,
             Entry::Vacant(_) => false,
         };
+        let only_copy = data.as_bytes(params.frame_index).is_none();
         entry.insert_entry(ResidentImageTile {
             params,
             texture_id: tile.texture_id,
@@ -118,6 +125,7 @@ impl WindowImageAtlasCache {
             drop_requested,
             animation_over_budget: frame_count > 1
                 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes,
+            only_copy,
         });
     }
 
@@ -136,6 +144,30 @@ impl WindowImageAtlasCache {
             self.resident_tiles.remove(&key);
         }
         Some((key, params, tile?))
+    }
+
+    /// Makes the tile of `image` its only copy. Returns the image without its pixels, or `None`
+    /// when the atlas does not hold them as they are.
+    fn take_pixels(
+        &mut self,
+        image: &RenderImage,
+        sprite_atlas: &dyn PlatformAtlas,
+    ) -> Option<Arc<RenderImage>> {
+        if image.frame_count() != 1 || image.svg.is_some() || image.as_bytes(0).is_none() {
+            return None;
+        }
+        let params = RenderImageParams {
+            image_id: image.id,
+            frame_index: 0,
+        };
+        let tile = self
+            .resident_tiles
+            .get_mut(&ImageTileKey::Frame(params))
+            .filter(|tile| !tile.drop_requested && holds(sprite_atlas, params))?;
+        tile.only_copy = true;
+        let image = Arc::new(image.without_pixels());
+        self.live_images.insert(image.id, Arc::downgrade(&image));
+        Some(image)
     }
 
     fn request_drop(
@@ -204,9 +236,10 @@ impl WindowImageAtlasCache {
             let image_dropped = live_images
                 .get(&key.image_id())
                 .is_some_and(|weak| weak.strong_count() == 0);
-            let idle = tile
-                .last_used_at
-                .is_some_and(|at| now.saturating_duration_since(at) >= INACTIVE_IMAGE_KEPT);
+            let idle = !tile.only_copy
+                && tile
+                    .last_used_at
+                    .is_some_and(|at| now.saturating_duration_since(at) >= INACTIVE_IMAGE_KEPT);
             if tile.drop_requested || tile.animation_over_budget || image_dropped || idle {
                 sprite_atlas.remove(&AtlasKey::from(tile.params));
                 return false;
@@ -219,7 +252,7 @@ impl WindowImageAtlasCache {
             let mut texture_groups = FxHashMap::<AtlasTextureId, InactiveTextureGroup>::default();
             for (key, tile) in &self.resident_tiles {
                 let group = texture_groups.entry(tile.texture_id).or_default();
-                if tile.last_used_frame == current_frame {
+                if tile.last_used_frame == current_frame || tile.only_copy {
                     group.has_active = true;
                 } else {
                     group.max_last_used_frame = group.max_last_used_frame.max(tile.last_used_frame);
@@ -307,6 +340,42 @@ impl WindowImageAtlasCache {
     }
 }
 
+fn holds(sprite_atlas: &dyn PlatformAtlas, params: RenderImageParams) -> bool {
+    sprite_atlas
+        .get_or_insert_with(params.into(), &mut || Ok(None))
+        .log_err()
+        .flatten()
+        .is_some()
+}
+
+impl App {
+    /// Frees the pixels of a still image a window drew lately, whose atlas tile becomes the only
+    /// copy and stays until the image is dropped. Returns the image to draw from now on, which
+    /// the caller has to put wherever it keeps `image`. It is `None` when no atlas holds the
+    /// pixels, and while there are several windows, since each has an atlas of its own.
+    ///
+    /// Check [`Window::image_is_lost`] before drawing the returned image, and load it again then.
+    pub fn move_image_to_atlas(&mut self, image: &RenderImage) -> Option<Arc<RenderImage>> {
+        if self.windows.len() != 1 {
+            return None;
+        }
+        let window = self.windows.values_mut().flatten().next()?;
+        window
+            .image_atlas_cache
+            .take_pixels(image, window.sprite_atlas.as_ref())
+    }
+
+    /// The images the last frame of any window drew.
+    pub fn drawn_images(&self) -> FxHashSet<ImageId> {
+        self.windows
+            .values()
+            .flatten()
+            .flat_map(|window| &window.rendered_frame.painted_images)
+            .map(|key| key.image_id())
+            .collect()
+    }
+}
+
 impl Window {
     pub(super) fn image_tile_for_paint(
         &mut self,
@@ -325,9 +394,13 @@ impl Window {
                 let tile = self
                     .sprite_atlas
                     .get_or_insert_with(params.into(), &mut || {
-                        let bytes = image
-                            .as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index");
+                        let Some(bytes) = image.as_bytes(frame_index) else {
+                            debug_assert!(
+                                frame_index < image.frame_count(),
+                                "it is the caller's job to pass a valid frame index"
+                            );
+                            return Ok(None);
+                        };
                         Ok(Some((image.size(frame_index), Cow::Borrowed(bytes))))
                     })?;
                 let Some(tile) = tile else {
@@ -372,6 +445,18 @@ impl Window {
             .log_err()
             .flatten()?;
         Some((ImageTileKey::Svg(key), params, tile))
+    }
+
+    /// Whether `image` gave its pixels to an atlas and this window does not hold them, so it
+    /// draws nothing here. That happens in another window and after the GPU device was lost.
+    pub fn image_is_lost(&self, image: &RenderImage) -> bool {
+        let params = RenderImageParams {
+            image_id: image.id,
+            frame_index: 0,
+        };
+        image.frame_count() > 0
+            && image.as_bytes(0).is_none()
+            && !holds(self.sprite_atlas.as_ref(), params)
     }
 
     /// Removes an image from the sprite atlas.
@@ -600,6 +685,65 @@ mod tests {
         };
         assert!(kept_after(INACTIVE_IMAGE_KEPT - Duration::from_millis(1)));
         assert!(!kept_after(Duration::from_millis(1)));
+    }
+
+    #[gpui::test]
+    fn an_image_moved_to_the_atlas_stays_there_until_it_is_dropped(cx: &mut TestAppContext) {
+        let image = make_test_render_image(1, 16, 16);
+        let id = image.id;
+        let (view, ref mut cx) = cx.add_window_view(|window, _| {
+            window.set_max_inactive_image_atlas_bytes(1024);
+            AtlasTestView {
+                image: None,
+                frame_index: Rc::default(),
+                cached_child: None,
+            }
+        });
+        assert!(
+            view.update(cx, |_, cx| cx.move_image_to_atlas(&image))
+                .is_none(),
+            "no frame has drawn it"
+        );
+        view.update(cx, |view, cx| {
+            view.image = Some(image.clone());
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(view.update(cx, |_, cx| cx.drawn_images().contains(&id)));
+        let moved = view
+            .update(cx, |_, cx| cx.move_image_to_atlas(&image))
+            .expect("the tile holds the pixels");
+        drop(image);
+        assert_eq!((moved.id, moved.as_bytes(0)), (id, None));
+        assert_eq!(moved.size(0), size(DevicePixels(16), DevicePixels(16)));
+
+        let others: Vec<_> = (0..3).map(|_| make_test_render_image(1, 16, 16)).collect();
+        let mut draw = |image: Option<Arc<RenderImage>>| {
+            view.update(cx, |view, cx| {
+                view.image = image;
+                cx.notify();
+            });
+            cx.executor().advance_clock(INACTIVE_IMAGE_KEPT);
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                (
+                    window.has_image_frame_atlas_entry(id, 0),
+                    window.rendered_frame.scene.polychrome_sprites.len(),
+                )
+            })
+        };
+        for other in others {
+            assert_eq!(draw(Some(other)), (true, 1), "off screen");
+        }
+        assert_eq!(draw(Some(moved.clone())), (true, 1), "drawn again");
+        assert_eq!(draw(None), (true, 0));
+        assert!(!cx.update(|window, _| window.image_is_lost(&moved)));
+        drop(moved);
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            assert!(!window.has_image_frame_atlas_entry(id, 0));
+        });
     }
 
     #[gpui::test]

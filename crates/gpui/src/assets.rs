@@ -254,9 +254,33 @@ impl RenderImage {
         Self::from_frames(std::iter::repeat_n(frame, frame_count))
     }
 
-    /// Convert this image into a byte slice.
+    /// The same still image without its pixels, for once a window's atlas holds them.
+    pub(crate) fn without_pixels(&self) -> Self {
+        Self {
+            id: self.id,
+            scale_factor: self.scale_factor,
+            svg: None,
+            data: self
+                .data
+                .iter()
+                .map(|frame| ImageFrame {
+                    image: BgraImage {
+                        size: frame.size(),
+                        pixels: Vec::new(),
+                    },
+                    delay: frame.delay,
+                })
+                .collect(),
+        }
+    }
+
+    /// Convert this image into a byte slice. An image that gave up its pixels to the atlas, see
+    /// [`App::move_image_to_atlas`](crate::App::move_image_to_atlas), has none.
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
-        self.data.get(frame_index).map(ImageFrame::as_bytes)
+        self.data
+            .get(frame_index)
+            .map(ImageFrame::as_bytes)
+            .filter(|bytes| !bytes.is_empty())
     }
 
     /// Get the size of this image, in pixels.
