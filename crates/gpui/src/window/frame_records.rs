@@ -987,7 +987,15 @@ impl FrameRecords {
         };
         let mut paint_child = |scene: &mut Scene, child| self.flatten_record(child, scene);
         match self.shift(id) {
-            Some(shift) => scene.replay_shifted(&record.paint_operations, shift, &mut paint_child),
+            Some(shift) => {
+                let operations = &record.paint_operations;
+                let whole = self
+                    .moved_run(id, operations)
+                    .is_some_and(|run| scene.replay_run(operations, run, shift));
+                if !whole {
+                    scene.replay_shifted(operations, shift, &mut paint_child);
+                }
+            }
             None => scene.replay_operations(&record.paint_operations, &mut paint_child),
         }
     }
