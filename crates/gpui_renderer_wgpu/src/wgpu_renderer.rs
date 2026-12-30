@@ -1,5 +1,5 @@
 use crate::backdrop_cache::{self, BackdropCache, KeyScratch};
-use crate::canvas::{self, Canvas, CanvasPass};
+use crate::canvas::{self, Canvas, CanvasPass, Ground, MOST_DRAWN};
 use crate::frame_encoder::FrameEncoder;
 use crate::globals::{FrameGlobals, GammaParams, GlobalParams, Globals, ShaderGlobals, Window};
 use crate::hidden::{self, Covered};
@@ -14,8 +14,8 @@ use gpui::frame_cache::{Innermost, push};
 use gpui::{
     AtlasTextureId, BLUR_LEVELS, Backdrop, BlurPasses, Bounds, DEPTH_PREPASS, DOWN_VARIANCE,
     DevicePixels, DrawOrder, GAUSSIAN_REACH, GpuSpecs, LayerEffect, PaintedPath, PathCurve,
-    PathPaint, PathTile, PrimitiveBatch, Pyramid, ScaledPixels, Scene, ShaderId, Size,
-    get_gamma_correction_ratios, point, quad_depth, quad_depth_scale, size,
+    PathPaint, PathTile, PrimitiveBatch, Pyramid, Quad, ScaledPixels, Scene, ShaderId, Size,
+    TransformationMatrix, get_gamma_correction_ratios, point, quad_depth, quad_depth_scale, size,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -155,6 +155,13 @@ struct WgpuPipelines {
     solid_soft_backdrops: Option<wgpu::RenderPipeline>,
     blit: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
+    /// `composite` onto a ground nothing has been drawn over, clear and black, which writes what
+    /// the blend would come to.
+    composite_clear: wgpu::RenderPipeline,
+    composite_black: wgpu::RenderPipeline,
+    /// `composite` and `composite_clear` for a layer that is scaled or moved.
+    stretch: wgpu::RenderPipeline,
+    stretch_clear: wgpu::RenderPipeline,
     masked: wgpu::RenderPipeline,
     /// Composites a layer blurred across only, running the gaussian down on the way.
     blurred: wgpu::RenderPipeline,
@@ -327,15 +334,34 @@ impl MaskParams {
         }
     }
 
-    /// The pixels that show one texel of the layer each, dimmed alike, as left, top, right and
-    /// bottom in the frame. Nothing scales, fades or rounds them, so `fs_layer` draws them as
-    /// `fs_mask` would. `None` when the layer has no such pixels.
+    /// Whether the layer is drawn elsewhere or larger or smaller than it was made.
+    fn moved(&self) -> bool {
+        self.scale != 1. || self.translation != [0.; 2]
+    }
+
+    /// The pixels that show the layer dimmed alike, as left, top, right and bottom in the frame.
+    /// Nothing fades or rounds them, so `fs_layer` draws them as `fs_mask` would, or `fs_stretch`
+    /// for a layer that is [`Self::moved`]. `None` when the layer has no such pixels.
     fn flat(&self) -> Option<[u32; 4]> {
-        let moved = self.scale != 1. || self.translation != [0.; 2];
+        let moved = self.moved();
         let rounded = self.corners.iter().any(|radius| *radius > 0.);
-        if moved || rounded || self.texture_origin.iter().any(|at| at.fract() != 0.) {
+        // Below half its size a layer takes more than one tap a pixel.
+        if rounded
+            || self.scale < 0.5
+            || (!moved && self.texture_origin.iter().any(|at| at.fract() != 0.))
+        {
             return None;
         }
+        // Where an edge of the source lands, kept clear of the texels a tap past it would read.
+        let land = |axis: usize, edge: f32, inward: f32| match moved {
+            true => {
+                let origin = self.transform_origin[axis];
+                let landed =
+                    origin + (edge + inward - origin) * self.scale + self.translation[axis];
+                landed + inward
+            }
+            false => edge,
+        };
         let edges = |[left, top, width, height]: [f32; 4]| [left, top, left + width, top + height];
         let bounds = edges(self.source_bounds);
         let [x, y] = self.texture_origin;
@@ -347,14 +373,17 @@ impl MaskParams {
                 true => fade[axis] + faded,
                 false => 0.,
             };
-            bounds[axis].max(texture[axis]).max(clear).ceil().max(0.) as u32
+            let start = bounds[axis].max(texture[axis]).max(clear);
+            land(axis, start, 1.).ceil().max(0.) as u32
         };
         let end = |axis: usize, faded: f32| {
             let clear = match faded > 0. {
                 true => fade[axis] - faded,
                 false => f32::INFINITY,
             };
-            bounds[axis].min(texture[axis]).min(clear).floor().max(0.) as u32
+            let edge = axis % 2;
+            let end = bounds[axis].min(texture[axis]).min(clear);
+            land(edge, end, -1.).floor().max(0.) as u32
         };
         let flat = [
             start(0, self.fade_left),
@@ -1952,7 +1981,7 @@ impl WgpuRendererCore {
             &layouts.instances,
             Some(&layouts.texture),
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(opaque_target)],
+            &[Some(opaque_target.clone())],
             false,
             &shader_module,
         );
@@ -1966,6 +1995,58 @@ impl WgpuRendererCore {
             Some(&layouts.texture),
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(premultiplied_target.clone())],
+            false,
+            &shader_module,
+        );
+
+        let composite_black = create_pipeline(
+            "composite_black",
+            "vs_layer",
+            "fs_layer_on_black",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.texture),
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(opaque_target.clone())],
+            false,
+            &shader_module,
+        );
+
+        let composite_clear = create_pipeline(
+            "composite_clear",
+            "vs_layer",
+            "fs_layer",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.texture),
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(opaque_target.clone())],
+            false,
+            &shader_module,
+        );
+
+        let stretch = create_pipeline(
+            "stretch",
+            "vs_stretch",
+            "fs_stretch",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.texture),
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(premultiplied_target.clone())],
+            false,
+            &shader_module,
+        );
+
+        let stretch_clear = create_pipeline(
+            "stretch_clear",
+            "vs_stretch",
+            "fs_stretch",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.texture),
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(opaque_target)],
             false,
             &shader_module,
         );
@@ -2181,6 +2262,10 @@ impl WgpuRendererCore {
             solid_soft_backdrops,
             blit,
             composite,
+            composite_clear,
+            composite_black,
+            stretch,
+            stretch_clear,
             masked,
             blurred,
             quads,
@@ -2236,7 +2321,7 @@ impl WgpuRendererCore {
             ..Default::default()
         });
         let globals = self.globals_for(window);
-        CanvasPass::new(pass, target, globals)
+        CanvasPass::new(pass, target, globals, Ground::of(load))
     }
 
     /// The globals of draws through `window`.
@@ -2320,6 +2405,8 @@ impl WgpuRendererCore {
         }
         let pipelines = &self.resources().pipelines;
         let whole = [left, top, right, bottom].map(|edge| edge as u32);
+        let part = [whole[0], whole[1], whole[2] - whole[0], whole[3] - whole[1]];
+        let ground = pass.bare(part);
         let mut draw = |pipeline: &wgpu::RenderPipeline, [left, top, right, bottom]: [u32; 4]| {
             if right <= left || bottom <= top {
                 return;
@@ -2328,23 +2415,38 @@ impl WgpuRendererCore {
             pass.set_bind_group(1, &instances.bind_group, &[]);
             pass.set_bind_group(2, texture, &[]);
             pass.scissor([left, top, right - left, bottom - top]);
-            pass.draw(0..4, instances.first_instance..instances.first_instance + 1);
+            // The whole composite is marked as drawn at the end, so its parts mark nothing.
+            pass.draw_within(
+                [],
+                0..4,
+                instances.first_instance..instances.first_instance + 1,
+            );
         };
         #[cfg(test)]
         let composite = match composite {
-            Composite::Masked { .. } if self.whole => Composite::Masked { flat: None },
+            Composite::Masked { moved, .. } if self.whole => {
+                Composite::Masked { flat: None, moved }
+            }
             other => other,
         };
         match composite {
-            Composite::Masked { flat } => {
+            Composite::Masked { flat, moved } => {
                 let [flat, rest @ ..] = split(whole, flat);
-                draw(&pipelines.composite, flat);
+                let onto = match (moved, ground) {
+                    (true, Some(Ground::Clear)) => &pipelines.stretch_clear,
+                    (true, _) => &pipelines.stretch,
+                    (false, Some(Ground::Clear)) => &pipelines.composite_clear,
+                    (false, Some(Ground::Black)) => &pipelines.composite_black,
+                    (false, None) => &pipelines.composite,
+                };
+                draw(onto, flat);
                 for part in rest {
                     draw(&pipelines.masked, part);
                 }
             }
             Composite::Blurred => draw(&pipelines.blurred, whole),
         }
+        pass.cover(Some(part));
         pass.unscissor();
     }
 
@@ -3773,7 +3875,8 @@ impl WgpuRendererCore {
                 }),
                 ..Default::default()
             });
-            let mut pass = CanvasPass::new(pass, &main_view, main_globals);
+            let ground = Ground::of(wgpu::LoadOp::Clear(clear_color));
+            let mut pass = CanvasPass::new(pass, &main_view, main_globals, ground);
             if let Some(queries) = queries.as_deref_mut() {
                 queries.pass_began(&mut pass);
             }
@@ -4191,6 +4294,7 @@ impl WgpuRendererCore {
                             && stack.is_empty()
                         {
                             self.draw_uncovered(
+                                &scene.quads,
                                 &instance_bindings.quads,
                                 range.clone(),
                                 &covered,
@@ -5744,7 +5848,8 @@ impl WgpuRendererCore {
     /// Draws a run of quads into the frame, the `covered` ones in their parts.
     fn draw_uncovered(
         &self,
-        quads: &InstanceBinding,
+        quads: &[Quad],
+        binding: &InstanceBinding,
         range: Range<usize>,
         covered: &[Covered],
         pass: &mut CanvasPass<'_>,
@@ -5761,18 +5866,42 @@ impl WgpuRendererCore {
             .iter()
             .take_while(|covered| covered.quad < range.end)
         {
-            self.draw_instances(quads, pipeline, instance_range(from..*quad), pass);
+            self.draw_quads(quads, binding, from..*quad, pass);
             let one = instance_range(*quad..*quad + 1);
             for (pipeline, parts) in [(&pipelines.fills, filled), (pipeline, parts)] {
                 for part in parts {
                     pass.scissor(*part);
-                    self.draw_instances(quads, pipeline, one.clone(), pass);
+                    self.draw_instances(binding, pipeline, one.clone(), pass);
                 }
             }
             pass.unscissor();
             from = *quad + 1;
         }
-        self.draw_instances(quads, pipeline, instance_range(from..range.end), pass);
+        self.draw_quads(quads, binding, from..range.end, pass);
+    }
+
+    /// Draws a run of quads whole, telling the pass where when they are few.
+    fn draw_quads(
+        &self,
+        quads: &[Quad],
+        binding: &InstanceBinding,
+        range: Range<usize>,
+        pass: &mut CanvasPass<'_>,
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        let first = binding.first_instance + range.start as u32;
+        let instances = first..first + range.len() as u32;
+        pass.set_pipeline(&self.resources().pipelines.quads);
+        pass.set_bind_group(1, &binding.bind_group, &[]);
+        match range.len() <= MOST_DRAWN {
+            true => {
+                let parts = quads[range].iter().map(|quad| crossed(quad.bounds));
+                pass.draw_within(parts, 0..4, instances);
+            }
+            false => pass.draw(0..4, instances),
+        }
     }
 
     /// The pipeline of a custom shader, compiled the first time a frame draws it. `None` means
@@ -7087,7 +7216,7 @@ trait FrameQueries {
 enum Composite {
     /// The layer is drawn through its mask, all but the pixels of `flat`, which need none. See
     /// [`MaskParams::flat`].
-    Masked { flat: Option<[u32; 4]> },
+    Masked { flat: Option<[u32; 4]>, moved: bool },
     /// The layer has been blurred across only, and the composite blurs it down.
     Blurred,
 }
@@ -7095,7 +7224,10 @@ enum Composite {
 impl Composite {
     /// The composite of a layer drawn with `mask`, which has to name the texture it samples.
     fn of(mask: &MaskParams) -> Self {
-        Self::Masked { flat: mask.flat() }
+        Self::Masked {
+            flat: mask.flat(),
+            moved: mask.moved(),
+        }
     }
 }
 
@@ -7133,6 +7265,23 @@ fn folded_sigma(
         BlurPasses::Gaussian(sigma) if layer.filter.blurs() && reach == whole => Some(sigma),
         _ => None,
     }
+}
+
+/// The pixels `bounds` cover or cross, as left, top, width and height.
+fn crossed(bounds: Bounds<ScaledPixels>) -> [u32; 4] {
+    let start = [bounds.origin.x.0, bounds.origin.y.0];
+    let end = [
+        start[0] + bounds.size.width.0,
+        start[1] + bounds.size.height.0,
+    ];
+    let [left, top] = start.map(|edge| edge.floor().max(0.) as u32);
+    let [right, bottom] = end.map(|edge| edge.ceil().max(0.) as u32);
+    [
+        left,
+        top,
+        right.saturating_sub(left),
+        bottom.saturating_sub(top),
+    ]
 }
 
 /// Whether every pixel a backdrop draws is the blurred copy alone: it is at full strength, has
@@ -7346,6 +7495,21 @@ fn small_batch(
         PrimitiveBatch::Quads(range) => drawn!(scene.quads, range),
         PrimitiveBatch::PolychromeSprites { range, .. } => {
             drawn!(scene.polychrome_sprites, range)
+        }
+        // A turned or scaled sprite reaches past its bounds.
+        PrimitiveBatch::MonochromeSprites { range, .. }
+            if scene.monochrome_sprites[range.clone()]
+                .iter()
+                .all(|sprite| sprite.transformation == TransformationMatrix::unit()) =>
+        {
+            drawn!(scene.monochrome_sprites, range)
+        }
+        PrimitiveBatch::SubpixelSprites { range, .. }
+            if scene.subpixel_sprites[range.clone()]
+                .iter()
+                .all(|sprite| sprite.transformation == TransformationMatrix::unit()) =>
+        {
+            drawn!(scene.subpixel_sprites, range)
         }
         _ => None,
     }
@@ -8362,13 +8526,25 @@ mod tests {
             scene.finish();
             scene
         };
-        let edged = |scale: f32| {
+        // Without a ground the layers are the first thing drawn, in the frame or, when `nested`, in
+        // the target of a layer around them.
+        let edged = |scale: f32, ground: bool, nested: bool| {
             let mut scene = Scene::default();
             let area = |x: f32, y: f32, width: f32, height: f32| Bounds {
                 origin: point(ScaledPixels(x), ScaledPixels(y)),
                 size: gpui::size(ScaledPixels(width), ScaledPixels(height)),
             };
-            scene.insert_primitive(solid_quad(0., 0., 520., 400., gpui::white()));
+            if ground {
+                scene.insert_primitive(solid_quad(0., 0., 520., 400., gpui::white()));
+            }
+            let frame = area(0., 0., 520., 400.);
+            if nested {
+                let filter = gpui::Filter {
+                    opacity: 0.8,
+                    ..Default::default()
+                };
+                scene.push_filter(frame, frame.center(), frame, filter);
+            }
             let faded = gpui::Filter {
                 scale,
                 opacity: 0.7,
@@ -8409,13 +8585,20 @@ mod tests {
                 }
                 scene.pop_filter();
             }
+            if nested {
+                scene.pop_filter();
+            }
             scene.finish();
             scene
         };
         let size = device_size(520, 400);
         let scenes = [
-            edged(1.),
-            edged(0.9),
+            edged(1., true, false),
+            edged(0.9, true, false),
+            edged(1., false, false),
+            edged(1., false, true),
+            edged(2.5, false, false),
+            edged(0.6, true, true),
             liftable(),
             veiled(false, 1.),
             veiled(false, 1.3),

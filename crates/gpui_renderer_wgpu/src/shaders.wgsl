@@ -2053,6 +2053,51 @@ fn vs_layer(@builtin(vertex_index) vertex_id: u32) -> LayerVarying {
 // layer. Most of a frame's composites are such pixels and the mask costs several times the load.
 @fragment
 fn fs_layer(input: LayerVarying) -> @location(0) vec4<f32> {
+    return layer_texel(input);
+}
+
+// `fs_layer` laid over opaque black, which changes nothing but its alpha.
+@fragment
+fn fs_layer_on_black(input: LayerVarying) -> @location(0) vec4<f32> {
+    return vec4<f32>(layer_texel(input).rgb, 1.0);
+}
+
+struct StretchVarying {
+    @builtin(position) position: vec4<f32>,
+    // The point of the frame the layer is scaled around, and how far it is moved.
+    @location(0) @interpolate(flat) transform_origin: vec2<f32>,
+    @location(1) @interpolate(flat) translation: vec2<f32>,
+    // Where the sampled texture starts in the frame, and its size in texels.
+    @location(2) @interpolate(flat) texture_origin: vec2<f32>,
+    @location(3) @interpolate(flat) texture_size: vec2<f32>,
+    // The layer's scale, and how much of it its opacity keeps.
+    @location(4) @interpolate(flat) look: vec2<f32>,
+}
+
+@vertex
+fn vs_stretch(@builtin(vertex_index) vertex_id: u32) -> StretchVarying {
+    let mask = load_mask(0u);
+    var out = StretchVarying();
+    out.position = target_corner(vertex_id);
+    out.transform_origin = mask.transform_origin;
+    out.translation = mask.translation;
+    out.texture_origin = mask.texture_origin;
+    out.texture_size = mask.texture_size;
+    out.look = vec2<f32>(mask.scale, 1.0 - mask.dim);
+    return out;
+}
+
+// `fs_mask` for the inside of a scaled or moved layer, where nothing fades or rounds it and one
+// tap reads no texel past its edge. It follows `mask_source` and `mask_uv`.
+@fragment
+fn fs_stretch(input: StretchVarying) -> @location(0) vec4<f32> {
+    let source_point = input.transform_origin
+        + (frame_point(input.position) - input.translation - input.transform_origin) / input.look.x;
+    let uv = (source_point - input.texture_origin) / input.texture_size;
+    return textureSampleLevel(t_sprite, s_sprite, uv, 0.0) * input.look.y;
+}
+
+fn layer_texel(input: LayerVarying) -> vec4<f32> {
     let texel = vec2<i32>(frame_point(input.position)) - input.origin;
     return textureLoad(t_sprite, texel, 0) * input.keep;
 }
