@@ -505,6 +505,14 @@ impl FrameRecords {
         self.spare_listeners.trim();
     }
 
+    /// Frees the records and buffers kept for the next frames to fill.
+    pub(super) fn compact(&mut self) {
+        self.root_pool = None;
+        self.record_pool = Vec::new();
+        self.spare_operations.clear();
+        self.spare_listeners.clear();
+    }
+
     fn clear_paint_sparse_lanes(&mut self, id: FrameRecordId) {
         if !self.input_handlers.is_empty() {
             self.input_handlers.remove(id);

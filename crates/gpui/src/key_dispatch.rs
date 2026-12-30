@@ -446,6 +446,11 @@ impl DispatchTree {
         }
     }
 
+    /// Frees the buffers kept for the listeners of the next frames.
+    pub(crate) fn compact(&mut self) {
+        self.spare_action_listeners.clear();
+    }
+
     /// Clears paint-phase listeners and key context on `ids` while preserving prepaint
     /// structure (`parent`, `focus_id`, `view_id`) for hidden cached records.
     pub(crate) fn clear_paint_state(&mut self, ids: impl IntoIterator<Item = DispatchNodeId>) {
