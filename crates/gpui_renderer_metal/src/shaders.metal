@@ -1594,7 +1594,7 @@ float2 blur_fetch(float2 at, float2 start, float2 end) {
 // A narrow blur runs `gaussian_fragment` across and then down at full resolution, with `radius`
 // as its standard deviation, and a wide one runs it across and down the deepest level of a
 // pyramid. It pairs neighbouring taps into one bilinear fetch placed between them by their
-// weights, which halves the fetches, and relies on sampling a texture of the same size as the
+// weights, which halves the fetches, and relies on sampling a texture of the same scale as the
 // target, so every pair lands between two texel centres along the axis. Every tap, the centre
 // too, counts by how much of it lies inside the frame along the axis, so a tap past the frame's
 // edge drops out of the pair it belongs to.
@@ -1607,7 +1607,9 @@ fragment float4 gaussian_fragment(
   float2 size = float2(source.get_width(), source.get_height());
   float2 direction = float2(params->direction[0], params->direction[1]);
   float2 texel = direction / size;
-  float axis = dot(input.uv * size, direction);
+  float2 centre = input.position.xy + float2(params->offset[0], params->offset[1]);
+  float2 uv = centre / size;
+  float axis = dot(centre, direction);
   float start = dot(float2(params->start[0], params->start[1]), direction);
   float end = dot(float2(params->end[0], params->end[1]), direction);
   float sigma = max(params->radius, 0.0001);
@@ -1615,7 +1617,7 @@ fragment float4 gaussian_fragment(
   float spread = 2.0 * sigma * sigma;
 
   float own = blur_along(axis, start, end);
-  float4 total = own * source.sample(source_sampler, input.uv);
+  float4 total = own * source.sample(source_sampler, uv);
   float weight = own;
   for (float inner = 1.0; inner <= reach; inner += 2.0) {
     float outer = inner + 1.0;
@@ -1626,7 +1628,7 @@ fragment float4 gaussian_fragment(
       float outer_tap = outer_weight * blur_along(axis + outer * side, start, end);
       float pair = inner_tap + outer_tap;
       float2 at = texel * (side * (inner * inner_tap + outer * outer_tap) / max(pair, 0.0001));
-      total += pair * source.sample(source_sampler, input.uv + at);
+      total += pair * source.sample(source_sampler, uv + at);
       weight += pair;
     }
   }
@@ -1662,7 +1664,8 @@ fragment float4 pyramid_down_fragment(
     texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
   float2 start = float2(params->start[0], params->start[1]);
   float2 end = float2(params->end[0], params->end[1]);
-  return pyramid_taps(source, input.position.xy * 2.0, float2(1.0), start, end);
+  float2 offset = float2(params->offset[0], params->offset[1]);
+  return pyramid_taps(source, input.position.xy * 2.0 + offset, float2(1.0), start, end);
 }
 
 // Doubles the level it reads, back towards full size. Four bilinear taps half a texel out on
@@ -1674,7 +1677,8 @@ fragment float4 pyramid_up_fragment(
     texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
   float2 start = float2(params->start[0], params->start[1]);
   float2 end = float2(params->end[0], params->end[1]);
-  return pyramid_taps(source, input.position.xy * 0.5, float2(0.5), start, end);
+  float2 offset = float2(params->offset[0], params->offset[1]);
+  return pyramid_taps(source, input.position.xy * 0.5 + offset, float2(0.5), start, end);
 }
 
 // Wipes the scissored part of a layer target, so a layer only clears what it will be read from.

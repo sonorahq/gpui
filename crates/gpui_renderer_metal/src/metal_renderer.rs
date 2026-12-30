@@ -5,7 +5,7 @@ use block2::RcBlock;
 use gpui::BgraImage;
 use gpui::frame_cache::{
     flat::{flat_part, split},
-    kept_backdrops::{KeptBackdrops, KeptBlur, blurred_area},
+    kept_backdrops::{KeptBackdrops, blurred_area},
     kept_layers::KeptLayers,
     stacks::{Stack, StackedBlur, texel},
 };
@@ -74,6 +74,9 @@ const IDLE_RELEASE: Duration = Duration::from_secs(2);
 /// How deeply filtered layers can nest before the innermost ones stop being filtered. Each depth
 /// keeps one offscreen target, made the first time a frame nests that deep.
 const LAYER_DEPTH: usize = 8;
+/// The sides of a blur target are rounded up to this many texels, so one outlives small changes of
+/// what it holds.
+const BLUR_STEP: usize = 64;
 
 /// The widest and tallest the overscan may grow a frame drawn offscreen to, which every Metal GPU
 /// can allocate. A window already larger keeps its size and gets no overscan.
@@ -653,12 +656,41 @@ impl MetalRenderer {
         }
     }
 
-    /// One filter target for a drawable of `viewport_size`, created if no frame has drawn
+    /// One filter target that holds a whole frame of `viewport_size`, created if no frame has drawn
     /// through it at that size since it was last released.
     fn filter_texture(
         &mut self,
         target: FilterTarget,
         viewport_size: Size<DevicePixels>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+        let whole = [usize::MAX; 2];
+        self.filter_texture_holding(target, viewport_size, whole)
+    }
+
+    /// The blur target `target` as a canvas for the texels `region` of its level, given as left,
+    /// top, width and height.
+    fn blur_canvas(
+        &mut self,
+        target: FilterTarget,
+        viewport_size: Size<DevicePixels>,
+        region: [u32; 4],
+    ) -> Result<Canvas> {
+        let [left, top, width, height] = region;
+        let least = [width, height].map(|side| (side as usize).next_multiple_of(BLUR_STEP));
+        Ok(Canvas {
+            texture: self.filter_texture_holding(target, viewport_size, least)?,
+            origin: [left, top],
+        })
+    }
+
+    /// One filter target for a frame of `viewport_size`, at least as large as `least` or the
+    /// target's share of the whole frame, whichever is smaller. A target that is too small is
+    /// replaced, and passes already encoded keep the one they draw into.
+    fn filter_texture_holding(
+        &mut self,
+        target: FilterTarget,
+        viewport_size: Size<DevicePixels>,
+        least: [usize; 2],
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
         if self.filter_targets.size != viewport_size {
             self.filter_targets = FilterTargets {
@@ -670,28 +702,30 @@ impl MetalRenderer {
         // A level rounds up, so it covers the whole frame and its last texel can hang past it.
         let width = (i32::from(viewport_size.width).max(1) as usize).div_ceil(shrink);
         let height = (i32::from(viewport_size.height).max(1) as usize).div_ceil(shrink);
+        let (width, height) = (least[0].clamp(1, width), least[1].clamp(1, height));
         let now = self.frame_time;
         let device = &self.device;
         let slot = self.filter_targets.slot(target);
-        let scratch = match slot {
-            Some(scratch) => scratch,
-            None => {
-                let descriptor = MTLTextureDescriptor::new();
-                descriptor.setTextureType(MTLTextureType::Type2D);
-                descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-                // SAFETY: Both dimensions are at least one and this descriptor creates a 2D texture.
-                unsafe {
-                    descriptor.setWidth(width);
-                    descriptor.setHeight(height);
-                }
-                descriptor.setStorageMode(MTLStorageMode::Private);
-                descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
-                let texture = device
-                    .newTextureWithDescriptor(&descriptor)
-                    .context("allocating filter target")?;
-                slot.insert(Scratch { texture, used: now })
+        let held = slot
+            .as_ref()
+            .map_or([0; 2], |held| [held.texture.width(), held.texture.height()]);
+        if held[0] < width || held[1] < height {
+            let descriptor = MTLTextureDescriptor::new();
+            descriptor.setTextureType(MTLTextureType::Type2D);
+            descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            // SAFETY: Both dimensions are at least one and this descriptor creates a 2D texture.
+            unsafe {
+                descriptor.setWidth(width.max(held[0]));
+                descriptor.setHeight(height.max(held[1]));
             }
-        };
+            descriptor.setStorageMode(MTLStorageMode::Private);
+            descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            let texture = device
+                .newTextureWithDescriptor(&descriptor)
+                .context("allocating filter target")?;
+            *slot = Some(Scratch { texture, used: now });
+        }
+        let scratch = slot.as_mut().context("missing filter target")?;
         scratch.used = now;
         Ok(scratch.texture.clone())
     }
@@ -1280,7 +1314,10 @@ impl MetalRenderer {
                     if stack_here.is_none()
                         && let Some(kept) = self.kept_backdrops.kept(first, self.frame_time)
                     {
-                        let (blurred, shown) = (Blurred::kept(&kept), kept.shown);
+                        let (blurred, shown) = (
+                            Blurred::new(kept.texture.clone(), kept.region, kept.level),
+                            kept.shown,
+                        );
                         self.draw_backdrops(
                             shown,
                             instance_bindings,
@@ -1316,6 +1353,7 @@ impl MetalRenderer {
                         viewport_size,
                         Some(clip.dilate(margin)),
                     )?;
+                    let source = Canvas::whole(source);
                     let blurs = match &stack_here {
                         Some(stacked) => self.stacked_blur(
                             &command_buffer,
@@ -1325,16 +1363,19 @@ impl MetalRenderer {
                             viewport_size,
                         )?,
                         None => {
-                            let texture = self.blur_source(
+                            let Canvas { texture, origin } = self.blur_source(
                                 &command_buffer,
                                 &source,
                                 false,
                                 sigma,
-                                Some(clip),
+                                clip,
                                 whole_frame(viewport_size),
                                 viewport_size,
                             )?;
-                            vec![Blurred::whole(texture, 0)]
+                            let [width, height] =
+                                [texture.width(), texture.height()].map(|side| side as u32);
+                            let held = [origin[0], origin[1], width, height];
+                            vec![Blurred::new(texture, held, 0)]
                         }
                     };
                     let runs = match &stack_here {
@@ -1346,11 +1387,13 @@ impl MetalRenderer {
                             run.start,
                             self.frame_time,
                             |region, earlier| {
+                                let [x, y] = blurred.place.origin.map(|at| at as u32);
+                                let [left, top, width, height] = region;
                                 copy_part(
                                     &self.device,
                                     &command_buffer,
                                     &blurred.texture,
-                                    region,
+                                    [left - x, top - y, width, height],
                                     earlier,
                                 )
                             },
@@ -1422,14 +1465,7 @@ impl MetalRenderer {
         command_encoder.endEncoding();
 
         if mirrored {
-            self.filter_pass(
-                &command_buffer,
-                &self.blit_pipeline_state,
-                &main_texture,
-                texture,
-                None,
-                None,
-            )?;
+            self.blit_frame(&command_buffer, &main_texture, texture)?;
         }
 
         self.kept_backdrops.finish();
@@ -1557,15 +1593,20 @@ impl MetalRenderer {
         }
         let source = self.filter_texture(FilterTarget::Layer(depth), viewport_size)?;
         let blurred = match layer.filter.blurs() {
-            true => self.blur_source(
-                command_buffer,
-                &source,
-                true,
-                layer.filter.blur,
-                Some(layer.blur_bounds(open.clip)),
-                open.reach,
-                viewport_size,
-            )?,
+            true => {
+                let source = Canvas::whole(source);
+                let clip = layer.blur_bounds(open.clip);
+                self.blur_source(
+                    command_buffer,
+                    &source,
+                    true,
+                    layer.filter.blur,
+                    clip,
+                    open.reach,
+                    viewport_size,
+                )?
+                .texture
+            }
             false => source,
         };
         self.kept_layers.record(open.group, |region| {
@@ -1633,75 +1674,95 @@ impl MetalRenderer {
         })
     }
 
-    /// Draws one full-screen pass of a filter from `source` into `target`.
-    fn filter_pass(
+    /// Copies the frame onto the drawable, which it covers.
+    fn blit_frame(
         &self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
-        pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
-        source: &ProtocolObject<dyn MTLTexture>,
-        target: &ProtocolObject<dyn MTLTexture>,
-        params: Option<&BlurParams>,
-        within: Option<MTLScissorRect>,
+        frame: &ProtocolObject<dyn MTLTexture>,
+        onto: &ProtocolObject<dyn MTLTexture>,
     ) -> Result<()> {
         let size = size(
-            DevicePixels(target.width() as i32),
-            DevicePixels(target.height() as i32),
+            DevicePixels(onto.width() as i32),
+            DevicePixels(onto.height() as i32),
         );
-        // A scissored pass leaves the rest of its target alone, and the passes after it read only
-        // what the passes before them wrote. Clearing the whole target first is a full write of a
-        // window-sized texture, which on a tiled GPU costs more than a narrow blur itself.
-        let encoder = match within {
-            Some(_) => new_discarding_command_encoder(command_buffer, target, size)?,
-            None => new_command_encoder_for_texture(
-                command_buffer,
-                target,
-                None,
-                size,
-                Some(MTLClearColor {
-                    red: 0.,
-                    green: 0.,
-                    blue: 0.,
-                    alpha: 0.,
-                }),
-            )?,
-        };
-        encoder.setRenderPipelineState(pipeline);
-        // SAFETY: The source texture and the copied parameters match the filter shader's slots.
-        // Metal retains the texture until the pass completes.
+        let encoder = new_discarding_command_encoder(command_buffer, onto, size)?;
+        encoder.setRenderPipelineState(&self.blit_pipeline_state);
+        // SAFETY: The source texture matches the blit shader's slot, and Metal retains it until the
+        // pass completes. `filter_vertex` builds the four strip vertices from their ids.
         unsafe {
-            encoder.setFragmentTexture_atIndex(Some(source), FilterInputIndex::Source as usize);
-            if let Some(params) = params {
-                encoder.setFragmentBytes_length_atIndex(
-                    ptr::NonNull::from(params).cast(),
-                    mem::size_of::<BlurParams>(),
-                    FilterInputIndex::Params as usize,
-                );
-            }
-        }
-        if let Some(within) = within {
-            encoder.setScissorRect(within);
-        }
-        // SAFETY: `filter_vertex` builds the four strip vertices from their ids and reads no buffer.
-        unsafe {
+            encoder.setFragmentTexture_atIndex(Some(frame), FilterInputIndex::Source as usize);
             encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
         }
         encoder.endEncoding();
         Ok(())
     }
 
-    /// Blurs a source and returns the target holding the result, at full size. A `spare` source
-    /// is a layer nothing reads again, so the blur writes its result back into it rather than
-    /// into a full-size target of its own.
+    /// Draws one pass of a blur from `source` into the texels `within` of `target`, given in texels
+    /// of the target's level as left, top, width and height. What the target held is gone after it.
+    fn filter_pass(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        pass: Pass,
+        source: &Canvas,
+        target: &Canvas,
+        params: BlurParams,
+        within: Option<[u32; 4]>,
+    ) -> Result<()> {
+        let Some([left, top, width, height]) = within else {
+            return Ok(());
+        };
+        let size = size(
+            DevicePixels(target.texture.width() as i32),
+            DevicePixels(target.texture.height() as i32),
+        );
+        // A scissored pass leaves the rest of its target alone, and the passes after it read only
+        // what the passes before them wrote. Clearing the whole target first is a full write of
+        // it, which on a tiled GPU costs more than a narrow blur itself.
+        let encoder = new_discarding_command_encoder(command_buffer, &target.texture, size)?;
+        encoder.setRenderPipelineState(match pass {
+            Pass::Gaussian => &self.gaussian_pipeline_state,
+            Pass::Down => &self.pyramid_down_pipeline_state,
+            Pass::Up => &self.pyramid_up_pipeline_state,
+        });
+        let params = params.between(pass, source, target);
+        encoder.setScissorRect(MTLScissorRect {
+            x: (left - target.origin[0]) as usize,
+            y: (top - target.origin[1]) as usize,
+            width: width as usize,
+            height: height as usize,
+        });
+        // SAFETY: The source texture and the copied parameters match the filter shader's slots.
+        // Metal retains the texture until the pass completes. `filter_vertex` builds the four strip
+        // vertices from their ids and reads no buffer.
+        unsafe {
+            encoder.setFragmentTexture_atIndex(
+                Some(&source.texture),
+                FilterInputIndex::Source as usize,
+            );
+            encoder.setFragmentBytes_length_atIndex(
+                ptr::NonNull::from(&params).cast(),
+                mem::size_of::<BlurParams>(),
+                FilterInputIndex::Params as usize,
+            );
+            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
+        }
+        encoder.endEncoding();
+        Ok(())
+    }
+
+    /// Blurs a source within `clip` and returns the canvas holding the result, at full size. A
+    /// `spare` source is a layer nothing reads again, so the blur writes its result back into it
+    /// rather than into a target of its own.
     fn blur_source(
         &mut self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
-        source: &ProtocolObject<dyn MTLTexture>,
+        source: &Canvas,
         spare: bool,
         sigma: f32,
-        clip: Option<Bounds<ScaledPixels>>,
+        clip: Bounds<ScaledPixels>,
         reach: Bounds<ScaledPixels>,
         viewport_size: Size<DevicePixels>,
-    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+    ) -> Result<Canvas> {
         match BlurPasses::for_sigma(sigma) {
             BlurPasses::Gaussian(sigma) => self.gaussian_blur(
                 command_buffer,
@@ -1730,120 +1791,136 @@ impl MetalRenderer {
     fn gaussian_blur(
         &mut self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
-        source: &ProtocolObject<dyn MTLTexture>,
+        source: &Canvas,
         spare: bool,
         sigma: f32,
-        clip: Option<Bounds<ScaledPixels>>,
+        clip: Bounds<ScaledPixels>,
         reach: Bounds<ScaledPixels>,
         viewport_size: Size<DevicePixels>,
-    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+    ) -> Result<Canvas> {
         let across = BlurParams::new([1., 0.], sigma, reach, 0, viewport_size);
         let down = BlurParams::new([0., 1.], sigma, reach, 0, viewport_size);
-        let scratch = self.filter_texture(FilterTarget::Scratch, viewport_size)?;
-        let settled = match spare {
-            true => source.retain(),
-            false => self.filter_texture(FilterTarget::Level(0), viewport_size)?,
-        };
         let within = |margin: f32| {
-            clip.and_then(|clip| Self::scissor(clip.dilate(ScaledPixels(margin)), viewport_size, 1))
+            Self::scissor(clip.dilate(ScaledPixels(margin)), viewport_size, 1).map(texels)
         };
-        let reach = (sigma * GAUSSIAN_REACH).ceil() + 1.;
-
+        let wide = within((sigma * GAUSSIAN_REACH).ceil() + 1.);
+        let near = within(1.);
+        let scratch = self.blur_canvas(
+            FilterTarget::Scratch,
+            viewport_size,
+            wide.unwrap_or_default(),
+        )?;
+        let settled = match spare {
+            true => source.clone(),
+            false => self.blur_canvas(
+                FilterTarget::Level(0),
+                viewport_size,
+                near.unwrap_or_default(),
+            )?,
+        };
         self.filter_pass(
             command_buffer,
-            &self.gaussian_pipeline_state,
+            Pass::Gaussian,
             source,
             &scratch,
-            Some(&across),
-            within(reach),
+            across,
+            wide,
         )?;
         self.filter_pass(
             command_buffer,
-            &self.gaussian_pipeline_state,
+            Pass::Gaussian,
             &scratch,
             &settled,
-            Some(&down),
-            within(1.),
+            down,
+            near,
         )?;
         Ok(settled)
     }
 
     /// Blurs a source with a [`Pyramid`]: down to the deepest level, a gaussian across and down
-    /// there, and back up to full size. Returns the target holding the result: level zero, or a
+    /// there, and back up to full size. Returns the canvas holding the result: level zero, or a
     /// `spare` source.
     fn pyramid_blur(
         &mut self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
-        source: &ProtocolObject<dyn MTLTexture>,
+        source: &Canvas,
         spare: bool,
         pyramid: Pyramid,
-        clip: Option<Bounds<ScaledPixels>>,
+        clip: Bounds<ScaledPixels>,
         reach: Bounds<ScaledPixels>,
         viewport_size: Size<DevicePixels>,
-    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+    ) -> Result<Canvas> {
         let deepest = pyramid.levels;
         // A pass reads a level of its own, so each gets its own parameters, which carry how
         // much of that level it may read.
         let params = |level: usize, direction: [f32; 2], radius: f32| {
             BlurParams::new(direction, radius, reach, level, viewport_size)
         };
-        let reads: Vec<BlurParams> = (0..=deepest)
-            .map(|level| params(level, [0., 0.], 0.))
-            .collect();
-        let across = params(deepest, [1., 0.], pyramid.sigma);
-        let along = params(deepest, [0., 1.], pyramid.sigma);
-        let levels: Vec<Retained<ProtocolObject<dyn MTLTexture>>> = (0..=deepest)
-            .map(|level| match (level, spare) {
-                (0, true) => Ok(source.retain()),
-                _ => self.filter_texture(FilterTarget::Level(level), viewport_size),
-            })
-            .collect::<Result<_>>()?;
-        let spread = self.filter_texture(FilterTarget::Spread(deepest), viewport_size)?;
         // A pass leaves what lies past its scissor undefined, so each writes the clip grown by
         // everything the passes after it read.
         let within = |level: usize, margin: f32| {
-            clip.and_then(|clip| {
-                Self::scissor(clip.dilate(ScaledPixels(margin)), viewport_size, 1 << level)
-            })
+            Self::scissor(clip.dilate(ScaledPixels(margin)), viewport_size, 1 << level).map(texels)
         };
+        // The passes down write the most of every level but the finished one.
+        let levels: Vec<Canvas> = (0..=deepest)
+            .map(|level| match (level, spare) {
+                (0, true) => Ok(source.clone()),
+                (0, false) => self.blur_canvas(
+                    FilterTarget::Level(0),
+                    viewport_size,
+                    within(0, pyramid.up_margin(0)).unwrap_or_default(),
+                ),
+                _ => self.blur_canvas(
+                    FilterTarget::Level(level),
+                    viewport_size,
+                    within(level, pyramid.down_margin(level)).unwrap_or_default(),
+                ),
+            })
+            .collect::<Result<_>>()?;
+        let wide = within(deepest, pyramid.across_margin());
+        let spread = self.blur_canvas(
+            FilterTarget::Spread(deepest),
+            viewport_size,
+            wide.unwrap_or_default(),
+        )?;
 
         for level in 1..=deepest {
-            let from: &ProtocolObject<dyn MTLTexture> = match level {
+            let from = match level {
                 1 => source,
                 _ => &levels[level - 1],
             };
             self.filter_pass(
                 command_buffer,
-                &self.pyramid_down_pipeline_state,
+                Pass::Down,
                 from,
                 &levels[level],
-                Some(&reads[level - 1]),
+                params(level - 1, [0., 0.], 0.),
                 within(level, pyramid.down_margin(level)),
             )?;
         }
         self.filter_pass(
             command_buffer,
-            &self.gaussian_pipeline_state,
+            Pass::Gaussian,
             &levels[deepest],
             &spread,
-            Some(&across),
-            within(deepest, pyramid.across_margin()),
+            params(deepest, [1., 0.], pyramid.sigma),
+            wide,
         )?;
         self.filter_pass(
             command_buffer,
-            &self.gaussian_pipeline_state,
+            Pass::Gaussian,
             &spread,
             &levels[deepest],
-            Some(&along),
+            params(deepest, [0., 1.], pyramid.sigma),
             within(deepest, pyramid.along_margin()),
         )?;
         for level in (0..deepest).rev() {
             self.filter_pass(
                 command_buffer,
-                &self.pyramid_up_pipeline_state,
+                Pass::Up,
                 &levels[level + 1],
                 &levels[level],
-                Some(&reads[level + 1]),
+                params(level + 1, [0., 0.], 0.),
                 within(level, pyramid.up_margin(level)),
             )?;
         }
@@ -1855,7 +1932,7 @@ impl MetalRenderer {
     fn stacked_blur(
         &mut self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
-        source: &ProtocolObject<dyn MTLTexture>,
+        source: &Canvas,
         stacked: &StackedBlur,
         clip: Bounds<ScaledPixels>,
         viewport_size: Size<DevicePixels>,
@@ -1867,47 +1944,54 @@ impl MetalRenderer {
         // As in a pyramid, a pass leaves what lies past its scissor undefined, so each writes the
         // clip grown by everything the passes after it read.
         let within = |level: usize, margin: f32| {
-            Self::scissor(clip.dilate(ScaledPixels(margin)), viewport_size, 1 << level)
+            Self::scissor(clip.dilate(ScaledPixels(margin)), viewport_size, 1 << level).map(texels)
         };
-        let mut levels: Vec<Retained<ProtocolObject<dyn MTLTexture>>> = vec![source.retain()];
+        let mut from = source.clone();
+        let mut blurs = Vec::with_capacity(stacked.runs.len());
         for level in 1..=stacked.deepest() {
-            let target = self.filter_texture(FilterTarget::Level(level), viewport_size)?;
+            let region = within(level, stacked.down_margin(level));
+            let held = region.unwrap_or_default();
+            let target = self.blur_canvas(FilterTarget::Level(level), viewport_size, held)?;
             self.filter_pass(
                 command_buffer,
-                &self.pyramid_down_pipeline_state,
-                &levels[level - 1],
+                Pass::Down,
+                &from,
                 &target,
-                Some(&params(level - 1, [0., 0.], 0.)),
-                within(level, stacked.down_margin(level)),
+                params(level - 1, [0., 0.], 0.),
+                region,
             )?;
             let sigma = stacked.gaussian(level);
             if sigma > 0. {
                 let done = stacked.done_margin(level);
-                let spread = self.filter_texture(FilterTarget::Spread(level), viewport_size)?;
-                self.filter_pass(
-                    command_buffer,
-                    &self.gaussian_pipeline_state,
-                    &target,
-                    &spread,
-                    Some(&params(level, [1., 0.], sigma)),
-                    within(level, done + stacked.spread(level)),
+                let wide = within(level, done + stacked.spread(level));
+                let spread = self.blur_canvas(
+                    FilterTarget::Spread(level),
+                    viewport_size,
+                    wide.unwrap_or_default(),
                 )?;
                 self.filter_pass(
                     command_buffer,
-                    &self.gaussian_pipeline_state,
+                    Pass::Gaussian,
+                    &target,
+                    &spread,
+                    params(level, [1., 0.], sigma),
+                    wide,
+                )?;
+                self.filter_pass(
+                    command_buffer,
+                    Pass::Gaussian,
                     &spread,
                     &target,
-                    Some(&params(level, [0., 1.], sigma)),
+                    params(level, [0., 1.], sigma),
                     within(level, done),
                 )?;
             }
-            levels.push(target);
+            if stacked.runs.iter().any(|(sampled, _)| *sampled == level) {
+                blurs.push(Blurred::new(target.texture.clone(), held, level));
+            }
+            from = target;
         }
-        Ok(stacked
-            .runs
-            .iter()
-            .map(|(level, _)| Blurred::whole(levels[*level].clone(), *level))
-            .collect())
+        Ok(blurs)
     }
 
     /// Draws a filtered layer back into its parent through `encoder`, clipped to the layer's bounds,
@@ -2940,6 +3024,35 @@ struct Scratch {
     used: Instant,
 }
 
+/// A texture that holds a part of the frame or of a blur level.
+#[derive(Clone)]
+struct Canvas {
+    texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    /// Where the texture starts, in texels of its level.
+    origin: [u32; 2],
+}
+
+impl Canvas {
+    /// A texture that starts where the frame does.
+    fn whole(texture: Retained<ProtocolObject<dyn MTLTexture>>) -> Self {
+        Self {
+            texture,
+            origin: [0; 2],
+        }
+    }
+}
+
+/// One pass of a blur.
+#[derive(Clone, Copy)]
+enum Pass {
+    /// Blurs a level along one axis.
+    Gaussian,
+    /// Halves a level into the one below it.
+    Down,
+    /// Doubles a level into the one above it.
+    Up,
+}
+
 /// One of the offscreen targets filters draw through.
 #[derive(Clone, Copy)]
 enum FilterTarget {
@@ -2949,8 +3062,9 @@ enum FilterTarget {
     Frame,
     /// The target a filtered layer is drawn into, by nesting depth.
     Layer(usize),
-    /// One blur level, the frame's size halved as many times as its index and rounded up, so the
-    /// last texel of a level can hang past the frame's edge. Level zero holds a finished blur.
+    /// A part of one blur level, the frame's size halved as many times as its index and rounded up,
+    /// so the last texel of a level can hang past the frame's edge. Level zero holds a finished
+    /// blur.
     Level(usize),
     /// Where a gaussian keeps its pass across before the pass down.
     Scratch,
@@ -3040,6 +3154,9 @@ pub struct BlurParams {
     /// rounds its size up, so its last texel can hang past the frame's edge.
     pub start: [f32; 2],
     pub end: [f32; 2],
+    /// What takes a texel of the target, scaled to the level the pass reads, to its place in the
+    /// texture it reads.
+    pub offset: [f32; 2],
     pub radius: f32,
     pub pad: f32,
 }
@@ -3075,8 +3192,29 @@ impl BlurParams {
                 (end[0] / shrink).ceil().max(low[0] + 1.),
                 (end[1] / shrink).ceil().max(low[1] + 1.),
             ],
+            offset: [0.; 2],
             radius,
             pad: 0.,
+        }
+    }
+
+    /// The parameters with `source` and `target` holding only parts of their levels.
+    fn between(self, pass: Pass, source: &Canvas, target: &Canvas) -> Self {
+        let scale = match pass {
+            Pass::Gaussian => 1.,
+            Pass::Down => 2.,
+            Pass::Up => 0.5,
+        };
+        let place = |axis: usize| {
+            let from = source.origin[axis] as f32;
+            (from, target.origin[axis] as f32 * scale - from)
+        };
+        let ((x, across), (y, down)) = (place(0), place(1));
+        Self {
+            start: [self.start[0] - x, self.start[1] - y],
+            end: [self.end[0] - x, self.end[1] - y],
+            offset: [across, down],
+            ..self
         }
     }
 }
@@ -3100,28 +3238,20 @@ struct Blurred {
 }
 
 impl Blurred {
-    /// A blur in a texture that holds the whole frame at blur level `level`.
-    fn whole(texture: Retained<ProtocolObject<dyn MTLTexture>>, level: usize) -> Self {
+    /// A blur in a texture that holds the texels `region` of blur level `level`, given as left, top,
+    /// width and height.
+    fn new(
+        texture: Retained<ProtocolObject<dyn MTLTexture>>,
+        region: [u32; 4],
+        level: usize,
+    ) -> Self {
+        let [left, top, width, height] = region.map(|side| side as f32);
         Self {
-            place: BlurPlace {
-                origin: [0.; 2],
-                size: [texture.width() as f32, texture.height() as f32],
-                shrink: texel(level),
-                pad: 0.,
-            },
             texture,
-        }
-    }
-
-    /// The part of a blur level that an earlier frame kept.
-    fn kept(kept: &KeptBlur<'_, Retained<ProtocolObject<dyn MTLTexture>>>) -> Self {
-        let [left, top, width, height] = kept.region.map(|side| side as f32);
-        Self {
-            texture: kept.texture.clone(),
             place: BlurPlace {
                 origin: [left, top],
                 size: [width, height],
-                shrink: texel(kept.level),
+                shrink: texel(level),
                 pad: 0.,
             },
         }
