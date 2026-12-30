@@ -784,7 +784,8 @@ struct Stack {
     runs: SmallVec<[Range<usize>; 4]>,
     /// The batches of the runs, by their index in the frame.
     batches: SmallVec<[usize; 4]>,
-    /// The backdrops of each run that show, without those a run over it replaces.
+    /// The backdrops of each run that show, without those a run over it replaces. Empty until the
+    /// frame's plan fills it in from [`ShownRuns`].
     shown: SmallVec<[Shown; 4]>,
     blur: StackedBlur,
     /// The bounds of the bottom run, which hold those of every run over it.
@@ -904,11 +905,7 @@ impl ParamSlots {
         let slot = self.used;
         self.used += 1;
         let offset = (slot * PARAM_SLOT) as usize;
-        let end = offset + data.len();
-        if self.staged.len() < end {
-            self.staged.resize(end, 0);
-        }
-        self.staged[offset..end].copy_from_slice(data);
+        write_at(&mut self.staged, offset, data);
 
         let slot = slot as usize;
         if self.bind_groups.len() <= slot {
@@ -1028,6 +1025,8 @@ struct WgpuRendererCore {
     backdrop_plans: Vec<BackdropPlan>,
     /// The runs of backdrops the frame being recorded blurs together, in the order it draws them.
     backdrop_stacks: Vec<Stack>,
+    /// What showed of each stack the last time it was planned, by its place in the frame.
+    shown_runs: Vec<ShownRuns>,
     /// The key of the run of backdrops being planned and its scratch space, kept for their
     /// allocations.
     backdrop_key: Vec<u8>,
@@ -2747,7 +2746,7 @@ impl WgpuRendererCore {
             return None;
         }
         Some(Stack {
-            shown: shown_runs(&scene.backdrops, &runs),
+            shown: SmallVec::new(),
             runs,
             batches: places,
             blur: StackedBlur::for_sigmas(sigmas)?,
@@ -3390,6 +3389,7 @@ impl WgpuRendererCore {
             unlifted: false,
             backdrop_plans: Vec::new(),
             backdrop_stacks: Vec::new(),
+            shown_runs: Vec::new(),
             backdrop_key: Vec::new(),
             backdrop_scratch: KeyScratch::default(),
             batches: Vec::new(),
@@ -5131,8 +5131,13 @@ impl WgpuRendererCore {
                 self.backdrop_blur(&scene.backdrops[range.clone()], scene.coarse_backdrops);
             let place = |stack: &Stack| stack.runs.iter().position(|run| *run == range);
             if self.backdrop_stacks.last().and_then(place).is_none()
-                && let Some(stack) = self.stack_at(scene, batches, index)
+                && let Some(mut stack) = self.stack_at(scene, batches, index)
             {
+                let place = self.backdrop_stacks.len();
+                if self.shown_runs.len() <= place {
+                    self.shown_runs.push(ShownRuns::default());
+                }
+                stack.shown = self.shown_runs[place].of(&scene.backdrops, &stack.runs);
                 self.backdrop_stacks.push(stack);
             }
             let stacked = self
@@ -5801,11 +5806,7 @@ impl WgpuRendererCore {
             match &self.resources.instance_data {
                 InstanceData::Storage(_) => {
                     let start = offset as usize;
-                    let end = start + data.len();
-                    if self.staged.len() < end {
-                        self.staged.resize(end, 0);
-                    }
-                    self.staged[start..end].copy_from_slice(data);
+                    write_at(&mut self.staged, start, data);
                 }
                 InstanceData::Texture { .. } => {
                     Self::write_instance_texture(self.resources(), offset, data)
@@ -7048,6 +7049,42 @@ fn scissor_within(frame: (u32, u32), bounds: Bounds<ScaledPixels>, shrink: u32) 
     ]
 }
 
+/// What [`shown_runs`] last found for one stack, kept because a band's strips stand still while
+/// what lies under them scrolls.
+#[derive(Default)]
+struct ShownRuns {
+    runs: SmallVec<[Range<usize>; 4]>,
+    /// The backdrops of the runs, from the first run's start to the last one's end.
+    backdrops: Vec<Backdrop>,
+    shown: SmallVec<[Shown; 4]>,
+}
+
+impl ShownRuns {
+    /// The backdrops of each of `runs` that show, worked out again only when the runs changed.
+    fn of(&mut self, backdrops: &[Backdrop], runs: &[Range<usize>]) -> SmallVec<[Shown; 4]> {
+        let (Some(first), Some(last)) = (runs.first(), runs.last()) else {
+            return SmallVec::new();
+        };
+        let held = &backdrops[first.start..last.end];
+        let same = |(a, b): (&Backdrop, &Backdrop)| {
+            a.bounds == b.bounds
+                && a.content_mask.bounds == b.content_mask.bounds
+                && a.corner_radii == b.corner_radii
+                && a.opacity == b.opacity
+        };
+        if self.runs[..] != *runs
+            || self.backdrops.len() != held.len()
+            || !self.backdrops.iter().zip(held).all(same)
+        {
+            self.runs = runs.iter().cloned().collect();
+            self.backdrops.clear();
+            self.backdrops.extend_from_slice(held);
+            self.shown = shown_runs(backdrops, runs);
+        }
+        self.shown.clone()
+    }
+}
+
 /// The backdrops of each run of a stack that show. A backdrop at full opacity replaces what is
 /// under it, so those of the runs below that lie within the whole ones of a run above are left out.
 fn shown_runs(backdrops: &[Backdrop], runs: &[Range<usize>]) -> SmallVec<[Shown; 4]> {
@@ -7121,6 +7158,15 @@ fn small_batch(
         }
         _ => None,
     }
+}
+
+/// Writes `data` at `start` of what is staged for upload, with zeros in any gap before it.
+fn write_at(staged: &mut Vec<u8>, start: usize, data: &[u8]) {
+    let over = staged.len().saturating_sub(start).min(data.len());
+    staged.resize(staged.len().max(start), 0);
+    let (written, rest) = data.split_at(over);
+    staged[start..start + over].copy_from_slice(written);
+    staged.extend_from_slice(rest);
 }
 
 /// A frame size divided by `shrink` and rounded up, so a blur level covers the whole frame.
