@@ -15,7 +15,7 @@ use gpui::{
     AtlasTextureId, BLUR_LEVELS, Backdrop, BlurPasses, Bounds, DEPTH_PREPASS, DOWN_VARIANCE,
     DevicePixels, DrawOrder, GAUSSIAN_REACH, GpuSpecs, LayerEffect, PaintedPath, PathCurve,
     PathPaint, PathTile, PrimitiveBatch, Pyramid, Quad, ScaledPixels, Scene, ShaderId, Size,
-    get_gamma_correction_ratios, point, quad_depth, quad_depth_scale, size,
+    TransformationMatrix, get_gamma_correction_ratios, point, quad_depth, quad_depth_scale, size,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -7495,6 +7495,21 @@ fn small_batch(
         PrimitiveBatch::Quads(range) => drawn!(scene.quads, range),
         PrimitiveBatch::PolychromeSprites { range, .. } => {
             drawn!(scene.polychrome_sprites, range)
+        }
+        // A turned or scaled sprite reaches past its bounds.
+        PrimitiveBatch::MonochromeSprites { range, .. }
+            if scene.monochrome_sprites[range.clone()]
+                .iter()
+                .all(|sprite| sprite.transformation == TransformationMatrix::unit()) =>
+        {
+            drawn!(scene.monochrome_sprites, range)
+        }
+        PrimitiveBatch::SubpixelSprites { range, .. }
+            if scene.subpixel_sprites[range.clone()]
+                .iter()
+                .all(|sprite| sprite.transformation == TransformationMatrix::unit()) =>
+        {
+            drawn!(scene.subpixel_sprites, range)
         }
         _ => None,
     }
