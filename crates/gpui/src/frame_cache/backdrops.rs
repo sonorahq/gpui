@@ -7,7 +7,7 @@ use gpui_util::collections::{FxHashMap, FxHasher};
 use smallvec::SmallVec;
 use std::hash::Hasher as _;
 
-use super::{Innermost, push, push_bounds, push_layer_look};
+use super::{Innermost, push, push_bounds, push_layer_look, unit};
 
 /// What a frame does with one run of backdrops.
 #[derive(Clone)]
@@ -62,6 +62,9 @@ struct Run {
 /// spares a frame that scrolls what lies under it from building a key it cannot use.
 const SETTLING: u32 = 2;
 const RESAMPLE: u32 = 8;
+/// A run that kept changing for this many frames is keyed only every `RARELY` frames.
+const SETTLED: u32 = 32;
+const RARELY: u32 = 32;
 
 /// How much of a layer's contents can reach the pixels a backdrop blurs.
 #[derive(Clone, Copy)]
@@ -109,11 +112,14 @@ impl BackdropCache {
     }
 
     /// Whether the frame keys the `run`th run of backdrops. A run whose key keeps changing is
-    /// keyed only every few frames.
+    /// keyed only every few frames, and more rarely the longer it does.
     pub fn keys(&self, run: usize) -> bool {
-        self.runs
-            .get(run)
-            .is_none_or(|run| run.changes < SETTLING || self.frame.is_multiple_of(RESAMPLE))
+        let every = match self.runs.get(run).map_or(0, |run| run.changes) {
+            ..SETTLING => return true,
+            ..SETTLED => RESAMPLE,
+            _ => RARELY,
+        };
+        self.frame.is_multiple_of(every)
     }
 
     /// Decides what the frame does with the `run`th run of backdrops, whose key is `key`, its blur
@@ -292,6 +298,7 @@ pub fn write_key(
     macro_rules! gather {
         ($list:expr, $item:expr, $transformed:expr) => {
             let mut innermost = Innermost::default();
+            let (mut held, mut until) = (Reach::Out, 0);
             for (index, primitive) in $list.iter().enumerate() {
                 if primitive.order >= order {
                     break;
@@ -300,13 +307,16 @@ pub fn write_key(
                 if !anywhere && !transformed && !near(&primitive.bounds, &cover) {
                     continue;
                 }
-                let reach = match innermost.at(scene, primitive.order) {
-                    Some(layer) => reach.get(layer).copied().unwrap_or(Reach::All),
-                    None => Reach::Within(region),
-                };
+                if primitive.order >= until {
+                    held = match innermost.at(scene, primitive.order) {
+                        Some(layer) => reach.get(layer).copied().unwrap_or(Reach::All),
+                        None => Reach::Within(region),
+                    };
+                    until = innermost.until(scene);
+                }
                 let counts = match transformed {
-                    true => !matches!(reach, Reach::Out),
-                    false => touches(reach, primitive.bounds, primitive.content_mask.bounds),
+                    true => !matches!(held, Reach::Out),
+                    false => touches(held, primitive.bounds, primitive.content_mask.bounds),
                 };
                 if counts {
                     items.push((primitive.order, $item, index as u32));
@@ -440,14 +450,6 @@ fn near(bounds: &Bounds<ScaledPixels>, area: &Bounds<ScaledPixels>) -> bool {
         && bounds.origin.x.0 + bounds.size.width.0 + 1. > area.origin.x.0
         && bounds.origin.y.0 - 1. < area.origin.y.0 + area.size.height.0
         && bounds.origin.y.0 + bounds.size.height.0 + 1. > area.origin.y.0
-}
-
-/// Whether a sprite's matrix leaves it where its bounds say.
-#[inline]
-fn unit(matrix: &gpui::TransformationMatrix) -> bool {
-    let [[a, b], [c, d]] = matrix.rotation_scale;
-    let [x, y] = matrix.translation;
-    a == 1. && b == 0. && c == 0. && d == 1. && x == 0. && y == 0.
 }
 
 /// Whether what a primitive drawn within `bounds`, grown by a pixel for rounding, and clipped to

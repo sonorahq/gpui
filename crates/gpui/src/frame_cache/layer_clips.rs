@@ -2,11 +2,10 @@
 //! covers the window but holds a few lines of text is drawn, blurred and composited only around
 //! those lines. Whatever lies outside is transparent, so leaving it out changes no pixel.
 
-use super::Innermost;
+use super::{Innermost, unit};
 use gpui::{
     Backdrop, BlurPasses, Bounds, DrawOrder, LayerEffect, MonochromeSprite, PaintedPath,
-    PolychromeSprite, Quad, ScaledPixels, Scene, ShaderQuad, Shadow, SubpixelSprite,
-    TransformationMatrix, Underline,
+    PolychromeSprite, Quad, ScaledPixels, Scene, ShaderQuad, Shadow, SubpixelSprite, Underline,
 };
 
 /// Fills `clips` with the part of the frame each of the scene's layers lands in, by its index: its
@@ -26,12 +25,20 @@ pub fn find(scene: &Scene, clips: &mut Vec<Bounds<ScaledPixels>>) {
             let list = $list;
             let from = list.partition_point(|item| ($order)(item) < first);
             let mut innermost = Innermost::default();
+            let (mut layer, mut until) = (None, 0);
             for item in &list[from..] {
                 let order: DrawOrder = ($order)(item);
                 if order >= end {
                     break;
                 }
-                if let Some(layer) = innermost.at(scene, order) {
+                if order >= until {
+                    // A moved or scaled layer keeps its whole clip, whatever it holds.
+                    layer = innermost
+                        .at(scene, order)
+                        .filter(|layer| !scene.effects[*layer].filter.transforms());
+                    until = innermost.until(scene);
+                }
+                if let Some(layer) = layer {
                     held[layer].add(($area)(item));
                 }
             }
@@ -47,9 +54,9 @@ pub fn find(scene: &Scene, clips: &mut Vec<Bounds<ScaledPixels>>) {
     // A turned sprite lands wherever its matrix puts it.
     macro_rules! gather_turned {
         ($list:expr, $kind:ty) => {
-            gather!(&$list, |item: &$kind| item.order, |item: &$kind| (item
-                .transformation
-                == TransformationMatrix::default())
+            gather!(&$list, |item: &$kind| item.order, |item: &$kind| unit(
+                &item.transformation
+            )
             .then(|| item.bounds.intersect(&item.content_mask.bounds)))
         };
     }
