@@ -265,4 +265,65 @@ mod tests {
             "renders of the feeder, number shown"
         );
     }
+
+    /// A row list that keeps where in it the last release landed.
+    struct Dropped(Rc<Cell<Option<Point<Pixels>>>>);
+
+    impl Render for Dropped {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let released = self.0.clone();
+            div()
+                .id("dropped")
+                .size_full()
+                .block_mouse_except_scroll()
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds: Bounds<Pixels>, (), window, _| {
+                            window.on_mouse_event(move |event: &crate::MouseUpEvent, _, _, _| {
+                                released.set(Some(event.position - bounds.origin));
+                            });
+                        },
+                    )
+                    .size_full(),
+                )
+        }
+    }
+
+    struct DropPane {
+        content: Entity<Dropped>,
+        scroll: ScrollHandle,
+    }
+
+    impl Render for DropPane {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let content = StyleRefinement::default().w_full().h(px(900.)).flex_none();
+            div()
+                .id("list")
+                .h(px(100.))
+                .w_full()
+                .flex()
+                .flex_col()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(self.content.clone().cached(content).movable())
+        }
+    }
+
+    #[gpui::test]
+    fn a_release_in_the_middle_of_a_scroll_lands_where_the_row_is(cx: &mut TestAppContext) {
+        let released = Rc::new(Cell::new(None));
+        let (pane, ref mut cx) = cx.add_window_view(|_, cx| DropPane {
+            content: cx.new(|_| Dropped(released.clone())),
+            scroll: ScrollHandle::new(),
+        });
+        let step = point(px(0.), px(-6.));
+        for _ in 0..4 {
+            cx.simulate_scroll(POINTER, step);
+            cx.run_until_parked_with_frame();
+        }
+        cx.simulate_mouse_up(POINTER, MouseButton::Left, Default::default());
+        let scrolled = pane.read_with(cx, |pane, _| pane.scroll.offset().y);
+        assert_eq!(released.get(), Some(POINTER - point(px(0.), scrolled)));
+    }
 }

@@ -7243,7 +7243,7 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        if event.is::<MouseDownEvent>() {
+        if event.is::<MouseDownEvent>() || event.is::<MouseUpEvent>() {
             self.settle_moved_views(cx);
         }
         self.mouse_hit_test = self.hit_test_pointer();
