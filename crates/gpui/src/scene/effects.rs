@@ -96,7 +96,7 @@ pub struct ShaderQuad {
 
 impl From<ShaderQuad> for Primitive {
     fn from(shader: ShaderQuad) -> Self {
-        Primitive::Shader(shader)
+        Primitive::Shader(Box::new(shader))
     }
 }
 

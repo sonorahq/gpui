@@ -21,6 +21,7 @@ use crate::{
     element::PathHash,
     key_dispatch::DispatchNodeId,
     scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation},
+    spares::Spares,
 };
 use gpui_util::collections::{FxBuildHasher, FxHashSet};
 use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
@@ -164,6 +165,8 @@ pub(crate) struct FrameRecords {
     pub(super) records: SlotMap<FrameRecordId, FrameRecord>,
     root_pool: Option<FrameRecord>,
     record_pool: Vec<FrameRecord>,
+    spare_operations: Spares<PaintOperation<FrameRecordId>>,
+    spare_listeners: Spares<AnyMouseListener>,
     root: FrameRecordId,
     current: FrameRecordId,
     open: SmallVec<[FrameRecordId; 16]>,
@@ -205,6 +208,8 @@ impl Default for FrameRecords {
             records,
             root_pool: None,
             record_pool: Vec::new(),
+            spare_operations: Spares::default(),
+            spare_listeners: Spares::default(),
             root,
             current: root,
             open: SmallVec::new(),
@@ -494,6 +499,8 @@ impl FrameRecords {
             }
             self.remove_record_single(id, id == prev_root, freed, true);
         }
+        self.spare_operations.trim();
+        self.spare_listeners.trim();
     }
 
     fn clear_paint_sparse_lanes(&mut self, id: FrameRecordId) {
@@ -527,9 +534,11 @@ impl FrameRecords {
         };
         record.painted = false;
         record.has_outer_groups = false;
-        record.mouse_listeners.clear();
         record.heard = Heard::default();
-        record.paint_operations.clear();
+        self.spare_listeners
+            .give(mem::take(&mut record.mouse_listeners));
+        self.spare_operations
+            .give(mem::take(&mut record.paint_operations));
         freed
             .cleared_paint_dispatch_nodes
             .extend(record.dispatch_nodes.iter().copied());
@@ -543,13 +552,15 @@ impl FrameRecords {
     }
 
     fn recycle(&mut self, mut record: FrameRecord, is_root: bool) {
+        self.spare_operations
+            .give(mem::take(&mut record.paint_operations));
+        self.spare_listeners
+            .give(mem::take(&mut record.mouse_listeners));
         if !is_root && self.record_pool.len() >= MAX_RECORD_POOL {
             return;
         }
         record.hitboxes.clear();
-        record.mouse_listeners.clear();
         record.heard = Heard::default();
-        record.paint_operations.clear();
         record.dispatch_nodes.clear();
         record.element_states.clear();
         record.layout_scopes.clear();
@@ -646,6 +657,17 @@ impl FrameRecords {
         id
     }
 
+    /// Gives `id`, not painted yet, buffers for as much as `was` holds, the record it redraws.
+    pub(crate) fn expect_like(&mut self, id: FrameRecordId, was: FrameRecordId) {
+        let Some(was) = self.records.get(was) else {
+            return;
+        };
+        let (operations, listeners) = (was.paint_operations.len(), was.mouse_listeners.len());
+        let record = &mut self.records[id];
+        record.paint_operations = self.spare_operations.sized(operations);
+        record.mouse_listeners = self.spare_listeners.sized(listeners);
+    }
+
     pub(crate) fn end_record(&mut self) {
         if let Some(parent) = self.open.pop() {
             self.current = parent;
@@ -716,7 +738,8 @@ impl FrameRecords {
             {
                 layer.invalidate();
             }
-            parent.paint_operations.push(PaintOperation::Child(id));
+            self.spare_operations
+                .push(&mut parent.paint_operations, PaintOperation::Child(id));
         }
     }
 
@@ -795,6 +818,12 @@ impl FrameRecords {
         Self::sparse_entry(&mut self.debug_bounds, self.current).push((selector, bounds));
     }
 
+    #[inline]
+    fn record_operation(&mut self, operation: PaintOperation<FrameRecordId>) {
+        self.spare_operations
+            .push(&mut self.records[self.current].paint_operations, operation);
+    }
+
     pub(crate) fn push_layer(&mut self) {
         let current = self.current;
         if let Some((record_id, outer)) = self.open_layers.last_mut()
@@ -804,7 +833,7 @@ impl FrameRecords {
         }
         let ops = &mut self.records[current].paint_operations;
         let start_ix = ops.len();
-        ops.push(PaintOperation::StartLayer);
+        self.spare_operations.push(ops, PaintOperation::StartLayer);
         self.open_layers.push((current, OpenLayer::new(start_ix)));
     }
 
@@ -816,9 +845,7 @@ impl FrameRecords {
                 layer.finish(&mut self.records[current].paint_operations);
             }
         }
-        self.records[current]
-            .paint_operations
-            .push(PaintOperation::EndLayer);
+        self.record_operation(PaintOperation::EndLayer);
     }
 
     pub(crate) fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
@@ -833,9 +860,7 @@ impl FrameRecords {
         {
             layer.record_primitive(&primitive, clipped_bounds);
         }
-        self.records[current]
-            .paint_operations
-            .push(PaintOperation::Primitive(primitive));
+        self.record_operation(PaintOperation::Primitive(primitive));
     }
 
     /// Records an operation that is no primitive, such as a filtered layer that opens.
@@ -846,7 +871,7 @@ impl FrameRecords {
         {
             layer.invalidate();
         }
-        self.records[current].paint_operations.push(operation);
+        self.record_operation(operation);
     }
 
     pub(super) fn has_open_layer(&self) -> bool {
@@ -866,9 +891,9 @@ impl FrameRecords {
         {
             layer.invalidate();
         }
-        self.records[current]
-            .paint_operations
-            .push(PaintOperation::AnimatedSprite(sprite, animation));
+        self.record_operation(PaintOperation::AnimatedSprite(Box::new((
+            sprite, animation,
+        ))));
     }
 
     // --- Transaction checkpoint & rollback ---
@@ -1325,8 +1350,9 @@ impl FrameRecords {
 
     /// Adds a listener to the current record that hears `event`.
     pub(crate) fn push_mouse_listener(&mut self, event: TypeId, listener: AnyMouseListener) {
-        let record = self.current();
-        record.mouse_listeners.push(listener);
+        let record = &mut self.records[self.current];
+        self.spare_listeners
+            .push(&mut record.mouse_listeners, listener);
         record.heard.add(Heard::event(event));
     }
 

@@ -107,11 +107,11 @@ impl Shift {
                 content_mask: self.content_mask(quad.content_mask),
                 ..*quad
             }),
-            Primitive::Shader(shader) => Primitive::Shader(ShaderQuad {
+            Primitive::Shader(shader) => Primitive::Shader(Box::new(ShaderQuad {
                 bounds: self.bounds(shader.bounds),
                 content_mask: self.content_mask(shader.content_mask),
-                ..*shader
-            }),
+                ..**shader
+            })),
             Primitive::Underline(underline) => Primitive::Underline(Underline {
                 bounds: self.bounds(underline.bounds),
                 content_mask: self.content_mask(underline.content_mask),
@@ -175,8 +175,9 @@ impl Scene {
                 PaintOperation::Primitive(primitive) => {
                     self.try_insert_primitive(Cow::Owned(shift.primitive(primitive)));
                 }
-                PaintOperation::AnimatedSprite(sprite, animation) => {
-                    self.insert_animated_sprite(shift.sprite(*sprite), shift.animation(*animation));
+                PaintOperation::AnimatedSprite(animated) => {
+                    let (sprite, animation) = **animated;
+                    self.insert_animated_sprite(shift.sprite(sprite), shift.animation(animation));
                 }
                 PaintOperation::FlatLayer(header)
                     if self.layer_stack.is_empty() && !self.spans.is_open() =>
