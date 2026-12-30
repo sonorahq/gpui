@@ -574,6 +574,101 @@ impl SoftBlur {
     }
 }
 
+/// The blurs of runs of backdrops drawn straight over one another, as the bands that blur ever
+/// more towards an edge are. Each run blurs what the runs under it left, so its blur starts from
+/// theirs: the frame is halved level by level, and every run samples the level that is as blurred
+/// as it and all under it together. One chain of passes serves every run, and the runs are drawn
+/// in one pass.
+#[derive(Clone, Debug, PartialEq)]
+struct StackedBlur {
+    /// The level each run samples and the standard deviation of the gaussian that level still
+    /// needs, in its texels. Zero runs no gaussian. Every run samples a deeper level than the
+    /// one under it.
+    runs: SmallVec<[(usize, f32); 4]>,
+}
+
+impl StackedBlur {
+    /// The narrowest gaussian worth its two passes, in texels of the level it blurs.
+    const LEAST: f32 = 0.3;
+    /// How much more a level may spread than a run asks for and still serve it without a gaussian,
+    /// as a share of the variance.
+    const SPARE: f32 = 1.2;
+
+    /// The levels for runs of these standard deviations, in scaled pixels, from the bottom one
+    /// up. `None` when a run is too narrow for a level or two runs would share one.
+    fn for_sigmas(sigmas: impl IntoIterator<Item = f32>) -> Option<Self> {
+        let mut runs = SmallVec::new();
+        // The variance the runs so far add up to, and the one the deepest level holds.
+        let (mut wanted, mut held) = (0., 0.);
+        let mut deepest = 0;
+        for sigma in sigmas {
+            wanted += sigma * sigma;
+            let sampled = |level: usize| texel(level).powi(2) / 3.;
+            let down = |from: usize, to: usize| -> f32 {
+                (from..to)
+                    .map(|level| DOWN_VARIANCE * texel(level).powi(2))
+                    .sum()
+            };
+            let level = (deepest + 1..=BLUR_LEVELS)
+                .take_while(|level| {
+                    held + down(deepest, *level) + sampled(*level) <= wanted * Self::SPARE
+                })
+                .last()?;
+            held += down(deepest, level);
+            let rest = (wanted - held - sampled(level)).max(0.).sqrt() / texel(level);
+            let gaussian = match rest > Self::LEAST {
+                true => rest,
+                false => 0.,
+            };
+            held += (gaussian * texel(level)).powi(2);
+            deepest = level;
+            runs.push((level, gaussian));
+        }
+        (!runs.is_empty()).then_some(Self { runs })
+    }
+
+    fn deepest(&self) -> usize {
+        self.runs.last().map_or(0, |(level, _)| *level)
+    }
+
+    /// The gaussian that `level` still needs, or zero.
+    fn gaussian(&self, level: usize) -> f32 {
+        self.runs
+            .iter()
+            .find(|(at, _)| *at == level)
+            .map_or(0., |(_, gaussian)| *gaussian)
+    }
+
+    /// How far the gaussian of `level` reads, in scaled pixels.
+    fn spread(&self, level: usize) -> f32 {
+        match self.gaussian(level) {
+            sigma if sigma > 0. => ((sigma * GAUSSIAN_REACH).ceil() + 1.) * texel(level),
+            _ => 0.,
+        }
+    }
+
+    /// How far around the clip `level` has to be right once it is done, for the B-spline that
+    /// samples it and for the levels made from it.
+    fn done_margin(&self, level: usize) -> f32 {
+        let deeper = match level < self.deepest() {
+            // a pass down reads two texels past the corner it writes
+            true => self.down_margin(level + 1) + texel(level + 1),
+            false => 0.,
+        };
+        deeper.max(3. * texel(level))
+    }
+
+    /// How far around the clip the pass down into `level` has to write.
+    fn down_margin(&self, level: usize) -> f32 {
+        self.done_margin(level) + 2. * self.spread(level)
+    }
+
+    /// How far around the clip the source has to hold what lies under it.
+    fn source_margin(&self) -> f32 {
+        self.down_margin(1) + texel(1)
+    }
+}
+
 /// How a run of backdrops blurs what lies under it.
 #[derive(Clone, Copy)]
 struct BackdropBlur {
@@ -638,6 +733,17 @@ struct BackdropPlan {
     level: usize,
     /// The texels of the blur the run samples, in that target.
     region: [u32; 4],
+    /// Whether the run samples its blur from a level through the B-spline.
+    soft: bool,
+}
+
+/// Runs of backdrops the frame blurs together.
+struct Stack {
+    /// The ranges of the runs' backdrops in the scene, from the bottom one up.
+    runs: SmallVec<[Range<usize>; 4]>,
+    blur: StackedBlur,
+    /// The bounds of the bottom run, which hold those of every run over it.
+    clip: Bounds<ScaledPixels>,
 }
 
 /// Offscreen targets used to blur and mask what has already been drawn. Each one is allocated
@@ -867,12 +973,17 @@ struct WgpuRendererCore {
     /// What the frame being recorded does with each run of backdrops, by the index of its
     /// first backdrop. Kept between frames for its allocation.
     backdrop_plans: Vec<BackdropPlan>,
+    /// The runs of backdrops the frame being recorded blurs together, in the order it draws them.
+    backdrop_stacks: Vec<Stack>,
     /// The key of the run of backdrops being planned and its scratch space, kept for their
     /// allocations.
     backdrop_key: Vec<u8>,
     backdrop_scratch: KeyScratch,
     /// The batches of the frame being recorded, kept between frames for their allocation.
     batches: Vec<PrimitiveBatch>,
+    /// Blurs every run of backdrops on its own, so tests can compare stacked ones.
+    #[cfg(test)]
+    unstacked: bool,
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
@@ -2410,6 +2521,127 @@ impl WgpuRendererCore {
         Ok(blurred.clone())
     }
 
+    /// Halves a backdrop's source level by level for a [`StackedBlur`] and blurs the levels its
+    /// runs sample, which stay in the level targets.
+    fn stacked_blur(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::TextureView,
+        stacked: &StackedBlur,
+        clip: Bounds<ScaledPixels>,
+        instance_offset: &mut u64,
+    ) -> Result<()> {
+        let reach = corners_of(self.whole_frame());
+        let mut from = source.clone();
+        for level in 1..=stacked.deepest() {
+            let mut params = |label: &str, level: usize, direction: [f32; 2], radius: f32| {
+                self.write_params(
+                    label,
+                    instance_offset,
+                    &BlurParams {
+                        direction,
+                        radius,
+                        level: level as u32,
+                        reach,
+                    },
+                )
+            };
+            let sigma = stacked.gaussian(level);
+            // A pass down names the level it reads.
+            let read = params("stacked_down", level - 1, [0., 0.], 0.)?;
+            let gaussian = match sigma > 0. {
+                true => Some((
+                    params("stacked_across", level, [1., 0.], sigma)?,
+                    params("stacked_along", level, [0., 1.], sigma)?,
+                )),
+                false => None,
+            };
+            let target = self.filter_view(FilterTarget::Level(level));
+            // As in a pyramid, the targets are never cleared, so each pass writes the clip grown
+            // by everything the passes after it read.
+            let within =
+                |margin: f32| Some(self.scissor(clip.dilate(ScaledPixels(margin)), 1 << level));
+            let down = self.resources().pipelines.pyramid_down.clone();
+            self.fullscreen_pass(
+                encoder,
+                "stacked_down",
+                &down,
+                &from,
+                &target,
+                &read,
+                within(stacked.down_margin(level)),
+            );
+            if let Some((across, along)) = gaussian {
+                let done = stacked.done_margin(level);
+                let (sideways, whole) = (within(done + stacked.spread(level)), within(done));
+                let spread = self.filter_view(FilterTarget::Spread(level));
+                let gaussian = self.resources().pipelines.gaussian.clone();
+                self.fullscreen_pass(
+                    encoder,
+                    "stacked_across",
+                    &gaussian,
+                    &target,
+                    &spread,
+                    &across,
+                    sideways,
+                );
+                self.fullscreen_pass(
+                    encoder,
+                    "stacked_along",
+                    &gaussian,
+                    &spread,
+                    &target,
+                    &along,
+                    whole,
+                );
+            }
+            from = target;
+        }
+        Ok(())
+    }
+
+    /// The runs of backdrops from the batch at `index` on that a [`StackedBlur`] can blur
+    /// together: those drawn right after one another, each within the bounds of the one under it.
+    /// `None` for a run nothing is stacked on, and on an adapter that cannot sample a level.
+    fn stack_at(&self, scene: &Scene, batches: &[PrimitiveBatch], index: usize) -> Option<Stack> {
+        if self.software || self.resources().pipelines.soft_backdrops.is_none() {
+            return None;
+        }
+        #[cfg(test)]
+        if self.unstacked {
+            return None;
+        }
+        let layer = |batch: &PrimitiveBatch| scene.filtered(scene.batch_order(batch));
+        let first = layer(batches.get(index)?);
+        let mut runs = SmallVec::new();
+        let mut sigmas: SmallVec<[f32; 4]> = SmallVec::new();
+        let mut clips: SmallVec<[Bounds<ScaledPixels>; 4]> = SmallVec::new();
+        for batch in &batches[index..] {
+            let PrimitiveBatch::Backdrops(range) = batch else {
+                break;
+            };
+            let blur = self.backdrop_blur(&scene.backdrops[range.clone()], false);
+            let clip = blur.clip?;
+            let within = clips
+                .last()
+                .is_none_or(|under| under.intersect(&clip) == clip);
+            if !within || layer(batch) != first {
+                break;
+            }
+            runs.push(range.clone());
+            sigmas.push(blur.sigma);
+            clips.push(clip);
+        }
+        if runs.len() < 2 {
+            return None;
+        }
+        Some(Stack {
+            runs,
+            blur: StackedBlur::for_sigmas(sigmas)?,
+            clip: clips[0],
+        })
+    }
+
     /// Draws one full-screen pass from `source` into `target`, within `within` when it is given.
     /// The target is loaded rather than cleared, since the pass writes every texel it covers.
     fn fullscreen_pass(
@@ -3051,9 +3283,12 @@ impl WgpuRendererCore {
             #[cfg(test)]
             unlifted: false,
             backdrop_plans: Vec::new(),
+            backdrop_stacks: Vec::new(),
             backdrop_key: Vec::new(),
             backdrop_scratch: KeyScratch::default(),
             batches: Vec::new(),
+            #[cfg(test)]
+            unstacked: false,
         }
     }
 
@@ -3331,7 +3566,12 @@ impl WgpuRendererCore {
             let viewport_height = self.frame_size.1 as f32;
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
-            for batch in batches.iter().cloned() {
+            // The batches before this one are drawn already, with a stack of backdrops.
+            let mut stacked_until = 0;
+            for (index, batch) in batches.iter().cloned().enumerate() {
+                if index < stacked_until {
+                    continue;
+                }
                 wanted.clear();
                 if filtered && let Some(index) = scene.filtered(scene.batch_order(&batch)) {
                     layer_cache::filter_chain(scene, index, &mut wanted);
@@ -3511,6 +3751,89 @@ impl WgpuRendererCore {
                         if !filtered {
                             continue;
                         }
+                        let reused = |plans: &[BackdropPlan], run: &Range<usize>| {
+                            plans.iter().any(|planned| {
+                                planned.first == run.start
+                                    && matches!(planned.plan, backdrop_cache::Plan::Reuse)
+                            })
+                        };
+                        // A stack is blurred as one when any of its runs has to be, since each
+                        // starts from the one under it.
+                        let stacked = self.backdrop_stacks.iter().position(|stack| {
+                            stack.runs[0] == range
+                                && !stack
+                                    .runs
+                                    .iter()
+                                    .all(|run| reused(&self.backdrop_plans, run))
+                        });
+                        if let Some(at) = stacked {
+                            let Stack { runs, blur, clip } = self.backdrop_stacks.remove(at);
+                            drop(pass);
+                            let root = stack
+                                .iter()
+                                .rposition(|index| scene.effects[*index].filter.dims());
+                            let source = self.backdrop_source(
+                                &mut encoder,
+                                &main_view,
+                                stack.len(),
+                                root,
+                                Some(clip.dilate(ScaledPixels(blur.source_margin()))),
+                                &mut instance_offset,
+                            )?;
+                            self.stacked_blur(
+                                &mut encoder,
+                                &source,
+                                &blur,
+                                clip,
+                                &mut instance_offset,
+                            )?;
+                            for (range, (level, _)) in runs.iter().zip(&blur.runs) {
+                                let planned = self
+                                    .backdrop_plans
+                                    .iter_mut()
+                                    .enumerate()
+                                    .find(|(_, planned)| planned.first == range.start);
+                                let Some((run, planned)) = planned else {
+                                    continue;
+                                };
+                                let region = planned.region;
+                                let plan = std::mem::replace(
+                                    &mut planned.plan,
+                                    backdrop_cache::Plan::Draw,
+                                );
+                                if let backdrop_cache::Plan::Record { hash, key } = plan {
+                                    let blurred = self.filter_view(FilterTarget::Level(*level));
+                                    self.keep_backdrop(
+                                        &mut encoder,
+                                        &blurred,
+                                        run,
+                                        hash,
+                                        key,
+                                        *level,
+                                        region,
+                                    );
+                                }
+                            }
+                            pass = Self::resume_pass(
+                                &mut encoder,
+                                "main_pass_continued",
+                                &target,
+                                wgpu::LoadOp::Load,
+                                &self.resources().globals_bind_group,
+                            );
+                            stacked_until = index + runs.len();
+                            for (run, (level, _)) in runs.into_iter().zip(&blur.runs) {
+                                let blurred = self.filter_view(FilterTarget::Level(*level));
+                                self.draw_backdrops(
+                                    &instance_bindings.backdrops,
+                                    &blurred,
+                                    true,
+                                    instance_range(run),
+                                    &mut pass,
+                                );
+                            }
+                            continue;
+                        }
                         let BackdropBlur {
                             sigma,
                             clip,
@@ -3528,16 +3851,16 @@ impl WgpuRendererCore {
                                     &mut planned.plan,
                                     backdrop_cache::Plan::Draw,
                                 );
-                                (plan, run, planned.level, planned.region)
+                                (plan, run, planned.level, planned.region, planned.soft)
                             });
-                        let (plan, run, level, region) =
-                            planned.unwrap_or((backdrop_cache::Plan::Draw, 0, 0, [0; 4]));
+                        let (plan, run, level, region, sampled) =
+                            planned.unwrap_or((backdrop_cache::Plan::Draw, 0, 0, [0; 4], false));
                         if let backdrop_cache::Plan::Reuse = plan {
                             let kept = self.filter_view(FilterTarget::Kept(level));
                             self.draw_backdrops(
                                 &instance_bindings.backdrops,
                                 &kept,
-                                soft.is_some(),
+                                sampled,
                                 instance_range(range),
                                 &mut pass,
                             );
@@ -4621,6 +4944,7 @@ impl WgpuRendererCore {
     fn plan_backdrops(&mut self, scene: &Scene, batches: &[PrimitiveBatch], filtered: bool) {
         let mut plans = std::mem::take(&mut self.backdrop_plans);
         plans.clear();
+        self.backdrop_stacks.clear();
         self.resources.backdrop_cache.begin();
         if !filtered || scene.backdrops.is_empty() {
             self.backdrop_plans = plans;
@@ -4629,13 +4953,46 @@ impl WgpuRendererCore {
         let mut key = std::mem::take(&mut self.backdrop_key);
         let mut scratch = std::mem::take(&mut self.backdrop_scratch);
         let mut earlier: SmallVec<[(DrawOrder, Option<u64>); 4]> = SmallVec::new();
-        for batch in batches {
+        for (index, batch) in batches.iter().enumerate() {
             let PrimitiveBatch::Backdrops(range) = batch else {
                 continue;
             };
             let range = range.clone();
-            let blur = self.backdrop_blur(&scene.backdrops[range.clone()], scene.coarse_backdrops);
+            let mut blur =
+                self.backdrop_blur(&scene.backdrops[range.clone()], scene.coarse_backdrops);
+            let place = |stack: &Stack| stack.runs.iter().position(|run| *run == range);
+            if self.backdrop_stacks.last().and_then(place).is_none()
+                && let Some(stack) = self.stack_at(scene, batches, index)
+            {
+                self.backdrop_stacks.push(stack);
+            }
+            let stacked = self
+                .backdrop_stacks
+                .last()
+                .and_then(|stack| Some((stack, place(stack)?)));
+            // The run's place in a stack decides its blur along with its own radius.
+            let mut stack_key: SmallVec<[(u32, u32); 4]> = SmallVec::new();
+            if let Some((stack, place)) = stacked {
+                blur.soft = None;
+                blur.margin = ScaledPixels(stack.blur.source_margin());
+                stack_key.extend(
+                    stack.blur.runs[..=place]
+                        .iter()
+                        .map(|(level, gaussian)| (*level as u32, gaussian.to_bits())),
+                );
+            }
+            let soft = blur.soft.is_some() || stacked.is_some();
+            let sampled = stacked.map(|(stack, place)| stack.blur.runs[place].0);
             let (level, region) = match blur.soft {
+                None if let Some(level) = sampled => (
+                    level,
+                    self.scissor(
+                        blur.clip
+                            .unwrap_or_default()
+                            .dilate(ScaledPixels(3. * texel(level))),
+                        1 << level,
+                    ),
+                ),
                 // The B-spline reads two texels of the deepest level past the one a pixel falls
                 // in, as far as the blur's last pass writes.
                 Some(soft) => (
@@ -4662,6 +5019,7 @@ impl WgpuRendererCore {
                     plan: backdrop_cache::Plan::Draw,
                     level,
                     region,
+                    soft,
                 });
                 continue;
             }
@@ -4686,6 +5044,10 @@ impl WgpuRendererCore {
                     layer_cache::push(&mut key, &blur.soft.map_or(0, |soft| soft.sigma.to_bits()));
                     layer_cache::push(&mut key, &(level as u32));
                     layer_cache::push(&mut key, &region);
+                    for (level, gaussian) in &stack_key {
+                        layer_cache::push(&mut key, level);
+                        layer_cache::push(&mut key, gaussian);
+                    }
                     let (plan, hash) = self.resources.backdrop_cache.plan(run, &key, level, region);
                     earlier.push((order, Some(hash)));
                     plan
@@ -4701,6 +5063,7 @@ impl WgpuRendererCore {
                 plan,
                 level,
                 region,
+                soft,
             });
         }
         // A copy must not land where another run of the frame samples a kept blur.
@@ -7139,6 +7502,106 @@ mod tests {
             widest <= 10,
             "coarse glass differs from the full blur by {widest}/255"
         );
+        Ok(())
+    }
+
+    /// Every run of a stack samples a deeper level than the one under it, and the levels under a
+    /// band that doubles its blur from run to run need no gaussian of their own.
+    #[test]
+    fn stacked_blurs_sample_ever_deeper_levels() {
+        let doubling = StackedBlur::for_sigmas([3.125, 6.25, 12.5, 25.]).unwrap();
+        assert_eq!(doubling.runs[..], [(2, 0.), (3, 0.), (4, 0.), (5, 0.)]);
+        let veil = StackedBlur::for_sigmas([5., 15.]).unwrap();
+        assert!(veil.runs[0].0 < veil.runs[1].0);
+        assert_eq!(StackedBlur::for_sigmas([0.5, 1.25]), None);
+        assert_eq!(StackedBlur::for_sigmas([12., 1.]), None);
+    }
+
+    /// Runs of backdrops stacked into a band that blurs ever more look as they do when each run
+    /// blurs the frame on its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stacked_backdrops_look_like_runs_blurred_apart() -> anyhow::Result<()> {
+        const STRIPS: usize = 40;
+        let size = device_size(480, 400);
+        let step = |at: f32| at.clamp(0., 1.).powi(2) * (3. - 2. * at.clamp(0., 1.));
+        let deepening = move |depth: usize, across: f32| step((across - 0.2 * depth as f32) / 0.4);
+        let steep = |across: f32| 1. - (1. - across.clamp(0., 1.)).powf(2.5);
+        // The band under a page's pinned head and the one under the fullscreen controls.
+        let bands: [(&[f32], &dyn Fn(usize, f32) -> f32); 2] = [
+            (&[3.125, 6.25, 12.5, 25.], &deepening),
+            (&[5., 15.], &move |run, across| match run {
+                0 => steep(across * 3.),
+                _ => steep(across),
+            }),
+        ];
+        for (sigmas, strength) in bands {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 480., 400., gpui::white()));
+            for (index, x) in (0..480).step_by(30).enumerate() {
+                let color = [gpui::red(), gpui::blue(), gpui::green()][index % 3];
+                scene.insert_primitive(solid_quad(x as f32, 60., 15., 280., color));
+                scene.insert_primitive(solid_quad(x as f32, 100., 26., 4., gpui::black()));
+            }
+            for (run, sigma) in sigmas.iter().enumerate() {
+                for strip in 0..STRIPS {
+                    let bounds = Bounds {
+                        origin: point(ScaledPixels(0.), ScaledPixels(40. + 5. * strip as f32)),
+                        size: gpui::size(ScaledPixels(480.), ScaledPixels(5.)),
+                    };
+                    let across = 1. - (strip as f32 + 0.5) / STRIPS as f32;
+                    let opacity = strength(run, across);
+                    if opacity > 0. {
+                        scene.insert_primitive(gpui::Backdrop {
+                            blur: *sigma,
+                            opacity,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            saturation: 1.,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            scene.finish();
+            let draw = |unstacked: bool| -> anyhow::Result<image::RgbaImage> {
+                let mut renderer =
+                    WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, false)?;
+                renderer.core.unstacked = unstacked;
+                Ok(rgba(renderer.render_scene_to_image(&scene, size)?))
+            };
+            let (apart, stacked) = (draw(true)?, draw(false)?);
+            let (mut widest, mut total) = (0, 0_u64);
+            for (a, b) in apart.pixels().zip(stacked.pixels()) {
+                for (a, b) in a.0.iter().zip(b.0) {
+                    widest = widest.max(a.abs_diff(b));
+                    total += u64::from(a.abs_diff(b));
+                }
+            }
+            println!(
+                "stacked {sigmas:?}: at most {widest}/255 apart, {:.3} on average",
+                total as f64 / (480. * 400. * 4.)
+            );
+            if let Ok(folder) = std::env::var("STACK_SHOTS") {
+                apart.save(format!("{folder}/apart-{}.png", sigmas.len()))?;
+                stacked.save(format!("{folder}/stacked-{}.png", sigmas.len()))?;
+            }
+            assert!(apart != stacked, "the stack was blurred run by run");
+            // Stripes of full contrast right at the sharp edge of the band are the worst case.
+            assert!(widest <= 20, "stacked runs differ by {widest}/255");
+
+            // A still band is kept from its levels, so nothing moves as it comes to rest.
+            let mut renderer =
+                WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, false)?;
+            for frame in 0..4 {
+                let image = rgba(renderer.render_scene_to_image(&scene, size)?);
+                assert!(
+                    image == stacked,
+                    "frame {frame}: a kept stack looks the same"
+                );
+            }
+            assert_eq!(renderer.core.resources.backdrop_cache.len(), sigmas.len());
+        }
         Ok(())
     }
 
