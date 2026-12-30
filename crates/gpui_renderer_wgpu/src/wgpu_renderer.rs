@@ -3,6 +3,7 @@ use crate::canvas::{self, Canvas, CanvasPass};
 use crate::globals::{FrameGlobals, GammaParams, GlobalParams, Globals, ShaderGlobals, Window};
 use crate::hidden::{self, Covered};
 use crate::layer_cache::{self, Group, LayerCache, Plan};
+use crate::layer_clip;
 #[cfg(not(target_family = "wasm"))]
 use crate::present_thread::PresentThread;
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
@@ -3541,9 +3542,7 @@ impl WgpuRendererCore {
         plans.clear();
         groups.clear();
         if filtered {
-            self.layer_clips.clear();
-            let clips = scene.effects.iter().map(|layer| layer.destination_clip());
-            self.layer_clips.extend(clips);
+            layer_clip::find(scene, &mut self.layer_clips);
             self.plan_layers(scene, &batches, &mut groups, &mut plans);
         }
         self.plan_lifts(scene, &groups, &plans);

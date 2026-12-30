@@ -7,6 +7,7 @@ mod cosmic_text_system;
 mod globals;
 mod hidden;
 mod layer_cache;
+mod layer_clip;
 #[cfg(not(target_family = "wasm"))]
 mod present_thread;
 mod system_fonts;
