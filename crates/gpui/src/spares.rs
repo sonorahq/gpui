@@ -95,6 +95,11 @@ impl<T> Spares<T> {
         }
     }
 
+    /// Frees every spare buffer, for when no frame is about to take one.
+    pub(crate) fn clear(&mut self) {
+        self.classes = Vec::new();
+    }
+
     /// The largest class a buffer of `capacity` can serve, or `None` for one too small for any.
     fn class_of(capacity: usize) -> Option<usize> {
         (capacity / SMALLEST)
