@@ -9,12 +9,11 @@ use gpui::frame_cache::{
 use gpui::{AtlasTextureId, BlurPasses, Bounds, DrawOrder, PrimitiveBatch, ScaledPixels, Scene};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::{
-    Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-        ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    },
-    Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC},
+    Direct3D11::{D3D11_BOX, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D},
+    Dxgi::Common::DXGI_FORMAT,
 };
+
+use crate::directx_renderer::create_copy;
 
 /// What the frame being drawn does with one run of backdrops.
 struct Planned {
@@ -248,32 +247,4 @@ pub(crate) fn blurred_area(backdrops: &[gpui::Backdrop]) -> Option<(Bounds<Scale
         .map(|backdrop| backdrop.bounds.intersect(&backdrop.content_mask.bounds))
         .reduce(|union, bounds| union.union(&bounds))?;
     Some((clip, sigma))
-}
-
-fn create_copy(
-    device: &ID3D11Device,
-    width: u32,
-    height: u32,
-    format: DXGI_FORMAT,
-) -> Result<ID3D11Texture2D> {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: width,
-        Height: height,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: format,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let mut texture = None;
-    // SAFETY: The description is valid and the texture is written to a live local.
-    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
-        .context("Creating a kept backdrop")?;
-    texture.context("missing kept backdrop")
 }
