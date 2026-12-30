@@ -4516,8 +4516,8 @@ impl WgpuRendererCore {
         // Parts of each slot's lift target taken by lifted groups.
         let mut contents: [SmallVec<[[u32; 4]; 16]>; LIFT_SLOTS] = Default::default();
         // Parts of each slot's lift across target and of the blur levels taken by its lifted
-        // groups, by the target's level. Groups of pyramids with different depths take the levels
-        // one after the other, so this is stricter than it needs to be for them.
+        // groups, by the target's level. Groups of pyramids with different depths share the passes
+        // over a level, so they have to keep clear of each other on it too.
         let mut shared: [SmallVec<[(usize, [u32; 4]); 16]>; LIFT_SLOTS] = Default::default();
         let everything = [0, 0, self.frame_size.0, self.frame_size.1];
         self.layer_parts.clear();
@@ -4821,19 +4821,7 @@ impl WgpuRendererCore {
             }
         }
 
-        let mut depths: SmallVec<[usize; 4]> = lifted
-            .iter()
-            .filter(|lifted| lifted.slot == slot)
-            .filter_map(|lifted| match lifted.lift {
-                Lift::Pyramid(pyramid) => Some(pyramid.levels),
-                _ => None,
-            })
-            .collect();
-        depths.sort_unstable();
-        depths.dedup();
-        for deepest in depths {
-            self.lift_pyramids(encoder, lifted, slot, deepest, &target, instance_offset)?;
-        }
+        self.lift_pyramids(encoder, lifted, slot, &target, instance_offset)?;
 
         for lifted in lifted.iter().filter(|lifted| lifted.slot == slot) {
             let plan = plans
@@ -4888,31 +4876,37 @@ impl WgpuRendererCore {
         }
     }
 
-    /// Runs the pyramids of the lifted groups in `slot` that halve `deepest` times, as
-    /// [`Self::pyramid_blur`] runs each over a spare source: down to the deepest level, a
-    /// gaussian across and along there, and back up into the lift target, each step one pass
-    /// with a draw for each group.
+    /// Runs the pyramids of the lifted groups in `slot`, as [`Self::pyramid_blur`] runs each over a
+    /// spare source: down to its deepest level, a gaussian across and along there, and back up into
+    /// the lift target. Each step is one pass with a draw for every group that takes it, whatever
+    /// depth its pyramid has, which `plan_lifts` allows by keeping the groups apart on every level.
     fn lift_pyramids(
         &mut self,
         encoder: &mut FrameEncoder,
         lifted: &[Lifted],
         slot: usize,
-        deepest: usize,
         lift: &Canvas,
         instance_offset: &mut u64,
     ) -> Result<()> {
-        let pyramids: SmallVec<[(Pyramid, Bounds<ScaledPixels>, [f32; 4], [i32; 2]); 4]> = lifted
-            .iter()
-            .filter_map(|lifted| match lifted.lift {
-                Lift::Pyramid(pyramid) if lifted.slot == slot && pyramid.levels == deepest => {
-                    let reach = corners_of(lifted.reach);
-                    Some((pyramid, lifted.blurred, reach, lifted.origin))
-                }
-                _ => None,
-            })
-            .collect();
-        let mut params =
-            |label: &str, level: usize, direction: [f32; 2], radius: f32, reach: [f32; 4]| {
+        struct Lifting {
+            pyramid: Pyramid,
+            blurred: Bounds<ScaledPixels>,
+            origin: [i32; 2],
+            /// The parameters each level is read with, on the way down and back up.
+            reads: SmallVec<[InstanceBinding; 8]>,
+            across: InstanceBinding,
+            along: InstanceBinding,
+        }
+
+        let mut pyramids: SmallVec<[Lifting; 4]> = SmallVec::new();
+        for lifted in lifted.iter().filter(|lifted| lifted.slot == slot) {
+            let Lift::Pyramid(pyramid) = lifted.lift else {
+                continue;
+            };
+            // Each group's passes stop at its own reach, so each reads the levels with parameters
+            // of its own.
+            let reach = corners_of(lifted.reach);
+            let mut params = |label: &str, level: usize, direction: [f32; 2], radius: f32| {
                 self.write_params(
                     label,
                     instance_offset,
@@ -4924,114 +4918,133 @@ impl WgpuRendererCore {
                     },
                 )
             };
-        // Each group's passes stop at its own reach, so each reads the levels with parameters
-        // of its own.
-        let mut reads: SmallVec<[SmallVec<[InstanceBinding; 8]>; 4]> = SmallVec::new();
-        let mut spreads: SmallVec<[(InstanceBinding, InstanceBinding); 4]> = SmallVec::new();
-        for (pyramid, _, reach, _) in &pyramids {
-            reads.push(
-                (0..=deepest)
-                    .map(|level| params("pyramid_bind_group", level, [0., 0.], 0., *reach))
+            let deepest = pyramid.levels;
+            pyramids.push(Lifting {
+                pyramid,
+                blurred: lifted.blurred,
+                origin: lifted.origin,
+                reads: (0..=deepest)
+                    .map(|level| params("pyramid_bind_group", level, [0., 0.], 0.))
                     .collect::<Result<_>>()?,
-            );
-            spreads.push((
-                params("pyramid_across", deepest, [1., 0.], pyramid.sigma, *reach)?,
-                params("pyramid_along", deepest, [0., 1.], pyramid.sigma, *reach)?,
-            ));
+                across: params("pyramid_across", deepest, [1., 0.], pyramid.sigma)?,
+                along: params("pyramid_along", deepest, [0., 1.], pyramid.sigma)?,
+            });
         }
-        // The levels hold every group where the frame has it.
-        let span = pyramids
-            .iter()
-            .map(|(_, blurred, ..)| *blurred)
-            .reduce(|span, blurred| span.union(&blurred));
-        let widest = |margin: &dyn Fn(&Pyramid) -> f32| {
-            let margins = pyramids.iter().map(|(pyramid, ..)| margin(pyramid));
-            margins.fold(0., f32::max)
+        let Some(deepest) = pyramids.iter().map(|lifting| lifting.pyramid.levels).max() else {
+            return Ok(());
+        };
+
+        // A level holds every group that reaches it where the frame has it.
+        let span = |reaches: &dyn Fn(&Pyramid) -> bool, margin: &dyn Fn(&Pyramid) -> f32| {
+            let those = || pyramids.iter().filter(|lifting| reaches(&lifting.pyramid));
+            let span = those()
+                .map(|lifting| lifting.blurred)
+                .reduce(|span, blurred| span.union(&blurred));
+            let widest = those().map(|lifting| margin(&lifting.pyramid));
+            (span, widest.fold(0., f32::max))
         };
         let levels: SmallVec<[Canvas; 8]> = (0..=deepest)
             .map(|level| match level {
                 0 => lift.clone(),
-                _ => self.level_part(
-                    FilterTarget::Level(level),
-                    span,
-                    widest(&|pyramid| pyramid.down_margin(level)),
-                ),
+                _ => {
+                    let (span, margin) = span(&|pyramid| pyramid.levels >= level, &|pyramid| {
+                        pyramid.down_margin(level)
+                    });
+                    self.level_part(FilterTarget::Level(level), span, margin)
+                }
             })
             .collect();
-        let spread = self.level_part(
-            FilterTarget::Spread(deepest),
-            span,
-            widest(&|pyramid| pyramid.across_margin()),
-        );
-        let resources = self.resources();
-        let down = resources.pipelines.pyramid_down.clone();
-        let up = resources.pipelines.pyramid_up.clone();
-        let gaussian = resources.pipelines.gaussian.clone();
-        // The scissors `pyramid_blur` gives each pass, for every group.
+        let spreads: SmallVec<[Option<Canvas>; 8]> = (0..=deepest)
+            .map(|level| {
+                let (span, margin) =
+                    span(&|pyramid| pyramid.levels == level, &Pyramid::across_margin);
+                span.map(|span| self.level_part(FilterTarget::Spread(level), Some(span), margin))
+            })
+            .collect();
+        let pipelines = &self.resources().pipelines;
+        let down = pipelines.pyramid_down.clone();
+        let up = pipelines.pyramid_up.clone();
+        let gaussian = pipelines.gaussian.clone();
+        // The scissor `pyramid_blur` gives a pass over `level`, for every group that takes it.
         let frame = self.frame_size;
-        let within = |level: usize, margin: &dyn Fn(&Pyramid) -> f32| {
+        let draws = |level: usize,
+                     takes: &dyn Fn(&Pyramid) -> bool,
+                     margin: &dyn Fn(&Pyramid) -> f32,
+                     params: &dyn Fn(&Lifting) -> InstanceBinding| {
             pyramids
                 .iter()
-                .map(|(pyramid, blurred, ..)| {
-                    let grown = blurred.dilate(ScaledPixels(margin(pyramid)));
-                    scissor_within(frame, grown, 1 << level)
-                })
-                .collect::<SmallVec<[[u32; 4]; 4]>>()
-        };
-        let draws = |params: &dyn Fn(usize) -> InstanceBinding,
-                     scissors: SmallVec<[[u32; 4]; 4]>| {
-            scissors
-                .into_iter()
-                .enumerate()
-                .map(|(index, scissor)| LiftDraw {
-                    params: params(index),
-                    scissor,
-                    origin: pyramids[index].3,
+                .filter(|lifting| takes(&lifting.pyramid))
+                .map(|lifting| {
+                    let grown = lifting
+                        .blurred
+                        .dilate(ScaledPixels(margin(&lifting.pyramid)));
+                    LiftDraw {
+                        params: params(lifting),
+                        scissor: scissor_within(frame, grown, 1 << level),
+                        origin: lifting.origin,
+                    }
                 })
                 .collect::<SmallVec<[LiftDraw; 4]>>()
         };
         for level in 1..=deepest {
-            let scissors = within(level, &|pyramid| pyramid.down_margin(level));
-            let draws = draws(&|index| reads[index][level - 1].clone(), scissors);
             self.lift_pass(
                 encoder,
                 "lift_pyramid_down",
                 &down,
                 &levels[level - 1],
                 &levels[level],
-                &draws,
+                &draws(
+                    level,
+                    &|pyramid| pyramid.levels >= level,
+                    &|pyramid| pyramid.down_margin(level),
+                    &|lifting| lifting.reads[level - 1].clone(),
+                ),
             );
         }
-        let scissors = within(deepest, &|pyramid| pyramid.across_margin());
-        let draws_across = draws(&|index| spreads[index].0.clone(), scissors);
-        self.lift_pass(
-            encoder,
-            "lift_pyramid_across",
-            &gaussian,
-            &levels[deepest],
-            &spread,
-            &draws_across,
-        );
-        let scissors = within(deepest, &|pyramid| pyramid.along_margin());
-        let draws_along = draws(&|index| spreads[index].1.clone(), scissors);
-        self.lift_pass(
-            encoder,
-            "lift_pyramid_along",
-            &gaussian,
-            &spread,
-            &levels[deepest],
-            &draws_along,
-        );
+        for (level, spread) in spreads.iter().enumerate() {
+            let Some(spread) = spread else {
+                continue;
+            };
+            self.lift_pass(
+                encoder,
+                "lift_pyramid_across",
+                &gaussian,
+                &levels[level],
+                spread,
+                &draws(
+                    level,
+                    &|pyramid| pyramid.levels == level,
+                    &Pyramid::across_margin,
+                    &|lifting| lifting.across.clone(),
+                ),
+            );
+            self.lift_pass(
+                encoder,
+                "lift_pyramid_along",
+                &gaussian,
+                spread,
+                &levels[level],
+                &draws(
+                    level,
+                    &|pyramid| pyramid.levels == level,
+                    &Pyramid::along_margin,
+                    &|lifting| lifting.along.clone(),
+                ),
+            );
+        }
         for level in (0..deepest).rev() {
-            let scissors = within(level, &|pyramid| pyramid.up_margin(level));
-            let draws = draws(&|index| reads[index][level + 1].clone(), scissors);
             self.lift_pass(
                 encoder,
                 "lift_pyramid_up",
                 &up,
                 &levels[level + 1],
                 &levels[level],
-                &draws,
+                &draws(
+                    level,
+                    &|pyramid| pyramid.levels > level,
+                    &|pyramid| pyramid.up_margin(level),
+                    &|lifting| lifting.reads[level + 1].clone(),
+                ),
             );
         }
         Ok(())
