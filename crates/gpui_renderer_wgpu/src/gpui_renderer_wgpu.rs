@@ -1,6 +1,5 @@
 #![doc = include_str!("../README.md")]
 
-mod backdrop_cache;
 mod canvas;
 mod colr;
 mod cosmic_text_system;
@@ -14,6 +13,8 @@ mod system_fonts;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;
+
+use gpui::frame_cache::backdrops as backdrop_cache;
 
 pub use cosmic_text_system::*;
 pub use wgpu;

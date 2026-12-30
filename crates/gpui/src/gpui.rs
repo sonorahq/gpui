@@ -45,6 +45,8 @@ mod elements;
 mod executor;
 mod file_system;
 mod focus;
+#[doc(hidden)]
+pub mod frame_cache;
 /// Frame timing written to a file when `GPUI_FRAME_STATS` is set.
 pub mod frame_stats;
 mod geometry;

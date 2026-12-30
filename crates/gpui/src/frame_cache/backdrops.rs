@@ -7,11 +7,11 @@ use gpui_util::collections::{FxHashMap, FxHasher};
 use smallvec::SmallVec;
 use std::hash::Hasher as _;
 
-use crate::layer_cache::{Innermost, push, push_bounds, push_layer_look};
+use super::{Innermost, push, push_bounds, push_layer_look};
 
 /// What a frame does with one run of backdrops.
 #[derive(Clone)]
-pub(crate) enum Plan {
+pub enum Plan {
     /// Blurs what lies under the run as usual.
     Draw,
     /// Blurs as usual, then copies the part of the result the run samples into the kept target
@@ -38,7 +38,7 @@ struct Entry {
 
 /// The kept blurs, with what each run of backdrops was keyed with last.
 #[derive(Default)]
-pub(crate) struct BackdropCache {
+pub struct BackdropCache {
     entries: FxHashMap<u64, Entry>,
     /// The runs of backdrops by their place in the frame.
     runs: Vec<Run>,
@@ -92,15 +92,16 @@ enum Item {
 
 /// Scratch space for building keys, kept between frames for its allocations.
 #[derive(Default)]
-pub(crate) struct KeyScratch {
+pub struct KeyScratch {
     reach: Vec<Reach>,
     items: Vec<(DrawOrder, Item, u32)>,
-    pub(crate) textures: SmallVec<[AtlasTextureId; 4]>,
+    /// The atlas textures the sprites under the run last keyed sample.
+    pub textures: SmallVec<[AtlasTextureId; 4]>,
 }
 
 impl BackdropCache {
     /// Starts a frame: no entry is used yet.
-    pub(crate) fn begin(&mut self) {
+    pub fn begin(&mut self) {
         self.frame = self.frame.wrapping_add(1);
         for entry in self.entries.values_mut() {
             entry.used = false;
@@ -109,7 +110,7 @@ impl BackdropCache {
 
     /// Whether the frame keys the `run`th run of backdrops. A run whose key keeps changing is
     /// keyed only every few frames.
-    pub(crate) fn keys(&self, run: usize) -> bool {
+    pub fn keys(&self, run: usize) -> bool {
         self.runs
             .get(run)
             .is_none_or(|run| run.changes < SETTLING || self.frame.is_multiple_of(RESAMPLE))
@@ -119,13 +120,7 @@ impl BackdropCache {
     /// read within `region` of the target `level` times smaller than the frame, and returns the
     /// key's hash with it. A run is copied only once its key held since it was last keyed, so
     /// backdrops over moving content cost no copies.
-    pub(crate) fn plan(
-        &mut self,
-        run: usize,
-        key: &[u8],
-        level: usize,
-        region: [u32; 4],
-    ) -> (Plan, u64) {
+    pub fn plan(&mut self, run: usize, key: &[u8], level: usize, region: [u32; 4]) -> (Plan, u64) {
         if self.runs.len() <= run {
             self.runs.resize_with(run + 1, Run::default);
         }
@@ -164,7 +159,7 @@ impl BackdropCache {
     }
 
     /// Counts a frame that did not key the `run`th run.
-    pub(crate) fn skip(&mut self, run: usize) {
+    pub fn skip(&mut self, run: usize) {
         if let Some(run) = self.runs.get_mut(run) {
             run.changes = run.changes.saturating_add(1);
         }
@@ -172,14 +167,7 @@ impl BackdropCache {
 
     /// Keeps the copy just made of `region` of blur level `level` in the kept target of the `run`th
     /// run of backdrops, dropping the entry the copy wrote over.
-    pub(crate) fn insert(
-        &mut self,
-        run: usize,
-        hash: u64,
-        key: Vec<u8>,
-        level: usize,
-        region: [u32; 4],
-    ) {
+    pub fn insert(&mut self, run: usize, hash: u64, key: Vec<u8>, level: usize, region: [u32; 4]) {
         if let Some(run) = self.runs.get_mut(run) {
             run.matches = run.hash == hash;
         }
@@ -197,18 +185,19 @@ impl BackdropCache {
     }
 
     /// How many blurs are kept.
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn len(&self) -> usize {
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// Ends a frame: drops every entry it neither reused nor recorded.
-    pub(crate) fn finish(&mut self) {
+    pub fn finish(&mut self) {
         self.entries.retain(|_, entry| entry.used);
     }
 
     /// Drops the entry of the `run`th run of backdrops, whose kept target is being released.
-    pub(crate) fn forget(&mut self, run: usize) {
+    pub fn forget(&mut self, run: usize) {
         self.entries.retain(|_, entry| entry.run != run);
         if let Some(run) = self.runs.get_mut(run) {
             run.matches = false;
@@ -216,14 +205,14 @@ impl BackdropCache {
     }
 
     /// Drops every entry, as when every kept target is released or the frame changes size.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.entries.clear();
         self.runs.clear();
     }
 }
 
 /// Whether two rectangles share a texel.
-pub(crate) fn overlaps(a: [u32; 4], b: [u32; 4]) -> bool {
+pub fn overlaps(a: [u32; 4], b: [u32; 4]) -> bool {
     a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
 }
 
@@ -237,7 +226,7 @@ pub(crate) fn overlaps(a: [u32; 4], b: [u32; 4]) -> bool {
 /// Collects the atlas textures its sprites sample into `scratch.textures`, whose generations the
 /// caller adds. Returns false when the run cannot be kept: it lies inside a layer, or what it
 /// covers includes a path or an earlier run without a key.
-pub(crate) fn write_key(
+pub fn write_key(
     scene: &Scene,
     order: DrawOrder,
     region: Bounds<ScaledPixels>,
@@ -491,7 +480,7 @@ fn note_texture(textures: &mut SmallVec<[AtlasTextureId; 4]>, id: AtlasTextureId
 }
 
 /// The hash a key is kept under.
-pub(crate) fn hash(key: &[u8]) -> u64 {
+pub fn hash(key: &[u8]) -> u64 {
     let mut hasher = FxHasher::default();
     hasher.write(key);
     hasher.finish()
