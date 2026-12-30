@@ -5,6 +5,7 @@ use block2::RcBlock;
 use gpui::BgraImage;
 use gpui::frame_cache::{
     kept_backdrops::{KeptBackdrops, KeptBlur, blurred_area},
+    kept_layers::KeptLayers,
     stacks::{Stack, StackedBlur, texel},
 };
 use gpui::{
@@ -219,6 +220,8 @@ pub struct MetalRenderer {
     filter_targets: FilterTargets,
     /// The blurs earlier frames kept, with the size of the frame they belong to.
     kept_backdrops: KeptBackdrops<Retained<ProtocolObject<dyn MTLTexture>>>,
+    /// The layers earlier frames kept, for the same size of the frame.
+    kept_layers: KeptLayers<Retained<ProtocolObject<dyn MTLTexture>>>,
     kept_size: Size<DevicePixels>,
     /// When the frame being encoded started, which stamps every offscreen target it touches.
     frame_time: Instant,
@@ -574,6 +577,7 @@ impl MetalRenderer {
             core_video_texture_cache,
             filter_targets: FilterTargets::default(),
             kept_backdrops: KeptBackdrops::default(),
+            kept_layers: KeptLayers::default(),
             kept_size: Size::default(),
             frame_time: Instant::now(),
             #[cfg(any(test, feature = "headless-renderer"))]
@@ -691,6 +695,7 @@ impl MetalRenderer {
             }
         }
         self.kept_backdrops.release_idle(now, IDLE_RELEASE);
+        self.kept_layers.release_idle(now, IDLE_RELEASE);
     }
 
     pub fn update_transparency(&mut self, transparent: bool) {
@@ -1056,11 +1061,11 @@ impl MetalRenderer {
         let mut stack: Vec<usize> = Vec::new();
         // What each open layer will be composited through: neighbours that ask for the same filter
         // share one target, so a list of separately blurred rows costs one pass, not one per row.
-        let mut spans: Vec<Span> = Vec::new();
+        let mut opened: Vec<OpenLayer> = Vec::new();
         let extent = whole_frame(viewport_size).size;
-        // The part of each open layer's target that was wiped when it opened. A neighbour may only
-        // share the target when everything it draws lands inside it.
-        let mut wiped: Vec<Bounds<ScaledPixels>> = Vec::new();
+        let mut next_group = 0;
+        // The depth of the kept layer whose contents the frame is passing over.
+        let mut reused: Option<usize> = None;
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
@@ -1089,43 +1094,29 @@ impl MetalRenderer {
                 if stack.len() == shared + 1
                     && wanted.len() == stack.len()
                     && let Some(open) = stack.last_mut()
-                    && let Some(span) = spans.last_mut()
+                    && let Some(held) = opened.last()
                 {
                     let next = scene.effects[wanted[shared]];
                     let layer = scene.effects[*open];
                     // A neighbour shares the target only when its blur reads as far as the open
-                    // layer's, since one blur runs for both.
-                    if layer.can_merge_with(&next)
-                        && span.reach == next.blur_reach(extent)
-                        && wiped
-                            .last()
-                            .is_some_and(|wiped| covers(*wiped, layer_wipe(next)))
-                    {
+                    // layer's, since one blur runs for both. `plan_groups` merges by the same rule,
+                    // so what the layer opened with already counts every neighbour in.
+                    if layer.can_merge_with(&next) && held.reach == next.blur_reach(extent) {
                         *open = wanted[shared];
-                        *span = Span {
-                            clip: span.clip.union(&next.destination_clip()),
-                            ..*span
-                        };
                         merged = true;
                         break;
                     }
                 }
 
                 let index = stack.pop().expect("the stack is not empty");
-                let layer = scene.effects[index];
-                let Span { clip, reach } = spans.pop().unwrap_or_else(|| Span {
-                    clip: layer.destination_clip(),
-                    reach: layer.blur_reach(extent),
-                });
-                wiped.pop();
-
-                command_encoder.endEncoding();
-                command_encoder = self.close_layer(
+                let open = opened.pop().context("a layer is open")?;
+                command_encoder = self.leave_layer(
                     &command_buffer,
-                    layer,
-                    clip,
-                    reach,
+                    command_encoder,
+                    scene.effects[index],
+                    open,
                     stack.len(),
+                    &mut reused,
                     (&main_texture, main_size),
                     viewport_size,
                     depth_scale,
@@ -1138,22 +1129,58 @@ impl MetalRenderer {
                 }
                 let layer = scene.effects[*index];
                 let depth = stack.len();
-
-                command_encoder.endEncoding();
-                let target = self.filter_texture(FilterTarget::Layer(depth), viewport_size)?;
-                // Clearing the whole target writes every tile of a window-sized texture, which
-                // on a tiled GPU costs more than most layers draw. Only the source area, and the
-                // margin a blur reads past it, is ever read back, so only that is wiped.
-                command_encoder =
-                    new_discarding_command_encoder(&command_buffer, &target, viewport_size)?;
-                bind_viewport(&command_encoder, viewport_size, depth_scale);
-                self.clear_within(&command_encoder, layer_wipe(layer), viewport_size);
+                let group = next_group;
+                next_group += 1;
+                let members = self.kept_layers.group(group);
+                let clip = members
+                    .iter()
+                    .map(|index| self.kept_layers.clip(*index))
+                    .filter(|clip| !clip.is_empty())
+                    .reduce(|span, clip| span.union(&clip))
+                    .unwrap_or_default();
+                let wiped = layer_wipe(scene, members, clip);
+                if reused.is_none() {
+                    if self.kept_layers.reuses(group) {
+                        reused = Some(depth);
+                    } else {
+                        command_encoder.endEncoding();
+                        let target =
+                            self.filter_texture(FilterTarget::Layer(depth), viewport_size)?;
+                        // Clearing the whole target writes every tile of a window-sized texture,
+                        // which on a tiled GPU costs more than most layers draw. Only what the
+                        // layer shows, and the margin a blur reads past it, is ever read back, so
+                        // only that is wiped.
+                        command_encoder = new_discarding_command_encoder(
+                            &command_buffer,
+                            &target,
+                            viewport_size,
+                        )?;
+                        bind_viewport(&command_encoder, viewport_size, depth_scale);
+                        self.clear_within(&command_encoder, wiped, viewport_size);
+                    }
+                }
                 stack.push(*index);
-                spans.push(Span {
-                    clip: layer.destination_clip(),
+                opened.push(OpenLayer {
+                    group,
+                    clip,
                     reach: layer.blur_reach(extent),
+                    fade: layer.destination_clip(),
+                    wiped,
                 });
-                wiped.push(layer_wipe(layer));
+            }
+
+            if reused.is_some() {
+                match batch {
+                    PrimitiveBatch::Quads(range) => quad_cursor += range.len() as u32,
+                    PrimitiveBatch::Paths(range) => {
+                        path_tile_cursor += scene.paths[range]
+                            .iter()
+                            .map(PaintedPath::tile_count)
+                            .sum::<usize>()
+                    }
+                    _ => {}
+                }
+                continue;
             }
 
             // Quad shaders assign each quad its own depth.
@@ -1266,7 +1293,7 @@ impl MetalRenderer {
                     let source = self.backdrop_source(
                         &command_buffer,
                         &main_texture,
-                        &wiped,
+                        &opened,
                         root,
                         viewport_size,
                         Some(clip.dilate(margin)),
@@ -1360,20 +1387,14 @@ impl MetalRenderer {
         }
 
         while let Some(index) = stack.pop() {
-            let layer = scene.effects[index];
-            let Span { clip, reach } = spans.pop().unwrap_or_else(|| Span {
-                clip: layer.destination_clip(),
-                reach: layer.blur_reach(extent),
-            });
-            wiped.pop();
-
-            command_encoder.endEncoding();
-            command_encoder = self.close_layer(
+            let open = opened.pop().context("a layer is open")?;
+            command_encoder = self.leave_layer(
                 &command_buffer,
-                layer,
-                clip,
-                reach,
+                command_encoder,
+                scene.effects[index],
+                open,
                 stack.len(),
+                &mut reused,
                 (&main_texture, main_size),
                 viewport_size,
                 depth_scale,
@@ -1394,13 +1415,14 @@ impl MetalRenderer {
         }
 
         self.kept_backdrops.finish();
+        self.kept_layers.finish();
         self.release_targets_idle_at(self.frame_time);
 
         Ok(command_buffer)
     }
 
-    /// Decides which runs of backdrops of the frame blur and which draw from a blur an earlier
-    /// frame kept.
+    /// Decides which filtered layers of the frame are drawn and which come from a kept copy, and
+    /// which runs of backdrops blur and which draw from a blur an earlier frame kept.
     fn plan_kept(
         &mut self,
         scene: &Scene,
@@ -1410,6 +1432,7 @@ impl MetalRenderer {
     ) -> Result<()> {
         if self.kept_size != viewport_size {
             self.kept_backdrops = KeptBackdrops::default();
+            self.kept_layers = KeptLayers::default();
             self.kept_size = viewport_size;
         }
         // With the filters off no batch may count as one that blurs.
@@ -1420,9 +1443,68 @@ impl MetalRenderer {
         let visible = |bounds: Bounds<ScaledPixels>, shrink: u32| {
             Ok(Self::scissor(bounds, viewport_size, shrink).map(texels))
         };
+        self.kept_layers.plan(
+            scene,
+            batches,
+            LAYER_DEPTH,
+            whole_frame(viewport_size).size,
+            self.frame_time,
+            |bounds| visible(bounds, 1),
+            |id| self.sprite_atlas.generation(id),
+        )?;
         self.kept_backdrops.plan(scene, batches, visible, |id| {
             self.sprite_atlas.generation(id)
         })
+    }
+
+    /// Ends the layer that was open at `depth` and returns the encoder its parent goes on with. A
+    /// layer an earlier frame kept is composited from its copy into the encoder in hand, which is
+    /// its parent's since the layer never opened, and one inside such a layer is left out.
+    fn leave_layer(
+        &mut self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
+        layer: LayerEffect,
+        open: OpenLayer,
+        depth: usize,
+        reused: &mut Option<usize>,
+        main: (&ProtocolObject<dyn MTLTexture>, Size<DevicePixels>),
+        viewport_size: Size<DevicePixels>,
+        depth_scale: f32,
+    ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
+        let Some(kept) = *reused else {
+            encoder.endEncoding();
+            return self.close_layer(
+                command_buffer,
+                layer,
+                open,
+                depth,
+                main,
+                viewport_size,
+                depth_scale,
+            );
+        };
+        if depth > kept {
+            return Ok(encoder);
+        }
+        *reused = None;
+        let kept = self
+            .kept_layers
+            .kept(open.group)
+            .context("the layer was not planned to be reused")?;
+        let onto_size = match depth {
+            0 => main.1,
+            _ => viewport_size,
+        };
+        self.composite_layer(
+            &encoder,
+            (kept.texture, kept.region),
+            layer,
+            &open,
+            viewport_size,
+            onto_size,
+        );
+        Ok(encoder)
     }
 
     /// Blurs a filtered layer that has just closed, when its filter asks for a blur, and
@@ -1432,43 +1514,55 @@ impl MetalRenderer {
         &mut self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         layer: LayerEffect,
-        clip: Bounds<ScaledPixels>,
-        reach: Bounds<ScaledPixels>,
+        open: OpenLayer,
         depth: usize,
         (main_texture, main_size): (&ProtocolObject<dyn MTLTexture>, Size<DevicePixels>),
         viewport_size: Size<DevicePixels>,
         depth_scale: f32,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
-        let source = self.filter_texture(
-            FilterTarget::Layer(depth.min(LAYER_DEPTH - 1)),
-            viewport_size,
-        )?;
         let (onto, onto_size) = match depth.checked_sub(1) {
             Some(parent) => (
-                self.filter_texture(
-                    FilterTarget::Layer(parent.min(LAYER_DEPTH - 1)),
-                    viewport_size,
-                )?,
+                self.filter_texture(FilterTarget::Layer(parent), viewport_size)?,
                 viewport_size,
             ),
             None => (main_texture.retain(), main_size),
         };
+        let resume = || {
+            let encoder =
+                new_command_encoder_for_texture(command_buffer, &onto, None, viewport_size, None)?;
+            bind_viewport(&encoder, viewport_size, depth_scale);
+            anyhow::Ok(encoder)
+        };
+        let shown = layer.destination_scissor_bounds(open.clip);
+        if Self::scissor(shown, viewport_size, 1).is_none() {
+            return resume();
+        }
+        let source = self.filter_texture(FilterTarget::Layer(depth), viewport_size)?;
         let blurred = match layer.filter.blurs() {
             true => self.blur_source(
                 command_buffer,
                 &source,
                 true,
                 layer.filter.blur,
-                Some(layer.blur_bounds(clip)),
-                reach,
+                Some(layer.blur_bounds(open.clip)),
+                open.reach,
                 viewport_size,
             )?,
             false => source,
         };
-        let encoder =
-            new_command_encoder_for_texture(command_buffer, &onto, None, viewport_size, None)?;
-        bind_viewport(&encoder, viewport_size, depth_scale);
-        self.composite_layer(&encoder, &blurred, layer, clip, viewport_size, onto_size);
+        self.kept_layers.record(open.group, |region| {
+            copy_part(&self.device, command_buffer, &blurred, region, None)
+        })?;
+        let encoder = resume()?;
+        let whole = texels(whole_scissor(viewport_size));
+        self.composite_layer(
+            &encoder,
+            (&blurred, whole),
+            layer,
+            &open,
+            viewport_size,
+            onto_size,
+        );
         Ok(encoder)
     }
 
@@ -1801,18 +1895,19 @@ impl MetalRenderer {
     /// Draws a filtered layer back into its parent through `encoder`, clipped to the layer's bounds,
     /// and leaves the encoder open with the scissor lifted for the parent's own draws. `onto_size` is
     /// the size of the encoder's target, which is smaller than the frame when an overscanned one is
-    /// drawn straight into the window.
+    /// drawn straight into the window. `source` comes with the pixels of the frame it stands for, as
+    /// left, top, width and height.
     fn composite_layer(
         &self,
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
-        source: &ProtocolObject<dyn MTLTexture>,
+        (source, place): (&ProtocolObject<dyn MTLTexture>, [u32; 4]),
         layer: LayerEffect,
-        clip: Bounds<ScaledPixels>,
+        open: &OpenLayer,
         viewport_size: Size<DevicePixels>,
         onto_size: Size<DevicePixels>,
     ) {
-        let Some(within) = Self::scissor(layer.destination_scissor_bounds(clip), onto_size, 1)
-        else {
+        let shown = layer.destination_scissor_bounds(open.clip);
+        let Some(within) = Self::scissor(shown, onto_size, 1) else {
             return;
         };
         let masked = layer.filter.masks();
@@ -1820,7 +1915,7 @@ impl MetalRenderer {
             true => &self.masked_pipeline_state,
             false => &self.composite_pipeline_state,
         });
-        let params = mask_params(layer, clip);
+        let params = mask_params(layer, open, place);
         // SAFETY: The layer texture and the copied viewport and mask parameters match the mask
         // shader's slots. Metal retains the texture until the pass completes.
         unsafe {
@@ -1852,12 +1947,12 @@ impl MetalRenderer {
         &mut self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         frame: &ProtocolObject<dyn MTLTexture>,
-        wiped: &[Bounds<ScaledPixels>],
+        opened: &[OpenLayer],
         root: Option<usize>,
         viewport_size: Size<DevicePixels>,
         clip: Option<Bounds<ScaledPixels>>,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
-        let depth = wiped.len();
+        let depth = opened.len();
         if depth == 0 {
             return Ok(frame.retain());
         }
@@ -1873,6 +1968,7 @@ impl MetalRenderer {
             source_bounds: bounds,
             fade_bounds: bounds,
             scale: 1.,
+            texture_size: [bounds.size.width.0, bounds.size.height.0],
             ..Default::default()
         };
         // Each open layer is read only where it was wiped when it opened, since the rest of its
@@ -1885,8 +1981,8 @@ impl MetalRenderer {
             (root.unwrap_or(0)..depth)
                 .map(|level| {
                     let within = match clip {
-                        Some(clip) => clip.intersect(&wiped[level]),
-                        None => wiped[level],
+                        Some(clip) => clip.intersect(&opened[level].wiped),
+                        None => opened[level].wiped,
                     };
                     Ok((
                         self.filter_texture(FilterTarget::Layer(level), viewport_size)?,
@@ -2560,22 +2656,33 @@ fn filters_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("GPUI_FILTERS").as_deref() != Ok("0"))
 }
 
-/// Whether `outer` holds all of `inner`.
-fn covers(outer: Bounds<ScaledPixels>, inner: Bounds<ScaledPixels>) -> bool {
-    outer.origin.x <= inner.origin.x
-        && outer.origin.y <= inner.origin.y
-        && outer.bottom_right().x >= inner.bottom_right().x
-        && outer.bottom_right().y >= inner.bottom_right().y
-}
-
-/// The part of a layer's target that has to start transparent: its source area and, for a blurred
-/// layer, as far again as the blur reads past it, plus a pixel for the rounding of the scissor.
-fn layer_wipe(layer: LayerEffect) -> Bounds<ScaledPixels> {
-    let margin = match layer.filter.blurs() {
-        true => BlurPasses::for_sigma(layer.filter.blur).source_margin(),
+/// The part of a target that has to start transparent for the `group` of layers that share it: as
+/// far around what they show, `clip`, as the blur reads, plus a pixel for the rounding of the
+/// scissor. A layer that is moved, or that a backdrop inside it reads, may be read all over its
+/// source area.
+fn layer_wipe(scene: &Scene, group: &[usize], clip: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+    let (Some(first), Some(last)) = (group.first(), group.last()) else {
+        return Bounds::default();
+    };
+    let (first, last) = (scene.effects[*first], scene.effects[*last]);
+    let held = scene
+        .backdrops
+        .partition_point(|item| item.order < first.start);
+    let read = scene.backdrops[held..]
+        .first()
+        .is_some_and(|item| item.order < last.end);
+    let shown = match first.filter.transforms() || read {
+        true => group
+            .iter()
+            .map(|index| scene.effects[*index].source_bounds)
+            .fold(first.source_bounds, |span, bounds| span.union(&bounds)),
+        false => clip,
+    };
+    let margin = match first.filter.blurs() {
+        true => BlurPasses::for_sigma(first.filter.blur).source_margin(),
         false => ScaledPixels(0.),
     };
-    layer.source_bounds.dilate(margin + ScaledPixels(1.))
+    shown.dilate(margin + ScaledPixels(1.))
 }
 
 /// Binds the viewport and quad depth scale the primitive shaders read at `GlobalInputIndex`. A
@@ -2855,12 +2962,19 @@ impl FilterTargets {
     }
 }
 
-/// The area an open layer is composited through and the part of the frame its blur reads.
-/// Neighbours merged into one composite share both.
-#[derive(Clone, Copy)]
-struct Span {
+/// A layer the frame is drawing, with the neighbours that merge into it.
+struct OpenLayer {
+    /// The layer's place among those the frame opens.
+    group: usize,
+    /// The area it is composited through, cut to what it holds.
     clip: Bounds<ScaledPixels>,
+    /// The part of the frame its blur reads.
     reach: Bounds<ScaledPixels>,
+    /// The area its edges fade in from.
+    fade: Bounds<ScaledPixels>,
+    /// The part of its target that was wiped when it opened, past which the target still holds
+    /// whatever an earlier layer left there.
+    wiped: Bounds<ScaledPixels>,
 }
 
 /// The whole frame, which a blur nothing clips reads.
@@ -2992,10 +3106,13 @@ pub struct MaskParams {
     pub corner_smoothing: f32,
     /// How much of the layer its opacity takes away, so params left zeroed keep a layer whole.
     pub dim: f32,
+    /// Where the sampled texture starts in the frame and how much of the frame it holds, in pixels.
+    pub texture_origin: [f32; 2],
+    pub texture_size: [f32; 2],
 }
 
 const _: () = {
-    assert!(mem::size_of::<MaskParams>() == 28 * mem::size_of::<f32>());
+    assert!(mem::size_of::<MaskParams>() == 32 * mem::size_of::<f32>());
     assert!(mem::offset_of!(MaskParams, source_bounds) == 0);
     assert!(mem::offset_of!(MaskParams, fade_bounds) == 16);
     assert!(mem::offset_of!(MaskParams, transform_origin) == 32);
@@ -3010,6 +3127,8 @@ const _: () = {
     assert!(mem::offset_of!(MaskParams, corners) == 88);
     assert!(mem::offset_of!(MaskParams, corner_smoothing) == 104);
     assert!(mem::offset_of!(MaskParams, dim) == 108);
+    assert!(mem::offset_of!(MaskParams, texture_origin) == 112);
+    assert!(mem::offset_of!(MaskParams, texture_size) == 120);
 };
 
 #[repr(C)]
@@ -3020,20 +3139,23 @@ pub enum FilterInputIndex {
     Source = 5,
 }
 
-fn mask_params(layer: LayerEffect, destination_clip: Bounds<ScaledPixels>) -> MaskParams {
+/// The parameters of the composite of `layer` from a texture that stands for the pixels `place` of
+/// the frame, given as left, top, width and height.
+fn mask_params(layer: LayerEffect, open: &OpenLayer, place: [u32; 4]) -> MaskParams {
+    let [left, top, width, height] = place.map(|side| side as f32);
     MaskParams {
         // An untransformed layer masks every pixel it crosses, as its scissor does.
         source_bounds: if layer.filter.transforms() {
             layer.source_bounds
         } else {
-            destination_clip.covered_pixels()
+            open.clip.covered_pixels()
         },
         // Preserve the existing Metal fade clip for unscaled layers. A scaled layer must apply
         // the fade in source coordinates before the final transform.
         fade_bounds: if layer.filter.transforms() {
             layer.source_bounds
         } else {
-            destination_clip
+            open.fade
         },
         transform_origin: [layer.transform_origin.x.0, layer.transform_origin.y.0],
         translation: [layer.filter.translate.x.0, layer.filter.translate.y.0],
@@ -3047,6 +3169,8 @@ fn mask_params(layer: LayerEffect, destination_clip: Bounds<ScaledPixels>) -> Ma
         corners: layer.filter.corners,
         corner_smoothing: layer.filter.corner_smoothing,
         dim: 1. - layer.filter.opacity,
+        texture_origin: [left, top],
+        texture_size: [width, height],
     }
 }
 

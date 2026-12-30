@@ -124,6 +124,11 @@ impl<T> KeptLayers<T> {
         self.clips.get(index).copied().unwrap_or_default()
     }
 
+    /// The layers of the `group`th group the frame opens, by their index in the scene.
+    pub fn group(&self, group: usize) -> &[usize] {
+        self.groups.get(group).map_or(&[], |group| group.as_slice())
+    }
+
     /// Whether the frame composites the `group`th group it opens from a copy.
     pub fn reuses(&self, group: usize) -> bool {
         matches!(self.plans.get(group), Some(Plan::Reuse { .. }))

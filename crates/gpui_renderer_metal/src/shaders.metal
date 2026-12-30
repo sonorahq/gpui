@@ -1697,23 +1697,26 @@ constant float MASK_TAPS = 8.0;
 // `low` and `high`. A layer drawn at less than half its size covers more than the two by two
 // texels one bilinear tap reads, so it takes a grid of taps at most two texels apart, as a mipmap
 // level would, rather than skip most of the picture and shimmer as it shrinks. Past `MASK_TAPS`
-// a side the taps spread further apart.
+// a side the taps spread further apart. The texture starts at `origin` in the frame and holds
+// `extent` pixels of it.
 float4 mask_sample(texture2d<float> source, float2 source_point, float scale, float2 low,
-                   float2 high, float2 extent) {
+                   float2 high, float2 origin, float2 extent) {
   constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
                                    address::clamp_to_edge);
   float footprint = 1.0 / scale;
   float taps = clamp(ceil(footprint * 0.5), 1.0, MASK_TAPS);
   if (taps <= 1.0) {
-    return source.sample(source_sampler, clamp(source_point, low, high) / extent, level(0.0));
+    return source.sample(source_sampler, (clamp(source_point, low, high) - origin) / extent,
+                         level(0.0));
   }
   float spacing = footprint / taps;
   float4 total = float4(0.0);
   for (float row = 0.0; row < taps; row += 1.0) {
     for (float column = 0.0; column < taps; column += 1.0) {
       float2 offset = (float2(column, row) + 0.5 - taps * 0.5) * spacing;
-      total += source.sample(source_sampler, clamp(source_point + offset, low, high) / extent,
-                           level(0.0));
+      total += source.sample(source_sampler,
+                             (clamp(source_point + offset, low, high) - origin) / extent,
+                             level(0.0));
     }
   }
   return total / (taps * taps);
@@ -1789,7 +1792,10 @@ fragment float4 mask_fragment(
   // past it. A pixel centre of an untransformed layer is already inside and does not move.
   float2 low = max(floor(source_origin), float2(0.0)) + 0.5;
   float2 high = min(ceil(source_end), extent) - 0.5;
-  return mask_sample(source, source_point, params->scale, low, max(low, high), extent) *
+  float2 texture_origin = float2(params->texture_origin[0], params->texture_origin[1]);
+  float2 texture_size = float2(params->texture_size[0], params->texture_size[1]);
+  return mask_sample(source, source_point, params->scale, low, max(low, high), texture_origin,
+                     texture_size) *
          coverage * fade * (1.0 - params->dim);
 }
 
