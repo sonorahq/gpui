@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use gpui::frame_cache::flat::{flat_part, split};
 use gpui::frame_cache::stacks::{Shown, Stack, StackedBlur};
 use gpui::*;
 use gpui_util::ResultExt;
@@ -365,6 +366,11 @@ struct DirectXRenderPipelines {
     blit_pipeline: PipelineState<FilterParams>,
     composite_pipeline: PipelineState<FilterParams>,
     mask_pipeline: PipelineState<FilterParams>,
+    /// Draws the pixels of a composite that show one texel of the layer each.
+    flat_layers: Shading,
+    /// Draws every pixel of a composite through the mask, so tests can compare flat ones.
+    #[cfg(test)]
+    masked: bool,
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
     opaque_quad_pipeline: OpaqueQuadPipeline,
@@ -789,24 +795,77 @@ impl D3D11Renderer {
             ..Default::default()
         }];
 
-        self.set_scissor(within);
+        let flat = self.flat_part(layer, &params[0])?;
+        let [left, top, width, height] = within;
+        let [flat, rest @ ..] = split([left, top, left + width, top + height], flat);
         let pipeline = match layer.filter.masks() {
             true => &mut self.pipelines.mask_pipeline,
             false => &mut self.pipelines.composite_pipeline,
         };
         pipeline.update_buffer(&device, &device_context, &params)?;
-        pipeline.draw_range_with_texture(
-            &device_context,
-            None,
-            slice::from_ref(&blurred),
-            &batch_params,
-            slice::from_ref(&Some(sampler)),
-            0,
-            1,
-        )?;
+        let pipeline = match layer.filter.masks() {
+            true => &self.pipelines.mask_pipeline,
+            false => &self.pipelines.composite_pipeline,
+        };
+        let parts = std::iter::once((flat, Some(&self.pipelines.flat_layers)))
+            .chain(rest.into_iter().map(|part| (part, None)));
+        for ([left, top, right, bottom], shading) in parts {
+            if right <= left || bottom <= top {
+                continue;
+            }
+            self.set_scissor([left, top, right - left, bottom - top]);
+            pipeline.draw_range_with_texture(
+                &device_context,
+                shading,
+                slice::from_ref(&blurred),
+                &batch_params,
+                slice::from_ref(&Some(sampler.clone())),
+                0,
+                1,
+            )?;
+        }
         self.reset_scissor()?;
 
         Ok(())
+    }
+
+    /// The pixels of a layer's composite that show one texel of the layer each, dimmed alike, as
+    /// left, top, right and bottom in the frame. `None` when the layer has no such pixels.
+    fn flat_part(&self, layer: LayerEffect, params: &FilterParams) -> Result<Option<[u32; 4]>> {
+        #[cfg(test)]
+        if self.pipelines.masked {
+            return Ok(None);
+        }
+        if layer.filter.transforms() || layer.filter.rounds() {
+            return Ok(None);
+        }
+        let viewport = self
+            .resources
+            .as_ref()
+            .context("resources missing")?
+            .viewport;
+        let edges = |bounds: Bounds<ScaledPixels>| {
+            [
+                bounds.left().0,
+                bounds.top().0,
+                bounds.right().0,
+                bounds.bottom().0,
+            ]
+        };
+        Ok(flat_part(
+            [
+                edges(params.source_bounds),
+                [0., 0., viewport.Width, viewport.Height],
+            ],
+            edges(params.fade_bounds),
+            [
+                params.fade_left,
+                params.fade_top,
+                params.fade_right,
+                params.fade_bottom,
+            ],
+            None,
+        ))
     }
 
     /// Blurs a source and returns the target holding the result, at full size. A source that is
@@ -2556,6 +2615,11 @@ impl DirectXRenderPipelines {
             1,
             create_blend_state_premultiplied(device)?,
         )?;
+        let flat_layers = Shading::new(
+            device,
+            ShaderModule::Layer,
+            create_blend_state_premultiplied(device)?,
+        )?;
         let shadow_pipeline = PipelineState::new(
             device,
             "shadow_pipeline",
@@ -2625,6 +2689,9 @@ impl DirectXRenderPipelines {
             blit_pipeline,
             composite_pipeline,
             mask_pipeline,
+            flat_layers,
+            #[cfg(test)]
+            masked: false,
             shadow_pipeline,
             quad_pipeline,
             opaque_quad_pipeline,
@@ -3856,6 +3923,8 @@ pub(crate) mod shader_resources {
         PyramidUp,
         Blit,
         Mask,
+        /// Fragment only. `vertex_source` sends it to `Mask` for a vertex stage.
+        Layer,
         Quad,
         OpaqueQuad,
         Shadow,
@@ -3880,6 +3949,7 @@ pub(crate) mod shader_resources {
         fn vertex_source(self) -> ShaderModule {
             match self {
                 ShaderModule::BackdropSoft => ShaderModule::Backdrop,
+                ShaderModule::Layer => ShaderModule::Mask,
                 ShaderModule::PyramidUp => ShaderModule::PyramidDown,
                 ShaderModule::SubpixelSpriteLayered => ShaderModule::SubpixelSprite,
                 module => module,
@@ -3915,6 +3985,7 @@ pub(crate) mod shader_resources {
             (ShaderModule::Blit, ShaderStage::Fragment) => compiled_shader!("blit_ps"),
             (ShaderModule::Mask, ShaderStage::Vertex) => compiled_shader!("mask_vs"),
             (ShaderModule::Mask, ShaderStage::Fragment) => compiled_shader!("mask_ps"),
+            (ShaderModule::Layer, ShaderStage::Fragment) => compiled_shader!("layer_ps"),
             (ShaderModule::Quad, ShaderStage::Vertex) => compiled_shader!("quad_vs"),
             (ShaderModule::Quad, ShaderStage::Fragment) => compiled_shader!("quad_ps"),
             (ShaderModule::OpaqueQuad, ShaderStage::Vertex) => compiled_shader!("opaque_quad_vs"),
@@ -3948,6 +4019,7 @@ pub(crate) mod shader_resources {
             }
             (
                 ShaderModule::BackdropSoft
+                | ShaderModule::Layer
                 | ShaderModule::PyramidUp
                 | ShaderModule::SubpixelSpriteLayered,
                 ShaderStage::Vertex,
@@ -4415,6 +4487,58 @@ mod backdrop_mix {
             }
             anyhow::ensure!(!frames[3].1, "a still stack is kept");
         }
+        Ok(())
+    }
+
+    /// The pixels of a layer that skip the mask come out as the mask would draw them, up to its
+    /// faded edges and rounded corners.
+    #[::core::prelude::v1::test]
+    fn flat_parts_of_layers_draw_what_the_mask_does() -> Result<()> {
+        let frame = size(DevicePixels(160), DevicePixels(160));
+        let full = rect(0., 0., 160., 160.);
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(full, rgb(0x203040).into()));
+        let fades = Filter {
+            fade_top: 9.5,
+            fade_bottom: 14.,
+            fade_right: 6.,
+            opacity: 0.7,
+            ..Filter::default()
+        };
+        let blurs = Filter {
+            blur: 3.,
+            fade_left: 12.,
+            ..Filter::default()
+        };
+        let rounds = Filter {
+            clip: rect(20., 100., 60., 40.),
+            corners: Corners::all(ScaledPixels(10.)),
+            ..Filter::default()
+        };
+        for (bounds, filter) in [
+            (rect(6.5, 6., 90., 70.25), fades),
+            (rect(90., 60., 70., 60.), blurs),
+            (rect(20., 100., 60., 40.), rounds),
+        ] {
+            scene.push_filter(bounds, bounds.center(), full, filter);
+            for row in 0..10 {
+                let color = [rgb(0xffffff), rgb(0xff8040), rgb(0x40c0ff)][row % 3];
+                let top = bounds.top().0 + row as f32 * 7.;
+                scene.insert_primitive(quad(rect(bounds.left().0, top, 88., 4.), color.into()));
+            }
+            scene.pop_filter();
+        }
+        scene.finish();
+        let draw = |masked: bool| {
+            with_test_renderer(|renderer| {
+                renderer.resize(frame);
+                renderer.pipelines.masked = masked;
+                let opaque = WindowBackgroundAppearance::Opaque;
+                let image = renderer.render_to_image(&scene, opaque)?;
+                Ok(super::render_fixture::rgba(image))
+            })
+        };
+        assert!(draw(true)? == draw(false)?, "a flat part differs");
         Ok(())
     }
 

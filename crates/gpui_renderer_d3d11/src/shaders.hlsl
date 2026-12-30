@@ -1928,3 +1928,9 @@ float4 mask_fragment(FilterFragmentInput input): SV_Target {
     return mask_sample(source_point, params.scale, low, max(low, high)) * coverage * fade *
         (1.0 - params.dim);
 }
+
+// `mask_fragment` for the pixels nothing scales, fades or rounds, which each show one texel of the
+// layer. Most of a frame's composites are such pixels and the mask costs several times the load.
+float4 layer_fragment(FilterFragmentInput input): SV_Target {
+    return t_sprite.Load(int3(input.position.xy, 0)) * (1.0 - filter_params[batch_start_index].dim);
+}
