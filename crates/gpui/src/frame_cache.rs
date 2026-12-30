@@ -6,6 +6,7 @@ use gpui::{Bounds, DrawOrder, LayerEffect, ScaledPixels, Scene, TransformationMa
 use smallvec::SmallVec;
 
 pub mod backdrops;
+pub mod flat;
 pub mod layer_clips;
 pub mod layers;
 pub mod stacks;

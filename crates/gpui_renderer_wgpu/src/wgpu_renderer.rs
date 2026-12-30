@@ -9,6 +9,7 @@ use crate::present_thread::PresentThread;
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
+use gpui::frame_cache::flat::{Move, flat_part, split};
 use gpui::frame_cache::layers::{self as layer_cache, Group, LayerCache, Plan};
 use gpui::frame_cache::stacks::{Shown, ShownRuns, Stack, StackedBlur, texel};
 use gpui::frame_cache::{Innermost, push};
@@ -346,53 +347,27 @@ impl MaskParams {
     fn flat(&self) -> Option<[u32; 4]> {
         let moved = self.moved();
         let rounded = self.corners.iter().any(|radius| *radius > 0.);
-        // Below half its size a layer takes more than one tap a pixel.
-        if rounded
-            || self.scale < 0.5
-            || (!moved && self.texture_origin.iter().any(|at| at.fract() != 0.))
-        {
+        if rounded || (!moved && self.texture_origin.iter().any(|at| at.fract() != 0.)) {
             return None;
         }
-        // Where an edge of the source lands, kept clear of the texels a tap past it would read.
-        let land = |axis: usize, edge: f32, inward: f32| match moved {
-            true => {
-                let origin = self.transform_origin[axis];
-                let landed =
-                    origin + (edge + inward - origin) * self.scale + self.translation[axis];
-                landed + inward
-            }
-            false => edge,
-        };
-        let edges = |[left, top, width, height]: [f32; 4]| [left, top, left + width, top + height];
-        let bounds = edges(self.source_bounds);
         let [x, y] = self.texture_origin;
         let [width, height] = self.texture_size;
-        let texture = edges([x, y, width, height]);
-        let fade = edges(self.fade_bounds);
-        let start = |axis: usize, faded: f32| {
-            let clear = match faded > 0. {
-                true => fade[axis] + faded,
-                false => 0.,
-            };
-            let start = bounds[axis].max(texture[axis]).max(clear);
-            land(axis, start, 1.).ceil().max(0.) as u32
-        };
-        let end = |axis: usize, faded: f32| {
-            let clear = match faded > 0. {
-                true => fade[axis] - faded,
-                false => f32::INFINITY,
-            };
-            let edge = axis % 2;
-            let end = bounds[axis].min(texture[axis]).min(clear);
-            land(edge, end, -1.).floor().max(0.) as u32
-        };
-        let flat = [
-            start(0, self.fade_left),
-            start(1, self.fade_top),
-            end(2, self.fade_right),
-            end(3, self.fade_bottom),
-        ];
-        (flat[0] < flat[2] && flat[1] < flat[3]).then_some(flat)
+        let edges = |[left, top, width, height]: [f32; 4]| [left, top, left + width, top + height];
+        flat_part(
+            [edges(self.source_bounds), edges([x, y, width, height])],
+            edges(self.fade_bounds),
+            [
+                self.fade_left,
+                self.fade_top,
+                self.fade_right,
+                self.fade_bottom,
+            ],
+            moved.then_some(Move {
+                around: self.transform_origin,
+                scale: self.scale,
+                translation: self.translation,
+            }),
+        )
     }
 }
 
@@ -7080,27 +7055,6 @@ impl Composite {
             moved: mask.moved(),
         }
     }
-}
-
-/// The part of `whole` inside `inner` followed by the four strips around it, some of which can be
-/// empty. All are given by their left, top, right and bottom edges.
-fn split(whole: [u32; 4], inner: Option<[u32; 4]>) -> [[u32; 4]; 5] {
-    let [left, top, right, bottom] = whole;
-    let inner = inner.map_or([left, top, left, top], |[x0, y0, x1, y1]| {
-        let (x0, y0) = (x0.clamp(left, right), y0.clamp(top, bottom));
-        [x0, y0, x1.clamp(x0, right), y1.clamp(y0, bottom)]
-    });
-    let [x0, y0, x1, y1] = match inner[0] < inner[2] && inner[1] < inner[3] {
-        true => inner,
-        false => return [[left, top, left, top], whole, [0; 4], [0; 4], [0; 4]],
-    };
-    [
-        [x0, y0, x1, y1],
-        [left, top, right, y0],
-        [left, y1, right, bottom],
-        [left, y0, x0, y1],
-        [x1, y0, right, y1],
-    ]
 }
 
 /// The standard deviation of a blur narrow enough that the composite runs its pass down, which
