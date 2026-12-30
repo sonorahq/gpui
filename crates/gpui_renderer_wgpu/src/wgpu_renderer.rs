@@ -320,6 +320,44 @@ impl MaskParams {
             ..self
         }
     }
+
+    /// The pixels that show one texel of the layer each, dimmed alike, as left, top, right and
+    /// bottom in the frame. Nothing scales, fades or rounds them, so `fs_layer` draws them as
+    /// `fs_mask` would. `None` when the layer has no such pixels.
+    fn flat(&self) -> Option<[u32; 4]> {
+        let moved = self.scale != 1. || self.translation != [0.; 2];
+        let rounded = self.corners.iter().any(|radius| *radius > 0.);
+        if moved || rounded || self.texture_origin.iter().any(|at| at.fract() != 0.) {
+            return None;
+        }
+        let edges = |[left, top, width, height]: [f32; 4]| [left, top, left + width, top + height];
+        let bounds = edges(self.source_bounds);
+        let [x, y] = self.texture_origin;
+        let [width, height] = self.texture_size;
+        let texture = edges([x, y, width, height]);
+        let fade = edges(self.fade_bounds);
+        let start = |axis: usize, faded: f32| {
+            let clear = match faded > 0. {
+                true => fade[axis] + faded,
+                false => 0.,
+            };
+            bounds[axis].max(texture[axis]).max(clear).ceil().max(0.) as u32
+        };
+        let end = |axis: usize, faded: f32| {
+            let clear = match faded > 0. {
+                true => fade[axis] - faded,
+                false => f32::INFINITY,
+            };
+            bounds[axis].min(texture[axis]).min(clear).floor().max(0.) as u32
+        };
+        let flat = [
+            start(0, self.fade_left),
+            start(1, self.fade_top),
+            end(2, self.fade_right),
+            end(3, self.fade_bottom),
+        ];
+        (flat[0] < flat[2] && flat[1] < flat[3]).then_some(flat)
+    }
 }
 
 #[repr(C)]
@@ -1887,8 +1925,8 @@ impl WgpuRendererCore {
 
         let composite = create_pipeline(
             "composite",
-            "vs_blur",
-            "fs_mask",
+            "vs_layer",
+            "fs_layer",
             &layouts.globals,
             &layouts.instances,
             Some(&layouts.texture),
@@ -2226,21 +2264,33 @@ impl WgpuRendererCore {
         if right <= left || bottom <= top {
             return;
         }
-        let resources = self.resources();
-        pass.set_pipeline(match composite {
-            Composite::Plain => &resources.pipelines.composite,
-            Composite::Masked => &resources.pipelines.masked,
-            Composite::Blurred => &resources.pipelines.blurred,
-        });
-        pass.set_bind_group(1, &instances.bind_group, &[]);
-        pass.set_bind_group(2, texture, &[]);
-        pass.scissor([
-            left as u32,
-            top as u32,
-            (right - left) as u32,
-            (bottom - top) as u32,
-        ]);
-        pass.draw(0..4, instances.first_instance..instances.first_instance + 1);
+        let pipelines = &self.resources().pipelines;
+        let whole = [left, top, right, bottom].map(|edge| edge as u32);
+        let mut draw = |pipeline: &wgpu::RenderPipeline, [left, top, right, bottom]: [u32; 4]| {
+            if right <= left || bottom <= top {
+                return;
+            }
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(1, &instances.bind_group, &[]);
+            pass.set_bind_group(2, texture, &[]);
+            pass.scissor([left, top, right - left, bottom - top]);
+            pass.draw(0..4, instances.first_instance..instances.first_instance + 1);
+        };
+        #[cfg(test)]
+        let composite = match composite {
+            Composite::Masked { .. } if self.whole => Composite::Masked { flat: None },
+            other => other,
+        };
+        match composite {
+            Composite::Masked { flat } => {
+                let [flat, rest @ ..] = split(whole, flat);
+                draw(&pipelines.composite, flat);
+                for part in rest {
+                    draw(&pipelines.masked, part);
+                }
+            }
+            Composite::Blurred => draw(&pipelines.blurred, whole),
+        }
         pass.unscissor();
     }
 
@@ -2274,16 +2324,15 @@ impl WgpuRendererCore {
         let sources = sources
             .into_iter()
             .map(|source| {
-                let params = MaskParams {
+                let mask = MaskParams {
                     source_bounds: bounds,
                     fade_bounds: bounds,
                     scale: 1.,
                     ..Default::default()
                 }
                 .sampling(&source);
-                let params =
-                    self.write_params("backdrop_source_params", instance_offset, &params)?;
-                Ok((source, params))
+                let params = self.write_params("backdrop_source_params", instance_offset, &mask)?;
+                Ok((source, Composite::of(&mask), params))
             })
             .collect::<Result<Vec<_>>>()?;
         let mut pass = self.resume_pass(
@@ -2292,8 +2341,8 @@ impl WgpuRendererCore {
             &target,
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
         );
-        for (source, params) in &sources {
-            self.composite_layer(source, clip, Composite::Plain, params, &mut pass);
+        for (source, composite, params) in &sources {
+            self.composite_layer(source, clip, *composite, params, &mut pass);
         }
         drop(pass);
         Ok(target)
@@ -4228,7 +4277,7 @@ impl WgpuRendererCore {
         };
         let mut mask = mask_params(layer, clip);
         let folded = folded_sigma(layer, reach, self.whole_frame());
-        let (blurred, composite) = match (folded, layer.filter.blurs()) {
+        let (blurred, folded) = match (folded, layer.filter.blurs()) {
             (Some(sigma), _) => {
                 mask.pad = sigma;
                 let across = self.gaussian_across(
@@ -4239,7 +4288,7 @@ impl WgpuRendererCore {
                     reach,
                     instance_offset,
                 )?;
-                (across, Composite::Blurred)
+                (across, true)
             }
             (None, true) => (
                 self.blur_source(
@@ -4251,11 +4300,15 @@ impl WgpuRendererCore {
                     reach,
                     instance_offset,
                 )?,
-                Composite::of(layer),
+                false,
             ),
-            (None, false) => (source, Composite::of(layer)),
+            (None, false) => (source, false),
         };
         let mask = mask.sampling(&blurred);
+        let composite = match folded {
+            true => Composite::Blurred,
+            false => Composite::of(&mask),
+        };
         let params = self.write_params("layer_composite_bind_group", instance_offset, &mask)?;
         Ok((onto, blurred, params, composite))
     }
@@ -4374,7 +4427,7 @@ impl WgpuRendererCore {
                 mask.pad = sigma;
                 Composite::Blurred
             }
-            None => Composite::of(layer),
+            None => Composite::of(&mask),
         };
         let params = self.write_params("layer_composite_bind_group", instance_offset, &mask)?;
         self.composite_from(
@@ -5064,17 +5117,19 @@ impl WgpuRendererCore {
         instance_offset: &mut u64,
     ) -> Result<()> {
         let mut mask = mask_params(layer, clip);
-        let (target, composite) = match lift {
-            Lift::Plain | Lift::Gaussian(_) | Lift::Pyramid(_) => {
-                (FilterTarget::Lift(slot), Composite::of(layer))
-            }
+        let target = match lift {
+            Lift::Plain | Lift::Gaussian(_) | Lift::Pyramid(_) => FilterTarget::Lift(slot),
             Lift::Folded(sigma) => {
                 mask.pad = sigma;
-                (FilterTarget::LiftAcross(slot), Composite::Blurred)
+                FilterTarget::LiftAcross(slot)
             }
         };
         let view = self.filter_view(target).at(origin);
         let mask = mask.sampling(&view);
+        let composite = match lift {
+            Lift::Folded(_) => Composite::Blurred,
+            Lift::Plain | Lift::Gaussian(_) | Lift::Pyramid(_) => Composite::of(&mask),
+        };
         let params = self.write_params("layer_composite_bind_group", instance_offset, &mask)?;
         self.composite_layer(
             &view,
@@ -6944,20 +6999,39 @@ trait FrameQueries {
 /// Which pipeline draws a closed layer back into what it was opened over.
 #[derive(Clone, Copy)]
 enum Composite {
-    Plain,
-    /// The layer fades towards its edges.
-    Masked,
+    /// The layer is drawn through its mask, all but the pixels of `flat`, which need none. See
+    /// [`MaskParams::flat`].
+    Masked { flat: Option<[u32; 4]> },
     /// The layer has been blurred across only, and the composite blurs it down.
     Blurred,
 }
 
 impl Composite {
-    fn of(layer: LayerEffect) -> Self {
-        match layer.filter.masks() {
-            true => Self::Masked,
-            false => Self::Plain,
-        }
+    /// The composite of a layer drawn with `mask`, which has to name the texture it samples.
+    fn of(mask: &MaskParams) -> Self {
+        Self::Masked { flat: mask.flat() }
     }
+}
+
+/// The part of `whole` inside `inner` followed by the four strips around it, some of which can be
+/// empty. All are given by their left, top, right and bottom edges.
+fn split(whole: [u32; 4], inner: Option<[u32; 4]>) -> [[u32; 4]; 5] {
+    let [left, top, right, bottom] = whole;
+    let inner = inner.map_or([left, top, left, top], |[x0, y0, x1, y1]| {
+        let (x0, y0) = (x0.clamp(left, right), y0.clamp(top, bottom));
+        [x0, y0, x1.clamp(x0, right), y1.clamp(y0, bottom)]
+    });
+    let [x0, y0, x1, y1] = match inner[0] < inner[2] && inner[1] < inner[3] {
+        true => inner,
+        false => return [[left, top, left, top], whole, [0; 4], [0; 4], [0; 4]],
+    };
+    [
+        [x0, y0, x1, y1],
+        [left, top, right, y0],
+        [left, y1, right, bottom],
+        [left, y0, x0, y1],
+        [x1, y0, right, y1],
+    ]
 }
 
 /// The standard deviation of a blur narrow enough that the composite runs its pass down, which
@@ -8182,8 +8256,60 @@ mod tests {
             scene.finish();
             scene
         };
+        let edged = |scale: f32| {
+            let mut scene = Scene::default();
+            let area = |x: f32, y: f32, width: f32, height: f32| Bounds {
+                origin: point(ScaledPixels(x), ScaledPixels(y)),
+                size: gpui::size(ScaledPixels(width), ScaledPixels(height)),
+            };
+            scene.insert_primitive(solid_quad(0., 0., 520., 400., gpui::white()));
+            let faded = gpui::Filter {
+                scale,
+                opacity: 0.7,
+                fade_top: 23.5,
+                fade_bottom: 11.,
+                fade_right: 40.,
+                ..Default::default()
+            };
+            let rounded = gpui::Filter {
+                scale,
+                opacity: 0.9,
+                clip: area(300., 40., 150., 120.),
+                corners: gpui::Corners::all(ScaledPixels(30.)),
+                ..Default::default()
+            };
+            let dimmed = gpui::Filter {
+                scale,
+                opacity: 0.35,
+                ..Default::default()
+            };
+            for (bounds, clip, filter) in [
+                (area(20., 30., 200., 220.), area(0., 0., 520., 400.), faded),
+                (
+                    area(300., 40., 150., 120.),
+                    area(0., 0., 520., 400.),
+                    rounded,
+                ),
+                (
+                    area(240., 200., 400., 300.),
+                    area(250.4, 190.3, 201.3, 150.9),
+                    dimmed,
+                ),
+            ] {
+                scene.push_filter(bounds, bounds.center(), clip, filter);
+                for x in (0..520).step_by(24) {
+                    scene.insert_primitive(solid_quad(x as f32, 0., 13., 400., gpui::blue()));
+                    scene.insert_primitive(solid_quad(0., x as f32, 520., 5., gpui::red()));
+                }
+                scene.pop_filter();
+            }
+            scene.finish();
+            scene
+        };
         let size = device_size(520, 400);
         let scenes = [
+            edged(1.),
+            edged(0.9),
             liftable(),
             veiled(false, 1.),
             veiled(false, 1.3),

@@ -1818,12 +1818,16 @@ struct BlurVarying {
     @builtin(position) position: vec4<f32>,
 }
 
+// The corner of the target a vertex of a strip that covers all of it lies at.
+fn target_corner(vertex_id: u32) -> vec4<f32> {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    return vec4<f32>(unit_vertex.x * 2.0 - 1.0, 1.0 - unit_vertex.y * 2.0, 0.0, 1.0);
+}
+
 @vertex
 fn vs_blur(@builtin(vertex_index) vertex_id: u32) -> BlurVarying {
-    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-
     var out = BlurVarying();
-    out.position = vec4<f32>(unit_vertex.x * 2.0 - 1.0, 1.0 - unit_vertex.y * 2.0, 0.0, 1.0);
+    out.position = target_corner(vertex_id);
     return out;
 }
 
@@ -2014,6 +2018,32 @@ struct Mask {
     // holds the whole frame, a kept copy of a blurred layer only the part its composite reads.
     texture_origin: vec2<f32>,
     texture_size: vec2<f32>,
+}
+
+struct LayerVarying {
+    @builtin(position) position: vec4<f32>,
+    // Where the sampled texture starts in the frame.
+    @location(0) @interpolate(flat) origin: vec2<i32>,
+    // How much of the layer its opacity keeps.
+    @location(1) @interpolate(flat) keep: f32,
+}
+
+@vertex
+fn vs_layer(@builtin(vertex_index) vertex_id: u32) -> LayerVarying {
+    let mask = load_mask(0u);
+    var out = LayerVarying();
+    out.position = target_corner(vertex_id);
+    out.origin = vec2<i32>(mask.texture_origin);
+    out.keep = 1.0 - mask.dim;
+    return out;
+}
+
+// `fs_mask` for the pixels nothing scales, fades or rounds, which each show one texel of the
+// layer. Most of a frame's composites are such pixels and the mask costs several times the load.
+@fragment
+fn fs_layer(input: LayerVarying) -> @location(0) vec4<f32> {
+    let texel = vec2<i32>(frame_point(input.position)) - input.origin;
+    return textureLoad(t_sprite, texel, 0) * input.keep;
 }
 
 @fragment
