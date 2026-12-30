@@ -94,6 +94,7 @@ mod pacing;
 mod pointer;
 mod prompts;
 mod replay;
+mod scrolled;
 mod snapping;
 mod style;
 mod tab_stop;
@@ -107,8 +108,8 @@ use frame_records::{
     CheckoutSlot, DeferredDrawId, ElementStateId, FrameRecordId, FrameRecords,
     FrameRecordsCheckpoint, FreedRecords,
 };
-use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 use heard::Heard;
+use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 pub use native_view::NativeView;
 use native_view::NativeViewState;
 pub(crate) use replay::{CachedViewOptions, Stand};
@@ -177,6 +178,8 @@ struct WindowInvalidatorInner {
     dirty: bool,
     draw_phase: DrawPhase,
     dirty_views: FxHashSet<EntityId>,
+    /// The `dirty_views` that only scrolled.
+    scrolled_views: FxHashSet<EntityId>,
     update_count: usize,
     #[cfg(feature = "profiler")]
     frame_dirty: FrameDirtyAccumulator,
@@ -209,6 +212,7 @@ impl WindowInvalidator {
                 dirty: true,
                 draw_phase: DrawPhase::None,
                 dirty_views: FxHashSet::default(),
+                scrolled_views: FxHashSet::default(),
                 update_count: 0,
                 #[cfg(feature = "profiler")]
                 frame_dirty: FrameDirtyAccumulator::default(),
@@ -221,6 +225,7 @@ impl WindowInvalidator {
         let mut inner = self.inner.borrow_mut();
         inner.update_count += 1;
         inner.dirty_views.insert(entity);
+        inner.scrolled_views.remove(&entity);
         if inner.draw_phase == DrawPhase::None {
             #[cfg(feature = "profiler")]
             let dirty_at = Self::record_frame_dirty(&mut inner, || cx.background_executor().now());
@@ -323,8 +328,15 @@ impl WindowInvalidator {
         mem::take(&mut self.inner.borrow_mut().dirty_views)
     }
 
+    /// Has `view` draw on the next frame. The caller marks the window dirty.
+    pub(crate) fn insert_view(&self, view: EntityId) {
+        self.inner.borrow_mut().dirty_views.insert(view);
+    }
+
     pub(crate) fn replace_views(&self, views: FxHashSet<EntityId>) {
-        self.inner.borrow_mut().dirty_views = views;
+        let mut inner = self.inner.borrow_mut();
+        inner.scrolled_views.clear();
+        inner.dirty_views = views;
     }
 
     pub(crate) fn not_drawing(&self) -> bool {
@@ -545,6 +557,8 @@ pub(crate) struct ElementMouseListener<
     F: ?Sized = dyn Fn(&dyn Any, DispatchPhase, &Hitbox, &mut Window, &mut App),
 > {
     hitbox: Option<Hitbox>,
+    /// The type of the event the callback hears.
+    event: TypeId,
     callback: F,
 }
 
@@ -554,11 +568,10 @@ impl ElementMouseListener {
     ) -> Box<Self> {
         Box::new(ElementMouseListener {
             hitbox: None,
+            event: TypeId::of::<E>(),
             callback: move |event: &dyn Any,
                             phase,
                             hitbox: &Hitbox,
-    /// The type of the event the callback hears.
-    event: TypeId,
                             window: &mut Window,
                             cx: &mut App| {
                 if let Some(event) = event.downcast_ref() {
@@ -568,7 +581,6 @@ impl ElementMouseListener {
         })
     }
 }
-            event: TypeId::of::<E>(),
 
 impl AnyMouseListener {
     fn dispatch(
@@ -1340,6 +1352,10 @@ pub struct Window {
     tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     dirty_views: FxHashSet<EntityId>,
+    /// The views notified for something other than a scroll since the last frame.
+    asked_views: FxHashSet<EntityId>,
+    /// Whether the view being drawn has more to draw than what scrolled in it.
+    asked_draw: bool,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -1348,6 +1364,8 @@ pub struct Window {
     mouse_hit_test: HitTest,
     /// Whether the pointer has left the window since `mouse_position` was last set.
     pointer_left: bool,
+    /// When the last scroll event arrived, while the scroll it belongs to is under way.
+    scrolled_at: Option<Instant>,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -1364,8 +1382,6 @@ pub struct Window {
     idle_gpu_release: pacing::IdleGpuRelease,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
-    /// When the last scroll event arrived, while the scroll it belongs to is under way.
-    scrolled_at: Option<Instant>,
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
@@ -2556,6 +2572,8 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
+            asked_views: FxHashSet::default(),
+            asked_draw: true,
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -2563,6 +2581,7 @@ impl Window {
             mouse_position,
             mouse_hit_test: HitTest::default(),
             pointer_left: false,
+            scrolled_at: None,
             modifiers,
             capslock,
             scale_factor,
@@ -2581,7 +2600,6 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::with_clock(handle.window_id(), clock)?,
             #[cfg(feature = "profiler")]
-            scrolled_at: None,
             pending_present: None,
             last_input_modality: InputModality::Mouse,
             touch_gestures: TouchGestureRecognizer::new(
@@ -4109,6 +4127,7 @@ impl Window {
         } else if self.sprite_atlas.take_glyphs_invalidated() {
             self.glyph_cache.clear();
         }
+        self.asked_draw = self.refreshing;
         self.draw_roots(cx);
         self.settle_motion();
 
@@ -4265,6 +4284,12 @@ impl Window {
 
     fn invalidate_entities(&mut self) {
         let mut views = self.invalidator.take_views();
+        self.asked_views.clear();
+        self.asked_views.extend(
+            views
+                .iter()
+                .filter(|&&view| !self.invalidator.only_scrolled(view)),
+        );
         for entity in views.drain() {
             self.mark_view_dirty(entity);
         }
@@ -7191,6 +7216,9 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
+        if event.is::<MouseDownEvent>() {
+            self.settle_moved_views(cx);
+        }
         self.mouse_hit_test = self.hit_test_pointer();
         match event.is::<ScrollEvent>() {
             true => self.notify_moved_views_at_rest(cx),
@@ -7219,9 +7247,6 @@ impl Window {
 
         if event.is::<MouseUpEvent>() {
             cx.finish_mouse_drag(self);
-        if event.is::<MouseDownEvent>() {
-            self.settle_moved_views(cx);
-        }
         } else if event.is::<MouseMoveEvent>() && cx.has_active_drag() {
             self.refresh();
         }
@@ -7240,8 +7265,20 @@ impl Window {
         &mut self,
         record_id: FrameRecordId,
         event: &dyn Any,
+        kind: Heard,
         cx: &mut App,
     ) {
+        if !self.rendered_frame.records.hears(record_id, kind) {
+            let mut child_ix = 0;
+            while let Some(child) = self.rendered_frame.records.paint_child(record_id, child_ix) {
+                self.dispatch_mouse_listeners_capture(child.record, event, kind, cx);
+                if !cx.is_propagating() {
+                    return;
+                }
+                child_ix += 1;
+            }
+            return;
+        }
         let Some((mut listeners, child_count)) =
             self.rendered_frame.records.take_mouse_listeners(record_id)
         else {
@@ -7274,20 +7311,8 @@ impl Window {
                 }
             }
         }
-        kind: Heard,
         self.rendered_frame
             .records
-        if !self.rendered_frame.records.hears(record_id, kind) {
-            let mut child_ix = 0;
-            while let Some(child) = self.rendered_frame.records.paint_child(record_id, child_ix) {
-                self.dispatch_mouse_listeners_capture(child.record, event, kind, cx);
-                if !cx.is_propagating() {
-                    return;
-                }
-                child_ix += 1;
-            }
-            return;
-        }
             .restore_mouse_listeners(record_id, listeners);
     }
 
@@ -7295,8 +7320,23 @@ impl Window {
         &mut self,
         record_id: FrameRecordId,
         event: &dyn Any,
+        kind: Heard,
         cx: &mut App,
     ) {
+        if !self.rendered_frame.records.hears(record_id, kind) {
+            let count = self.rendered_frame.records.paint_child_count(record_id);
+            for child_ix in (0..count).rev() {
+                let Some(child) = self.rendered_frame.records.paint_child(record_id, child_ix)
+                else {
+                    return;
+                };
+                self.dispatch_mouse_listeners_bubble(child.record, event, kind, cx);
+                if !cx.is_propagating() {
+                    return;
+                }
+            }
+            return;
+        }
         let Some((mut listeners, child_count)) =
             self.rendered_frame.records.take_mouse_listeners(record_id)
         else {
@@ -7329,23 +7369,8 @@ impl Window {
                 }
             }
         }
-        kind: Heard,
         self.rendered_frame
             .records
-        if !self.rendered_frame.records.hears(record_id, kind) {
-            let count = self.rendered_frame.records.paint_child_count(record_id);
-            for child_ix in (0..count).rev() {
-                let Some(child) = self.rendered_frame.records.paint_child(record_id, child_ix)
-                else {
-                    return;
-                };
-                self.dispatch_mouse_listeners_bubble(child.record, event, kind, cx);
-                if !cx.is_propagating() {
-                    return;
-                }
-            }
-            return;
-        }
             .restore_mouse_listeners(record_id, listeners);
     }
 

@@ -256,9 +256,6 @@ impl FrameRecords {
         self.placed.get(id).map(|placed| &placed.shift)
     }
 
-    pub(super) fn is_moved(&self, id: FrameRecordId) -> bool {
-        self.shift(id)
-            .is_some_and(|shift| shift.logical != Point::default())
     /// The [`Run`] of a record that stands somewhere other than where it painted `operations`.
     pub(super) fn moved_run<C>(
         &self,
@@ -272,6 +269,9 @@ impl FrameRecords {
         placed.run.get_or_init(|| Run::of(operations)).as_ref()
     }
 
+    pub(super) fn is_moved(&self, id: FrameRecordId) -> bool {
+        self.shift(id)
+            .is_some_and(|shift| shift.logical != Point::default())
     }
 
     fn place(&mut self, id: FrameRecordId, placed: Placed) {
@@ -388,10 +388,10 @@ impl Window {
                 clip,
                 shift,
                 carried: None,
+                run: OnceCell::new(),
             },
         );
     }
-                run: OnceCell::new(),
 
     /// How `record` gets from where it stands to `to`, when replaying it there looks as
     /// rendering it there would: it moved a whole number of device pixels, holds nothing a move

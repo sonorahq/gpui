@@ -3242,7 +3242,7 @@ impl Interactivity {
                             .clamp(-scroll_max.x, PrecisePixels::ZERO);
                     }
                     if *scroll_offset != old_scroll_offset {
-                        cx.notify(current_view);
+                        window.notify_scrolled(current_view, cx);
                     }
                 }
             });
