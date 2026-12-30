@@ -10,7 +10,9 @@ cbuffer GlobalParams: register(b0) {
 
 cbuffer BatchParams: register(b1) {
     uint batch_start_index;
-    uint3 batch_pad;
+    // How many frame pixels a texel of the blur level a soft backdrop samples is wide.
+    float batch_shrink;
+    uint2 batch_pad;
 };
 
 Texture2D<float4> t_sprite: register(t0);
@@ -1598,10 +1600,7 @@ struct BackdropFragmentOutput {
     float4 amount: SV_Target1;
 };
 
-BackdropFragmentOutput backdrop_fragment(BackdropFragmentInput input) {
-    Backdrop backdrop = backdrops[input.backdrop_id];
-    float2 position = input.position.xy;
-    float4 sampled = t_sprite.Sample(s_sprite, position / global_viewport_size);
+BackdropFragmentOutput backdrop_mix(Backdrop backdrop, float2 position, float4 sampled) {
     float distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
     float coverage = saturate(0.5 - distance);
     float luma = dot(sampled.rgb, float3(0.2126, 0.7152, 0.0722));
@@ -1614,6 +1613,48 @@ BackdropFragmentOutput backdrop_fragment(BackdropFragmentInput input) {
     output.color = tinted * amount;
     output.amount = float4(amount, amount, amount, amount);
     return output;
+}
+
+BackdropFragmentOutput backdrop_fragment(BackdropFragmentInput input) {
+    float2 position = input.position.xy;
+    float4 sampled = t_sprite.Sample(s_sprite, position / global_viewport_size);
+    return backdrop_mix(backdrops[input.backdrop_id], position, sampled);
+}
+
+// Samples the texture at `at`, in its texels, through a cubic B-spline: four bilinear taps placed
+// so their weights add up to the spline's sixteen. A bilinear tap alone draws a tent between
+// texel centres, whose kinks show a shallow level's texels as a grid of soft squares. The spline
+// runs smoothly through them.
+float4 sample_bspline(float2 at) {
+    float width;
+    float height;
+    t_sprite.GetDimensions(width, height);
+    float2 size = float2(width, height);
+    float2 shifted = at - 0.5;
+    float2 base = floor(shifted);
+    float2 f = shifted - base;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+    float2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+    float2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    float2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+    float2 w3 = f3 / 6.0;
+    float2 low = w0 + w1;
+    float2 high = w2 + w3;
+    float2 low_at = (base - 0.5 + w1 / low) / size;
+    float2 high_at = (base + 1.5 + w3 / high) / size;
+    return low.x * low.y * t_sprite.Sample(s_sprite, low_at)
+        + high.x * low.y * t_sprite.Sample(s_sprite, float2(high_at.x, low_at.y))
+        + low.x * high.y * t_sprite.Sample(s_sprite, float2(low_at.x, high_at.y))
+        + high.x * high.y * t_sprite.Sample(s_sprite, high_at);
+}
+
+// `backdrop_fragment` over a level of a blur that never grew back to full size, sampled through
+// the B-spline.
+BackdropFragmentOutput backdrop_soft_fragment(BackdropFragmentInput input) {
+    float2 position = input.position.xy;
+    float4 sampled = sample_bspline(position / batch_shrink);
+    return backdrop_mix(backdrops[input.backdrop_id], position, sampled);
 }
 
 /*
