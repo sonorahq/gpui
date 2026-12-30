@@ -149,6 +149,10 @@ struct WgpuPipelines {
     /// The backdrop draw over a [`SoftBlur`]. It reads instances from a storage buffer, so an
     /// adapter that takes them from a texture has none and always blurs through the pyramid.
     soft_backdrops: Option<wgpu::RenderPipeline>,
+    /// `backdrops` and `soft_backdrops` for the ones that replace what they cover whole, see
+    /// [`replaces`]. They write the blurred copy without a blend.
+    solid_backdrops: wgpu::RenderPipeline,
+    solid_soft_backdrops: Option<wgpu::RenderPipeline>,
     blit: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
     masked: wgpu::RenderPipeline,
@@ -1912,6 +1916,34 @@ impl WgpuRendererCore {
             )
         });
 
+        let solid_backdrops = create_pipeline(
+            "backdrops_solid",
+            "vs_backdrop",
+            "fs_backdrop",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.texture),
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(opaque_target.clone())],
+            false,
+            &shader_module,
+        );
+
+        let solid_soft_backdrops = (!uses_texture_instance_data).then(|| {
+            create_pipeline(
+                "backdrops_solid_soft",
+                "vs_backdrop",
+                "fs_backdrop_soft",
+                &layouts.globals,
+                &layouts.instances,
+                Some(&layouts.texture),
+                wgpu::PrimitiveTopology::TriangleStrip,
+                &[Some(opaque_target.clone())],
+                false,
+                &shader_module,
+            )
+        });
+
         let blit = create_pipeline(
             "blit",
             "vs_blur",
@@ -2145,6 +2177,8 @@ impl WgpuRendererCore {
             pyramid_down,
             pyramid_up,
             soft_backdrops,
+            solid_backdrops,
+            solid_soft_backdrops,
             blit,
             composite,
             masked,
@@ -2852,6 +2886,7 @@ impl WgpuRendererCore {
     /// with `soft` the level a [`SoftBlur`] stopped at.
     fn draw_backdrops(
         &mut self,
+        backdrops: &[Backdrop],
         binding: &InstanceBinding,
         blurred: &Canvas,
         soft: bool,
@@ -2861,24 +2896,44 @@ impl WgpuRendererCore {
         let globals = self.globals_for(pass.sampling(blurred));
         let texture = self.sampled_bind_group("backdrop_blurred_bind_group", &blurred.view);
         let pipelines = &self.resources().pipelines;
-        let copy = match (soft, &pipelines.soft_backdrops) {
-            (true, Some(soft)) => soft,
-            _ => &pipelines.backdrops,
+        let (copy, solid) = match (
+            soft,
+            &pipelines.soft_backdrops,
+            &pipelines.solid_soft_backdrops,
+        ) {
+            (true, Some(soft), Some(solid)) => (soft, solid),
+            _ => (&pipelines.backdrops, &pipelines.solid_backdrops),
         };
         pass.set_bind_group(0, &globals.renderer, &[]);
         pass.set_bind_group(1, &binding.bind_group, &[]);
         pass.set_bind_group(2, &texture, &[]);
+        #[cfg(test)]
+        let blended = self.whole;
+        #[cfg(not(test))]
+        let blended = false;
+        let replaces = |backdrop: &Backdrop| !blended && replaces(backdrop);
         for range in ranges {
-            let first = binding.first_instance;
-            let instances = first + range.start..first + range.end;
-            // Without dual-source blending the hole goes first and the blurred copy into it
-            // second, together `dst = mix(dst, blurred, k)`.
-            if let Some(punch) = &pipelines.backdrop_punch {
-                pass.set_pipeline(punch);
-                pass.draw(0..4, instances.clone());
+            let mut start = range.start;
+            for alike in backdrops[range.start as usize..range.end as usize]
+                .chunk_by(|a, b| replaces(a) == replaces(b))
+            {
+                let first = binding.first_instance + start;
+                let instances = first..first + alike.len() as u32;
+                start += alike.len() as u32;
+                if replaces(&alike[0]) {
+                    pass.set_pipeline(solid);
+                    pass.draw(0..4, instances);
+                    continue;
+                }
+                // Without dual-source blending the hole goes first and the blurred copy into it
+                // second, together `dst = mix(dst, blurred, k)`.
+                if let Some(punch) = &pipelines.backdrop_punch {
+                    pass.set_pipeline(punch);
+                    pass.draw(0..4, instances.clone());
+                }
+                pass.set_pipeline(copy);
+                pass.draw(0..4, instances);
             }
-            pass.set_pipeline(copy);
-            pass.draw(0..4, instances);
         }
     }
 
@@ -4006,6 +4061,7 @@ impl WgpuRendererCore {
                             for (run, (level, _)) in shown.into_iter().zip(&blur.runs) {
                                 let blurred = self.filter_view(FilterTarget::Level(*level));
                                 self.draw_backdrops(
+                                    &scene.backdrops,
                                     &instance_bindings.backdrops,
                                     &blurred,
                                     true,
@@ -4053,6 +4109,7 @@ impl WgpuRendererCore {
                         if let backdrop_cache::Plan::Reuse = plan {
                             let kept = self.filter_view(FilterTarget::Kept(run, level));
                             self.draw_backdrops(
+                                &scene.backdrops,
                                 &instance_bindings.backdrops,
                                 &kept,
                                 sampled,
@@ -4110,6 +4167,7 @@ impl WgpuRendererCore {
                         );
 
                         self.draw_backdrops(
+                            &scene.backdrops,
                             &instance_bindings.backdrops,
                             &blurred,
                             soft.is_some(),
@@ -7077,6 +7135,25 @@ fn folded_sigma(
     }
 }
 
+/// Whether every pixel a backdrop draws is the blurred copy alone: it is at full strength, has
+/// square corners and lies on whole pixels.
+fn replaces(backdrop: &Backdrop) -> bool {
+    let Bounds { origin, size } = backdrop.bounds;
+    let corners = backdrop.corner_radii;
+    let square = [
+        corners.top_left,
+        corners.top_right,
+        corners.bottom_right,
+        corners.bottom_left,
+    ]
+    .iter()
+    .all(|radius| radius.0 == 0.);
+    let whole = [origin.x, origin.y, size.width, size.height]
+        .iter()
+        .all(|edge| edge.0.fract() == 0.);
+    backdrop.opacity >= 1. && square && whole
+}
+
 /// The parameters of a layer's composite through `destination_span`, all but the target it
 /// samples.
 fn mask_params(layer: LayerEffect, destination_span: Bounds<ScaledPixels>) -> MaskParams {
@@ -8265,15 +8342,16 @@ mod tests {
             scene.push_filter(layer, layer.center(), frame, filter);
             scene.insert_primitive(solid_quad(311., 221., 60., 50., gpui::red()));
             scene.pop_filter();
-            for (bounds, blur) in [
-                (area(200., 100., 260., 120.), 5.),
-                (area(230., 110., 200., 60.), 15.),
-                (area(20., 300., 90., 70.), 24.),
-                (area(130., 300., 90., 70.), 3.),
+            for (bounds, blur, opacity) in [
+                (area(200., 100., 260., 120.), 5., 1.),
+                (area(230., 110., 200., 60.), 15., 0.9),
+                (area(20., 300., 90., 70.), 24., 1.),
+                (area(20.5, 240., 90., 40.), 24., 1.),
+                (area(130., 300., 90., 70.), 3., 1.),
             ] {
                 scene.insert_primitive(gpui::Backdrop {
                     blur,
-                    opacity: 0.9,
+                    opacity,
                     bounds,
                     content_mask: ContentMask { bounds },
                     saturation: 1.2,
