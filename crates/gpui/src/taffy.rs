@@ -243,6 +243,11 @@ struct CachedNode {
     springing: Duration,
     /// Which authored lengths keep their fractions while `springing` lasts, as `Loose` bits.
     loose: u32,
+    /// Along which axes an animation changed the insets or margins the node is placed by since
+    /// the last frame.
+    slid: Point<bool>,
+    /// Along which axes an animation changed the node's authored size since the last frame.
+    resized: Point<bool>,
 }
 
 /// Where a node's edges were before rounding in one frame, in device pixels from its root.
@@ -262,6 +267,10 @@ struct Placed {
     hold: [Duration; 4],
     /// How far each edge was drawn from where layout put it, in device pixels.
     offset: [f32; 4],
+    /// How far each edge moved since the frame before, in device pixels.
+    step: [f32; 4],
+    /// How much of `step` an animation asked for by the lengths of the node or a box around it.
+    driven: [f32; 4],
 }
 
 struct LayoutCache {
@@ -603,6 +612,10 @@ impl TaffyLayoutEngine {
                     .changed_lengths(style, rem_size, scale_factor, node.loose),
                 false => 0,
             };
+            (node.slid, node.resized) = match motion && continuous {
+                true => (node.style.slides_to(style), node.style.resizes_to(style)),
+                false => Default::default(),
+            };
             let was = node.springing;
             (node.springing, node.loose) = match (continuous && snapping, changed) {
                 (false, _) => (Duration::ZERO, 0),
@@ -643,6 +656,8 @@ impl TaffyLayoutEngine {
                 node.before = None;
                 node.springing = Duration::ZERO;
                 node.loose = 0;
+                node.slid = Point::default();
+                node.resized = Point::default();
                 id
             } else {
                 let id = taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
@@ -654,6 +669,8 @@ impl TaffyLayoutEngine {
                     before: None,
                     springing: Duration::ZERO,
                     loose: 0,
+                    slid: Point::default(),
+                    resized: Point::default(),
                 };
                 cache.nodes.insert(node_key(id), node);
                 id
@@ -1033,7 +1050,7 @@ impl TaffyLayoutEngine {
             x: chosen.x.unwrap_or(parent_shift.x.is_none()),
             y: chosen.y.unwrap_or(parent_shift.y.is_none()),
         };
-        let moved = self.moved(id, outer_origin, absolute_far);
+        let moved = self.moved(id, parent.map(LayoutId::from), outer_origin, absolute_far);
         // An axis that leaves the grid here, rather than inside its parent, finds its own shift.
         // One an animation moves, by itself or inside a parent it carries off the grid, has
         // none to find, since it stands where layout put it until it settles.
@@ -1098,7 +1115,7 @@ impl TaffyLayoutEngine {
             false if moved.edges[edge] == Edge::Settling => edges[edge],
             _ => moved.anchor[edge],
         });
-        self.record(id, edges, anchor, recorded_gliding, moved.hold, offset);
+        self.record(id, edges, anchor, recorded_gliding, offset, &moved);
         let near = Point {
             x: gliding[0].then_some(offset[0]),
             y: gliding[1].then_some(offset[1]),
@@ -1133,11 +1150,20 @@ impl TaffyLayoutEngine {
     }
 
     /// Says how each edge of `id` moved since the last frame, from where it was placed then. A
-    /// node that was not laid out in the last frame rests.
-    fn moved(&mut self, id: LayoutId, near: Point<f32>, far: Point<f32>) -> Moved {
+    /// node that was not laid out in the last frame rests. Its `parent` has to be placed first.
+    fn moved(
+        &mut self,
+        id: LayoutId,
+        parent: Option<LayoutId>,
+        near: Point<f32>,
+        far: Point<f32>,
+    ) -> Moved {
         let frame = self.cache.frame;
         let (motion, landing, elapsed) = (self.motion, self.landing, self.elapsed);
         let now = [near.x, near.y, far.x, far.y];
+        let around = parent
+            .and_then(|parent| self.cache.nodes.get(node_key(parent.0))?.placed)
+            .filter(|placed| placed.frame == frame);
         let Some(node) = self.cache.nodes.get_mut(node_key(id.0)) else {
             return Moved {
                 anchor: now,
@@ -1161,8 +1187,26 @@ impl TaffyLayoutEngine {
             anchor: now,
             ..Moved::default()
         };
+        moved.step = std::array::from_fn(|edge| now[edge] - before.edges[edge]);
+        for (axis, slid, resized) in [
+            (0, node.slid.x, node.resized.x),
+            (1, node.slid.y, node.resized.y),
+        ] {
+            let [near, far] = [axis, axis + 2];
+            [moved.driven[near], moved.driven[far]] = driven_steps(
+                [moved.step[near], moved.step[far]],
+                around.map(|around| {
+                    [near, far].map(|edge| Carry {
+                        step: around.step[edge],
+                        driven: around.driven[edge],
+                    })
+                }),
+                slid,
+                resized,
+            );
+        }
         for edge in 0..4 {
-            let step = now[edge] - before.edges[edge];
+            let step = moved.step[edge];
             let drift = now[edge] - before.anchor[edge];
             let rest_now = round_half_toward_zero(now[edge]) - now[edge];
             let (gliding, hold) = (before.gliding[edge], before.hold[edge]);
@@ -1178,13 +1222,17 @@ impl TaffyLayoutEngine {
                 false => !whole_from_rest && (drift.abs() > MOTION_SLACK || crossed_half),
             };
             // Lengths rounding onto the grid move an edge by a pixel at most, and the edge stays
-            // where it was drawn and settles from there. Another animation moving it on the same
-            // frame loses that step, so what it keeps is bounded and never adds up.
-            let kept = before.offset[edge] - step;
+            // where it was drawn and settles from there. The part of the step an animation set on
+            // this node or a box around it is left out, since a header a scroll moves would lag
+            // behind it otherwise. A step that comes from an animated neighbour cannot be told
+            // apart and is still lost, so what the edge keeps is bounded.
+            let rounded = step - moved.driven[edge];
+            let kept = before.offset[edge] - rounded;
             let lands = landing
                 && (gliding || !whole_from_rest)
-                && (step.abs() > MOTION_SLACK || (gliding && step != 0.))
-                && step.abs() <= 1. + MOTION_SLACK
+                && (rounded.abs() > MOTION_SLACK
+                    || (gliding && step != 0. && moved.driven[edge] == 0.))
+                && rounded.abs() <= 1. + MOTION_SLACK
                 && kept.abs() <= 1.5 + MOTION_SLACK;
             (moved.edges[edge], moved.hold[edge], moved.anchor[edge]) =
                 match (lands, motion && moves) {
@@ -1226,8 +1274,8 @@ impl TaffyLayoutEngine {
         edges: [f32; 4],
         anchor: [f32; 4],
         gliding: [bool; 4],
-        hold: [Duration; 4],
         offset: [f32; 4],
+        moved: &Moved,
     ) {
         let frame = self.cache.frame;
         if let Some(node) = self.cache.nodes.get_mut(node_key(id.0)) {
@@ -1236,8 +1284,10 @@ impl TaffyLayoutEngine {
                 edges,
                 anchor,
                 gliding,
-                hold,
+                hold: moved.hold,
                 offset,
+                step: moved.step,
+                driven: moved.driven,
             });
         }
     }
@@ -1436,6 +1486,71 @@ struct Moved {
     carry: [f32; 4],
     /// Reference edge positions to record for slow-drift accumulation.
     anchor: [f32; 4],
+    /// How far each edge moved since the last frame, in device pixels.
+    step: [f32; 4],
+    /// How much of `step` an animation asked for, rather than lengths rounding onto the grid.
+    driven: [f32; 4],
+}
+
+/// How far an edge of the box around a node moved in one frame, and how much of that an
+/// animation asked for, in device pixels.
+#[derive(Clone, Copy, Default)]
+struct Carry {
+    step: f32,
+    driven: f32,
+}
+
+/// How much of the `steps` a node's near and far edges took along an axis an animation asked for.
+/// `around` is what the same edges of the box around the node did. `slid` says that the node's
+/// own insets or margins changed, and `resized` that its own size did. An edge that kept its
+/// place is never told to have moved.
+fn driven_steps(
+    steps: [f32; 2],
+    around: Option<[Carry; 2]>,
+    slid: bool,
+    resized: bool,
+) -> [f32; 2] {
+    let around = around.unwrap_or_default();
+    // Inside a box that changes size an edge moves with the side it is anchored to, or by a share
+    // of both when it is centered.
+    let grown_around = around[1].step - around[0].step;
+    let carry = |step: f32| match grown_around.abs() > MOTION_SLACK {
+        true => {
+            let share = ((step - around[0].step) / grown_around).clamp(0., 1.);
+            let between = |near: f32, far: f32| near + (far - near) * share;
+            Carry {
+                step: between(around[0].step, around[1].step),
+                driven: between(around[0].driven, around[1].driven),
+            }
+        }
+        false => around[0],
+    };
+    // `wanted` as far as the edge really moved that way.
+    let within = |wanted: f32, moved: f32| match wanted * moved > 0. {
+        true => wanted.abs().min(moved.abs()).copysign(moved),
+        false => 0.,
+    };
+    let carries = steps.map(carry);
+    let own = [steps[0] - carries[0].step, steps[1] - carries[1].step];
+    let grown = match resized {
+        true => steps[1] - steps[0],
+        false => 0.,
+    };
+    let near = carries[0].driven
+        + match slid {
+            true => own[0],
+            false => within(-grown, own[0]),
+        };
+    let far = carries[1].driven
+        + match slid || resized {
+            true => within(near + grown - carries[1].driven, own[1]),
+            false => 0.,
+        };
+    let moved = |edge: usize, driven: f32| match steps[edge].abs() > MOTION_SLACK {
+        true => driven,
+        false => 0.,
+    };
+    [moved(0, near), moved(1, far)]
 }
 
 /// What an edge does this frame.
@@ -1935,6 +2050,28 @@ impl LayoutStyle {
             && edges(&self.padding, &style.padding, definite)
             && size(&self.gap, &style.gap, definite)
             && length(&self.flex_basis) == length(&style.flex_basis)
+    }
+
+    /// Along which axes `style` changes the insets or margins that place the node.
+    fn slides_to(&self, style: &Style) -> Point<bool> {
+        Point {
+            x: self.inset.left != style.inset.left
+                || self.inset.right != style.inset.right
+                || self.margin.left != style.margin.left
+                || self.margin.right != style.margin.right,
+            y: self.inset.top != style.inset.top
+                || self.inset.bottom != style.inset.bottom
+                || self.margin.top != style.margin.top
+                || self.margin.bottom != style.margin.bottom,
+        }
+    }
+
+    /// Along which axes `style` changes the node's authored size.
+    fn resizes_to(&self, style: &Style) -> Point<bool> {
+        Point {
+            x: self.size.width != style.size.width,
+            y: self.size.height != style.size.height,
+        }
     }
 
     /// Which authored lengths, the ones that round to the grid before layout, `style` changes
@@ -3697,6 +3834,169 @@ mod tests {
             max_land.saturating_sub(min_land) <= Duration::from_millis(35),
             "landing times diverged across refresh rates: hold={hold_times:?}, land={land_times:?}"
         );
+    }
+
+    #[test]
+    fn an_edge_an_animation_moves_keeps_its_steps_while_other_lengths_land() {
+        let scale = 1.25;
+        let dt = frame_duration(180);
+        let mut engine = TaffyLayoutEngine::new();
+        let scope = |name: &'static str| PathHash::EMPTY.extend(&ElementId::Name(name.into()));
+        let boxed = |top: f32, width: f32| Style {
+            position: crate::Position::Absolute,
+            inset: Edges {
+                left: px(0.).into(),
+                top: px(top).into(),
+                right: Length::Auto,
+                bottom: Length::Auto,
+            },
+            size: Size {
+                width: px(width).into(),
+                height: px(20.).into(),
+            },
+            ..Style::default()
+        };
+        for frame in 0..90 {
+            engine.set_motion(true, dt);
+            // a scroll easing to its end carries a header, and what stands in it, along
+            let top = 40. - 40. * 0.88f32.powi(frame);
+            let title =
+                engine.request_layout(scope("title"), &boxed(8., 40.), px(16.), scale, true, &[]);
+            let header = engine.request_layout(
+                scope("header"),
+                &boxed(top, 100.),
+                px(16.),
+                scale,
+                true,
+                &[title],
+            );
+            // each of these springs until a frame of its own, so that one lands on every frame
+            // the scroll slows down in
+            let mut children = vec![header];
+            for last in 1..=40 {
+                let width = 30. + 0.13 * frame.min(last) as f32;
+                let style = boxed(200., width);
+                children.push(engine.request_layout(
+                    PathHash::EMPTY.extend(&ElementId::Integer(last as u64)),
+                    &style,
+                    px(16.),
+                    scale,
+                    true,
+                    &[],
+                ));
+            }
+            let root = engine.request_layout(
+                scope("root"),
+                &boxed(0., 400.),
+                px(16.),
+                scale,
+                true,
+                &children,
+            );
+            engine
+                .taffy
+                .compute_layout(
+                    root.0,
+                    taffy::Size {
+                        width: TaffyAvailableSpace::Definite(800.),
+                        height: TaffyAvailableSpace::Definite(600.),
+                    },
+                )
+                .unwrap();
+            for (id, rest) in [(header, 0.), (title, 8.)] {
+                let bounds = engine.layout_bounds(id, scale);
+                for (drawn, laid) in [
+                    (bounds.top(), top + rest),
+                    (bounds.bottom(), top + rest + 20.),
+                ] {
+                    let astray = (drawn.0 - laid) * scale;
+                    assert!(
+                        astray.abs() <= 0.5 + 1e-3,
+                        "frame {frame}: drawn {astray:.3} dp from where the scroll put it"
+                    );
+                }
+            }
+            engine.clear();
+        }
+    }
+
+    #[test]
+    fn an_edge_that_stands_still_is_not_driven() {
+        let none = Carry::default();
+        // (steps, around, slid, resized, driven)
+        let cases = [
+            // a header a scroll moves, and what stands in it
+            ([0.8, 0.8], [none; 2], true, false, [0.8, 0.8]),
+            (
+                [0.8, 0.8],
+                [Carry {
+                    step: 0.8,
+                    driven: 0.8,
+                }; 2],
+                false,
+                false,
+                [0.8, 0.8],
+            ),
+            // a box that grows from its left, from its right and from its middle
+            ([0., 0.25], [none; 2], false, true, [0., 0.25]),
+            ([-0.25, 0.], [none; 2], false, true, [-0.25, 0.]),
+            ([-0.125, 0.125], [none; 2], false, true, [-0.125, 0.125]),
+            // a box held by both insets, one of which moves
+            ([0.25, 0.], [none; 2], true, false, [0.25, 0.]),
+            // a box anchored to the still right side of one that shrinks from its left
+            (
+                [0., 0.],
+                [
+                    Carry {
+                        step: 0.25,
+                        driven: 0.25,
+                    },
+                    none,
+                ],
+                false,
+                false,
+                [0., 0.],
+            ),
+            // a box centered in one that grows both ways, and in one that shrinks from its left
+            (
+                [0., 0.],
+                [
+                    Carry {
+                        step: -0.5,
+                        driven: -0.5,
+                    },
+                    Carry {
+                        step: 0.5,
+                        driven: 0.5,
+                    },
+                ],
+                false,
+                false,
+                [0., 0.],
+            ),
+            (
+                [0.25, 0.25],
+                [
+                    Carry {
+                        step: 0.5,
+                        driven: 0.5,
+                    },
+                    none,
+                ],
+                false,
+                false,
+                [0.25, 0.25],
+            ),
+            // a neighbour's length rounding onto the grid
+            ([0.4, 0.4], [none; 2], false, false, [0., 0.]),
+        ];
+        for (steps, around, slid, resized, expected) in cases {
+            assert_eq!(
+                driven_steps(steps, Some(around), slid, resized),
+                expected,
+                "{steps:?} slid {slid} resized {resized}"
+            );
+        }
     }
 
     #[crate::test]
