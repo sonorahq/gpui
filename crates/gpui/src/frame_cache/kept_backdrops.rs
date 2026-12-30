@@ -1,21 +1,17 @@
 //! Keeps the blur each run of backdrops samples while nothing under it changes, so a frame whose
-//! frosted surfaces stand over still content copies that blur back instead of blurring again.
+//! frosted surfaces stand over still content draws from that blur instead of blurring again.
 
-use anyhow::{Context as _, Result};
-use gpui::frame_cache::{
+use super::{
     backdrops::{BackdropCache, KeyScratch, Plan, write_key},
     push,
     stacks::{Shown, ShownRuns, Stack, texel},
 };
-use gpui::{AtlasTextureId, BlurPasses, Bounds, DrawOrder, PrimitiveBatch, ScaledPixels, Scene};
+use anyhow::{Context as _, Result};
+use gpui::{
+    AtlasTextureId, Backdrop, BlurPasses, Bounds, DrawOrder, PrimitiveBatch, ScaledPixels, Scene,
+};
 use smallvec::{SmallVec, smallvec};
 use std::time::{Duration, Instant};
-use windows::Win32::Graphics::{
-    Direct3D11::{D3D11_BOX, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D},
-    Dxgi::Common::DXGI_FORMAT,
-};
-
-use crate::directx_renderer::create_copy;
 
 /// What the frame being drawn does with one run of backdrops.
 struct Planned {
@@ -33,37 +29,62 @@ struct Planned {
 }
 
 /// The blur one run sampled, cut out of the frame.
-struct Kept {
-    texture: ID3D11Texture2D,
+struct Kept<T> {
+    texture: T,
     size: [u32; 2],
     used: Instant,
 }
 
-/// The kept blurs of a swap chain and what the frame being drawn does with each. Everything here
-/// goes when the swap chain changes size, since the blurs belong to one size of the frame.
-#[derive(Default)]
-pub(crate) struct KeptBackdrops {
+/// A kept blur as a run draws from it.
+pub struct KeptBlur<'a, T> {
+    pub texture: &'a T,
+    /// The blur level the copy was cut out of.
+    pub level: usize,
+    /// The texels of that level the copy holds: left, top, width and height.
+    pub region: [u32; 4],
+    /// The backdrops of the run that show.
+    pub shown: Shown,
+}
+
+/// The kept blurs of a window, each copied into a texture `T`, and what the frame being drawn does
+/// with each run of backdrops. The renderer drops all of it when the frame changes size, since the
+/// blurs belong to one size of the frame.
+pub struct KeptBackdrops<T> {
     cache: BackdropCache,
     /// The copies by the place of their run in the frame.
-    kept: Vec<Option<Kept>>,
+    kept: Vec<Option<Kept<T>>>,
     planned: Vec<Planned>,
     /// The runs the frame blurs together, in the order it draws them.
     stacks: Vec<Stack>,
     /// What showed of each stack last, by its place in the frame.
     shown: Vec<ShownRuns>,
     /// Blurs every run on its own, so tests can compare stacked ones.
-    #[cfg(test)]
-    pub(crate) unstacked: bool,
+    pub unstacked: bool,
     key: Vec<u8>,
     scratch: KeyScratch,
 }
 
-impl KeptBackdrops {
+impl<T> Default for KeptBackdrops<T> {
+    fn default() -> Self {
+        Self {
+            cache: BackdropCache::default(),
+            kept: Vec::new(),
+            planned: Vec::new(),
+            stacks: Vec::new(),
+            shown: Vec::new(),
+            unstacked: false,
+            key: Vec::new(),
+            scratch: KeyScratch::default(),
+        }
+    }
+}
+
+impl<T> KeptBackdrops<T> {
     /// Decides for every run of backdrops whether it blurs what lies under it, blurs it and keeps
     /// the result, or uses the blur an earlier frame kept of the same content. `visible` cuts an
     /// area to the texels it covers of the frame shrunk by a factor and `generation` tells apart textures that had
     /// the same id.
-    pub(crate) fn plan(
+    pub fn plan(
         &mut self,
         scene: &Scene,
         batches: &[PrimitiveBatch],
@@ -189,16 +210,15 @@ impl KeptBackdrops {
 
     /// The stack of backdrops from the batch at `index` on, see [`Stack::at`].
     fn stack_at(&self, scene: &Scene, batches: &[PrimitiveBatch], index: usize) -> Option<Stack> {
-        #[cfg(test)]
-        if self.unstacked {
-            return None;
+        match self.unstacked {
+            true => None,
+            false => Stack::at(scene, batches, index, blurred_area),
         }
-        Stack::at(scene, batches, index, blurred_area)
     }
 
     /// Takes the stack whose bottom run starts at the backdrop `first`, if any of its runs has to
     /// blur. All of them do then, since each starts from the one under it.
-    pub(crate) fn take_stack(&mut self, first: usize) -> Option<Stack> {
+    pub fn take_stack(&mut self, first: usize) -> Option<Stack> {
         let at = self
             .stacks
             .iter()
@@ -212,57 +232,39 @@ impl KeptBackdrops {
         (!settled).then(|| self.stacks.swap_remove(at))
     }
 
-    /// The level the kept blur of the run starting at the backdrop `first` belongs to and the
-    /// backdrops that show over it. `None` when the run has to blur.
-    pub(crate) fn kept(&self, first: usize) -> Option<(usize, Shown)> {
+    /// The blur kept for the run starting at the backdrop `first`, which counts as used at `now`.
+    /// `None` when the run has to blur.
+    pub fn kept(&mut self, first: usize, now: Instant) -> Option<KeptBlur<'_, T>> {
         let run = self.run(first)?;
         let planned = &self.planned[run];
-        let kept = self.kept.get(run).is_some_and(Option::is_some);
-        (kept && matches!(planned.plan, Plan::Reuse))
-            .then(|| (planned.level, planned.shown.clone()))
+        if !matches!(planned.plan, Plan::Reuse) {
+            return None;
+        }
+        let kept = self.kept.get_mut(run)?.as_mut()?;
+        kept.used = now;
+        Some(KeptBlur {
+            texture: &kept.texture,
+            level: planned.level,
+            region: planned.region,
+            shown: planned.shown.clone(),
+        })
     }
 
     /// Whether any run of the frame has to blur what lies under it.
-    pub(crate) fn blurs(&self) -> bool {
+    pub fn blurs(&self) -> bool {
         self.planned
             .iter()
             .any(|planned| !matches!(planned.plan, Plan::Reuse) && planned.region[2] > 0)
     }
 
-    /// Copies the blur kept for the run starting at the backdrop `first` back to its place in
-    /// `blurred`, the target of the level [`Self::kept`] names.
-    pub(crate) fn restore(
+    /// Keeps the blur the run starting at the backdrop `first` samples, if the frame planned to.
+    /// `copy` gets the texels of the run's level to copy, as left, top, width and height, and a
+    /// texture of that size from an earlier frame when there is one, and returns the copy.
+    pub fn record(
         &mut self,
-        context: &ID3D11DeviceContext,
         first: usize,
-        blurred: &ID3D11Texture2D,
         now: Instant,
-    ) {
-        let Some(run) = self.run(first) else {
-            return;
-        };
-        let [left, top, ..] = self.planned[run].region;
-        let Some(Some(kept)) = self.kept.get_mut(run) else {
-            return;
-        };
-        kept.used = now;
-        // SAFETY: Both textures belong to the device of `context` and share a format. The copy
-        // was cut out of the same place of a texture of this size.
-        unsafe {
-            context.CopySubresourceRegion(blurred, 0, left, top, 0, &kept.texture, 0, None);
-        }
-    }
-
-    /// Keeps the part of `blurred`, the target of the level the run samples, that the run starting
-    /// at the backdrop `first` samples, if the frame planned to.
-    pub(crate) fn record(
-        &mut self,
-        device: &ID3D11Device,
-        context: &ID3D11DeviceContext,
-        first: usize,
-        blurred: &ID3D11Texture2D,
-        format: DXGI_FORMAT,
-        now: Instant,
+        copy: impl FnOnce([u32; 4], Option<T>) -> Result<T>,
     ) -> Result<()> {
         let Some(run) = self.run(first) else {
             return Ok(());
@@ -272,47 +274,33 @@ impl KeptBackdrops {
         let Plan::Record { hash, key } = std::mem::replace(&mut planned.plan, Plan::Draw) else {
             return Ok(());
         };
-        let [left, top, width, height] = region;
+        let size = [region[2], region[3]];
         if self.kept.len() <= run {
             self.kept.resize_with(run + 1, || None);
         }
-        let slot = &mut self.kept[run];
-        if slot
-            .as_ref()
-            .is_none_or(|kept| kept.size != [width, height])
-        {
-            *slot = Some(Kept {
-                texture: create_copy(device, width, height, format)?,
-                size: [width, height],
-                used: now,
-            });
-        }
-        let kept = slot.as_mut().context("missing kept backdrop")?;
-        kept.used = now;
-        let part = D3D11_BOX {
-            left,
-            top,
-            front: 0,
-            right: left + width,
-            bottom: top + height,
-            back: 1,
-        };
-        // SAFETY: Both textures belong to the device of `context` and share a format, the region
-        // lies within the level and the copy has its size.
-        unsafe {
-            context.CopySubresourceRegion(&kept.texture, 0, 0, 0, 0, blurred, 0, Some(&part));
-        }
+        let slot = self.kept.get_mut(run).context("missing kept backdrop")?;
+        // The entry goes with the copy it names, so a copy that fails leaves neither behind.
+        self.cache.forget(run);
+        let earlier = slot
+            .take()
+            .filter(|kept| kept.size == size)
+            .map(|kept| kept.texture);
+        *slot = Some(Kept {
+            texture: copy(region, earlier)?,
+            size,
+            used: now,
+        });
         self.cache.insert(run, hash, key, level, region);
         Ok(())
     }
 
     /// Ends a frame, forgetting every blur it did not use.
-    pub(crate) fn finish(&mut self) {
+    pub fn finish(&mut self) {
         self.cache.finish();
     }
 
     /// Frees the copies no frame has used within `rest` of `now`.
-    pub(crate) fn release_idle(&mut self, now: Instant, rest: Duration) {
+    pub fn release_idle(&mut self, now: Instant, rest: Duration) {
         for (run, slot) in self.kept.iter_mut().enumerate() {
             if slot
                 .as_ref()
@@ -332,7 +320,7 @@ impl KeptBackdrops {
 }
 
 /// The area a run of backdrops is drawn in and the widest blur it asks for.
-pub(crate) fn blurred_area(backdrops: &[gpui::Backdrop]) -> Option<(Bounds<ScaledPixels>, f32)> {
+pub fn blurred_area(backdrops: &[Backdrop]) -> Option<(Bounds<ScaledPixels>, f32)> {
     let sigma = backdrops
         .iter()
         .fold(0., |widest: f32, backdrop| widest.max(backdrop.blur));

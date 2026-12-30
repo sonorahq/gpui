@@ -11,6 +11,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::frame_cache::flat::{flat_part, split};
+use gpui::frame_cache::kept_backdrops::{KeptBackdrops, KeptBlur, blurred_area};
+use gpui::frame_cache::kept_layers::{KeptLayer, KeptLayers};
 use gpui::frame_cache::stacks::{Shown, Stack, StackedBlur};
 use gpui::*;
 use gpui_util::ResultExt;
@@ -39,8 +41,6 @@ use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
-use crate::kept_backdrops::{KeptBackdrops, blurred_area};
-use crate::kept_layers::KeptLayers;
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 /// How deeply filtered layers can nest before the innermost ones stop being filtered. Each depth
@@ -130,9 +130,9 @@ struct DirectXResources {
     // Offscreen targets the frame blurs and masks through
     filters: FilterTargets,
     /// The blurs under backdrops kept from the frames before.
-    backdrops: KeptBackdrops,
+    backdrops: KeptBackdrops<ID3D11Texture2D>,
     /// The blurred layers kept from the frames before.
-    layers: KeptLayers,
+    layers: KeptLayers<ID3D11Texture2D>,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
@@ -1350,9 +1350,27 @@ impl D3D11Renderer {
         let target = self.filter_target(FilterTarget::Layer(depth))?;
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_ref().context("resources missing")?;
-        resources
+        let KeptLayer {
+            texture,
+            region: [left, top, ..],
+        } = resources
             .layers
-            .restore(&devices.device_context, group, &target.texture)?;
+            .kept(group)
+            .context("the layer was not planned to be reused")?;
+        // SAFETY: Both textures belong to the device and share a format, and the pixels the copy
+        // stands for were cut to the frame.
+        unsafe {
+            devices.device_context.CopySubresourceRegion(
+                &target.texture,
+                0,
+                left,
+                top,
+                0,
+                texture,
+                0,
+                None,
+            )
+        };
         self.composite_layer(target.source, layer, clip, fade, within)
     }
 
@@ -1362,13 +1380,9 @@ impl D3D11Renderer {
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_mut().context("resources missing")?;
         let result = resources.filters.get(FilterTarget::Layer(depth))?;
-        resources.layers.record(
-            &devices.device,
-            &devices.device_context,
-            group,
-            &result.texture,
-            RENDER_TARGET_FORMAT,
-        )
+        resources.layers.record(group, |region| {
+            copy_part(devices, &result.texture, region, None)
+        })
     }
 
     /// Ends the layer on top of the frame's open ones, which `stack` no longer holds: composites
@@ -1420,19 +1434,33 @@ impl D3D11Renderer {
         &mut self,
         first: usize,
     ) -> Result<Option<(Option<ID3D11ShaderResourceView>, usize, Shown)>> {
-        let resources = self.resources.as_ref().context("resources missing")?;
-        let Some((level, shown)) = resources.backdrops.kept(first) else {
+        let resources = self.resources.as_mut().context("resources missing")?;
+        let Some(KeptBlur {
+            texture,
+            level,
+            region: [left, top, ..],
+            shown,
+        }) = resources.backdrops.kept(first, self.frame_time)
+        else {
             return Ok(None);
         };
+        let kept = texture.clone();
         let blurred = self.filter_target(FilterTarget::Level(level))?;
         let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_mut().context("resources missing")?;
-        resources.backdrops.restore(
-            &devices.device_context,
-            first,
-            &blurred.texture,
-            self.frame_time,
-        );
+        // SAFETY: Both textures belong to the device and share a format. The copy was cut out of
+        // the same place of a texture of this size.
+        unsafe {
+            devices.device_context.CopySubresourceRegion(
+                &blurred.texture,
+                0,
+                left,
+                top,
+                0,
+                &kept,
+                0,
+                None,
+            )
+        };
         Ok(Some((blurred.source, level, shown)))
     }
 
@@ -1442,14 +1470,11 @@ impl D3D11Renderer {
         let blurred = self.filter_target(FilterTarget::Level(level))?;
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_mut().context("resources missing")?;
-        resources.backdrops.record(
-            &devices.device,
-            &devices.device_context,
-            first,
-            &blurred.texture,
-            RENDER_TARGET_FORMAT,
-            self.frame_time,
-        )
+        resources
+            .backdrops
+            .record(first, self.frame_time, |region, earlier| {
+                copy_part(devices, &blurred.texture, region, earlier)
+            })
     }
 
     /// Points the pipeline back at what the frame is drawn into, offscreen or not.
@@ -3635,9 +3660,38 @@ fn create_render_texture(device: &ID3D11Device, width: u32, height: u32) -> Resu
     })
 }
 
-#[inline]
+/// Copies the pixels `region` of an offscreen target, given as left, top, width and height, into
+/// `onto`, which has that size, or into a texture of its own.
+fn copy_part(
+    devices: &DirectXRendererDevices,
+    from: &ID3D11Texture2D,
+    [left, top, width, height]: [u32; 4],
+    onto: Option<ID3D11Texture2D>,
+) -> Result<ID3D11Texture2D> {
+    let copy = match onto {
+        Some(copy) => copy,
+        None => create_copy(&devices.device, width, height, RENDER_TARGET_FORMAT)?,
+    };
+    let part = D3D11_BOX {
+        left,
+        top,
+        front: 0,
+        right: left + width,
+        bottom: top + height,
+        back: 1,
+    };
+    // SAFETY: Both textures belong to the device and share a format, the region lies within the
+    // target and the copy has its size.
+    unsafe {
+        devices
+            .device_context
+            .CopySubresourceRegion(&copy, 0, 0, 0, 0, from, 0, Some(&part))
+    };
+    Ok(copy)
+}
+
 /// Makes a texture that only holds a copy of `width` by `height` pixels of an offscreen target.
-pub(crate) fn create_copy(
+fn create_copy(
     device: &ID3D11Device,
     width: u32,
     height: u32,
