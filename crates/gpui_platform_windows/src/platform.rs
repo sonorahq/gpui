@@ -1078,37 +1078,13 @@ impl Platform for WindowsPlatform {
     }
 
     fn read_credentials(&self, key: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
-        let target_name = credential_target_name(key);
+        let key = key.to_string();
         let executor = self.foreground_executor.background_executor();
         executor.spawn(async move {
-            let target_name = target_name?;
-            let mut credentials: *mut CREDENTIALW = std::ptr::null_mut();
-            let result = unsafe {
-                CredReadW(
-                    PCWSTR::from_raw(target_name.as_ptr()),
-                    CRED_TYPE_GENERIC,
-                    None,
-                    &mut credentials,
-                )
-            };
-
-            if let Err(err) = result {
-                // ERROR_NOT_FOUND means the credential doesn't exist.
-                // Return Ok(None) to match macOS and Linux behavior.
-                if err.code() == ERROR_NOT_FOUND.to_hresult() {
-                    return Ok(None);
-                }
-                return Err(err.into());
+            match read_credential(&key)? {
+                Some(credential) => Ok(Some(credential)),
+                None => read_credential(&format!("{OLD_CREDENTIAL_PREFIX}{key}")),
             }
-
-            if credentials.is_null() {
-                return Ok(None);
-            }
-
-            // SAFETY: `CredReadW` succeeded, so this points to a valid `CREDENTIALW` until `CredFree` below.
-            let result = unsafe { username_and_password(&*credentials) };
-            unsafe { CredFree(credentials as *const _ as _) };
-            result.map(Some)
         })
     }
 
@@ -1775,6 +1751,9 @@ fn is_window_station_visible() -> bool {
 }
 
 const PLATFORM_WINDOW_CLASS_NAME: PCWSTR = w!("GPUI::PlatformWindow");
+/// What target names started with until December 2026. It is only read, so that credentials stored
+/// by older builds are still found.
+const OLD_CREDENTIAL_PREFIX: &str = "zed:url=";
 
 fn register_platform_window_class() {
     let wc = WNDCLASSW {
@@ -1843,6 +1822,38 @@ fn credential_target_name(key: &str) -> Result<Vec<u16>> {
         "credential key contains a NUL character"
     );
     Ok(key.encode_utf16().chain(Some(0)).collect())
+}
+
+/// Reads the credential stored under exactly this key, or `None` when there is none.
+fn read_credential(key: &str) -> Result<Option<(String, Vec<u8>)>> {
+    let target_name = credential_target_name(key)?;
+    let mut credentials: *mut CREDENTIALW = std::ptr::null_mut();
+    let result = unsafe {
+        CredReadW(
+            PCWSTR::from_raw(target_name.as_ptr()),
+            CRED_TYPE_GENERIC,
+            None,
+            &mut credentials,
+        )
+    };
+
+    if let Err(err) = result {
+        // ERROR_NOT_FOUND means the credential doesn't exist.
+        // Return Ok(None) to match macOS and Linux behavior.
+        if err.code() == ERROR_NOT_FOUND.to_hresult() {
+            return Ok(None);
+        }
+        return Err(err.into());
+    }
+
+    if credentials.is_null() {
+        return Ok(None);
+    }
+
+    // SAFETY: `CredReadW` succeeded, so this points to a valid `CREDENTIALW` until `CredFree` below.
+    let result = unsafe { username_and_password(&*credentials) };
+    unsafe { CredFree(credentials as *const _ as _) };
+    result.map(Some)
 }
 
 /// Copies the username and secret out of a credential returned by `CredReadW`.
@@ -2264,6 +2275,28 @@ mod tests {
 
         let found_focus = outcome.take().context("launch task did not run")??;
         assert!(found_focus, "the screen reader found no focused element");
+        Ok(())
+    }
+
+    #[test]
+    fn credentials_under_the_old_name_are_read_until_the_new_name_holds_some() -> anyhow::Result<()>
+    {
+        use futures::executor::block_on;
+        use gpui::Platform as _;
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let key = format!("gpui-test-{}-renamed", std::process::id());
+        let old_key = format!("{}{key}", super::OLD_CREDENTIAL_PREFIX);
+        block_on(platform.write_credentials(&old_key, "alice", b"old"))?;
+        let from_old = block_on(platform.read_credentials(&key));
+        block_on(platform.write_credentials(&key, "alice", b"new"))?;
+        let from_new = block_on(platform.read_credentials(&key));
+        block_on(platform.delete_credentials(&old_key))?;
+        block_on(platform.delete_credentials(&key))?;
+
+        assert_eq!(from_old?, Some(("alice".to_string(), b"old".to_vec())));
+        assert_eq!(from_new?, Some(("alice".to_string(), b"new".to_vec())));
+        assert_eq!(block_on(platform.read_credentials(&key))?, None);
         Ok(())
     }
 

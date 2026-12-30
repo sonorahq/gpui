@@ -47,6 +47,9 @@ pub(crate) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
 const CREDENTIAL_KEY_ATTRIBUTE: &str = "credential-key";
+/// The attribute that held the key until December 2026. It is only read, so that credentials stored
+/// by older builds are still found.
+const OLD_CREDENTIAL_KEY_ATTRIBUTE: &str = "url";
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 const FILE_PICKER_PORTAL_MISSING: &str =
@@ -1080,9 +1083,14 @@ impl Platform for LinuxPlatform {
             let keyring = oo7::Keyring::new().await?;
             keyring.unlock().await?;
 
-            let items = keyring
+            let mut items = keyring
                 .search_items(&[(CREDENTIAL_KEY_ATTRIBUTE, &key)])
                 .await?;
+            if items.is_empty() {
+                items = keyring
+                    .search_items(&[(OLD_CREDENTIAL_KEY_ATTRIBUTE, &key)])
+                    .await?;
+            }
             let Some(item) = items.first() else {
                 return Ok(None);
             };
