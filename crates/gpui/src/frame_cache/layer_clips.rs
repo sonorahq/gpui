@@ -2,7 +2,7 @@
 //! covers the window but holds a few lines of text is drawn, blurred and composited only around
 //! those lines. Whatever lies outside is transparent, so leaving it out changes no pixel.
 
-use crate::layer_cache::Innermost;
+use super::Innermost;
 use gpui::{
     Backdrop, BlurPasses, Bounds, DrawOrder, LayerEffect, MonochromeSprite, PaintedPath,
     PolychromeSprite, Quad, ScaledPixels, Scene, ShaderQuad, Shadow, SubpixelSprite,
@@ -11,7 +11,7 @@ use gpui::{
 
 /// Fills `clips` with the part of the frame each of the scene's layers lands in, by its index: its
 /// [`LayerEffect::destination_clip`] cut down to what its contents and its blur reach.
-pub(crate) fn find(scene: &Scene, clips: &mut Vec<Bounds<ScaledPixels>>) {
+pub fn find(scene: &Scene, clips: &mut Vec<Bounds<ScaledPixels>>) {
     clips.clear();
     let (Some(first), Some(end)) = (
         scene.effects.first().map(|layer| layer.start),
