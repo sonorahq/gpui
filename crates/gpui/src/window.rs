@@ -94,6 +94,7 @@ mod pacing;
 mod pointer;
 mod prompts;
 mod replay;
+mod root;
 mod scrolled;
 mod snapping;
 mod style;
@@ -113,6 +114,7 @@ use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlas
 pub use native_view::NativeView;
 use native_view::NativeViewState;
 pub(crate) use replay::{CachedViewOptions, Stand};
+use root::RootReplay;
 #[cfg(debug_assertions)]
 pub use style::DebugBelow;
 use tab_stop::TabStopMap;
@@ -1329,6 +1331,7 @@ pub struct Window {
     layout_engine: Option<TaffyLayoutEngine>,
     prepaint_layout_id: Option<LayoutId>,
     pub(crate) root: Option<AnyView>,
+    root_replay: RootReplay,
     pub(crate) element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
     rendered_entity_stack: Vec<EntityId>,
@@ -2553,6 +2556,7 @@ impl Window {
             layout_engine: Some(TaffyLayoutEngine::new()),
             prepaint_layout_id: None,
             root: None,
+            root_replay: RootReplay::default(),
             element_id_stack: ElementIdStack::default(),
             text_style_stack: Vec::new(),
             rendered_entity_stack: Vec::new(),
@@ -4291,6 +4295,11 @@ impl Window {
 
     fn invalidate_entities(&mut self) {
         let mut views = self.invalidator.take_views();
+        let tree = &self.rendered_frame.dispatch_tree;
+        if self.root_replay.has_to_render(&views, tree, &self.islands) {
+            self.dirty_views
+                .extend(self.root.as_ref().map(|root| root.entity_id()));
+        }
         self.asked_views.clear();
         self.asked_views.extend(
             views
@@ -4415,7 +4424,7 @@ impl Window {
         #[cfg(feature = "profiler")]
         let request_layout_start = self.window_profiler.now();
         let frame_stats_render = crate::frame_stats::start();
-        let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
+        let mut root_element = self.root_element();
         let root_layout_id = root_element.request_layout(self, cx);
         crate::frame_stats::record(crate::frame_stats::Phase::Render, frame_stats_render);
         let frame_stats_prepaint = crate::frame_stats::start();

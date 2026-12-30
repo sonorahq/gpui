@@ -2,7 +2,7 @@
 //! part of a frame draws, and the caches of blurred layers and of the blurs under backdrops. Nothing here draws or knows
 //! a graphics API.
 
-use gpui::{Bounds, DrawOrder, LayerEffect, ScaledPixels, Scene, point};
+use gpui::{Bounds, DrawOrder, LayerEffect, ScaledPixels, Scene, TransformationMatrix, point};
 use smallvec::SmallVec;
 
 pub mod backdrops;
@@ -45,6 +45,27 @@ impl Innermost {
         }
         self.open.last().copied()
     }
+
+    /// The first order past the one asked about last that another layer may hold.
+    pub fn until(&self, scene: &Scene) -> DrawOrder {
+        let opens = scene
+            .effects
+            .get(self.next)
+            .map_or(DrawOrder::MAX, |layer| layer.start);
+        let closes = self
+            .open
+            .last()
+            .map_or(DrawOrder::MAX, |open| scene.effects[*open].end);
+        opens.min(closes)
+    }
+}
+
+/// Whether a sprite's matrix leaves it where its bounds say.
+#[inline]
+pub fn unit(matrix: &TransformationMatrix) -> bool {
+    let [[a, b], [c, d]] = matrix.rotation_scale;
+    let [x, y] = matrix.translation;
+    a == 1. && b == 0. && c == 0. && d == 1. && x == 0. && y == 0.
 }
 
 /// Appends a value of the scene's plain data to a key as its bytes.
