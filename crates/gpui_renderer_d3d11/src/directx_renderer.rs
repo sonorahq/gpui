@@ -51,10 +51,12 @@ const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 #[derive(Clone, Copy)]
 enum RenderTargetKind {
     /// A swap chain presented to a window, through DirectComposition unless
-    /// `disable_direct_composition` is set.
+    /// `disable_direct_composition` is set. An `opaque` one ignores alpha, which lets Windows show
+    /// it on the screen without composing it with the windows below first.
     Window {
         hwnd: HWND,
         disable_direct_composition: bool,
+        opaque: bool,
     },
     /// A texture that is read back or discarded, never presented.
     #[cfg(any(test, feature = "headless-renderer"))]
@@ -448,6 +450,7 @@ impl D3D11Renderer {
             RenderTargetKind::Window {
                 hwnd,
                 disable_direct_composition,
+                opaque: true,
             },
             directx_devices,
             font_rendering_params,
@@ -1289,10 +1292,56 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        let replaced =
+            self.match_opacity(background_appearance == WindowBackgroundAppearance::Opaque)?;
         self.render(scene, clear_color(background_appearance))?;
         let presented = self.present();
+        // The window keeps showing the old swap chain until the new one holds a frame.
+        if replaced
+            && let Some(composition) = &self.direct_composition
+            && let Some(swap_chain) = self
+                .resources
+                .as_ref()
+                .and_then(|resources| resources.swap_chain.as_ref())
+        {
+            composition.set_swap_chain(swap_chain)?;
+        }
         self.release_targets_idle_at(self.frame_time);
         presented
+    }
+
+    /// Replaces the swap chain when the window starts or stops being see-through, since a swap
+    /// chain keeps its alpha mode for life. Returns whether it did, and then the new one still has
+    /// to be handed to DirectComposition.
+    fn match_opacity(&mut self, opaque: bool) -> Result<bool> {
+        let RenderTargetKind::Window {
+            hwnd,
+            disable_direct_composition: false,
+            opaque: was_opaque,
+        } = self.target
+        else {
+            return Ok(false);
+        };
+        if was_opaque == opaque {
+            return Ok(false);
+        }
+        let target = RenderTargetKind::Window {
+            hwnd,
+            disable_direct_composition: false,
+            opaque,
+        };
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = DirectXResources::new(devices, self.width, self.height, target)
+            .context("Replacing the swap chain")?;
+        unsafe {
+            devices.device_context.OMSetRenderTargets(
+                Some(slice::from_ref(&resources.render_target_view)),
+                resources.depth_stencil_view.as_ref(),
+            );
+        }
+        self.resources = Some(resources);
+        self.target = target;
+        Ok(true)
     }
 
     /// Clear the render target to `clear_color` and encode every
@@ -1516,6 +1565,12 @@ impl D3D11Renderer {
     /// checks this itself, so a caller only needs it for a window that has stopped drawing.
     pub fn release_idle_targets(&mut self) {
         self.release_targets_idle_at(Instant::now());
+        // Direct3D puts off destroying a texture until the next flush, and a window that has stopped
+        // drawing sends no other.
+        if let Some(devices) = &self.devices {
+            // SAFETY: The context is used on this thread only.
+            unsafe { devices.device_context.Flush() };
+        }
     }
 
     /// Drops every offscreen target that no frame has drawn through within `IDLE_RELEASE` of
@@ -2047,6 +2102,7 @@ impl DirectXResources {
             RenderTargetKind::Window {
                 hwnd,
                 disable_direct_composition: true,
+                ..
             } => Some(create_swap_chain(
                 &devices.dxgi_factory,
                 &devices.device,
@@ -2056,12 +2112,14 @@ impl DirectXResources {
             )?),
             RenderTargetKind::Window {
                 disable_direct_composition: false,
+                opaque,
                 ..
             } => Some(create_swap_chain_for_composition(
                 &devices.dxgi_factory,
                 &devices.device,
                 width,
                 height,
+                opaque,
             )?),
             #[cfg(any(test, feature = "headless-renderer"))]
             RenderTargetKind::Offscreen => None,
@@ -2803,6 +2861,7 @@ fn create_direct_composition(
     let RenderTargetKind::Window {
         hwnd,
         disable_direct_composition: false,
+        ..
     } = target
     else {
         return Ok(None);
@@ -2841,6 +2900,7 @@ fn create_swap_chain_for_composition(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    opaque: bool,
 ) -> Result<IDXGISwapChain1> {
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
@@ -2856,7 +2916,10 @@ fn create_swap_chain_for_composition(
         // Composition SwapChains only support the DXGI_SCALING_STRETCH Scaling.
         Scaling: DXGI_SCALING_STRETCH,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+        AlphaMode: match opaque {
+            true => DXGI_ALPHA_MODE_IGNORE,
+            false => DXGI_ALPHA_MODE_PREMULTIPLIED,
+        },
         Flags: 0,
     };
     Ok(unsafe { dxgi_factory.CreateSwapChainForComposition(device, &desc, None)? })
