@@ -876,6 +876,11 @@ impl WgpuResources {
                 scratch.texture.destroy();
             }
         }
+        self.drop_kept();
+    }
+
+    /// Forgets every kept blur and layer, for when what they hold is gone or never came to be.
+    fn drop_kept(&mut self) {
         self.layer_cache.clear();
         self.backdrop_cache.clear();
     }
@@ -918,6 +923,9 @@ struct WgpuRendererCore {
     uses_texture_instance_data: bool,
     /// When the frame being recorded started, which stamps every offscreen target it touches.
     frame_time: Instant,
+    /// Has the next frame fail once it is recorded and before it is sent to the GPU.
+    #[cfg(test)]
+    fail_frame: bool,
     /// The size of the target the frame being recorded draws into. Offscreen targets match it,
     /// so they are dropped whenever it changes.
     frame_size: (u32, u32),
@@ -3013,8 +3021,7 @@ impl WgpuRenderer {
         if let Some(core) = self.core_mut() {
             // Kept layers hold text drawn for the old layout.
             if core.is_bgr != is_bgr {
-                core.resources.layer_cache.clear();
-                core.resources.backdrop_cache.clear();
+                core.resources.drop_kept();
             }
             core.is_bgr = is_bgr;
         }
@@ -3240,6 +3247,8 @@ impl WgpuRenderer {
                 .observe_error(&mut self.observed_error_generation)
         }) {
             self.failed_frame_count += 1;
+            // The GPU may have thrown the whole frame away, and with it what the frame kept.
+            core.resources.drop_kept();
             log::error!(
                 "GPU error during frame (failure {} of 10): {error}",
                 self.failed_frame_count
@@ -3418,6 +3427,8 @@ impl WgpuRendererCore {
             instance_data_window: Instant::now(),
             uses_texture_instance_data,
             frame_time: Instant::now(),
+            #[cfg(test)]
+            fail_frame: false,
             frame_size: (0, 0),
             rendering_params,
             is_bgr: false,
@@ -3478,8 +3489,7 @@ impl WgpuRendererCore {
             self.uses_texture_instance_data,
         );
         // Kept layers and backdrops were drawn and blended by the old pipelines.
-        self.resources.layer_cache.clear();
-        self.resources.backdrop_cache.clear();
+        self.resources.drop_kept();
     }
 
     fn resources_mut(&mut self) -> &mut WgpuResources {
@@ -3538,6 +3548,8 @@ impl WgpuRendererCore {
             queries,
         )
         .inspect_err(|_| {
+            // The frame is never sent to the GPU, so what it meant to keep holds nothing.
+            self.resources.drop_kept();
             // Queue writes are staged before encoding; flush them even if the frame fails.
             self.upload_staged();
             self.resources.queue.submit(std::iter::empty());
@@ -4248,6 +4260,8 @@ impl WgpuRendererCore {
             );
         }
 
+        #[cfg(test)]
+        anyhow::ensure!(!std::mem::take(&mut self.fail_frame), "failed for a test");
         self.upload_staged();
         self.resources.globals.upload(&self.resources.queue);
         self.resources().queue.submit(encoder.finish());
@@ -6362,8 +6376,7 @@ impl WgpuRenderer {
         };
         let resources = &mut core.resources;
         resources.release_targets_idle_at(Instant::now());
-        resources.layer_cache.clear();
-        resources.backdrop_cache.clear();
+        resources.drop_kept();
         // A dropped texture is only freed when the device is next maintained, which a frame
         // does on submit. With no frame coming, the device is polled here instead, which also
         // frees whatever the last frame released.
@@ -8315,6 +8328,22 @@ mod tests {
             brightest <= 2,
             "the black image's edge picked up {brightest}/255 from its neighbour"
         );
+        Ok(())
+    }
+
+    /// A frame that fails is never sent to the GPU, so the next one draws from nothing it meant
+    /// to keep.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_frame_keeps_no_blur() -> anyhow::Result<()> {
+        let size = device_size(240, 200);
+        let mut renderer =
+            WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, false)?;
+        let page = frosted(point(200., 8.), 48., false);
+        let first = renderer.render_scene_to_image(&page, size)?;
+        renderer.core.fail_frame = true;
+        assert!(renderer.render_scene_to_image(&page, size).is_err());
+        assert!(renderer.render_scene_to_image(&page, size)? == first);
         Ok(())
     }
 
