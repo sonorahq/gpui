@@ -8,11 +8,7 @@ use super::{
     frame_records::{FrameRecordId, FrameRecords},
     *,
 };
-use crate::{
-    Primitive,
-    scene::{run::Run, shift::Shift},
-};
-use std::cell::OnceCell;
+use crate::{Primitive, scene::shift::Shift};
 
 /// Where a record inside a movable view stands.
 pub(super) struct Placed {
@@ -25,36 +21,49 @@ pub(super) struct Placed {
     clip: ContentMask<Pixels>,
     shift: Shift,
     carried: Option<Carried>,
-    /// The drawing order inside the record, worked out the first time it is painted moved, or
-    /// `None` when it has to be painted piece by piece.
-    run: OnceCell<Option<Run>>,
 }
 
 /// What a move has to know of what a record drew, worked out by the first move.
-#[derive(Clone, Copy)]
 struct Carried {
     /// Whether the record holds something no move can carry. What the platform draws or types
     /// into, and what floats outside the view, is placed as it is recorded.
     fixed: bool,
-    /// How far right and down, in device pixels where the record was drawn, it holds something
-    /// that is drawn on past an edge of the window it reaches.
+    /// How far right and down, in device pixels where the record was drawn, it holds a filtered
+    /// layer, which is drawn on past an edge of the window it reaches.
     reach: [f32; 2],
+    /// Where along each axis the solid quads in it end, which are drawn on past an edge of the
+    /// window only while they end at it. See [`Window::strips_past_edges`].
+    ends: SmallVec<[(usize, f32); 2]>,
 }
 
 impl Carried {
-    /// Notes something solid drawn at `bounds`, which goes on past an edge it ends at when it is
+    /// Notes a filtered layer drawn at `bounds`, which goes on past any edge it reaches when it is
     /// at least as large as the overscan there.
-    fn note(&mut self, bounds: Bounds<ScaledPixels>, overscan: [f32; 2]) {
-        let ends = [
-            (bounds.right(), bounds.size.width),
-            (bounds.bottom(), bounds.size.height),
-        ];
-        for (axis, (end, size)) in ends.into_iter().enumerate() {
-            if size.0 >= overscan[axis] {
-                self.reach[axis] = self.reach[axis].max(end.0);
+    fn note_layer(&mut self, bounds: Bounds<ScaledPixels>, overscan: [f32; 2]) {
+        for (axis, end, size) in ends(bounds) {
+            if size >= overscan[axis] {
+                self.reach[axis] = self.reach[axis].max(end);
             }
         }
     }
+
+    /// Notes a solid quad drawn at `bounds`, which goes on past an edge it ends at when it is at
+    /// least as large as the overscan there.
+    fn note_quad(&mut self, bounds: Bounds<ScaledPixels>, overscan: [f32; 2]) {
+        for (axis, end, size) in ends(bounds) {
+            if size >= overscan[axis] && !self.ends.contains(&(axis, end)) {
+                self.ends.push((axis, end));
+            }
+        }
+    }
+}
+
+/// Where `bounds` ends along each axis and how large it is there, by the index of the axis.
+fn ends(bounds: Bounds<ScaledPixels>) -> [(usize, f32, f32); 2] {
+    [
+        (0, bounds.right().0, bounds.size.width.0),
+        (1, bounds.bottom().0, bounds.size.height.0),
+    ]
 }
 
 /// The right and bottom edges of the window, and how far the frame is drawn past them.
@@ -72,13 +81,16 @@ impl WindowEdges {
         from: Point<ScaledPixels>,
         to: Point<ScaledPixels>,
     ) -> bool {
-        [(from.x.0, to.x.0), (from.y.0, to.y.0)]
-            .into_iter()
-            .enumerate()
-            .all(|(axis, (from, to))| {
-                from == to
-                    || self.overscan[axis] == 0.
-                    || carried.reach[axis] + from.max(to) < self.ends[axis] - 0.5
+        let moves = [(from.x.0, to.x.0), (from.y.0, to.y.0)];
+        let still = |axis: usize| moves[axis].0 == moves[axis].1 || self.overscan[axis] == 0.;
+        let layers = moves.into_iter().enumerate().all(|(axis, (from, to))| {
+            still(axis) || carried.reach[axis] + from.max(to) < self.ends[axis] - 0.5
+        });
+        layers
+            && carried.ends.iter().all(|&(axis, end)| {
+                let (from, to) = moves[axis];
+                let at_edge = |moved: f32| (end + moved - self.ends[axis]).abs() <= 0.5;
+                still(axis) || !(at_edge(from) || at_edge(to))
             })
     }
 }
@@ -114,20 +126,25 @@ impl FrameRecords {
         let mut records = SmallVec::<[FrameRecordId; 8]>::new();
         self.subtree(id, &mut |id| records.push(id));
         records.into_iter().all(|id| {
-            let carried = match self.placed.get(id).and_then(|placed| placed.carried) {
-                Some(carried) => carried,
-                None => {
-                    let carried = self.carried(id, edges.overscan);
-                    if let Some(placed) = self.placed.get_mut(id) {
-                        placed.carried = Some(carried);
-                    }
-                    carried
-                }
-            };
             let from = self
                 .shift(id)
                 .map_or(Point::default(), |shift| shift.device);
-            !carried.fixed && edges.look_alike(&carried, from, from + offset)
+            let movable = |carried: &Carried| {
+                !carried.fixed && edges.look_alike(carried, from, from + offset)
+            };
+            if let Some(carried) = self
+                .placed
+                .get(id)
+                .and_then(|placed| placed.carried.as_ref())
+            {
+                return movable(carried);
+            }
+            let carried = self.carried(id, edges.overscan);
+            let movable = movable(&carried);
+            if let Some(placed) = self.placed.get_mut(id) {
+                placed.carried = Some(carried);
+            }
+            movable
         })
     }
 
@@ -138,6 +155,7 @@ impl FrameRecords {
                 || self.input_handlers.contains_key(id)
                 || self.native_view_hitboxes.contains_key(id),
             reach: [f32::MIN; 2],
+            ends: SmallVec::new(),
         };
         let Some(record) = self.records.get(id) else {
             return Carried {
@@ -152,11 +170,11 @@ impl FrameRecords {
                     if let Primitive::Quad(quad) = primitive
                         && quad.background.as_solid().is_some()
                     {
-                        carried.note(quad.bounds, overscan);
+                        carried.note_quad(quad.bounds, overscan);
                     }
                 }
                 PaintOperation::StartFilter(filter) => {
-                    carried.note(filter.source_bounds, overscan);
+                    carried.note_layer(filter.source_bounds, overscan);
                 }
                 _ => {}
             }
@@ -254,19 +272,6 @@ impl FrameRecords {
     /// The shift a record inside a movable view is painted into the scene with.
     pub(super) fn shift(&self, id: FrameRecordId) -> Option<&Shift> {
         self.placed.get(id).map(|placed| &placed.shift)
-    }
-
-    /// The [`Run`] of a record that stands somewhere other than where it painted `operations`.
-    pub(super) fn moved_run<C>(
-        &self,
-        id: FrameRecordId,
-        operations: &[PaintOperation<C>],
-    ) -> Option<&Run> {
-        let placed = self.placed.get(id)?;
-        if placed.shift.device == Point::default() {
-            return None;
-        }
-        placed.run.get_or_init(|| Run::of(operations)).as_ref()
     }
 
     pub(super) fn is_moved(&self, id: FrameRecordId) -> bool {
@@ -388,7 +393,6 @@ impl Window {
                 clip,
                 shift,
                 carried: None,
-                run: OnceCell::new(),
             },
         );
     }
