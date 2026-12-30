@@ -2107,7 +2107,7 @@ mod tests {
                 len: text.len(),
                 font_id: primary,
             };
-            let line = text_system.layout_line(text, px(16.), &[run]);
+            let line = text_system.layout_line(text, gpui::px(16.), &[run]);
             let state = text_system.0.read();
             loaded.push(state.loaded_fonts.len());
             families.push(
