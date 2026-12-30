@@ -1,0 +1,23 @@
+name: tests
+
+# Runs the tests of gpui and of its Linux renderer and platform, on Mesa's software Vulkan driver.
+# The Metal and Direct3D renderers are tested by shaders.yml.
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            mesa-vulkan-drivers
+      - run: cargo test --lib --package gpui
+      - run: cargo test --lib --package gpui_platform_linux
+      # Every test makes a Vulkan device of its own, which crashes Mesa when many do it at once.
+      - run: cargo test --lib --package gpui_renderer_wgpu --features font-kit,test-support -- --test-threads=1
