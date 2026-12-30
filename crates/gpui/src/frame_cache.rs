@@ -1,7 +1,8 @@
-//! What the renderers share to keep what they filtered between frames. [`LayerWalk`] works out which
-//! layers a frame opens and closes, [`KeptLayers`] and [`KeptBackdrops`] which of their results an
-//! earlier frame left to draw from. Nothing here draws or knows a graphics API: a renderer answers
-//! for its own through [`Backend`] and makes the copies.
+//! What the renderers share to draw less. [`LayerWalk`] works out which layers a frame opens and
+//! closes, and [`KeptLayers`] and [`KeptBackdrops`] which of their results an earlier frame left to
+//! draw from. [`flat_part`] and [`find_covered_quads`] find the pixels that need less shading or
+//! none. Nothing here draws or knows a graphics API: a renderer answers for its own through
+//! [`Backend`] and makes the copies.
 
 use crate::{
     AtlasTextureId, BlurPasses, Bounds, DrawOrder, LayerEffect, ScaledPixels, Scene, Size, size,
@@ -9,6 +10,8 @@ use crate::{
 use smallvec::SmallVec;
 
 mod backdrop_key;
+mod flat;
+mod hidden;
 mod items;
 mod kept_backdrops;
 mod kept_layers;
@@ -16,6 +19,8 @@ mod keys;
 mod layer_clips;
 mod layer_walk;
 
+pub use flat::flat_part;
+pub use hidden::{CoveredQuad, find_covered_quads};
 pub(crate) use items::ListVisitor;
 pub use kept_backdrops::{BackdropRecord, KeptBackdrops, KeptBlur, RunTurn, blurred_area};
 pub use kept_layers::{KeptLayer, KeptLayers, LayerRecord};
@@ -83,6 +88,17 @@ impl Texels {
         }
     }
 
+    /// The texels from the corner `start` up to the corner `end`, none when they cross.
+    pub fn between(start: [u32; 2], end: [u32; 2]) -> Self {
+        let [left, top] = start;
+        Self {
+            left,
+            top,
+            width: end[0].saturating_sub(left),
+            height: end[1].saturating_sub(top),
+        }
+    }
+
     /// The texels `area` touches of a frame of `frame` pixels halved `level` times. A level rounds
     /// its size up, so its last texel can hang past the frame's edge.
     pub fn covering(area: Bounds<ScaledPixels>, frame: (u32, u32), level: usize) -> Self {
@@ -125,6 +141,35 @@ impl Texels {
             && other.left < self.right()
             && self.top < other.bottom()
             && other.top < self.bottom()
+    }
+
+    /// The texels both hold.
+    pub fn intersect(self, other: Self) -> Self {
+        Self::between(
+            [self.left.max(other.left), self.top.max(other.top)],
+            [
+                self.right().min(other.right()),
+                self.bottom().min(other.bottom()),
+            ],
+        )
+    }
+
+    /// What this rectangle holds beside `inner`: the strip above it, below it, to its left and to
+    /// its right, some of which can be empty.
+    pub fn around(self, inner: Self) -> [Self; 4] {
+        let inner = self.intersect(inner);
+        if inner.is_empty() {
+            let none = Self::default();
+            return [self, none, none, none];
+        }
+        let (left, top) = (self.left, self.top);
+        let (right, bottom) = (self.right(), self.bottom());
+        [
+            Self::between([left, top], [right, inner.top]),
+            Self::between([left, inner.bottom()], [right, bottom]),
+            Self::between([left, inner.top], [inner.left, inner.bottom()]),
+            Self::between([inner.right(), inner.top], [right, inner.bottom()]),
+        ]
     }
 
     /// The smallest rectangle that holds both.
