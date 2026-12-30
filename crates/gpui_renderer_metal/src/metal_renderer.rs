@@ -4074,6 +4074,10 @@ mod tests {
 mod render_fixture;
 
 #[cfg(test)]
+#[path = "filter_tests.rs"]
+mod filter_tests;
+
+#[cfg(test)]
 #[test]
 fn render_fixture_cases() -> anyhow::Result<()> {
     use gpui::PlatformHeadlessRenderer as _;
