@@ -343,6 +343,18 @@ impl StyleRefinement {
     pub fn grid_location_mut(&mut self) -> &mut GridLocation {
         self.grid_location.get_or_insert_default()
     }
+
+    /// Whether these styles change only how an element is painted itself, so its layout and its
+    /// text stay as they are when they come and go.
+    pub(crate) fn only_paints(&self) -> bool {
+        let mut rest = self.clone();
+        rest.visibility = None;
+        rest.background = None;
+        rest.border_color = None;
+        rest.border_style = None;
+        rest.mouse_cursor = None;
+        rest == Self::default()
+    }
 }
 
 /// The value of the visibility property, similar to the CSS property `visibility`

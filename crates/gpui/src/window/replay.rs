@@ -150,6 +150,14 @@ impl Window {
                     return None;
                 }
 
+                let changed = window.refreshing
+                    || options.stale
+                    || slot.as_ref().is_none_or(|recording| {
+                        let was = &recording.cache_key;
+                        was.bounds != cache_key.bounds
+                            || was.content_mask != cache_key.content_mask
+                            || !was.draws_alike(&cache_key)
+                    });
                 window.note_view_cache(false);
                 window.note_notified(entity_id, bounds);
                 window.note_repaint(entity_id, bounds);
@@ -158,10 +166,17 @@ impl Window {
                 let (record, (element, accessed_entities)) = window.record_prepaint(|window| {
                     let placed = Some((entity_id, bounds));
                     window.with_movable(options.movable, placed, |window| {
-                        cx.detect_accessed_entities(|cx| {
-                            let mut element = render(window, cx);
-                            window.prepaint_cached_root(&mut element, bounds, &options.stand, cx);
-                            element
+                        window.drawing_asked(entity_id, changed, |window| {
+                            cx.detect_accessed_entities(|cx| {
+                                let mut element = render(window, cx);
+                                window.prepaint_cached_root(
+                                    &mut element,
+                                    bounds,
+                                    &options.stand,
+                                    cx,
+                                );
+                                element
+                            })
                         })
                     })
                 });

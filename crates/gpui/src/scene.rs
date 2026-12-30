@@ -4,6 +4,7 @@
 mod bounds_tree;
 mod effects;
 mod layer_ranges;
+pub(crate) mod run;
 pub(crate) mod shift;
 mod spans;
 

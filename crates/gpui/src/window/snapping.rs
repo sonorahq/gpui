@@ -227,11 +227,11 @@ impl Window {
         }
     }
 
-    /// Draws `view` again on the next frame without notifying its observers.
-    fn draw_again(&mut self, view: EntityId) {
-        let mut views = self.invalidator.take_views();
-        views.insert(view);
-        self.invalidator.replace_views(views);
+    /// Draws `view` again on the next frame without notifying its observers. It counts as nothing
+    /// the view was asked for, so [`Self::only_scrolled`] still answers for it as if it were not
+    /// called.
+    pub(super) fn draw_again(&mut self, view: EntityId) {
+        self.invalidator.insert_view(view);
         self.dirty_window();
     }
 

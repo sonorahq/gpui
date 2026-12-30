@@ -8,7 +8,7 @@ use super::{
     replay::{CachedViewOptions, Stand},
     *,
 };
-use crate::view::render_view;
+use crate::{key_dispatch::DispatchTree, view::render_view};
 
 /// The islands the window holds, and what is under way with them.
 #[derive(Default)]
@@ -155,6 +155,11 @@ impl Islands {
         self.drawn
             .values()
             .any(|island| island.prepaint.dispatch_node == Some(node))
+    }
+
+    /// Whether the view drawn at `node` is an island or nested in one.
+    pub(super) fn hold(&self, node: DispatchNodeId, tree: &DispatchTree) -> bool {
+        tree.ancestors(node).any(|node| self.stand_at(node))
     }
 
     /// Forgets the islands the frame left out and what it prepainted without painting.
@@ -382,6 +387,7 @@ impl Window {
         let contained = !nodes.is_empty() && nodes.iter().all(|&node| self.islands.stand_at(node));
         if contained {
             self.dirty_views.insert(view);
+            self.asked.add(view);
         }
         contained
     }

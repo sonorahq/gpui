@@ -3034,6 +3034,23 @@ pub(crate) fn canonical_float_cmp(a: f32, b: f32) -> cmp::Ordering {
     a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b))
 }
 
+/// The comparison operators of a type that wraps an `f32` and orders by [`canonical_float_cmp`],
+/// which the derived ones would run in full for each `<`. Layout, clipping and hit testing
+/// compare thousands of lengths a frame.
+macro_rules! canonical_operators {
+    ($($operator:ident $symbol:tt $slow:ident),*) => {
+        $(
+            #[inline]
+            fn $operator(&self, other: &Self) -> bool {
+                match self.0.is_nan() || other.0.is_nan() {
+                    true => canonical_float_cmp(self.0, other.0).$slow(),
+                    false => self.0 $symbol other.0,
+                }
+            }
+        )*
+    };
+}
+
 impl PartialEq for Pixels {
     fn eq(&self, other: &Self) -> bool {
         canonical_float_bits(self.0) == canonical_float_bits(other.0)
@@ -3046,6 +3063,8 @@ impl PartialOrd for Pixels {
     fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
         Some(self.cmp(other))
     }
+
+    canonical_operators!(lt < is_lt, le <= is_le, gt > is_gt, ge >= is_ge);
 }
 
 impl Ord for Pixels {
@@ -3286,6 +3305,8 @@ impl PartialOrd for ScaledPixels {
     fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
         Some(self.cmp(other))
     }
+
+    canonical_operators!(lt < is_lt, le <= is_le, gt > is_gt, ge >= is_ge);
 }
 
 // `BoundsTree` encodes this ordering as integers in `encode_scaled_pixels`, so
