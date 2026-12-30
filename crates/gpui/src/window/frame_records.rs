@@ -863,7 +863,9 @@ impl FrameRecords {
         }
         self.records[current]
             .paint_operations
-            .push(PaintOperation::AnimatedSprite(sprite, animation));
+            .push(PaintOperation::AnimatedSprite(Box::new((
+                sprite, animation,
+            ))));
     }
 
     // --- Transaction checkpoint & rollback ---

@@ -340,7 +340,7 @@ impl Scene {
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..*shadow }),
             Primitive::Backdrop(backdrop) => self.backdrops.push(Backdrop { order, ..*backdrop }),
             Primitive::Quad(quad) => self.quads.push(Quad { order, ..*quad }),
-            Primitive::Shader(shader) => self.shaders.push(ShaderQuad { order, ..*shader }),
+            Primitive::Shader(shader) => self.shaders.push(ShaderQuad { order, ..**shader }),
             Primitive::Path(path) => {
                 let mut path = path.clone();
                 path.order = order;
@@ -382,8 +382,9 @@ impl Scene {
                     self.try_insert_primitive(Cow::Borrowed(primitive));
                     operations = rest;
                 }
-                PaintOperation::AnimatedSprite(sprite, animation) => {
-                    self.insert_animated_sprite(*sprite, *animation);
+                PaintOperation::AnimatedSprite(animated) => {
+                    let (sprite, animation) = **animated;
+                    self.insert_animated_sprite(sprite, animation);
                     operations = rest;
                 }
                 PaintOperation::FlatLayer(header) => {
@@ -454,7 +455,7 @@ impl Scene {
         animation.base_color = sprite.color;
         if self.try_insert_primitive(Cow::Owned(sprite.into())) {
             self.spans
-                .note(|| PaintOperation::AnimatedSprite(sprite, animation));
+                .note(|| PaintOperation::AnimatedSprite(Box::new((sprite, animation))));
             self.animations.push(animation);
         }
     }
@@ -678,7 +679,8 @@ pub(crate) struct FlatLayerHeader {
 #[derive(Clone)]
 pub(crate) enum PaintOperation<C = ()> {
     Primitive(Primitive),
-    AnimatedSprite(MonochromeSprite, SpriteAnimation),
+    /// Boxed, since it is rare and far larger than the rest.
+    AnimatedSprite(Box<(MonochromeSprite, SpriteAnimation)>),
     StartLayer,
     FlatLayer(FlatLayerHeader),
     EndLayer,
@@ -768,7 +770,7 @@ pub enum Primitive {
     Shadow(Shadow),
     Backdrop(Backdrop),
     Quad(Quad),
-    Shader(ShaderQuad),
+    Shader(Box<ShaderQuad>),
     Path(PaintedPath),
     Underline(Underline),
     MonochromeSprite(MonochromeSprite),
