@@ -223,38 +223,28 @@ pub(crate) fn pack(contents: &[[u32; 4]], frame: (u32, u32)) -> ((u32, u32), Vec
         }
     }
 
-    let across = places.iter().fold((0, 0), |(width, height), place| {
-        (width + place[2] + GAP, height.max(place[3]))
-    });
-    let down = places.iter().fold((0, 0), |(width, height), place| {
-        (width.max(place[2]), height + place[3] + GAP)
-    });
+    let widths = places.iter().map(|place| place[2]);
+    let (widest, all) = (
+        widths.clone().max().unwrap_or(0),
+        widths.sum::<u32>() + GAP * places.len() as u32,
+    );
     let pixels = |size: (u32, u32)| u64::from(size.0) * u64::from(size.1);
-    let fits = |size: (u32, u32)| size.0 <= frame.0 && size.1 <= frame.1;
-    let size = [across, down]
+    let shelved = [widest, all.min(frame.0), frame.0]
         .into_iter()
-        .filter(|size| fits(*size))
-        .min_by_key(|size| pixels(*size));
-    let Some(size) = size.filter(|size| *size != (0, 0)) else {
+        .map(|width| shelve(&places, width))
+        .filter(|(size, _)| size.0 <= frame.0 && size.1 <= frame.1)
+        .min_by_key(|(size, _)| pixels(*size));
+    let Some((size, corners)) = shelved.filter(|_| !places.is_empty()) else {
         let whole = match places.is_empty() {
             true => (1, 1),
             false => frame,
         };
         return (whole, vec![[0, 0]; contents.len()]);
     };
-    let mut taken = 0;
     let origins: SmallVec<[[i32; 2]; MOST_PLACES]> = places
         .iter()
-        .map(|place| {
-            let at = match size == across {
-                true => [taken, 0],
-                false => [0, taken],
-            };
-            taken += GAP
-                + match size == across {
-                    true => place[2],
-                    false => place[3],
-                };
+        .zip(corners)
+        .map(|(place, at)| {
             [
                 place[0] as i32 - at[0] as i32,
                 place[1] as i32 - at[1] as i32,
@@ -268,6 +258,27 @@ pub(crate) fn pack(contents: &[[u32; 4]], frame: (u32, u32)) -> ((u32, u32), Vec
             .map_or([0, 0], |index| origins[index])
     };
     (size, contents.iter().map(of).collect())
+}
+
+/// Lays places from left to right on shelves at most `width` wide, the tallest first. Returns the
+/// size they take together and the corner of each, in the order given.
+fn shelve(places: &[[u32; 4]], width: u32) -> ((u32, u32), SmallVec<[[u32; 2]; MOST_PLACES]>) {
+    let mut order: SmallVec<[usize; MOST_PLACES]> = (0..places.len()).collect();
+    order.sort_by_key(|index| std::cmp::Reverse(places[*index][3]));
+    let mut corners = SmallVec::from_elem([0, 0], places.len());
+    let (mut left, mut top, mut tallest) = (0, 0, 0);
+    let mut size = (0, 0);
+    for index in order {
+        let [_, _, wide, tall] = places[index];
+        if left > 0 && left + wide > width {
+            (left, top, tallest) = (0, top + tallest + GAP, 0);
+        }
+        corners[index] = [left, top];
+        size = (size.0.max(left + wide), size.1.max(top + tall));
+        tallest = tallest.max(tall);
+        left += wide + GAP;
+    }
+    (size, corners)
 }
 
 /// Two places that share a texel, the lower index first.
@@ -289,7 +300,7 @@ fn union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::pack;
+    use super::{GAP, pack};
     use crate::backdrop_cache::overlaps;
 
     const FRAME: (u32, u32) = (2656, 1536);
@@ -332,6 +343,29 @@ mod tests {
         for pair in placed.windows(2) {
             assert_eq!(pair[1][0], pair[0][0], "rows stay in line");
             assert_eq!(pair[1][1] - pair[0][1], 70, "rows keep their overlap");
+        }
+    }
+
+    #[test]
+    fn parts_share_a_shelf_under_one_as_wide_as_the_frame() {
+        let band = [0, 960, 2560, 544];
+        let lines = [
+            [100, 40, 1150, 400],
+            [1300, 520, 1150, 380],
+            [40, 460, 200, 40],
+        ];
+        let contents = [band, lines[0], lines[1], lines[2]];
+        let (size, placed) = placed(&contents);
+        assert!(
+            size.1 <= 544 + GAP + 400,
+            "{size:?} is taller than two shelves"
+        );
+        for (index, one) in placed.iter().enumerate() {
+            assert!(
+                placed[index + 1..]
+                    .iter()
+                    .all(|other| !overlaps(*one, *other))
+            );
         }
     }
 
