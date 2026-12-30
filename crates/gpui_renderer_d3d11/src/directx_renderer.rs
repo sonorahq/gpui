@@ -1516,6 +1516,12 @@ impl D3D11Renderer {
     /// checks this itself, so a caller only needs it for a window that has stopped drawing.
     pub fn release_idle_targets(&mut self) {
         self.release_targets_idle_at(Instant::now());
+        // Direct3D puts off destroying a texture until the next flush, and a window that has stopped
+        // drawing sends no other.
+        if let Some(devices) = &self.devices {
+            // SAFETY: The context is used on this thread only.
+            unsafe { devices.device_context.Flush() };
+        }
     }
 
     /// Drops every offscreen target that no frame has drawn through within `IDLE_RELEASE` of
