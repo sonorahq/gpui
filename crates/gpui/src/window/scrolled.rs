@@ -31,8 +31,12 @@ impl Window {
     /// it changed, so whatever it drew last that does not follow the scroll still holds. A view
     /// can hand it to [`ViewElement::stale`](crate::ViewElement::stale) for a cached view it
     /// feeds each time it draws.
+    ///
+    /// It never answers so in a frame that a notified model asked for, whether or not the view
+    /// reads it. A view that replays through that frame has to observe the model itself, since
+    /// nothing tells it in a later one.
     pub fn only_scrolled(&self) -> bool {
-        !self.asked_draw
+        !self.asked_draw && !self.models_changed
     }
 
     /// Runs `f`, which draws `view`, with [`Self::only_scrolled`] answering for it. `changed` is
@@ -204,5 +208,61 @@ mod tests {
         let origin = point(px(0.), px(20.) + scrolled);
         assert_eq!(scrolled, px(-24.));
         assert_eq!(pressed, Some(POINTER - origin));
+    }
+
+    /// Shows a number it is fed.
+    struct Fed(usize, Rc<Cell<usize>>);
+
+    impl Render for Fed {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.1.set(self.0);
+            div().size_full()
+        }
+    }
+
+    /// Reads a model it does not observe and feeds what it reads to a cached view.
+    struct Feeder {
+        source: Entity<usize>,
+        fed: Entity<Fed>,
+        renders: usize,
+    }
+
+    impl Render for Feeder {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let number = *self.source.read(cx);
+            self.fed.update(cx, |fed, _| fed.0 = number);
+            div().size_full().child(
+                self.fed
+                    .clone()
+                    .cached(StyleRefinement::default().w_full().h(px(20.)))
+                    .stale(!window.only_scrolled()),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_notified_model_is_no_scroll(cx: &mut TestAppContext) {
+        let shown = Rc::new(Cell::new(0));
+        let (feeder, ref mut cx) = cx.add_window_view(|_, cx| Feeder {
+            source: cx.new(|_| 1),
+            fed: cx.new(|_| Fed(0, shown.clone())),
+            renders: 0,
+        });
+        cx.run_until_parked_with_frame();
+        assert_eq!(shown.get(), 1);
+        let (source, before) =
+            feeder.read_with(cx, |feeder, _| (feeder.source.clone(), feeder.renders));
+        source.update(cx, |source, cx| {
+            *source = 2;
+            cx.notify();
+        });
+        cx.run_until_parked_with_frame();
+        let renders = feeder.read_with(cx, |feeder, _| feeder.renders) - before;
+        assert_eq!(
+            (renders, shown.get()),
+            (1, 2),
+            "renders of the feeder, number shown"
+        );
     }
 }

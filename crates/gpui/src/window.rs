@@ -1360,6 +1360,9 @@ pub struct Window {
     asked_views: FxHashSet<EntityId>,
     /// Whether the view being drawn has more to draw than what scrolled in it.
     asked_draw: bool,
+    /// Whether something the last frame read but that is no view was notified, which any view may
+    /// draw from.
+    models_changed: bool,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -2579,6 +2582,7 @@ impl Window {
             dirty_views: FxHashSet::default(),
             asked_views: FxHashSet::default(),
             asked_draw: true,
+            models_changed: false,
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -4306,6 +4310,7 @@ impl Window {
             self.dirty_views
                 .extend(self.root.as_ref().map(|root| root.entity_id()));
         }
+        self.models_changed = views.iter().any(|&view| tree.view_nodes(view).is_empty());
         self.asked_views.clear();
         self.asked_views.extend(
             views
