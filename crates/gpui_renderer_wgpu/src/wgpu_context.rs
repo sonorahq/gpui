@@ -10,13 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::TextureFormat;
 
 /// The sizes of the memory blocks the allocator carves textures and buffers out of, from the
-/// first block of a memory type to the most any later one grows to. The allocator always keeps
-/// the last block of a type, and a block stays as long as any allocation lives in it, so with
-/// `MemoryHints::MemoryUsage` an idle window held an empty 64 MiB block of VRAM, and every
-/// full-window offscreen target left the block around it pinned by whatever small allocation
-/// shared it. Anything larger than the block gets an allocation of its own, freed with it.
-/// Host-visible memory, where uploads are staged, gets wgpu's floor of 4 MiB blocks.
-const MEMORY_BLOCKS: std::ops::Range<u64> = (4 << 20)..(8 << 20);
+/// first block of a memory type to the most any later one grows to. Every block has wgpu's floor
+/// of 4 MiB, since the allocator keeps the last block of a type and any block that a small
+/// allocation still lives in. Larger blocks left 16 MiB more of them half empty while scrolling.
+/// Anything larger than the block gets an allocation of its own, freed with it.
+const MEMORY_BLOCKS: std::ops::Range<u64> = (4 << 20)..(4 << 20);
 
 #[derive(Clone)]
 pub struct WgpuContext {
