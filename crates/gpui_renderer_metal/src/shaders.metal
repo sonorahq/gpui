@@ -1497,18 +1497,7 @@ struct BackdropFragmentOutput {
   float4 amount [[color(0), index(1)]];
 };
 
-fragment BackdropFragmentOutput backdrop_fragment(
-    BackdropFragmentInput input [[stage_in]],
-    constant Backdrop *backdrops [[buffer(FilterInputIndex_Backdrops)]],
-    constant Size_DevicePixels *viewport_size
-    [[buffer(FilterInputIndex_ViewportSize)]],
-    texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
-  constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
-                                   address::clamp_to_edge);
-  Backdrop backdrop = backdrops[input.backdrop_id];
-  float2 position = input.position.xy;
-  float2 extent = float2(float(viewport_size->width), float(viewport_size->height));
-  float4 sampled = source.sample(source_sampler, position / extent);
+BackdropFragmentOutput backdrop_mix(Backdrop backdrop, float2 position, float4 sampled) {
   float distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
   float coverage = saturate(0.5 - distance);
   float luma = dot(sampled.rgb, float3(0.2126, 0.7152, 0.0722));
@@ -1518,6 +1507,62 @@ fragment BackdropFragmentOutput backdrop_fragment(
   float amount = saturate(coverage * backdrop.opacity);
 
   return BackdropFragmentOutput{tinted * amount, float4(amount)};
+}
+
+fragment BackdropFragmentOutput backdrop_fragment(
+    BackdropFragmentInput input [[stage_in]],
+    constant Backdrop *backdrops [[buffer(FilterInputIndex_Backdrops)]],
+    constant BlurPlace *place [[buffer(FilterInputIndex_Params)]],
+    texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
+  constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
+                                   address::clamp_to_edge);
+  float2 position = input.position.xy;
+  float2 at = position - float2(place->origin[0], place->origin[1]);
+  float2 extent = float2(source.get_width(), source.get_height());
+  float4 sampled = source.sample(source_sampler, at / extent);
+  return backdrop_mix(backdrops[input.backdrop_id], position, sampled);
+}
+
+// Samples `source` at `at`, in its texels, through a cubic B-spline: four bilinear taps placed so
+// their weights add up to the spline's sixteen. A bilinear tap alone draws a tent between texel
+// centres, whose kinks show a shallow level's texels as a grid of soft squares. The spline runs
+// smoothly through them. `held` is how many of the texture's texels hold the blur, and a tap past
+// them reads the last one.
+float4 sample_bspline(texture2d<float> source, float2 at, float2 held) {
+  constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
+                                   address::clamp_to_edge);
+  float2 size = float2(source.get_width(), source.get_height());
+  float2 shifted = at - 0.5;
+  float2 base = floor(shifted);
+  float2 f = shifted - base;
+  float2 f2 = f * f;
+  float2 f3 = f2 * f;
+  float2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+  float2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+  float2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+  float2 w3 = f3 / 6.0;
+  float2 low = w0 + w1;
+  float2 high = w2 + w3;
+  float2 last = held - 0.5;
+  float2 low_at = clamp(base - 0.5 + w1 / low, float2(0.5), last) / size;
+  float2 high_at = clamp(base + 1.5 + w3 / high, float2(0.5), last) / size;
+  return low.x * low.y * source.sample(source_sampler, low_at) +
+         high.x * low.y * source.sample(source_sampler, float2(high_at.x, low_at.y)) +
+         low.x * high.y * source.sample(source_sampler, float2(low_at.x, high_at.y)) +
+         high.x * high.y * source.sample(source_sampler, high_at);
+}
+
+// `backdrop_fragment` over a level of a blur that never grew back to full size, sampled through
+// the B-spline.
+fragment BackdropFragmentOutput backdrop_soft_fragment(
+    BackdropFragmentInput input [[stage_in]],
+    constant Backdrop *backdrops [[buffer(FilterInputIndex_Backdrops)]],
+    constant BlurPlace *place [[buffer(FilterInputIndex_Params)]],
+    texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
+  float2 position = input.position.xy;
+  float2 at = position / place->shrink - float2(place->origin[0], place->origin[1]);
+  float4 sampled = sample_bspline(source, at, float2(place->size[0], place->size[1]));
+  return backdrop_mix(backdrops[input.backdrop_id], position, sampled);
 }
 
 // How much of a texel wide footprint centred at `at`, in texels, lies within `start..end` on
@@ -1549,7 +1594,7 @@ float2 blur_fetch(float2 at, float2 start, float2 end) {
 // A narrow blur runs `gaussian_fragment` across and then down at full resolution, with `radius`
 // as its standard deviation, and a wide one runs it across and down the deepest level of a
 // pyramid. It pairs neighbouring taps into one bilinear fetch placed between them by their
-// weights, which halves the fetches, and relies on sampling a texture of the same size as the
+// weights, which halves the fetches, and relies on sampling a texture of the same scale as the
 // target, so every pair lands between two texel centres along the axis. Every tap, the centre
 // too, counts by how much of it lies inside the frame along the axis, so a tap past the frame's
 // edge drops out of the pair it belongs to.
@@ -1562,7 +1607,9 @@ fragment float4 gaussian_fragment(
   float2 size = float2(source.get_width(), source.get_height());
   float2 direction = float2(params->direction[0], params->direction[1]);
   float2 texel = direction / size;
-  float axis = dot(input.uv * size, direction);
+  float2 centre = input.position.xy + float2(params->offset[0], params->offset[1]);
+  float2 uv = centre / size;
+  float axis = dot(centre, direction);
   float start = dot(float2(params->start[0], params->start[1]), direction);
   float end = dot(float2(params->end[0], params->end[1]), direction);
   float sigma = max(params->radius, 0.0001);
@@ -1570,7 +1617,7 @@ fragment float4 gaussian_fragment(
   float spread = 2.0 * sigma * sigma;
 
   float own = blur_along(axis, start, end);
-  float4 total = own * source.sample(source_sampler, input.uv);
+  float4 total = own * source.sample(source_sampler, uv);
   float weight = own;
   for (float inner = 1.0; inner <= reach; inner += 2.0) {
     float outer = inner + 1.0;
@@ -1581,7 +1628,7 @@ fragment float4 gaussian_fragment(
       float outer_tap = outer_weight * blur_along(axis + outer * side, start, end);
       float pair = inner_tap + outer_tap;
       float2 at = texel * (side * (inner * inner_tap + outer * outer_tap) / max(pair, 0.0001));
-      total += pair * source.sample(source_sampler, input.uv + at);
+      total += pair * source.sample(source_sampler, uv + at);
       weight += pair;
     }
   }
@@ -1617,7 +1664,8 @@ fragment float4 pyramid_down_fragment(
     texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
   float2 start = float2(params->start[0], params->start[1]);
   float2 end = float2(params->end[0], params->end[1]);
-  return pyramid_taps(source, input.position.xy * 2.0, float2(1.0), start, end);
+  float2 offset = float2(params->offset[0], params->offset[1]);
+  return pyramid_taps(source, input.position.xy * 2.0 + offset, float2(1.0), start, end);
 }
 
 // Doubles the level it reads, back towards full size. Four bilinear taps half a texel out on
@@ -1629,7 +1677,8 @@ fragment float4 pyramid_up_fragment(
     texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
   float2 start = float2(params->start[0], params->start[1]);
   float2 end = float2(params->end[0], params->end[1]);
-  return pyramid_taps(source, input.position.xy * 0.5, float2(0.5), start, end);
+  float2 offset = float2(params->offset[0], params->offset[1]);
+  return pyramid_taps(source, input.position.xy * 0.5 + offset, float2(0.5), start, end);
 }
 
 // Wipes the scissored part of a layer target, so a layer only clears what it will be read from.
@@ -1652,23 +1701,26 @@ constant float MASK_TAPS = 8.0;
 // `low` and `high`. A layer drawn at less than half its size covers more than the two by two
 // texels one bilinear tap reads, so it takes a grid of taps at most two texels apart, as a mipmap
 // level would, rather than skip most of the picture and shimmer as it shrinks. Past `MASK_TAPS`
-// a side the taps spread further apart.
+// a side the taps spread further apart. The texture starts at `origin` in the frame and holds
+// `extent` pixels of it.
 float4 mask_sample(texture2d<float> source, float2 source_point, float scale, float2 low,
-                   float2 high, float2 extent) {
+                   float2 high, float2 origin, float2 extent) {
   constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
                                    address::clamp_to_edge);
   float footprint = 1.0 / scale;
   float taps = clamp(ceil(footprint * 0.5), 1.0, MASK_TAPS);
   if (taps <= 1.0) {
-    return source.sample(source_sampler, clamp(source_point, low, high) / extent, level(0.0));
+    return source.sample(source_sampler, (clamp(source_point, low, high) - origin) / extent,
+                         level(0.0));
   }
   float spacing = footprint / taps;
   float4 total = float4(0.0);
   for (float row = 0.0; row < taps; row += 1.0) {
     for (float column = 0.0; column < taps; column += 1.0) {
       float2 offset = (float2(column, row) + 0.5 - taps * 0.5) * spacing;
-      total += source.sample(source_sampler, clamp(source_point + offset, low, high) / extent,
-                           level(0.0));
+      total += source.sample(source_sampler,
+                             (clamp(source_point + offset, low, high) - origin) / extent,
+                             level(0.0));
     }
   }
   return total / (taps * taps);
@@ -1744,8 +1796,21 @@ fragment float4 mask_fragment(
   // past it. A pixel centre of an untransformed layer is already inside and does not move.
   float2 low = max(floor(source_origin), float2(0.0)) + 0.5;
   float2 high = min(ceil(source_end), extent) - 0.5;
-  return mask_sample(source, source_point, params->scale, low, max(low, high), extent) *
+  float2 texture_origin = float2(params->texture_origin[0], params->texture_origin[1]);
+  float2 texture_size = float2(params->texture_size[0], params->texture_size[1]);
+  return mask_sample(source, source_point, params->scale, low, max(low, high), texture_origin,
+                     texture_size) *
          coverage * fade * (1.0 - params->dim);
+}
+
+// `mask_fragment` for the pixels nothing scales, fades or rounds, which each show one texel of the
+// layer. Most of a frame's composites are such pixels and the mask costs several times the read.
+fragment float4 layer_fragment(
+    FilterFragmentInput input [[stage_in]],
+    constant MaskParams *params [[buffer(FilterInputIndex_Params)]],
+    texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
+  float2 texture_origin = float2(params->texture_origin[0], params->texture_origin[1]);
+  return source.read(uint2(input.position.xy - texture_origin)) * (1.0 - params->dim);
 }
 
 bool has_rounded_corners(Corners_ScaledPixels corner_radii) {

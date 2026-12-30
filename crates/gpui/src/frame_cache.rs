@@ -7,6 +7,8 @@ use smallvec::SmallVec;
 
 pub mod backdrops;
 pub mod flat;
+pub mod kept_backdrops;
+pub mod kept_layers;
 pub mod layer_clips;
 pub mod layers;
 pub mod stacks;

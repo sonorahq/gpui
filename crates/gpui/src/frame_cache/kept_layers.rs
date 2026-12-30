@@ -1,28 +1,28 @@
 //! Keeps the blurred result of filtered layers that a frame draws exactly as the frame before, so
 //! a layer that stands still is composited from its copy instead of being drawn and blurred again.
 
-use anyhow::{Context as _, Result};
-use gpui::frame_cache::{
+use super::{
     layer_clips,
     layers::{Group, LayerCache, Plan, group_clip, plan_groups, rises, write_key},
     push,
 };
+use anyhow::Result;
 use gpui::{
     AtlasTextureId, BlurPasses, Bounds, LayerEffect, PrimitiveBatch, ScaledPixels, Scene, Size,
 };
 use std::time::{Duration, Instant};
-use windows::Win32::Graphics::{
-    Direct3D11::{D3D11_BOX, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D},
-    Dxgi::Common::DXGI_FORMAT,
-};
 
-use crate::directx_renderer::create_copy;
+/// The copy kept of a layer's result, as the frame composites it.
+pub struct KeptLayer<'a, T> {
+    pub texture: &'a T,
+    /// The pixels of the frame the copy stands for: left, top, width and height.
+    pub region: [u32; 4],
+}
 
-/// The kept layers of a swap chain and what the frame being drawn does with each. Everything here
-/// goes when the swap chain changes size.
-#[derive(Default)]
-pub(crate) struct KeptLayers {
-    cache: LayerCache<ID3D11Texture2D>,
+/// The kept layers of a window, each copied into a texture `T`, and what the frame being drawn does
+/// with each. The renderer drops all of it when the frame changes size.
+pub struct KeptLayers<T> {
+    cache: LayerCache<T>,
     groups: Vec<Group>,
     /// What the frame does with each of `groups`.
     plans: Vec<Plan>,
@@ -33,12 +33,25 @@ pub(crate) struct KeptLayers {
     used: Option<Instant>,
 }
 
-impl KeptLayers {
+impl<T> Default for KeptLayers<T> {
+    fn default() -> Self {
+        Self {
+            cache: LayerCache::default(),
+            groups: Vec::new(),
+            plans: Vec::new(),
+            clips: Vec::new(),
+            key: Vec::new(),
+            used: None,
+        }
+    }
+}
+
+impl<T> KeptLayers<T> {
     /// Decides for every group of filtered layers the frame opens whether it is drawn, drawn and
     /// kept, or composited from the copy an earlier frame kept. `depth` is how deeply layers can
     /// nest and `extent` the size of the frame. `visible` cuts an area to the pixels of the frame
     /// it covers and `generation` tells apart textures that had the same id.
-    pub(crate) fn plan(
+    pub fn plan(
         &mut self,
         scene: &Scene,
         batches: &[PrimitiveBatch],
@@ -107,76 +120,54 @@ impl KeptLayers {
     }
 
     /// The part of the frame the layer `index` of the scene has anything to show in.
-    pub(crate) fn clip(&self, index: usize) -> Bounds<ScaledPixels> {
+    pub fn clip(&self, index: usize) -> Bounds<ScaledPixels> {
         self.clips.get(index).copied().unwrap_or_default()
     }
 
+    /// The layers of the `group`th group the frame opens, by their index in the scene.
+    pub fn group(&self, group: usize) -> &[usize] {
+        self.groups.get(group).map_or(&[], |group| group.as_slice())
+    }
+
     /// Whether the frame composites the `group`th group it opens from a copy.
-    pub(crate) fn reuses(&self, group: usize) -> bool {
+    pub fn reuses(&self, group: usize) -> bool {
         matches!(self.plans.get(group), Some(Plan::Reuse { .. }))
     }
 
-    /// Copies what was kept for the `group`th group to where it stands in this frame, in `onto`.
-    pub(crate) fn restore(
-        &self,
-        context: &ID3D11DeviceContext,
-        group: usize,
-        onto: &ID3D11Texture2D,
-    ) -> Result<()> {
+    /// What was kept for the `group`th group, where it stands in this frame. `None` unless the frame
+    /// planned to composite the group from it.
+    pub fn kept(&self, group: usize) -> Option<KeptLayer<'_, T>> {
         let Some(Plan::Reuse { hash, origin }) = self.plans.get(group) else {
-            anyhow::bail!("the layer was not planned to be reused");
+            return None;
         };
-        let (kept, _) = self
-            .cache
-            .entry(*hash)
-            .context("a reused layer is in the cache")?;
+        let (texture, [width, height]) = self.cache.entry(*hash)?;
         let [left, top] = *origin;
-        // SAFETY: Both textures belong to the device of `context` and share a format, and the
-        // region the copy stands in was cut to the frame.
-        unsafe { context.CopySubresourceRegion(onto, 0, left, top, 0, kept, 0, None) };
-        Ok(())
+        Some(KeptLayer {
+            texture,
+            region: [left, top, width, height],
+        })
     }
 
-    /// Keeps the part of `blurred` that the composite of the `group`th group reads, if the frame
-    /// planned to.
-    pub(crate) fn record(
-        &mut self,
-        device: &ID3D11Device,
-        context: &ID3D11DeviceContext,
-        group: usize,
-        blurred: &ID3D11Texture2D,
-        format: DXGI_FORMAT,
-    ) -> Result<()> {
+    /// Keeps the result of the `group`th group, if the frame planned to. `copy` gets the pixels of the
+    /// frame its composite reads, as left, top, width and height, and returns a copy of them.
+    pub fn record(&mut self, group: usize, copy: impl FnOnce([u32; 4]) -> Result<T>) -> Result<()> {
         let Some(plan) = self.plans.get_mut(group) else {
             return Ok(());
         };
         let Plan::Record { hash, key, region } = std::mem::replace(plan, Plan::Draw) else {
             return Ok(());
         };
-        let [left, top, width, height] = region;
-        let copy = create_copy(device, width, height, format)?;
-        let part = D3D11_BOX {
-            left,
-            top,
-            front: 0,
-            right: left + width,
-            bottom: top + height,
-            back: 1,
-        };
-        // SAFETY: Both textures belong to the device of `context` and share a format, the region
-        // lies within the frame and the copy has its size.
-        unsafe { context.CopySubresourceRegion(&copy, 0, 0, 0, 0, blurred, 0, Some(&part)) };
-        self.cache.insert(hash, key, copy, region);
+        self.cache.insert(hash, key, copy(region)?, region);
         Ok(())
     }
 
     /// Ends a frame, dropping the copies it did not use.
-    pub(crate) fn finish(&mut self) {
+    pub fn finish(&mut self) {
         self.cache.finish();
     }
 
     /// Frees every copy once no frame has held a layer within `rest` of `now`.
-    pub(crate) fn release_idle(&mut self, now: Instant, rest: Duration) {
+    pub fn release_idle(&mut self, now: Instant, rest: Duration) {
         if self
             .used
             .is_some_and(|used| now.duration_since(used) >= rest)
