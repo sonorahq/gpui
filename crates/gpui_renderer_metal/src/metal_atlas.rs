@@ -90,6 +90,12 @@ impl MetalAtlas {
         guard
     }
 
+    /// The generation of the texture behind `id`, or `None` when there is no such texture. A
+    /// texture that takes over a freed id gets a generation of its own.
+    pub(crate) fn generation(&self, id: AtlasTextureId) -> Option<u64> {
+        Some(self.state.borrow().backend.texture(id)?.generation)
+    }
+
     /// Returns the GPU texture backing `id`, or `None` once every tile in it
     /// has been removed. A scene can still reference such a texture when a
     /// cached view replays a paint from before the image was dropped, so

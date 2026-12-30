@@ -1512,14 +1512,14 @@ BackdropFragmentOutput backdrop_mix(Backdrop backdrop, float2 position, float4 s
 fragment BackdropFragmentOutput backdrop_fragment(
     BackdropFragmentInput input [[stage_in]],
     constant Backdrop *backdrops [[buffer(FilterInputIndex_Backdrops)]],
-    constant Size_DevicePixels *viewport_size
-    [[buffer(FilterInputIndex_ViewportSize)]],
+    constant BlurPlace *place [[buffer(FilterInputIndex_Params)]],
     texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
   constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
                                    address::clamp_to_edge);
   float2 position = input.position.xy;
-  float2 extent = float2(float(viewport_size->width), float(viewport_size->height));
-  float4 sampled = source.sample(source_sampler, position / extent);
+  float2 at = position - float2(place->origin[0], place->origin[1]);
+  float2 extent = float2(source.get_width(), source.get_height());
+  float4 sampled = source.sample(source_sampler, at / extent);
   return backdrop_mix(backdrops[input.backdrop_id], position, sampled);
 }
 

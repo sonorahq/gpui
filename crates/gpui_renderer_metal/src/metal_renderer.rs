@@ -4,8 +4,8 @@ use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
 use gpui::BgraImage;
 use gpui::frame_cache::{
-    kept_backdrops::blurred_area,
-    stacks::{Shown, ShownRuns, Stack, StackedBlur, texel},
+    kept_backdrops::{KeptBackdrops, KeptBlur, blurred_area},
+    stacks::{Stack, StackedBlur, texel},
 };
 use gpui::{
     AtlasTextureId, BLUR_LEVELS, BlurPasses, Bounds, ContentMask, Corners, DEPTH_PREPASS,
@@ -26,17 +26,18 @@ use objc2_foundation::{NSProcessInfo, NSRange, NSString};
 use objc2_metal::MTLCommandBufferStatus;
 #[cfg(target_os = "macos")]
 use objc2_metal::MTLCopyAllDevices;
-use objc2_metal::{
-    MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCompileOptions,
-    MTLCreateSystemDefaultDevice, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
-    MTLDrawable, MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
-    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect, MTLStorageMode, MTLStoreAction,
-    MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
-};
 #[cfg(any(test, feature = "headless-renderer"))]
-use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
+use objc2_metal::MTLRegion;
+use objc2_metal::{
+    MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor,
+    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCompileOptions,
+    MTLCreateSystemDefaultDevice, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
+    MTLDrawable, MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
+    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect,
+    MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
+    MTLTextureUsage, MTLViewport,
+};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
@@ -216,6 +217,9 @@ pub struct MetalRenderer {
     sprite_atlas: Rc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     filter_targets: FilterTargets,
+    /// The blurs earlier frames kept, with the size of the frame they belong to.
+    kept_backdrops: KeptBackdrops<Retained<ProtocolObject<dyn MTLTexture>>>,
+    kept_size: Size<DevicePixels>,
     /// When the frame being encoded started, which stamps every offscreen target it touches.
     frame_time: Instant,
     /// Offscreen render target reused across `render_scene` calls when
@@ -569,6 +573,8 @@ impl MetalRenderer {
             sprite_atlas,
             core_video_texture_cache,
             filter_targets: FilterTargets::default(),
+            kept_backdrops: KeptBackdrops::default(),
+            kept_size: Size::default(),
             frame_time: Instant::now(),
             #[cfg(any(test, feature = "headless-renderer"))]
             headless_render_target: None,
@@ -684,9 +690,14 @@ impl MetalRenderer {
                 *slot = None;
             }
         }
+        self.kept_backdrops.release_idle(now, IDLE_RELEASE);
     }
 
     pub fn update_transparency(&mut self, transparent: bool) {
+        if self.opaque == transparent {
+            // A kept blur holds the ground the frame was cleared to.
+            self.kept_backdrops = KeptBackdrops::default();
+        }
         self.opaque = !transparent;
         if let Some(layer) = &self.layer {
             layer.setOpaque(self.opaque && !self.shows_native_views);
@@ -976,29 +987,34 @@ impl MetalRenderer {
         let alpha = if self.opaque { 1. } else { 0. };
         let filtered =
             filters_enabled() && (!scene.effects.is_empty() || !scene.backdrops.is_empty());
-        // Backdrops read what the frame has drawn so far, which a drawable cannot be sampled from,
-        // so a frame carrying them is drawn offscreen and blitted back at the end. A backdrop near
-        // the right or bottom edge reads what the scene drew past it too, so that frame is drawn
-        // larger by the overscan, and the blit leaves the overscan behind.
+        // A backdrop near the right or bottom edge reads what the scene drew past it too, so the
+        // frame is laid out larger by the overscan, which only a blur ever reads.
         let overscan = match filters_enabled() {
             true => scene.overscan,
             false => Size::default(),
         };
         let overscanned = overscan.width.0 > 0 || overscan.height.0 > 0;
-        let mirrored = (filtered && !scene.backdrops.is_empty()) || overscanned;
         let grow = |side: DevicePixels, past: DevicePixels| {
             DevicePixels(side.0 + past.0.clamp(0, (MAX_FRAME - side.0).max(0)))
         };
-        let viewport_size = match mirrored {
-            true => size(
-                grow(viewport_size.width, overscan.width),
-                grow(viewport_size.height, overscan.height),
+        let window_size = viewport_size;
+        let viewport_size = size(
+            grow(viewport_size.width, overscan.width),
+            grow(viewport_size.height, overscan.height),
+        );
+        let batches: Vec<PrimitiveBatch> = scene.batches().collect();
+        self.plan_kept(scene, &batches, filtered, viewport_size)?;
+        // Backdrops that blur read what the frame has drawn so far, which a drawable cannot be
+        // sampled from, so a frame carrying them is drawn offscreen and blitted back at the end,
+        // which leaves the overscan behind. Blurs kept from an earlier frame read nothing of this
+        // one.
+        let mirrored = self.kept_backdrops.blurs() || (DEPTH_PREPASS && overscanned);
+        let (main_texture, main_size) = match mirrored {
+            true => (
+                self.filter_texture(FilterTarget::Frame, viewport_size)?,
+                viewport_size,
             ),
-            false => viewport_size,
-        };
-        let main_texture = match mirrored {
-            true => self.filter_texture(FilterTarget::Frame, viewport_size)?,
-            false => texture.retain(),
+            false => (texture.retain(), window_size),
         };
         let depth_texture = DEPTH_PREPASS
             .then(|| self.depth_texture_matching(&main_texture))
@@ -1048,7 +1064,6 @@ impl MetalRenderer {
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
-        let batches: Vec<PrimitiveBatch> = scene.batches().collect();
         // The stack of backdrops drawn last, whose upper runs were drawn ahead of their turn.
         let mut stacked: Option<Stack> = None;
         for (index, batch) in batches.iter().enumerate() {
@@ -1111,7 +1126,7 @@ impl MetalRenderer {
                     clip,
                     reach,
                     stack.len(),
-                    &main_texture,
+                    (&main_texture, main_size),
                     viewport_size,
                     depth_scale,
                 )?;
@@ -1213,6 +1228,23 @@ impl MetalRenderer {
                     if !filtered {
                         continue;
                     }
+                    let first = range.start;
+                    // A run of a stack that has to blur makes all of them blur, since each starts
+                    // from the one under it, so a kept blur is only asked for outside of one.
+                    let stack_here = self.kept_backdrops.take_stack(first);
+                    if stack_here.is_none()
+                        && let Some(kept) = self.kept_backdrops.kept(first, self.frame_time)
+                    {
+                        let (blurred, shown) = (Blurred::kept(&kept), kept.shown);
+                        self.draw_backdrops(
+                            shown,
+                            instance_bindings,
+                            &blurred,
+                            viewport_size,
+                            &command_encoder,
+                        );
+                        continue;
+                    }
                     // A backdrop samples the blur only within its own bounds, so the passes
                     // are scissored to the union of the batch's, grown by the kernel inside
                     // `blur_source`, rather than run over the whole frame.
@@ -1222,7 +1254,6 @@ impl MetalRenderer {
                     if Self::scissor(clip, viewport_size, 1).is_none() {
                         continue;
                     }
-                    let stack_here = Stack::at(scene, &batches, index, blurred_area);
                     let margin = match &stack_here {
                         Some(stacked) => ScaledPixels(stacked.blur.source_margin()),
                         None => BlurPasses::for_sigma(sigma).source_margin(),
@@ -1240,18 +1271,14 @@ impl MetalRenderer {
                         viewport_size,
                         Some(clip.dilate(margin)),
                     )?;
-                    let runs: Vec<(Blurred, Shown)> = match &stack_here {
-                        Some(stacked) => self
-                            .stacked_blur(
-                                &command_buffer,
-                                &source,
-                                &stacked.blur,
-                                stacked.clip,
-                                viewport_size,
-                            )?
-                            .into_iter()
-                            .zip(ShownRuns::default().of(&scene.backdrops, &stacked.runs))
-                            .collect(),
+                    let blurs = match &stack_here {
+                        Some(stacked) => self.stacked_blur(
+                            &command_buffer,
+                            &source,
+                            &stacked.blur,
+                            stacked.clip,
+                            viewport_size,
+                        )?,
                         None => {
                             let texture = self.blur_source(
                                 &command_buffer,
@@ -1262,10 +1289,28 @@ impl MetalRenderer {
                                 whole_frame(viewport_size),
                                 viewport_size,
                             )?;
-                            let shown = std::iter::once(range).collect();
-                            vec![(Blurred::whole(texture, 0), shown)]
+                            vec![Blurred::whole(texture, 0)]
                         }
                     };
+                    let runs = match &stack_here {
+                        Some(stacked) => stacked.runs.as_slice(),
+                        None => slice::from_ref(&range),
+                    };
+                    for (run, blurred) in runs.iter().zip(&blurs) {
+                        self.kept_backdrops.record(
+                            run.start,
+                            self.frame_time,
+                            |region, earlier| {
+                                copy_part(
+                                    &self.device,
+                                    &command_buffer,
+                                    &blurred.texture,
+                                    region,
+                                    earlier,
+                                )
+                            },
+                        )?;
+                    }
                     let target = match stack.len().checked_sub(1) {
                         Some(depth) => {
                             self.filter_texture(FilterTarget::Layer(depth), viewport_size)?
@@ -1280,11 +1325,15 @@ impl MetalRenderer {
                         None,
                     )?;
                     bind_viewport(&command_encoder, viewport_size, depth_scale);
-                    for (blurred, shown) in runs {
+                    for (place, (run, blurred)) in runs.iter().zip(&blurs).enumerate() {
+                        let shown = match &stack_here {
+                            Some(stacked) => stacked.shown[place].as_slice(),
+                            None => slice::from_ref(run),
+                        };
                         self.draw_backdrops(
-                            shown,
+                            shown.iter().cloned(),
                             instance_bindings,
-                            &blurred,
+                            blurred,
                             viewport_size,
                             &command_encoder,
                         );
@@ -1325,7 +1374,7 @@ impl MetalRenderer {
                 clip,
                 reach,
                 stack.len(),
-                &main_texture,
+                (&main_texture, main_size),
                 viewport_size,
                 depth_scale,
             )?;
@@ -1344,9 +1393,36 @@ impl MetalRenderer {
             )?;
         }
 
+        self.kept_backdrops.finish();
         self.release_targets_idle_at(self.frame_time);
 
         Ok(command_buffer)
+    }
+
+    /// Decides which runs of backdrops of the frame blur and which draw from a blur an earlier
+    /// frame kept.
+    fn plan_kept(
+        &mut self,
+        scene: &Scene,
+        batches: &[PrimitiveBatch],
+        filtered: bool,
+        viewport_size: Size<DevicePixels>,
+    ) -> Result<()> {
+        if self.kept_size != viewport_size {
+            self.kept_backdrops = KeptBackdrops::default();
+            self.kept_size = viewport_size;
+        }
+        // With the filters off no batch may count as one that blurs.
+        let batches = match filtered {
+            true => batches,
+            false => &[],
+        };
+        let visible = |bounds: Bounds<ScaledPixels>, shrink: u32| {
+            Ok(Self::scissor(bounds, viewport_size, shrink).map(texels))
+        };
+        self.kept_backdrops.plan(scene, batches, visible, |id| {
+            self.sprite_atlas.generation(id)
+        })
     }
 
     /// Blurs a filtered layer that has just closed, when its filter asks for a blur, and
@@ -1359,7 +1435,7 @@ impl MetalRenderer {
         clip: Bounds<ScaledPixels>,
         reach: Bounds<ScaledPixels>,
         depth: usize,
-        main_texture: &ProtocolObject<dyn MTLTexture>,
+        (main_texture, main_size): (&ProtocolObject<dyn MTLTexture>, Size<DevicePixels>),
         viewport_size: Size<DevicePixels>,
         depth_scale: f32,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
@@ -1367,12 +1443,15 @@ impl MetalRenderer {
             FilterTarget::Layer(depth.min(LAYER_DEPTH - 1)),
             viewport_size,
         )?;
-        let onto = match depth.checked_sub(1) {
-            Some(parent) => self.filter_texture(
-                FilterTarget::Layer(parent.min(LAYER_DEPTH - 1)),
+        let (onto, onto_size) = match depth.checked_sub(1) {
+            Some(parent) => (
+                self.filter_texture(
+                    FilterTarget::Layer(parent.min(LAYER_DEPTH - 1)),
+                    viewport_size,
+                )?,
                 viewport_size,
-            )?,
-            None => main_texture.retain(),
+            ),
+            None => (main_texture.retain(), main_size),
         };
         let blurred = match layer.filter.blurs() {
             true => self.blur_source(
@@ -1389,7 +1468,7 @@ impl MetalRenderer {
         let encoder =
             new_command_encoder_for_texture(command_buffer, &onto, None, viewport_size, None)?;
         bind_viewport(&encoder, viewport_size, depth_scale);
-        self.composite_layer(&encoder, &blurred, layer, clip, viewport_size);
+        self.composite_layer(&encoder, &blurred, layer, clip, viewport_size, onto_size);
         Ok(encoder)
     }
 
@@ -1720,7 +1799,9 @@ impl MetalRenderer {
     }
 
     /// Draws a filtered layer back into its parent through `encoder`, clipped to the layer's bounds,
-    /// and leaves the encoder open with the scissor lifted for the parent's own draws.
+    /// and leaves the encoder open with the scissor lifted for the parent's own draws. `onto_size` is
+    /// the size of the encoder's target, which is smaller than the frame when an overscanned one is
+    /// drawn straight into the window.
     fn composite_layer(
         &self,
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
@@ -1728,8 +1809,9 @@ impl MetalRenderer {
         layer: LayerEffect,
         clip: Bounds<ScaledPixels>,
         viewport_size: Size<DevicePixels>,
+        onto_size: Size<DevicePixels>,
     ) {
-        let Some(within) = Self::scissor(layer.destination_scissor_bounds(clip), viewport_size, 1)
+        let Some(within) = Self::scissor(layer.destination_scissor_bounds(clip), onto_size, 1)
         else {
             return;
         };
@@ -1759,7 +1841,7 @@ impl MetalRenderer {
         unsafe {
             encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
         }
-        encoder.setScissorRect(whole_scissor(viewport_size));
+        encoder.setScissorRect(whole_scissor(onto_size));
     }
 
     /// Flattens open layers in source coordinates without changing their eventual composites.
@@ -1893,11 +1975,6 @@ impl MetalRenderer {
                 FilterInputIndex::Backdrops as usize,
             );
             command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&viewport_size).cast(),
-                mem::size_of_val(&viewport_size),
-                FilterInputIndex::ViewportSize as usize,
-            );
-            command_encoder.setFragmentBytes_length_atIndex(
                 ptr::NonNull::from(&viewport_size).cast(),
                 mem::size_of_val(&viewport_size),
                 FilterInputIndex::ViewportSize as usize,
@@ -2524,6 +2601,63 @@ fn bind_viewport(
     }
 }
 
+/// A scissor as its left, top, width and height.
+fn texels(scissor: MTLScissorRect) -> [u32; 4] {
+    [scissor.x, scissor.y, scissor.width, scissor.height].map(|side| side as u32)
+}
+
+/// Copies the pixels `region` of an offscreen target, given as left, top, width and height, into
+/// `onto`, which has that size, or into a texture of its own. No other encoder of the command
+/// buffer may be open.
+fn copy_part(
+    device: &ProtocolObject<dyn MTLDevice>,
+    command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    from: &ProtocolObject<dyn MTLTexture>,
+    region: [u32; 4],
+    onto: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+    let [left, top, width, height] = region.map(|side| side as usize);
+    let copy = match onto {
+        Some(copy) => copy,
+        None => {
+            let descriptor = MTLTextureDescriptor::new();
+            descriptor.setTextureType(MTLTextureType::Type2D);
+            descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            // SAFETY: A region is kept only when both of its sides are at least one, and it is no
+            // larger than the target it was cut out of.
+            unsafe {
+                descriptor.setWidth(width);
+                descriptor.setHeight(height);
+            }
+            descriptor.setStorageMode(MTLStorageMode::Private);
+            descriptor.setUsage(MTLTextureUsage::ShaderRead);
+            device
+                .newTextureWithDescriptor(&descriptor)
+                .context("allocating a kept copy")?
+        }
+    };
+    let blit = command_buffer
+        .blitCommandEncoder()
+        .context("creating blit command encoder")?;
+    // SAFETY: Both textures share a format and have one slice and level, the region lies within the
+    // target and the copy has its size. Metal retains both until the frame completes.
+    unsafe {
+        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+            from,
+            0,
+            0,
+            MTLOrigin { x: left, y: top, z: 0 },
+            MTLSize { width, height, depth: 1 },
+            &copy,
+            0,
+            0,
+            MTLOrigin { x: 0, y: 0, z: 0 },
+        );
+    }
+    blit.endEncoding();
+    Ok(copy)
+}
+
 /// A scissor over the whole target, for lifting one that was set for a single draw.
 fn whole_scissor(viewport_size: Size<DevicePixels>) -> MTLScissorRect {
     MTLScissorRect {
@@ -2819,6 +2953,20 @@ impl Blurred {
                 pad: 0.,
             },
             texture,
+        }
+    }
+
+    /// The part of a blur level that an earlier frame kept.
+    fn kept(kept: &KeptBlur<'_, Retained<ProtocolObject<dyn MTLTexture>>>) -> Self {
+        let [left, top, width, height] = kept.region.map(|side| side as f32);
+        Self {
+            texture: kept.texture.clone(),
+            place: BlurPlace {
+                origin: [left, top],
+                size: [width, height],
+                shrink: texel(kept.level),
+                pad: 0.,
+            },
         }
     }
 }
