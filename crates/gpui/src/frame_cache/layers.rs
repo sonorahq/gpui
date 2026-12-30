@@ -1,6 +1,7 @@
 //! Keeps the blurred result of filtered layers that a frame draws exactly as the frame before, so
 //! a layer that stands still is composited from its copy instead of being drawn and blurred again.
 
+use super::{push, push_bounds, push_layer_look};
 use gpui::{
     AtlasTextureId, Bounds, DrawOrder, LayerEffect, MonochromeSprite, PolychromeSprite,
     PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, SpriteAnimationId, SubpixelSprite,
@@ -17,10 +18,10 @@ const LINGER_FRAMES: u32 = 8;
 
 /// The layers a frame composites through one target, as effect indices in the order the frame
 /// opens them: a layer and the siblings with the same filter that merge into it.
-pub(crate) type Group = SmallVec<[usize; 2]>;
+pub type Group = SmallVec<[usize; 2]>;
 
 /// What a frame does with one group of layers.
-pub(crate) enum Plan {
+pub enum Plan {
     /// Draws and blurs the group as usual.
     Draw,
     /// Draws and blurs the group, then keeps a copy of `region`, the part of the frame its
@@ -35,14 +36,12 @@ pub(crate) enum Plan {
     Reuse { hash: u64, origin: [u32; 2] },
 }
 
-/// The copy of one group's blurred result.
-pub(crate) struct Entry {
+/// The copy of one group's blurred result, as the image `T` a renderer samples it from.
+struct Entry<T> {
     /// Everything the group's pixels follow from. An entry is reused only for equal bytes, so a
     /// colliding hash never shows the wrong layer.
     key: Vec<u8>,
-    /// Holds the copy. Kept alive by `bind_group` too, which samples it.
-    _texture: wgpu::Texture,
-    bind_group: wgpu::BindGroup,
+    image: T,
     /// The part of the frame the copy holds: left, top, width and height in device pixels.
     region: [u32; 4],
     /// Whether the frame being recorded reused or recorded the entry. Entries no frame used are
@@ -55,9 +54,8 @@ pub(crate) struct Entry {
 }
 
 /// The copies kept between frames, with the keys of the groups the last frame drew.
-#[derive(Default)]
-pub(crate) struct LayerCache {
-    entries: FxHashMap<u64, Entry>,
+pub struct LayerCache<T> {
+    entries: FxHashMap<u64, Entry<T>>,
     /// The frame each key a group could have kept was last planned in. A group is copied only
     /// once a second frame draws it unchanged, the frame right after for most groups and within
     /// `LINGER_FRAMES` for one that lingers, so layers that change every frame cost no copies.
@@ -73,9 +71,22 @@ pub(crate) struct LayerCache {
     held_px: u64,
 }
 
-impl LayerCache {
+impl<T> Default for LayerCache<T> {
+    fn default() -> Self {
+        Self {
+            entries: FxHashMap::default(),
+            seen: FxHashMap::default(),
+            frame: 0,
+            lingering: FxHashSet::default(),
+            last: Vec::new(),
+            held_px: 0,
+        }
+    }
+}
+
+impl<T> LayerCache<T> {
     /// Starts a frame: no entry is used yet.
-    pub(crate) fn begin(&mut self) {
+    pub fn begin(&mut self) {
         self.frame = self.frame.wrapping_add(1);
         let frame = self.frame;
         self.seen
@@ -92,7 +103,7 @@ impl LayerCache {
     /// region, so its copy serves it moved up or down by whole pixels as well. A group that
     /// `lingers` keeps its copy through frames that do not use it, since its key holds where it
     /// stands on a grid and it comes back to that place every few frames.
-    pub(crate) fn plan(
+    pub fn plan(
         &mut self,
         index: usize,
         key: &[u8],
@@ -147,35 +158,27 @@ impl LayerCache {
     }
 
     /// How many copies are kept.
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn len(&self) -> usize {
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// The bind group that samples the copy kept under `hash`, and the size of the part of the
-    /// frame it holds.
-    pub(crate) fn entry(&self, hash: u64) -> Option<(&wgpu::BindGroup, [u32; 2])> {
+    /// The copy kept under `hash`, and the size of the part of the frame it holds.
+    pub fn entry(&self, hash: u64) -> Option<(&T, [u32; 2])> {
         self.entries
             .get(&hash)
-            .map(|entry| (&entry.bind_group, [entry.region[2], entry.region[3]]))
+            .map(|entry| (&entry.image, [entry.region[2], entry.region[3]]))
     }
 
-    /// Keeps `texture` as the copy of the group recorded under `hash`.
-    pub(crate) fn insert(
-        &mut self,
-        hash: u64,
-        key: Vec<u8>,
-        texture: wgpu::Texture,
-        bind_group: wgpu::BindGroup,
-        region: [u32; 4],
-    ) {
+    /// Keeps `image` as the copy of the group recorded under `hash`.
+    pub fn insert(&mut self, hash: u64, key: Vec<u8>, image: T, region: [u32; 4]) {
         self.held_px += region[2] as u64 * region[3] as u64;
         if let Some(old) = self.entries.insert(
             hash,
             Entry {
                 key,
-                _texture: texture,
-                bind_group,
+                image,
                 region,
                 used: true,
                 lingers: self.lingering.remove(&hash),
@@ -188,7 +191,7 @@ impl LayerCache {
 
     /// Ends a frame: drops every entry it neither reused nor recorded, except one that lingers
     /// and has not been idle for longer than `LINGER_FRAMES`.
-    pub(crate) fn finish(&mut self) {
+    pub fn finish(&mut self) {
         let held_px = &mut self.held_px;
         self.entries.retain(|_, entry| {
             entry.idle = match entry.used {
@@ -204,7 +207,7 @@ impl LayerCache {
     }
 
     /// Drops every entry, as when the frame changes size or the window goes idle.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.entries.clear();
         self.seen.clear();
         self.lingering.clear();
@@ -216,7 +219,7 @@ impl LayerCache {
 /// Works out which layers a frame opens and which siblings merge into them, walking the batches
 /// the way `record_frame` does, so a group's contents are known before it opens. `depth` is how
 /// deeply layers can nest, `extent` the size of the frame their blurs read within.
-pub(crate) fn plan_groups(
+pub fn plan_groups(
     scene: &Scene,
     batches: &[PrimitiveBatch],
     depth: usize,
@@ -266,7 +269,7 @@ pub(crate) fn plan_groups(
 
 /// Fills `chain` with the layer `index` and every layer that encloses it, outermost first, as
 /// [`Scene::filter_chain`] lists them, without allocating for each batch.
-pub(crate) fn filter_chain(scene: &Scene, index: usize, chain: &mut SmallVec<[usize; 8]>) {
+pub fn filter_chain(scene: &Scene, index: usize, chain: &mut SmallVec<[usize; 8]>) {
     chain.clear();
     let mut walk = Some(index);
     while let Some(layer) = walk {
@@ -278,7 +281,7 @@ pub(crate) fn filter_chain(scene: &Scene, index: usize, chain: &mut SmallVec<[us
 
 /// The span a group composites through: the union of its layers' `clips`, as `record_frame` grows
 /// it while siblings merge.
-pub(crate) fn group_clip(clips: &[Bounds<ScaledPixels>], group: &[usize]) -> Bounds<ScaledPixels> {
+pub fn group_clip(clips: &[Bounds<ScaledPixels>], group: &[usize]) -> Bounds<ScaledPixels> {
     group
         .iter()
         .map(|index| clips[*index])
@@ -297,7 +300,7 @@ pub(crate) fn group_clip(clips: &[Bounds<ScaledPixels>], group: &[usize]) -> Bou
 /// kept: one that does not blur, unless it holds a custom shader, which can cost as much to draw as
 /// a blur, one that is scaled and blurs, or one that holds something drawn from more than its
 /// instance data (backdrops, paths, surfaces and native views).
-pub(crate) fn write_key(
+pub fn write_key(
     scene: &Scene,
     group: &[usize],
     blurred: Bounds<ScaledPixels>,
@@ -442,7 +445,7 @@ pub(crate) fn write_key(
 /// Whether a group's contents draw the same wherever they land on the frame: a group that holds
 /// no other layer and only glyphs and plain quads, none of which reads where it lands. Whether
 /// its blurred result moves with them is up to the caller, which knows its blur.
-pub(crate) fn rises(scene: &Scene, group: &[usize]) -> bool {
+pub fn rises(scene: &Scene, group: &[usize]) -> bool {
     let (Some(first), Some(last)) = (group.first(), group.last()) else {
         return false;
     };
@@ -478,15 +481,6 @@ fn same_place(kept: [u32; 4], region: [u32; 4], rises: bool) -> bool {
     }
 }
 
-/// Appends a value of the scene's plain data to a key as its bytes.
-pub(crate) fn push<T: Copy>(key: &mut Vec<u8>, value: &T) {
-    // SAFETY: the scene's primitives are `repr(C)` plain data that the renderer already uploads
-    // byte for byte, and the other values pushed are integers.
-    let bytes =
-        unsafe { std::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) };
-    key.extend_from_slice(bytes);
-}
-
 fn hash(key: &[u8]) -> u64 {
     let mut hasher = FxHasher::default();
     hasher.write(key);
@@ -497,57 +491,6 @@ fn push_layer(key: &mut Vec<u8>, layer: &LayerEffect, start: DrawOrder, rise: f3
     push(key, &(layer.start - start));
     push(key, &(layer.end.saturating_sub(start)));
     push_layer_look(key, layer, rise);
-}
-
-/// Appends what a layer does to its contents on the way back, its orders left out, with every
-/// vertical place less `rise`.
-pub(crate) fn push_layer_look(key: &mut Vec<u8>, layer: &LayerEffect, rise: f32) {
-    for bounds in [
-        layer.source_bounds,
-        layer.destination_bounds,
-        layer.content_mask,
-        layer.filter.clip,
-    ] {
-        push_bounds(
-            key,
-            Bounds {
-                origin: point(bounds.origin.x, ScaledPixels(bounds.origin.y.0 - rise)),
-                size: bounds.size,
-            },
-        );
-    }
-    let filter = layer.filter;
-    for value in [
-        layer.transform_origin.x.0,
-        layer.transform_origin.y.0 - rise,
-        filter.blur,
-        filter.fade_top,
-        filter.fade_bottom,
-        filter.fade_left,
-        filter.fade_right,
-        filter.scale,
-        filter.translate.x.0,
-        filter.translate.y.0,
-        filter.corners.top_left.0,
-        filter.corners.top_right.0,
-        filter.corners.bottom_right.0,
-        filter.corners.bottom_left.0,
-        filter.opacity,
-        filter.corner_smoothing,
-    ] {
-        push(key, &value.to_bits());
-    }
-}
-
-pub(crate) fn push_bounds(key: &mut Vec<u8>, bounds: Bounds<ScaledPixels>) {
-    for value in [
-        bounds.origin.x.0,
-        bounds.origin.y.0,
-        bounds.size.width.0,
-        bounds.size.height.0,
-    ] {
-        push(key, &value.to_bits());
-    }
 }
 
 /// Appends the mask a primitive drawn within `bounds` is clipped to. A mask that holds all of it
@@ -578,43 +521,5 @@ fn within_range<T>(
 fn note_texture(textures: &mut SmallVec<[AtlasTextureId; 4]>, id: AtlasTextureId) {
     if !textures.contains(&id) {
         textures.push(id);
-    }
-}
-
-/// Finds the innermost layer that holds each of a run of draw orders that only grow, in one sweep
-/// over the scene's layers, which are sorted by where they open. `Scene::filtered` answers the
-/// same for one order by walking back over every layer before it.
-#[derive(Default)]
-pub(crate) struct Innermost {
-    /// The layers open at the last order asked about, outermost first.
-    open: SmallVec<[usize; 8]>,
-    /// The first layer not opened yet.
-    next: usize,
-}
-
-impl Innermost {
-    /// The innermost layer holding `order`, which is at least the order asked about last.
-    pub(crate) fn at(&mut self, scene: &Scene, order: DrawOrder) -> Option<usize> {
-        while let Some(layer) = scene.effects.get(self.next)
-            && layer.start <= order
-        {
-            while self
-                .open
-                .last()
-                .is_some_and(|open| scene.effects[*open].end <= layer.start)
-            {
-                self.open.pop();
-            }
-            self.open.push(self.next);
-            self.next += 1;
-        }
-        while self
-            .open
-            .last()
-            .is_some_and(|open| scene.effects[*open].end <= order)
-        {
-            self.open.pop();
-        }
-        self.open.last().copied()
     }
 }

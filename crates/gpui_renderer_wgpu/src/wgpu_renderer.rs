@@ -2,13 +2,14 @@ use crate::backdrop_cache::{self, BackdropCache, KeyScratch};
 use crate::canvas::{self, Canvas, CanvasPass};
 use crate::globals::{FrameGlobals, GammaParams, GlobalParams, Globals, ShaderGlobals, Window};
 use crate::hidden::{self, Covered};
-use crate::layer_cache::{self, Group, LayerCache, Plan};
 use crate::layer_clip;
 #[cfg(not(target_family = "wasm"))]
 use crate::present_thread::PresentThread;
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
+use gpui::frame_cache::layers::{self as layer_cache, Group, LayerCache, Plan};
+use gpui::frame_cache::{Innermost, push};
 use gpui::{
     AtlasTextureId, BLUR_LEVELS, Backdrop, BlurPasses, Bounds, DEPTH_PREPASS, DOWN_VARIANCE,
     DevicePixels, DrawOrder, GAUSSIAN_REACH, GpuSpecs, LayerEffect, PaintedPath, PathCurve,
@@ -249,8 +250,9 @@ struct WgpuResources {
     /// with it, so a frame creates no bind group for its instances.
     instance_bind_group: Option<wgpu::BindGroup>,
     filter_targets: FilterTargets,
-    /// The blurred results of filtered layers kept from the frames before.
-    layer_cache: LayerCache,
+    /// The blurred results of filtered layers kept from the frames before, each held by the bind
+    /// group that samples it.
+    layer_cache: LayerCache<wgpu::BindGroup>,
     /// The blurs backdrops sampled in the frames before, held in the `Kept` targets.
     backdrop_cache: BackdropCache,
     /// Where filter and composite passes keep their parameters, `None` on the texture transport,
@@ -4340,7 +4342,7 @@ impl WgpuRendererCore {
         let bind_group = self.create_texture_bind_group("layer_cache_bind_group", &view);
         self.resources
             .layer_cache
-            .insert(hash, key, texture, bind_group, region);
+            .insert(hash, key, bind_group, region);
     }
 
     /// Composites the copy of a layer's blurred result kept under `hash` into the pass in hand,
@@ -4425,7 +4427,7 @@ impl WgpuRendererCore {
                 plans.push(Plan::Draw);
                 continue;
             }
-            layer_cache::push(&mut key, &u32::from(rises));
+            push(&mut key, &u32::from(rises));
             // A group that rises on a grid reads nowhere near the top and bottom of its reach, so
             // only the sides of its reach decide its result. One that follows every pixel blurs
             // within the whole frame, so its reach never moves with it.
@@ -4437,8 +4439,8 @@ impl WgpuRendererCore {
                 reach.bottom().0,
             ];
             match lingers {
-                true => layer_cache::push(&mut key, &sides),
-                false => layer_cache::push(&mut key, &reach),
+                true => push(&mut key, &sides),
+                false => push(&mut key, &reach),
             }
             let generations = textures
                 .iter()
@@ -4449,7 +4451,7 @@ impl WgpuRendererCore {
                 continue;
             };
             for generation in &generations {
-                layer_cache::push(&mut key, generation);
+                push(&mut key, generation);
             }
             let index = plans.len();
             plans.push(
@@ -4719,7 +4721,7 @@ impl WgpuRendererCore {
         let mut path_tile_cursor = 0;
         let mut scissor = None;
         let mut origin = None;
-        let mut innermost = layer_cache::Innermost::default();
+        let mut innermost = Innermost::default();
         for batch in batches.iter().cloned() {
             let tiles_start = path_tile_cursor;
             if let PrimitiveBatch::Paths(range) = &batch {
@@ -5207,18 +5209,18 @@ impl WgpuRendererCore {
             }) && scratch.textures.iter().all(|id| {
                 self.atlas
                     .get_texture_info(*id)
-                    .map(|info| layer_cache::push(&mut key, &info.generation))
+                    .map(|info| push(&mut key, &info.generation))
                     .is_some()
             });
             let plan = match keyed {
                 true => {
-                    layer_cache::push(&mut key, &blur.sigma.to_bits());
-                    layer_cache::push(&mut key, &blur.soft.map_or(0, |soft| soft.sigma.to_bits()));
-                    layer_cache::push(&mut key, &(level as u32));
-                    layer_cache::push(&mut key, &region);
+                    push(&mut key, &blur.sigma.to_bits());
+                    push(&mut key, &blur.soft.map_or(0, |soft| soft.sigma.to_bits()));
+                    push(&mut key, &(level as u32));
+                    push(&mut key, &region);
                     for (level, gaussian) in &stack_key {
-                        layer_cache::push(&mut key, level);
-                        layer_cache::push(&mut key, gaussian);
+                        push(&mut key, level);
+                        push(&mut key, gaussian);
                     }
                     let (plan, hash) = self.resources.backdrop_cache.plan(run, &key, level, region);
                     earlier.push((order, Some(hash)));

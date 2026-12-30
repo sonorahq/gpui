@@ -1,5 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod cover;
 mod direct_manipulation;
 mod events;
 mod registry;
@@ -52,7 +53,7 @@ use crate::util::{
 use crate::window::direct_manipulation::DirectManipulationHandler;
 use gpui::*;
 
-pub(crate) use registry::WindowRegistry;
+pub(crate) use registry::{UNSEEN_CHECK_INTERVAL, WindowRegistry};
 
 /// Shared by the windows of one platform, independent of the current GPU session.
 pub(crate) struct WindowResources {
@@ -168,6 +169,8 @@ struct WindowsWindowState {
     /// Set when GPUI wants a frame. The vsync worker clears it when it
     /// invalidates the window.
     frame_requested: Arc<AtomicBool>,
+    /// Whether opaque windows hide all of this one, as the vsync worker last saw it.
+    covered: Arc<AtomicBool>,
     input_handler: Cell<Option<PlatformInputHandler>>,
     ime_enabled: Cell<bool>,
     pending_surrogate: Cell<Option<u16>>,
@@ -269,6 +272,7 @@ impl WindowsWindowState {
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
             frame_requested: Arc::new(AtomicBool::new(false)),
+            covered: Arc::new(AtomicBool::new(false)),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
@@ -550,11 +554,11 @@ impl WindowsWindowInner {
         self.resources.registry.remove(self.hwnd);
     }
 
-    /// Whether the window is being presented: shown and not minimized. Windows
-    /// has no notification for a window fully covered by other windows, so
-    /// that case reports `Visible`.
+    /// Whether the window is being presented: shown, not minimized and not
+    /// fully covered by other windows. Windows has no notification for the
+    /// last, so it is as the vsync worker last saw it.
     fn visibility(&self) -> WindowVisibility {
-        if is_window_presentable(self.hwnd) {
+        if is_window_presentable(self.hwnd) && !self.state.covered.load(Ordering::Relaxed) {
             WindowVisibility::Visible
         } else {
             WindowVisibility::Hidden
@@ -1122,6 +1126,7 @@ impl PlatformWindow for WindowsWindow {
             "restore": restore,
             "last_visibility": state.last_visibility.get().map(|value| format!("{value:?}")),
             "frame_requested": state.frame_requested.load(Ordering::Relaxed),
+            "covered": state.covered.load(Ordering::Relaxed),
             "force_render_pending": state.force_render_pending.get(),
         });
         let hwnd = self.hwnd;
