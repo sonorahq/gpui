@@ -771,6 +771,14 @@ impl DispatchTree {
             })
     }
 
+    /// `node` and the nodes around it, innermost first.
+    pub(crate) fn ancestors(
+        &self,
+        node: DispatchNodeId,
+    ) -> impl Iterator<Item = DispatchNodeId> + '_ {
+        std::iter::successors(Some(node), |&node| self.node(node).parent)
+    }
+
     /// The nodes `view_id` is drawn at.
     pub(crate) fn view_nodes(&self, view_id: EntityId) -> &[DispatchNodeId] {
         self.view_node_ids
