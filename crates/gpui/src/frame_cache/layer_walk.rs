@@ -240,11 +240,16 @@ impl LayerWalk {
             .is_some_and(|group| !self.is_drawn(group))
     }
 
+    /// The groups around `group` from the inside out, itself included.
+    pub fn around(&self, group: Option<usize>) -> impl Iterator<Item = &LayerGroup> {
+        std::iter::successors(group, |group| self.groups[*group].parent)
+            .map(|group| &self.groups[group])
+    }
+
     /// The depth of the innermost group around `group`, itself included, that fades as one image. A
     /// backdrop inside such a group blurs only what the group holds.
     pub fn dimmed_depth(&self, group: Option<usize>) -> Option<usize> {
-        std::iter::successors(group, |group| self.groups[*group].parent)
-            .map(|group| &self.groups[group])
+        self.around(group)
             .find(|group| group.layer.filter.dims())
             .map(|group| group.depth)
     }

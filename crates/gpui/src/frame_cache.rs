@@ -5,7 +5,8 @@
 //! [`Backend`] and makes the copies.
 
 use crate::{
-    AtlasTextureId, BlurPasses, Bounds, DrawOrder, LayerEffect, ScaledPixels, Scene, Size, size,
+    AtlasTextureId, BlurPasses, Bounds, DrawOrder, LayerEffect, ScaledPixels, Scene, Size, point,
+    size,
 };
 use smallvec::SmallVec;
 
@@ -133,6 +134,13 @@ impl Texels {
 
     pub fn area(self) -> u64 {
         u64::from(self.width) * u64::from(self.height)
+    }
+
+    /// The part of the frame these texels cover at full size.
+    pub fn bounds(self) -> Bounds<ScaledPixels> {
+        let [left, top, width, height] =
+            [self.left, self.top, self.width, self.height].map(|side| ScaledPixels(side as f32));
+        Bounds::new(point(left, top), size(width, height))
     }
 
     /// Whether the two share a texel.

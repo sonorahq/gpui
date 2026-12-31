@@ -267,6 +267,7 @@ fn generate_shader_bindings(crate_dir: &Path, out_dir: &Path) -> PathBuf {
         "TransformationMatrix".into(),
         "Backdrop".into(),
         "BlurParams".into(),
+        "BlurPlace".into(),
         "MaskParams".into(),
         "FilterInputIndex".into(),
     ]);
