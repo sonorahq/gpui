@@ -8,8 +8,9 @@ pub struct AtlasTile {
     pub texture_id: AtlasTextureId,
     /// The unique ID of this tile within its texture.
     pub tile_id: TileId,
-    /// Padding around the tile content in pixels.
-    pub padding: u32,
+    /// Tells the tile apart from every earlier one that had its place in the texture, since an
+    /// atlas gives the id of a removed tile out again. [`AtlasState`](crate::AtlasState) sets it.
+    pub stamp: u32,
     /// The bounds of this tile within the texture.
     pub bounds: Bounds<DevicePixels>,
 }

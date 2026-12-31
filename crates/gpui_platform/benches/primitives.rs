@@ -401,7 +401,7 @@ fn glyph_tile(index: usize) -> AtlasTile {
             kind: AtlasTextureKind::Monochrome,
         },
         tile_id: TileId(index as u32),
-        padding: 0,
+        stamp: 0,
         bounds: Bounds::new(
             point(DevicePixels(0), DevicePixels(0)),
             size(DevicePixels(16), DevicePixels(16)),

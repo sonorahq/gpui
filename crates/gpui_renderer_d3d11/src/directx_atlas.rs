@@ -361,7 +361,7 @@ impl DirectXAtlasTexture {
                 origin: etagere_point_to_device(allocation.rectangle.min),
                 size,
             },
-            padding: 0,
+            stamp: 0,
         };
         self.live_atlas_keys += 1;
         Some(tile)
