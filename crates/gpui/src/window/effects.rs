@@ -512,13 +512,20 @@ impl Window {
         self.settle_backdrop_overscan();
     }
 
-    pub(super) fn set_scene_backdrops(&mut self) {
+    /// How far the frame is drawn past the window's edges, and whether its backdrops may blur a
+    /// level shallower.
+    pub(super) fn scene_backdrops(&self) -> (Size<DevicePixels>, bool) {
         let coarse = self
             .backdrops
             .coarse_until
             .is_some_and(|until| Instant::now() < until);
+        (self.backdrops.past_edges.overscan, coarse)
+    }
+
+    pub(super) fn set_scene_backdrops(&mut self) {
+        let (overscan, coarse) = self.scene_backdrops();
         let scene = &mut self.rendered_frame.scene;
-        scene.overscan = self.backdrops.past_edges.overscan;
+        scene.overscan = overscan;
         scene.coarse_backdrops = coarse;
     }
 

@@ -30,6 +30,11 @@ impl Spans {
         self.painted.clear();
     }
 
+    /// Whether neither this frame nor the last painted a span.
+    pub(super) fn is_empty(&self) -> bool {
+        self.open.is_empty() && self.painted.is_empty() && self.last.is_empty()
+    }
+
     pub(super) fn is_open(&self) -> bool {
         !self.open.is_empty()
     }

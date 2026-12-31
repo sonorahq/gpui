@@ -572,7 +572,12 @@ impl BoundsTree {
     /// and one that does not keeps the ordering it would have had without the layer, so a
     /// layer opened for a press does not lift the rest of the frame over what it was drawn on.
     pub(super) fn close(&mut self, footprint: Bounds<ScaledPixels>) -> u32 {
-        let highest = self.highest();
+        self.close_with_room(footprint, 0)
+    }
+
+    /// [`BoundsTree::close`] with `room` orderings left free at the top of the layer.
+    pub(super) fn close_with_room(&mut self, footprint: Bounds<ScaledPixels>, room: u32) -> u32 {
+        let highest = self.highest() + room;
         let end = self.layers.close(highest);
         // A layer clipped away lands nowhere, and a flat footprint would still meet whatever
         // straddles it.
@@ -582,6 +587,11 @@ impl BoundsTree {
             self.store(NodeBounds::from_bounds(&footprint), key);
         }
         end
+    }
+
+    /// The highest ordering given out.
+    pub(super) fn top(&self) -> u32 {
+        self.highest()
     }
 
     fn highest(&self) -> u32 {

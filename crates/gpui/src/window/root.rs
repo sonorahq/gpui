@@ -13,6 +13,11 @@ pub(super) struct RootReplay {
 }
 
 impl RootReplay {
+    /// Whether the window opted in, and so expects its root to be drawn in parts.
+    pub(super) fn replays(&self) -> bool {
+        self.replays
+    }
+
     /// Whether the root has to render the next frame, from the entities `notified` since the last
     /// one. It replays when each of them draws alone inside it. Uses up the claim, so ask once for
     /// each frame.

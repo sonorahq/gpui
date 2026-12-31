@@ -81,6 +81,7 @@ use uuid::Uuid;
 
 pub(crate) mod a11y;
 mod compact;
+mod composing;
 mod dispatch;
 mod effects;
 mod focus;
@@ -1331,6 +1332,7 @@ pub struct Window {
     prepaint_layout_id: Option<LayoutId>,
     pub(crate) root: Option<AnyView>,
     root_replay: RootReplay,
+    composing: composing::Composing,
     pub(crate) element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
     rendered_entity_stack: Vec<EntityId>,
@@ -2552,6 +2554,7 @@ impl Window {
             prepaint_layout_id: None,
             root: None,
             root_replay: RootReplay::default(),
+            composing: composing::Composing::default(),
             element_id_stack: ElementIdStack::default(),
             text_style_stack: Vec::new(),
             rendered_entity_stack: Vec::new(),
@@ -4186,7 +4189,7 @@ impl Window {
                 scale_factor,
             );
         }
-        self.rendered_frame.scene.finish();
+        self.finish_scene();
         self.rendered_frame
             .records
             .collect_painted_images(&mut self.rendered_frame.painted_images);
@@ -4466,8 +4469,9 @@ impl Window {
         crate::frame_stats::record(crate::frame_stats::Phase::Prepaint, frame_stats_prepaint);
         let frame_stats_paint = crate::frame_stats::start();
         self.invalidator.set_phase(DrawPhase::Paint);
-        self.rendered_frame.scene.clear();
-        self.set_scene_backdrops();
+        let overlaid =
+            prompt_element.is_some() || active_drag_element.is_some() || tooltip_element.is_some();
+        self.begin_scene(overlaid);
         root_element.paint(self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -4793,9 +4797,7 @@ impl Window {
         let result = f(self);
         self.rendered_frame.records.end_record();
         if self.rendered_frame.records.is_at_root() {
-            self.rendered_frame
-                .records
-                .flatten_record(id, &mut self.rendered_frame.scene);
+            self.compose(id, false);
         }
         result
     }
@@ -4887,9 +4889,7 @@ impl Window {
     ) {
         self.rendered_frame.records.reuse_paint(id);
         if self.rendered_frame.records.is_at_root() {
-            self.rendered_frame
-                .records
-                .flatten_record(id, &mut self.rendered_frame.scene);
+            self.compose(id, true);
         }
         self.reuse_line_layouts(prepaint_layouts);
         self.reuse_line_layouts(paint_layouts);
@@ -8710,6 +8710,7 @@ impl Window {
         self.mouse_hit_test = self.hit_test_pointer();
 
         self.invalidator.set_phase(DrawPhase::Paint);
+        self.forget_scene();
         self.rendered_frame.scene.clear();
         let (request_layout_state, prepaint_state) = element.paint(self, cx);
         self.paint_deferred_draws(0..self.rendered_frame.active_deferred_draws.len(), cx);

@@ -356,7 +356,8 @@ impl Window {
                 self.islands.pending.push(Pending { id, old, element });
                 continue;
             }
-            let (view, movable) = (island.view.entity_id(), island.movable);
+            let (view, bounds) = (island.view.entity_id(), island.bounds);
+            let movable = island.movable;
             let (Some(context), Some(parent)) = (
                 island.paint.clone(),
                 self.rendered_frame.records.parent(new),
@@ -369,6 +370,7 @@ impl Window {
             });
             self.rendered_frame.records.splice_paint(old);
             saved.restore(self);
+            self.note_redrawn(old, new, bounds);
             if let Some(island) = self.islands.drawn.get_mut(&id) {
                 island.accessed_entities.extend(accessed_entities);
             }

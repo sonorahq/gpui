@@ -15,16 +15,17 @@ use super::{
     tab_stop::{TabStopMap, TabStopOperation},
 };
 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
-use crate::{Bounds, Pixels};
+use crate::Pixels;
 use crate::{
-    MonochromeSprite, NativeViewId, Point, Scene, SharedString, WindowControlArea,
+    Bounds, MonochromeSprite, NativeViewId, Point, ScaledPixels, Scene, SharedString,
+    WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
-    scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation, run::Painted},
+    scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation, run::Painted, slots::SlotId},
     spares::Spares,
 };
 use gpui_util::collections::{FxBuildHasher, FxHashSet};
-use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
+use slotmap::{Key as _, SlotMap, SparseSecondaryMap, new_key_type};
 
 mod splice;
 pub(super) use splice::Cursor;
@@ -78,6 +79,11 @@ impl<T> CheckoutSlot<T> {
     }
 }
 
+/// The name of the slot the paint of the record `id` stands in.
+fn slot_id(id: FrameRecordId) -> SlotId {
+    SlotId(id.data().as_ffi())
+}
+
 /// A child record nested during prepaint or paint, storing its insertion offset into
 /// the parent's dense `hitboxes` or `mouse_listeners` lane.
 #[derive(Clone, Copy, Debug)]
@@ -129,6 +135,9 @@ pub(crate) struct FrameRecord {
     heard: Heard,
     /// Primitives, layers, and [`PaintOperation::Child`] markers in exact paint order.
     pub(crate) painted_operations: Painted<FrameRecordId>,
+    /// Where the record may come to paint, once it was drawn again on its own. The scene then
+    /// keeps its paint apart from the rest.
+    room: Option<Bounds<ScaledPixels>>,
     pub(crate) dispatch_nodes: Vec<DispatchNodeId>,
     pub(crate) element_states: Vec<ElementStateId>,
     pub(crate) layout_scopes: Vec<PathHash>,
@@ -575,6 +584,7 @@ impl FrameRecords {
             return;
         }
         record.hitboxes.clear();
+        record.room = None;
         record.dispatch_nodes.clear();
         record.element_states.clear();
         record.layout_scopes.clear();
@@ -1028,11 +1038,56 @@ impl FrameRecords {
 
     // --- Flattening & tree queries ---
 
-    /// Streams `id`'s recorded paint operations (and nested cached children) into `scene`.
+    /// Streams `id`'s recorded paint operations (and nested cached children) into `scene`, in a
+    /// slot of their own for a record that was drawn on its own.
     pub(crate) fn flatten_record(&self, id: FrameRecordId, scene: &mut Scene) {
         let Some(record) = self.records.get(id) else {
             return;
         };
+        let slot = record
+            .room
+            .and_then(|room| scene.open_slot(slot_id(id), room));
+        self.flatten_contents(id, record, scene);
+        if let Some(slot) = slot {
+            scene.close_slot(slot);
+        }
+    }
+
+    /// [`Self::flatten_record`] for a record at the top of the scene, which always has a slot. A
+    /// later frame's record takes its place there when it paints nowhere else.
+    pub(super) fn flatten_root(&self, id: FrameRecordId, scene: &mut Scene) {
+        let Some(record) = self.records.get(id) else {
+            return;
+        };
+        let slot = scene.open_slot(slot_id(id), record.room.unwrap_or_default());
+        self.flatten_contents(id, record, scene);
+        if let Some(slot) = slot {
+            scene.close_slot(slot);
+        }
+    }
+
+    /// Lets the record `id`, drawn on its own, be painted again on its own anywhere in `room`.
+    pub(super) fn give_room(&mut self, id: FrameRecordId, room: Bounds<ScaledPixels>) {
+        if let Some(record) = self.records.get_mut(id) {
+            record.room = Some(room);
+        }
+    }
+
+    /// Paints `new` into the slot `old` has in `scene`, and answers whether it could.
+    pub(super) fn repaint_slot(
+        &self,
+        old: FrameRecordId,
+        new: FrameRecordId,
+        scene: &mut Scene,
+    ) -> bool {
+        self.records.get(new).is_some_and(|record| {
+            scene.repaint_slot(slot_id(old), slot_id(new), |scene| {
+                self.flatten_contents(new, record, scene)
+            })
+        })
+    }
+
+    fn flatten_contents(&self, id: FrameRecordId, record: &FrameRecord, scene: &mut Scene) {
         let mut paint_child = |scene: &mut Scene, child| self.flatten_record(child, scene);
         let shift = self.shift(id);
         let moved = shift.is_some_and(|shift| shift.device != Point::default());

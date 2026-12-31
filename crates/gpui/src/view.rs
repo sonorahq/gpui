@@ -2400,15 +2400,19 @@ mod tests {
                 bay.coast.read(cx).isle.clone(),
             )
         });
+        // An island drawn alone keeps room around it, so what lies beside it can take another
+        // place in the drawing order.
         let shown = |cx: &mut TestAppContext| {
             cx.update_window(window.into(), |_, window, _| {
-                window
+                let mut quads = window
                     .rendered_frame
                     .scene
                     .quads
                     .iter()
                     .map(|quad| format!("{:?} {:?}", quad.bounds, quad.background))
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                quads.sort();
+                quads
             })
             .expect("the window is open")
         };

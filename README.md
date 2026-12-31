@@ -40,6 +40,8 @@ the GPU-accelerated UI framework behind Zed. Everything below works on wgpu, Met
   - `ViewElement::movable` replays a scrolled row at its new place instead of rendering it
   - `ViewElement::island` draws a notified view alone inside the cached views around it
   - `ViewElement::stale` renders a cached view its owner knows has changed
+  - The scene of the last frame stays, and only what drew anew is put into it
+  - `GPUI_KEEP_SCENE=0` puts every scene together anew
 
 - **Memory**
   - Offscreen targets allocated on first use and freed when idle
@@ -60,10 +62,10 @@ the GPU-accelerated UI framework behind Zed. Everything below works on wgpu, Met
 ## Following upstream
 
 The fork's code sits in files of its own wherever it can, such as `window/effects.rs`,
-`window/snapping.rs`, `window/movable.rs`, `window/island.rs`, `window/zoom.rs` and
-`scene/effects.rs` in `crates/gpui/src`, and upstream's files hold only the calls into them. A
-sync merges a `vendor` branch that carries upstream's own files with one commit for each upstream
-commit, so conflicts stay small.
+`window/snapping.rs`, `window/movable.rs`, `window/island.rs`, `window/composing.rs`,
+`window/zoom.rs`, `scene/effects.rs` and `scene/slots.rs` in `crates/gpui/src`, and upstream's
+files hold only the calls into them. A sync merges a `vendor` branch that carries upstream's own
+files with one commit for each upstream commit, so conflicts stay small.
 
 ## Licence
 

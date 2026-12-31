@@ -23,7 +23,7 @@ mod stacks;
 
 pub use flat::flat_part;
 pub use hidden::{CoveredQuad, find_covered_quads};
-pub(crate) use items::ListVisitor;
+pub(crate) use items::{ListVisitor, SceneItem};
 pub use kept_backdrops::{BackdropRecord, KeptBackdrops, KeptBlur, RunTurn, blurred_area};
 pub use kept_layers::{KeptLayer, KeptLayers, LayerRecord};
 pub use layer_walk::{LayerGroup, LayerStep, LayerWalk};
