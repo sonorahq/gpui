@@ -7,8 +7,8 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::frame_cache::{
-    Backend, KeptBackdrops, KeptLayers, LayerGroup, LayerStep, LayerWalk, RunBlur, RunTurn, Texels,
-    blurred_area,
+    Backend, CoveredQuad, KeptBackdrops, KeptLayers, LayerGroup, LayerStep, LayerWalk, RunBlur,
+    RunTurn, Texels, blurred_area, find_covered_quads, flat_part,
 };
 use gpui::{
     AtlasTextureId, BLUR_LEVELS, BlurPasses, Bounds, DEPTH_PREPASS, DOWN_VARIANCE, DevicePixels,
@@ -150,11 +150,15 @@ struct WgpuPipelines {
     soft_backdrops: Option<wgpu::RenderPipeline>,
     blit: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
+    /// `composite` for a layer that is scaled or moved.
+    stretch: wgpu::RenderPipeline,
     masked: wgpu::RenderPipeline,
     /// Composites a layer blurred across only, running the gaussian down on the way.
     blurred: wgpu::RenderPipeline,
     quads: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
+    /// The pixels an opaque quad fills with its colour alone, see [`CoveredQuad::filled`].
+    fills: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
     path_tiles: wgpu::RenderPipeline,
     underlines: wgpu::RenderPipeline,
@@ -824,8 +828,11 @@ struct TestSwitches {
     fail_frame: bool,
     /// Draws every layer in place, to compare lifted layers with.
     unlifted: bool,
-    /// Makes every filter target hold the whole frame, to compare cut ones with.
+    /// Makes every filter target hold the whole frame and every composite run its mask, to compare
+    /// cut ones with.
     whole: bool,
+    /// Draws every quad whole, to compare frames that leave hidden parts out with.
+    uncut: bool,
 }
 
 struct WgpuRendererCore {
@@ -873,6 +880,9 @@ struct WgpuRendererCore {
     layer_parts: Vec<Texels>,
     /// The batches of the frame being recorded, kept between frames for their allocation.
     batches: Vec<PrimitiveBatch>,
+    /// The large quads of the frame being recorded that are drawn in parts, kept for its
+    /// allocation.
+    covered: Vec<CoveredQuad>,
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
@@ -1715,8 +1725,21 @@ impl WgpuRendererCore {
 
         let composite = create_pipeline(
             "composite",
-            "vs_blur",
-            "fs_mask",
+            "vs_layer",
+            "fs_layer",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.texture),
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(premultiplied_target.clone())],
+            false,
+            &shader_module,
+        );
+
+        let stretch = create_pipeline(
+            "stretch",
+            "vs_stretch",
+            "fs_stretch",
             &layouts.globals,
             &layouts.instances,
             Some(&layouts.texture),
@@ -1779,6 +1802,23 @@ impl WgpuRendererCore {
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             true,
+            &shader_module,
+        );
+
+        let fills = create_pipeline(
+            "fills",
+            "vs_fill",
+            "fs_opaque_quad",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(wgpu::ColorTargetState {
+                format: surface_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            false,
             &shader_module,
         );
 
@@ -1918,10 +1958,12 @@ impl WgpuRendererCore {
             soft_backdrops,
             blit,
             composite,
+            stretch,
             masked,
             blurred,
             quads,
             opaque_quads,
+            fills,
             shadows,
             path_tiles,
             underlines,
@@ -2024,10 +2066,12 @@ impl WgpuRendererCore {
             fold_sigma: folded.unwrap_or_default(),
             ..mask_params(layer, group.clip)
         };
-        let composite = match (folded, layer.filter.masks()) {
-            (Some(_), _) => Composite::Blurred,
-            (None, true) => Composite::Masked,
-            (None, false) => Composite::Plain,
+        let composite = match folded {
+            Some(_) => Composite::Blurred,
+            None => Composite::Masked {
+                flat: self.flat_part(group, source),
+                moved: layer.filter.transforms(),
+            },
         };
         let params = self.write_params(
             "layer_composite_bind_group",
@@ -2037,6 +2081,20 @@ impl WgpuRendererCore {
         let bounds = layer.destination_scissor_bounds(group.clip);
         self.composite_layer(source, bounds, composite, &params, pass);
         Ok(())
+    }
+
+    /// The pixels of a group's composite from `source` that need none of its mask.
+    fn flat_part(&self, group: &LayerGroup, source: &Canvas) -> Option<Texels> {
+        #[cfg(test)]
+        if self.test.whole {
+            return None;
+        }
+        let shown = shown_bounds(&group.layer, group.clip);
+        flat_part(
+            &group.layer,
+            [shown, source.part()],
+            group.layer.source_bounds,
+        )
     }
 
     /// Draws a filtered layer back into its parent, clipped to the layer's bounds.
@@ -2066,21 +2124,32 @@ impl WgpuRendererCore {
         if right <= left || bottom <= top {
             return;
         }
-        let resources = self.resources();
-        pass.set_pipeline(match composite {
-            Composite::Plain => &resources.pipelines.composite,
-            Composite::Masked => &resources.pipelines.masked,
-            Composite::Blurred => &resources.pipelines.blurred,
-        });
-        pass.set_bind_group(1, &instances.bind_group, &[]);
-        pass.set_bind_group(2, &texture, &[]);
-        pass.scissor(Texels {
-            left: left as u32,
-            top: top as u32,
-            width: (right - left) as u32,
-            height: (bottom - top) as u32,
-        });
-        pass.draw(0..4, instances.first_instance..instances.first_instance + 1);
+        let pipelines = &self.resources().pipelines;
+        let whole = Texels::between([left as u32, top as u32], [right as u32, bottom as u32]);
+        let mut draw = |pipeline: &wgpu::RenderPipeline, part: Texels| {
+            if part.is_empty() {
+                return;
+            }
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(1, &instances.bind_group, &[]);
+            pass.set_bind_group(2, &texture, &[]);
+            pass.scissor(part);
+            pass.draw(0..4, instances.first_instance..instances.first_instance + 1);
+        };
+        match composite {
+            Composite::Masked { flat, moved } => {
+                let flat = flat.map_or(Texels::default(), |flat| whole.intersect(flat));
+                let unmasked = match moved {
+                    true => &pipelines.stretch,
+                    false => &pipelines.composite,
+                };
+                draw(unmasked, flat);
+                for part in whole.around(flat) {
+                    draw(&pipelines.masked, part);
+                }
+            }
+            Composite::Blurred => draw(&pipelines.blurred, whole),
+        }
         pass.unscissor();
     }
 
@@ -2132,7 +2201,12 @@ impl WgpuRendererCore {
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
         );
         for (source, params) in &sources {
-            self.composite_layer(source, clip, Composite::Plain, params, &mut pass);
+            let part = source.part();
+            let plain = Composite::Masked {
+                flat: Some(self.scissor(part, 0)),
+                moved: false,
+            };
+            self.composite_layer(source, clip, plain, params, &mut pass);
         }
         drop(pass);
         Ok(target)
@@ -3130,6 +3204,7 @@ impl WgpuRendererCore {
             lifts: Lifts::default(),
             layer_parts: Vec::new(),
             batches: Vec::new(),
+            covered: Vec::new(),
         }
     }
 
@@ -3285,6 +3360,12 @@ impl WgpuRendererCore {
         batches.clear();
         batches.extend(scene.batches());
         self.prepare_texture_bind_groups(&batches);
+        let mut covered = std::mem::take(&mut self.covered);
+        find_covered_quads(scene, &batches, self.frame_size, &mut covered);
+        #[cfg(test)]
+        if self.test.uncut {
+            covered.clear();
+        }
         // Without filters nothing is planned, so every step below finds nothing to do.
         let planned: &[PrimitiveBatch] = match filtered {
             true => &batches,
@@ -3506,6 +3587,9 @@ impl WgpuRendererCore {
                             &mut pass,
                         );
                     }
+                    PrimitiveBatch::Quads(range) if walk.inside(index).is_none() => {
+                        self.draw_uncovered(&instance_bindings.quads, range, &covered, &mut pass);
+                    }
                     batch => self.draw_batch(
                         batch,
                         &instance_bindings,
@@ -3566,6 +3650,7 @@ impl WgpuRendererCore {
         self.resources.kept_layers.finish();
         self.layer_walk = walk;
         self.batches = batches;
+        self.covered = covered;
         self.settle_instance_data(instance_offset, now);
 
         Ok(())
@@ -4445,6 +4530,43 @@ impl WgpuRendererCore {
         pass.draw(
             0..4,
             instances.first_instance + range.start..instances.first_instance + range.end,
+        );
+    }
+
+    /// Draws a run of quads into the frame, the `covered` ones in their parts.
+    fn draw_uncovered(
+        &self,
+        quads: &InstanceBinding,
+        range: Range<usize>,
+        covered: &[CoveredQuad],
+        pass: &mut CanvasPass<'_>,
+    ) {
+        let pipelines = &self.resources().pipelines;
+        let first = covered.partition_point(|covered| covered.quad < range.start);
+        let mut from = range.start;
+        for covered in covered[first..]
+            .iter()
+            .take_while(|covered| covered.quad < range.end)
+        {
+            let quad = covered.quad;
+            self.draw_instances(quads, &pipelines.quads, instance_range(from..quad), pass);
+            for (pipeline, parts) in [
+                (&pipelines.fills, &covered.filled),
+                (&pipelines.quads, &covered.parts),
+            ] {
+                for part in parts {
+                    pass.scissor(*part);
+                    self.draw_instances(quads, pipeline, instance_range(quad..quad + 1), pass);
+                }
+            }
+            pass.unscissor();
+            from = quad + 1;
+        }
+        self.draw_instances(
+            quads,
+            &pipelines.quads,
+            instance_range(from..range.end),
+            pass,
         );
     }
 
@@ -5754,12 +5876,12 @@ trait FrameQueries {
     fn pass_ending(&mut self, pass: &mut wgpu::RenderPass<'_>);
 }
 
-/// Which pipeline draws a closed layer back into what it was opened over.
+/// Which pipelines draw a closed layer back into what it was opened over.
 #[derive(Clone, Copy)]
 enum Composite {
-    Plain,
-    /// The layer fades towards its edges.
-    Masked,
+    /// The layer is drawn through its mask, all but the pixels of `flat`, which need none. A
+    /// `moved` one takes a bilinear tap for each of those rather than one texel.
+    Masked { flat: Option<Texels>, moved: bool },
     /// The layer has been blurred across only, and the composite blurs it down and fades it.
     Blurred,
 }
@@ -5779,15 +5901,22 @@ fn folded_sigma(
     }
 }
 
+/// The part of its own target a layer composited through `destination_span` shows. An untransformed
+/// layer masks every pixel it crosses, as its scissor does.
+fn shown_bounds(
+    layer: &LayerEffect,
+    destination_span: Bounds<ScaledPixels>,
+) -> Bounds<ScaledPixels> {
+    match layer.filter.transforms() {
+        true => layer.source_bounds,
+        false => destination_span.covered_pixels(),
+    }
+}
+
 /// The parameters of a layer's composite through `destination_span`, all but the target it
 /// samples.
 fn mask_params(layer: &LayerEffect, destination_span: Bounds<ScaledPixels>) -> MaskParams {
-    // An untransformed layer masks every pixel it crosses, as its scissor does.
-    let source_bounds = if layer.filter.transforms() {
-        layer.source_bounds
-    } else {
-        destination_span.covered_pixels()
-    };
+    let source_bounds = shown_bounds(layer, destination_span);
     MaskParams {
         source_bounds: [
             source_bounds.origin.x.0,

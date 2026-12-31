@@ -649,6 +649,47 @@ fn coarse_backdrops_blur_a_level_shallower_and_look_alike() -> anyhow::Result<()
     Ok(())
 }
 
+/// Leaving out what opaque quads cover changes no pixel, beside their smoothed corners, their
+/// edges off the grid and a backdrop that reads what they cover afterwards.
+#[cfg(target_os = "linux")]
+#[test]
+fn hidden_parts_of_quads_leave_no_trace() -> anyhow::Result<()> {
+    let size = device_size(400, 300);
+    for backdrop in [false, true] {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 400., 300., gpui::red()));
+        scene.insert_primitive(solid_quad(0., 30., 400., 270., gpui::blue()));
+        if backdrop {
+            let bounds = solid_quad(0., 100., 400., 60., gpui::red()).bounds;
+            scene.insert_primitive(gpui::Backdrop {
+                blur: 6.,
+                opacity: 0.5,
+                bounds,
+                content_mask: ContentMask { bounds },
+                saturation: 1.,
+                ..Default::default()
+            });
+        }
+        let mut page = solid_quad(60.5, 30.25, 339.5, 269.75, gpui::green());
+        page.corner_radii = Corners::all(ScaledPixels(18.));
+        page.corner_smoothing = 1.;
+        scene.insert_primitive(page);
+        scene.insert_primitive(solid_quad(0., 40., 60.5, 260., gpui::white().opacity(0.5)));
+        scene.finish();
+        let mut uncut = WgpuHeadlessRenderer::new()?;
+        uncut.core.test.uncut = true;
+        let mut cut = WgpuHeadlessRenderer::new()?;
+        let expected = uncut.render_scene_to_image(&scene, size)?;
+        let actual = cut.render_scene_to_image(&scene, size)?;
+        assert!(!cut.core.covered.is_empty(), "the ground is covered");
+        assert!(
+            actual == expected,
+            "backdrop {backdrop}: a hidden part showed"
+        );
+    }
+    Ok(())
+}
+
 /// Targets that hold only the part of the frame their filters need draw what targets of the
 /// whole frame draw, for layers that are lifted, drawn in place or scaled, and for backdrops
 /// blurred alone, coarsely and over one another.
@@ -694,8 +735,74 @@ fn small_targets_draw_what_whole_ones_do() -> anyhow::Result<()> {
         scene.finish();
         scene
     };
+    // Layers that fade, round and dim, in the frame or, when `nested`, in a layer around them.
+    let edged = |scale: f32, nested: bool| {
+        let mut scene = Scene::default();
+        let area = |x: f32, y: f32, width: f32, height: f32| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: gpui::size(ScaledPixels(width), ScaledPixels(height)),
+        };
+        scene.insert_primitive(solid_quad(0., 0., 520., 400., gpui::white()));
+        let frame = area(0., 0., 520., 400.);
+        if nested {
+            let filter = gpui::Filter {
+                opacity: 0.8,
+                ..Default::default()
+            };
+            scene.push_filter(frame, frame.center(), frame, filter);
+        }
+        let faded = gpui::Filter {
+            scale,
+            opacity: 0.7,
+            fade_top: 23.5,
+            fade_bottom: 11.,
+            fade_right: 40.,
+            ..Default::default()
+        };
+        let rounded = gpui::Filter {
+            scale,
+            opacity: 0.9,
+            clip: area(300., 40., 150., 120.),
+            corners: gpui::Corners::all(ScaledPixels(30.)),
+            ..Default::default()
+        };
+        let dimmed = gpui::Filter {
+            scale,
+            opacity: 0.35,
+            ..Default::default()
+        };
+        for (bounds, clip, filter) in [
+            (area(20., 30., 200., 220.), area(0., 0., 520., 400.), faded),
+            (
+                area(300., 40., 150., 120.),
+                area(0., 0., 520., 400.),
+                rounded,
+            ),
+            (
+                area(240., 200., 400., 300.),
+                area(250.4, 190.3, 201.3, 150.9),
+                dimmed,
+            ),
+        ] {
+            scene.push_filter(bounds, bounds.center(), clip, filter);
+            for x in (0..520).step_by(24) {
+                scene.insert_primitive(solid_quad(x as f32, 0., 13., 400., gpui::blue()));
+                scene.insert_primitive(solid_quad(0., x as f32, 520., 5., gpui::red()));
+            }
+            scene.pop_filter();
+        }
+        if nested {
+            scene.pop_filter();
+        }
+        scene.finish();
+        scene
+    };
     let size = device_size(520, 400);
     let scenes = [
+        edged(1., false),
+        edged(0.9, false),
+        edged(2.5, false),
+        edged(0.6, true),
         liftable(),
         veiled(false, 1.),
         veiled(false, 1.3),
