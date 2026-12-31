@@ -2,12 +2,15 @@ name: shaders
 
 # Compiles the Metal and HLSL shaders with Apple's and Microsoft's own compilers, which only run
 # on their systems, builds the squircle example on each so the shapes can be checked by eye, and
-# runs the renderer tests there. The WGSL shaders are validated by the gpui_renderer_wgpu tests instead.
+# runs the renderer tests there. The WGSL shaders are validated by the gpui_renderer_wgpu
+# tests instead, which tests.yml runs.
 # Each job uploads the render fixture's PNGs, so a change can be compared with an earlier run.
 on:
   pull_request:
     paths:
       - "crates/gpui/src/backdrop_test_fixture.rs"
+      - "crates/gpui/src/frame_cache.rs"
+      - "crates/gpui/src/frame_cache/**"
       - "crates/gpui/src/scene/**"
       - "crates/gpui/src/scene.rs"
       - "crates/gpui/src/shader/**"
