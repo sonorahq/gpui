@@ -1,22 +1,27 @@
-use crate::backdrop_cache::{self, BackdropCache, KeyScratch};
-use crate::layer_cache::{self, Group, LayerCache, Plan};
+use crate::canvas::{self, Backing, Canvas, CanvasPass};
+use crate::frame_encoder::FrameEncoder;
+use crate::globals::{FrameGlobals, GammaParams, GlobalParams, Globals, ShaderGlobals, Window};
 #[cfg(not(target_family = "wasm"))]
 use crate::present_thread::PresentThread;
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
+use gpui::frame_cache::{
+    Backend, KeptBackdrops, KeptLayers, LayerGroup, LayerStep, LayerWalk, RunBlur, RunTurn, Texels,
+    blurred_area,
+};
 use gpui::{
-    AtlasTextureId, BLUR_LEVELS, Backdrop, BlurPasses, Bounds, DEPTH_PREPASS, DOWN_VARIANCE,
-    DevicePixels, DrawOrder, GAUSSIAN_REACH, GpuSpecs, LayerEffect, PaintedPath, PathCurve,
-    PathPaint, PathTile, PrimitiveBatch, Pyramid, ScaledPixels, Scene, ShaderId, Size,
-    get_gamma_correction_ratios, point, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, BLUR_LEVELS, BlurPasses, Bounds, DEPTH_PREPASS, DOWN_VARIANCE, DevicePixels,
+    GAUSSIAN_REACH, GpuSpecs, LayerEffect, PaintedPath, PathCurve, PathPaint, PathTile,
+    PrimitiveBatch, Pyramid, ScaledPixels, Scene, ShaderId, Size, get_gamma_correction_ratios,
+    quad_depth, quad_depth_scale, size,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
@@ -89,34 +94,11 @@ fn least_common_multiple(left: u64, right: u64) -> u64 {
     left / first * right
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct GlobalParams {
-    viewport_size: [f32; 2],
-    path_paint_base: u32,
-    path_curve_base: u32,
-    depth_scale: f32,
-    quad_count: u32,
-    premultiplied_alpha: u32,
-    pad: u32,
-}
-
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 struct DepthTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-}
-
-/// The globals a custom shader's prelude reads, as its `GpuiShaderGlobals` declares them. They
-/// live apart from [`GlobalParams`], so a change to the renderer's own globals cannot shift what
-/// a custom shader reads.
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct ShaderGlobals {
-    viewport_size: [f32; 2],
-    premultiplied_alpha: u32,
-    pad: u32,
 }
 
 #[repr(C)]
@@ -140,16 +122,6 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
 struct SurfaceParams {
     bounds: PodBounds,
     content_mask: PodBounds,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct GammaParams {
-    gamma_ratios: [f32; 4],
-    grayscale_enhanced_contrast: f32,
-    subpixel_enhanced_contrast: f32,
-    is_bgr: u32,
-    _pad: u32,
 }
 
 pub struct WgpuSurfaceConfig {
@@ -271,9 +243,7 @@ struct WgpuResources {
     bind_group_layouts: WgpuBindGroupLayouts,
     atlas_sampler: wgpu::Sampler,
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
-    globals_buffer: wgpu::Buffer,
-    globals_bind_group: wgpu::BindGroup,
-    shader_globals_bind_group: wgpu::BindGroup,
+    globals: FrameGlobals,
     instance_data: InstanceData,
     /// The bind group over the whole instance buffer, which a draw of any primitive kind indexes
     /// from where its instances start. Made the first time a frame binds the buffer and dropped
@@ -281,9 +251,9 @@ struct WgpuResources {
     instance_bind_group: Option<wgpu::BindGroup>,
     filter_targets: FilterTargets,
     /// The blurred results of filtered layers kept from the frames before.
-    layer_cache: LayerCache,
-    /// The blurs backdrops sampled in the frames before, held in the `Kept` targets.
-    backdrop_cache: BackdropCache,
+    kept_layers: KeptLayers<Canvas>,
+    /// The blurs backdrops sampled in the frames before.
+    kept_backdrops: KeptBackdrops<Canvas>,
     /// Where filter and composite passes keep their parameters, `None` on the texture transport,
     /// which writes them with the instance data.
     params: Option<ParamSlots>,
@@ -321,7 +291,8 @@ struct MaskParams {
     fade_bottom: f32,
     fade_left: f32,
     fade_right: f32,
-    pad: f32,
+    /// The standard deviation of the pass down a [`Composite::Blurred`] runs, zero for any other.
+    fold_sigma: f32,
     /// The bounds the layer is clipped to in source coordinates, rounded by `corners`.
     clip: [f32; 4],
     /// The corner radii of `clip` from the top left clockwise. All zero leaves the layer
@@ -339,6 +310,17 @@ struct MaskParams {
     texture_size: [f32; 2],
 }
 
+impl MaskParams {
+    /// The parameters with the composite sampling `source`.
+    fn sampling(self, source: &Canvas) -> Self {
+        Self {
+            texture_origin: source.origin.map(|at| at as f32),
+            texture_size: [source.size.0 as f32, source.size.1 as f32],
+            ..self
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct BlurParams {
@@ -352,17 +334,6 @@ struct BlurParams {
     reach: [f32; 4],
 }
 
-/// The area an open layer is composited through and the part of the frame its blur reads.
-/// Neighbours merged into one composite share both.
-#[derive(Clone, Copy)]
-struct Span {
-    clip: Bounds<ScaledPixels>,
-    reach: Bounds<ScaledPixels>,
-}
-
-/// Marks a filtered layer that no lifted group holds.
-const NOT_LIFTED: u32 = u32::MAX;
-
 /// How many sets of lift targets a frame may draw lifted groups into. A group that overlaps one
 /// lifted into the first set goes into the second, which a frame pays for in targets and passes
 /// only when it has such a group.
@@ -373,54 +344,49 @@ const LIFT_SLOTS: usize = 2;
 const LAYER_DEPTH: usize = 8;
 
 /// An offscreen render target that is created the first time a frame needs it and released
-/// once it has gone `IDLE_RELEASE` without use.
+/// once it has gone `IDLE_RELEASE` without use. It holds the whole frame or, when it was handed
+/// out by [`WgpuRendererCore::filter_part`], the part of it a filter needs.
 struct Scratch {
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
+    canvas: Canvas,
     used: Instant,
-    /// The bind group a pass samples the target through, made the first time one does and kept
-    /// for as long as the target, so a filter costs no bind group per frame.
-    bind_group: OnceCell<wgpu::BindGroup>,
+    /// The most room any frame needed since `watched`, which decides whether the target shrinks.
+    peak: (u32, u32),
+    watched: Instant,
 }
 
 impl Scratch {
-    fn new(
-        device: &wgpu::Device,
-        label: &str,
-        format: wgpu::TextureFormat,
-        size: (u32, u32),
-        sample_count: u32,
-        usage: wgpu::TextureUsages,
-        now: Instant,
-    ) -> Self {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width: size.0.max(1),
-                height: size.1.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    fn new(canvas: Canvas, now: Instant) -> Self {
         Self {
-            texture,
-            view,
+            canvas,
             used: now,
-            bind_group: OnceCell::new(),
+            peak: (0, 0),
+            watched: now,
         }
     }
 
-    /// Hands out the view and marks the target as in use for the frame drawn at `now`.
-    fn touch(&mut self, now: Instant) -> wgpu::TextureView {
+    /// Hands out the target and marks it as in use for the frame drawn at `now`, whose size at
+    /// the target's level is `frame`.
+    fn touch(&mut self, now: Instant, frame: (u32, u32)) -> Canvas {
         self.used = now;
-        self.view.clone()
+        self.canvas.frame = frame;
+        self.canvas.clone()
+    }
+
+    /// The size a target needs in place of this one to hold a part of `need` texels, if this one
+    /// will not do: it is too small, or no frame has used half of it for `IDLE_RELEASE`.
+    fn resized(&mut self, need: (u32, u32), now: Instant) -> Option<(u32, u32)> {
+        let area = |size: (u32, u32)| u64::from(size.0) * u64::from(size.1);
+        let size = self.canvas.size;
+        self.peak = (self.peak.0.max(need.0), self.peak.1.max(need.1));
+        if now.duration_since(self.watched) >= IDLE_RELEASE {
+            let peak = std::mem::replace(&mut self.peak, need);
+            self.watched = now;
+            if area(peak) * 2 <= area(size) {
+                return Some(peak);
+            }
+        }
+        let fits = need.0 <= size.0 && need.1 <= size.1;
+        (!fits).then_some((size.0.max(need.0), size.1.max(need.1)))
     }
 }
 
@@ -441,9 +407,6 @@ enum FilterTarget {
     /// Where the gaussian at the deepest level of a pyramid keeps its pass across, at that
     /// level's size.
     Spread(usize),
-    /// Holds the blurs a run of backdrops sampled in an earlier frame, at the size of the blur
-    /// level they were sampled from, each where the frame put it. See [`BackdropCache`].
-    Kept(usize),
     /// Where the frame draws the contents of its lifted layers before its other passes, each
     /// layer in a part of its own, by lift slot. See [`Lift`].
     Lift(usize),
@@ -452,16 +415,16 @@ enum FilterTarget {
 }
 
 impl FilterTarget {
-    /// How many times smaller than the frame the target is on each side.
-    fn shrink(self) -> u32 {
+    /// How many times the frame is halved in the target.
+    fn level(self) -> usize {
         match self {
-            Self::Level(level) | Self::Spread(level) | Self::Kept(level) => 1 << level,
+            Self::Level(level) | Self::Spread(level) => level,
             Self::Frame
             | Self::Layer(_)
             | Self::Scratch
             | Self::Backdrop
             | Self::Lift(_)
-            | Self::LiftAcross(_) => 1,
+            | Self::LiftAcross(_) => 0,
         }
     }
 
@@ -473,7 +436,6 @@ impl FilterTarget {
             Self::Level(level) => format!("blur_{level}"),
             Self::Scratch => "blur_scratch".into(),
             Self::Spread(level) => format!("blur_spread_{level}"),
-            Self::Kept(level) => format!("backdrop_kept_{level}"),
             Self::Lift(slot) => format!("filter_lift_{slot}"),
             Self::LiftAcross(slot) => format!("filter_lift_across_{slot}"),
         }
@@ -574,26 +536,70 @@ impl SoftBlur {
     }
 }
 
-/// How a run of backdrops blurs what lies under it.
+/// Which backdrops of a frame blur through a [`SoftBlur`].
 #[derive(Clone, Copy)]
-struct BackdropBlur {
-    /// The widest blur of the run.
-    sigma: f32,
-    /// The union of the run's bounds, which the blur covers. `None` for an empty run.
-    clip: Option<Bounds<ScaledPixels>>,
-    /// The blur without passes back up, on a software adapter or in a frame that asks for
-    /// coarse backdrops, when the run needs one.
-    soft: Option<SoftBlur>,
-    /// How far around `clip` the blur reads what lies under it.
-    margin: ScaledPixels,
+enum SoftBackdrops {
+    None,
+    /// Every one too wide for a plain gaussian, on a software adapter.
+    Wide,
+    /// The same ones a level shallower, in a frame that asks for coarse backdrops.
+    Coarse,
+}
+
+impl SoftBackdrops {
+    /// The soft blur of a run whose widest blur is `sigma`, if it gets one.
+    fn blur(self, sigma: f32) -> Option<SoftBlur> {
+        match self {
+            Self::None => None,
+            Self::Wide => SoftBlur::for_sigma(sigma),
+            Self::Coarse => SoftBlur::coarse(sigma),
+        }
+    }
+}
+
+/// What the shared plan of kept blurs and layers has to know of the frame being recorded.
+struct FramePlan<'a> {
+    frame_size: (u32, u32),
+    atlas: &'a WgpuAtlas,
+    soft: SoftBackdrops,
+}
+
+impl Backend for FramePlan<'_> {
+    fn generation(&self, texture: AtlasTextureId) -> Option<u64> {
+        Some(self.atlas.get_texture_info(texture)?.generation)
+    }
+
+    fn unfinished(&self, layer: &LayerEffect, reach: Bounds<ScaledPixels>) -> Option<ScaledPixels> {
+        let sigma = folded_sigma(layer, reach, whole(self.frame_size))?;
+        Some(ScaledPixels((sigma * GAUSSIAN_REACH).ceil()))
+    }
+
+    fn run_blur(&self, sigma: f32) -> RunBlur {
+        match self.soft.blur(sigma) {
+            // The B-spline reads two texels of the deepest level past the one a pixel falls in,
+            // as far as the blur's last pass writes.
+            Some(soft) => RunBlur {
+                level: soft.levels,
+                sampled: ScaledPixels(soft.along_margin()),
+                read: ScaledPixels(soft.source_margin()),
+                kind: soft.sigma.to_bits(),
+            },
+            None => RunBlur {
+                level: 0,
+                sampled: ScaledPixels(2.),
+                read: BlurPasses::for_sigma(sigma).source_margin(),
+                kind: 0,
+            },
+        }
+    }
 }
 
 /// How a lifted group of layers is drawn. A frame draws the contents of every group it lifts
 /// before its other passes, into the lift target of the group's slot, each group in a part of it
-/// that no other group of the slot reads or writes, and runs the blur passes of a slot's groups
-/// together, a draw for each group in one pass for each step of the blur. A lifted layer then no longer breaks the pass it is
-/// composited into, and its composite samples what the lift left. Only groups that hold no other
-/// layer and no backdrop are lifted.
+/// that no other group of the slot reads or writes. The blur passes of a slot's groups run together,
+/// a draw for each group in one pass for each step of the blur. A lifted layer then no longer breaks
+/// the pass it is composited into, and its composite samples what the lift left. Only groups that
+/// hold no other layer and no backdrop are lifted.
 #[derive(Clone, Copy, Debug)]
 enum Lift {
     /// A layer that does not blur, composited from the lift target.
@@ -612,32 +618,61 @@ enum Lift {
 
 /// One group the frame lifts.
 struct Lifted {
-    /// The group's index among the frame's groups.
+    /// The group's index in the frame's [`LayerWalk`].
     group: usize,
     lift: Lift,
     /// The set of lift targets the group is drawn into.
     slot: usize,
-    /// The area the group's blur covers.
-    blurred: Bounds<ScaledPixels>,
-    /// The part of the frame the group's blur reads, which a clip that cuts its layers stops
-    /// short of the frame's edges.
-    reach: Bounds<ScaledPixels>,
-    /// The part of the lift target the group draws its contents into, which holds everything
-    /// its blur or its composite reads there.
-    content: [u32; 4],
-    /// The part of the lift across target the pass across of a narrow gaussian writes.
-    across: [u32; 4],
+    /// The part of the frame the group draws its contents in, which holds everything its blur or
+    /// its composite reads there.
+    content: Texels,
+    /// The part of the frame the pass across of a narrow gaussian covers.
+    across: Texels,
+    /// Where the frame starts for the group in its slot's targets, which hold every group close
+    /// to the others wherever it lies in the frame.
+    origin: [i32; 2],
 }
 
-/// What the frame being recorded does with one run of backdrops.
-struct BackdropPlan {
-    /// The index of the run's first backdrop in the scene.
-    first: usize,
-    plan: backdrop_cache::Plan,
-    /// The `Kept` target the run's blur is kept in, by its level.
-    level: usize,
-    /// The texels of the blur the run samples, in that target.
-    region: [u32; 4],
+impl Lifted {
+    /// The target the lift leaves the group's result in.
+    fn target(&self) -> FilterTarget {
+        match self.lift {
+            Lift::Plain | Lift::Gaussian(_) | Lift::Pyramid(_) => FilterTarget::Lift(self.slot),
+            Lift::Folded(_) => FilterTarget::LiftAcross(self.slot),
+        }
+    }
+}
+
+/// The groups of layers a frame lifts and the room they take. Kept between frames for its
+/// allocations.
+#[derive(Default)]
+struct Lifts {
+    lifted: Vec<Lifted>,
+    /// The index in `lifted` of each group of the frame's [`LayerWalk`].
+    by_group: Vec<Option<usize>>,
+    /// How much room each slot's targets need for the groups lifted into them.
+    sizes: [(u32, u32); LIFT_SLOTS],
+}
+
+impl Lifts {
+    /// How the frame lifts a group of its walk, if it does.
+    fn of_group(&self, group: usize) -> Option<&Lifted> {
+        let index = self.by_group.get(group).copied().flatten()?;
+        Some(&self.lifted[index])
+    }
+
+    fn in_slot(&self, slot: usize) -> impl Iterator<Item = &Lifted> {
+        self.lifted.iter().filter(move |lifted| lifted.slot == slot)
+    }
+}
+
+/// One lifted group's part in a step of the blurs of its slot.
+struct LiftDraw {
+    params: InstanceBinding,
+    /// The part of the frame the step covers, in texels of the target's level.
+    scissor: Texels,
+    /// See [`Lifted::origin`].
+    origin: [i32; 2],
 }
 
 /// Offscreen targets used to blur and mask what has already been drawn. Each one is allocated
@@ -651,7 +686,6 @@ struct FilterTargets {
     levels: [Option<Scratch>; BLUR_LEVELS + 1],
     spreads: [Option<Scratch>; BLUR_LEVELS + 1],
     scratch: Option<Scratch>,
-    kept: [Option<Scratch>; BLUR_LEVELS + 1],
     lift: [Option<Scratch>; LIFT_SLOTS],
     lift_across: [Option<Scratch>; LIFT_SLOTS],
 }
@@ -665,25 +699,9 @@ impl FilterTargets {
             FilterTarget::Level(level) => &mut self.levels[level],
             FilterTarget::Scratch => &mut self.scratch,
             FilterTarget::Spread(level) => &mut self.spreads[level],
-            FilterTarget::Kept(level) => &mut self.kept[level],
             FilterTarget::Lift(slot) => &mut self.lift[slot],
             FilterTarget::LiftAcross(slot) => &mut self.lift_across[slot],
         }
-    }
-
-    /// The target whose view is `view`, if it is one of these.
-    fn holding(&self, view: &wgpu::TextureView) -> Option<&Scratch> {
-        std::iter::once(&self.frame)
-            .chain(std::iter::once(&self.backdrop))
-            .chain(self.layers.iter())
-            .chain(self.levels.iter())
-            .chain(self.spreads.iter())
-            .chain(std::iter::once(&self.scratch))
-            .chain(self.kept.iter())
-            .chain(self.lift.iter())
-            .chain(self.lift_across.iter())
-            .flatten()
-            .find(|scratch| scratch.view == *view)
     }
 
     fn slots(&mut self) -> impl Iterator<Item = &mut Option<Scratch>> {
@@ -693,7 +711,6 @@ impl FilterTargets {
             .chain(self.levels.iter_mut())
             .chain(self.spreads.iter_mut())
             .chain(std::iter::once(&mut self.scratch))
-            .chain(self.kept.iter_mut())
             .chain(self.lift.iter_mut())
             .chain(self.lift_across.iter_mut())
     }
@@ -747,11 +764,7 @@ impl ParamSlots {
         let slot = self.used;
         self.used += 1;
         let offset = (slot * PARAM_SLOT) as usize;
-        let end = offset + data.len();
-        if self.staged.len() < end {
-            self.staged.resize(end, 0);
-        }
-        self.staged[offset..end].copy_from_slice(data);
+        write_at(&mut self.staged, offset, data);
 
         let slot = slot as usize;
         if self.bind_groups.len() <= slot {
@@ -781,42 +794,43 @@ impl WgpuResources {
     fn invalidate_intermediate_textures(&mut self) {
         for slot in self.filter_targets.slots() {
             if let Some(scratch) = slot.take() {
-                scratch.texture.destroy();
+                scratch.canvas.backing.texture.destroy();
             }
         }
-        self.layer_cache.clear();
-        self.backdrop_cache.clear();
+        self.drop_kept();
+    }
+
+    /// Forgets every kept blur and layer, for when what they hold is gone or never came to be.
+    fn drop_kept(&mut self) {
+        self.kept_layers.clear();
+        self.kept_backdrops.clear();
     }
 
     /// Drops every offscreen target that no frame has drawn through within `IDLE_RELEASE` of
     /// `now`. Called after the frame is submitted, so a target the frame used is never idle.
     fn release_targets_idle_at(&mut self, now: Instant) {
-        let idle = |slot: &Option<Scratch>| {
-            slot.as_ref()
-                .is_some_and(|scratch| now.duration_since(scratch.used) >= IDLE_RELEASE)
-        };
-        // The kept blurs go with the target that holds them.
-        if self.filter_targets.kept.iter().any(idle) {
-            self.backdrop_cache.clear();
-        }
         for slot in self.filter_targets.slots() {
-            if idle(slot) {
-                *slot = None;
-            }
+            slot.take_if(|scratch| now.duration_since(scratch.used) >= IDLE_RELEASE);
         }
+        self.kept_backdrops.release_idle(now, IDLE_RELEASE);
     }
+}
+
+/// What a test has the renderer do differently, all of it off otherwise.
+#[cfg(test)]
+#[derive(Default)]
+struct TestSwitches {
+    /// Fails the next frame once it is recorded and before it is sent to the GPU.
+    fail_frame: bool,
+    /// Draws every layer in place, to compare lifted layers with.
+    unlifted: bool,
+    /// Makes every filter target hold the whole frame, to compare cut ones with.
+    whole: bool,
 }
 
 struct WgpuRendererCore {
     resources: WgpuResources,
     atlas: Rc<WgpuAtlas>,
-    shader_globals_offset: u64,
-    gamma_offset: u64,
-    /// The frame's globals, custom shader globals and gamma parameters at their offsets in the
-    /// globals buffer, staged so they go up in one write.
-    globals: Vec<u8>,
-    /// What the globals buffer holds, so a frame that changes none of it writes nothing.
-    globals_uploaded: Vec<u8>,
     instance_data_capacity: u64,
     max_instance_data_size: u64,
     instance_data_alignment: u64,
@@ -831,6 +845,8 @@ struct WgpuRendererCore {
     uses_texture_instance_data: bool,
     /// When the frame being recorded started, which stamps every offscreen target it touches.
     frame_time: Instant,
+    #[cfg(test)]
+    test: TestSwitches,
     /// The size of the target the frame being recorded draws into. Offscreen targets match it,
     /// so they are dropped whenever it changes.
     frame_size: (u32, u32),
@@ -849,28 +865,12 @@ struct WgpuRendererCore {
     max_texture_size: u32,
     /// The paints, curves and tiles of the frame's paths, kept for their allocations.
     path_data: (Vec<PathPaint>, Vec<PathCurve>, Vec<PathTile>),
-    /// The groups of filtered layers the frame being recorded opens, in order, and what it does
-    /// with each. Kept between frames for their allocations.
-    layer_groups: Vec<Group>,
-    layer_plans: Vec<Plan>,
-    /// The key of the group being planned, kept for its allocation.
-    layer_key: Vec<u8>,
-    /// How the frame being recorded lifts each group of layers, in the order of its groups, and
-    /// the groups it lifts. Kept between frames for their allocations.
-    lifts: Vec<Option<(Lift, usize)>>,
-    lifted: Vec<Lifted>,
-    /// The lifted group each filtered layer belongs to, as an index into `lifted`, or `NOT_LIFTED`.
-    lift_of_effect: Vec<u32>,
-    /// Draws every layer in place, so tests can compare lifted layers with drawn ones.
-    #[cfg(test)]
-    unlifted: bool,
-    /// What the frame being recorded does with each run of backdrops, by the index of its
-    /// first backdrop. Kept between frames for its allocation.
-    backdrop_plans: Vec<BackdropPlan>,
-    /// The key of the run of backdrops being planned and its scratch space, kept for their
-    /// allocations.
-    backdrop_key: Vec<u8>,
-    backdrop_scratch: KeyScratch,
+    /// The groups of filtered layers of the frame being recorded and when each opens and closes.
+    layer_walk: LayerWalk,
+    lifts: Lifts,
+    /// The part of the frame each group of layers needs of its target, in the order of the walk,
+    /// for the groups drawn in place.
+    layer_parts: Vec<Texels>,
     /// The batches of the frame being recorded, kept between frames for their allocation.
     batches: Vec<PrimitiveBatch>,
 }
@@ -1688,7 +1688,7 @@ impl WgpuRendererCore {
         let soft_backdrops = (!uses_texture_instance_data).then(|| {
             create_pipeline(
                 "backdrops_soft",
-                "vs_backdrop_soft",
+                "vs_backdrop",
                 backdrop_entries.1,
                 &layouts.globals,
                 &layouts.instances,
@@ -1939,16 +1939,28 @@ impl WgpuRendererCore {
     /// Begins a pass into `view` with `globals` bound, since draws inside a pass leave the
     /// globals to it.
     fn resume_pass<'a>(
-        encoder: &'a mut wgpu::CommandEncoder,
+        &mut self,
+        encoder: &'a mut FrameEncoder,
         label: &str,
-        view: &wgpu::TextureView,
+        target: &Canvas,
         load: wgpu::LoadOp<wgpu::Color>,
-        globals: &wgpu::BindGroup,
-    ) -> wgpu::RenderPass<'a> {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+    ) -> CanvasPass<'a> {
+        self.begin_pass(encoder, label, target, load, target.window())
+    }
+
+    /// Begins a pass into `target` whose draws go through `window`.
+    fn begin_pass<'a>(
+        &mut self,
+        encoder: &'a mut FrameEncoder,
+        label: &str,
+        target: &Canvas,
+        load: wgpu::LoadOp<wgpu::Color>,
+        window: Window,
+    ) -> CanvasPass<'a> {
+        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
+                view: &target.backing.view,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load,
@@ -1959,81 +1971,84 @@ impl WgpuRendererCore {
             depth_stencil_attachment: None,
             ..Default::default()
         });
-        pass.set_bind_group(0, globals, &[]);
-        pass
+        let globals = self.globals_for(window);
+        CanvasPass::new(pass, target, globals)
+    }
+
+    /// The globals of draws through `window`.
+    fn globals_for(&mut self, window: Window) -> Globals {
+        let resources = &mut self.resources;
+        resources
+            .globals
+            .bind(&resources.device, &resources.queue, window)
     }
 
     /// The whole frame, which a blur nothing clips reads.
     fn whole_frame(&self) -> Bounds<ScaledPixels> {
-        Bounds::new(
-            point(ScaledPixels(0.), ScaledPixels(0.)),
-            self.frame_extent(),
-        )
+        whole(self.frame_size)
     }
 
-    /// The frame's size in scaled pixels.
-    fn frame_extent(&self) -> Size<ScaledPixels> {
-        size(
-            ScaledPixels(self.frame_size.0 as f32),
-            ScaledPixels(self.frame_size.1 as f32),
-        )
+    /// A part of the frame grown by `across` pixels left and right and `down` pixels up and down.
+    fn grown(&self, part: Texels, across: u32, down: u32) -> Texels {
+        let (width, height) = self.frame_size;
+        let (left, top) = (
+            part.left.saturating_sub(across),
+            part.top.saturating_sub(down),
+        );
+        Texels {
+            left,
+            top,
+            width: (part.right() + across).min(width).saturating_sub(left),
+            height: (part.bottom() + down).min(height).saturating_sub(top),
+        }
     }
 
-    /// A scissor grown by `across` texels left and right and `down` texels up and down, within
-    /// the target `level` times halved.
-    fn grown(&self, rect: [u32; 4], across: u32, down: u32, level: usize) -> [u32; 4] {
-        let (width, height) = shrunk(self.frame_size, 1 << level);
-        let [left, top, w, h] = rect;
-        let (x0, y0) = (left.saturating_sub(across), top.saturating_sub(down));
-        let (x1, y1) = ((left + w + across).min(width), (top + h + down).min(height));
-        [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+    /// The texels `bounds` touches of the frame halved `level` times.
+    fn scissor(&self, bounds: Bounds<ScaledPixels>, level: usize) -> Texels {
+        Texels::covering(bounds, self.frame_size, level)
     }
 
-    /// A bounds rectangle as a scissor for a target shrunk by the given factor.
-    fn scissor(&self, bounds: Bounds<ScaledPixels>, shrink: u32) -> [u32; 4] {
-        let (width, height) = shrunk(self.frame_size, shrink);
-        let (width, height) = (width as f32, height as f32);
-        let shrink = shrink as f32;
-        let left = (bounds.origin.x.0 / shrink).floor().clamp(0., width);
-        let top = (bounds.origin.y.0 / shrink).floor().clamp(0., height);
-        let right = ((bounds.origin.x.0 + bounds.size.width.0) / shrink)
-            .ceil()
-            .clamp(left, width);
-        let bottom = ((bounds.origin.y.0 + bounds.size.height.0) / shrink)
-            .ceil()
-            .clamp(top, height);
-
-        [
-            left as u32,
-            top as u32,
-            (right - left) as u32,
-            (bottom - top) as u32,
-        ]
+    /// Composites a group of layers from `source`, which holds what the group drew, blurred if it
+    /// blurs. A group whose blur folds is only blurred across in there, and the composite runs the
+    /// pass down.
+    fn composite_group(
+        &mut self,
+        group: &LayerGroup,
+        source: &Canvas,
+        pass: &mut CanvasPass<'_>,
+        instance_offset: &mut u64,
+    ) -> Result<()> {
+        let layer = &group.layer;
+        let folded = folded_sigma(layer, group.reach, self.whole_frame());
+        let mask = MaskParams {
+            fold_sigma: folded.unwrap_or_default(),
+            ..mask_params(layer, group.clip)
+        };
+        let composite = match (folded, layer.filter.masks()) {
+            (Some(_), _) => Composite::Blurred,
+            (None, true) => Composite::Masked,
+            (None, false) => Composite::Plain,
+        };
+        let params = self.write_params(
+            "layer_composite_bind_group",
+            instance_offset,
+            &mask.sampling(source),
+        )?;
+        let bounds = layer.destination_scissor_bounds(group.clip);
+        self.composite_layer(source, bounds, composite, &params, pass);
+        Ok(())
     }
 
     /// Draws a filtered layer back into its parent, clipped to the layer's bounds.
     fn composite_layer(
         &self,
-        source: &wgpu::TextureView,
+        source: &Canvas,
         bounds: Bounds<ScaledPixels>,
         composite: Composite,
         instances: &InstanceBinding,
-        pass: &mut wgpu::RenderPass<'_>,
+        pass: &mut CanvasPass<'_>,
     ) {
         let texture = self.sampled_bind_group("layer_bind_group", source);
-        self.composite_from(&texture, bounds, composite, instances, pass);
-    }
-
-    /// Draws a filtered layer back into its parent from the texture `texture` binds, clipped to
-    /// the layer's bounds.
-    fn composite_from(
-        &self,
-        texture: &wgpu::BindGroup,
-        bounds: Bounds<ScaledPixels>,
-        composite: Composite,
-        instances: &InstanceBinding,
-        pass: &mut wgpu::RenderPass<'_>,
-    ) {
         let width = self.frame_size.0 as f32;
         let height = self.frame_size.1 as f32;
         // A layer whose edges fall between pixels covers the pixels they cross, so its scissor
@@ -2057,17 +2072,16 @@ impl WgpuRendererCore {
             Composite::Masked => &resources.pipelines.masked,
             Composite::Blurred => &resources.pipelines.blurred,
         });
-        pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
         pass.set_bind_group(1, &instances.bind_group, &[]);
-        pass.set_bind_group(2, texture, &[]);
-        pass.set_scissor_rect(
-            left as u32,
-            top as u32,
-            (right - left) as u32,
-            (bottom - top) as u32,
-        );
+        pass.set_bind_group(2, &texture, &[]);
+        pass.scissor(Texels {
+            left: left as u32,
+            top: top as u32,
+            width: (right - left) as u32,
+            height: (bottom - top) as u32,
+        });
         pass.draw(0..4, instances.first_instance..instances.first_instance + 1);
-        pass.set_scissor_rect(0, 0, self.frame_size.0, self.frame_size.1);
+        pass.unscissor();
     }
 
     /// Flattens open layers in source coordinates so nested backdrops can sample their ancestors.
@@ -2076,50 +2090,49 @@ impl WgpuRendererCore {
     /// there instead of at the frame, so nothing under that layer reaches the blur.
     fn backdrop_source(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        frame: &wgpu::TextureView,
+        encoder: &mut FrameEncoder,
+        frame: &Canvas,
         depth: usize,
         root: Option<usize>,
-        clip: Option<Bounds<ScaledPixels>>,
+        clip: Bounds<ScaledPixels>,
         instance_offset: &mut u64,
-    ) -> Result<wgpu::TextureView> {
+    ) -> Result<Canvas> {
         if depth == 0 {
             return Ok(frame.clone());
         }
-        let target = self.filter_view(FilterTarget::Backdrop);
-        let bounds = [0., 0., self.frame_size.0 as f32, self.frame_size.1 as f32];
-        let params = self.write_params(
-            "backdrop_source_params",
-            instance_offset,
-            &MaskParams {
-                source_bounds: bounds,
-                fade_bounds: bounds,
-                scale: 1.,
-                texture_size: [bounds[2], bounds[3]],
-                ..Default::default()
-            },
-        )?;
+        // The blur may read a texel past the clip, which holds nothing.
+        let part = self.scissor(clip.dilate(ScaledPixels(2.)), 0);
+        let target = self.filter_part(FilterTarget::Backdrop, part);
         let mut sources = Vec::with_capacity(depth + 1);
         if root.is_none() {
             sources.push(frame.clone());
         }
         let from = root.unwrap_or(0);
         sources.extend((from..depth).map(|level| self.filter_view(FilterTarget::Layer(level))));
-        let clip = clip.unwrap_or_else(|| {
-            Bounds::new(
-                point(ScaledPixels(0.), ScaledPixels(0.)),
-                size(ScaledPixels(bounds[2]), ScaledPixels(bounds[3])),
-            )
-        });
-        let mut pass = Self::resume_pass(
+        let bounds = [0., 0., self.frame_size.0 as f32, self.frame_size.1 as f32];
+        let sources = sources
+            .into_iter()
+            .map(|source| {
+                let params = MaskParams {
+                    source_bounds: bounds,
+                    fade_bounds: bounds,
+                    scale: 1.,
+                    ..Default::default()
+                }
+                .sampling(&source);
+                let params =
+                    self.write_params("backdrop_source_params", instance_offset, &params)?;
+                Ok((source, params))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut pass = self.resume_pass(
             encoder,
             "backdrop_source",
             &target,
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-            &self.resources().globals_bind_group,
         );
-        for source in sources {
-            self.composite_layer(&source, clip, Composite::Plain, &params, &mut pass);
+        for (source, params) in &sources {
+            self.composite_layer(source, clip, Composite::Plain, params, &mut pass);
         }
         drop(pass);
         Ok(target)
@@ -2130,14 +2143,14 @@ impl WgpuRendererCore {
     /// into a full-size target of its own.
     fn blur_source(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        source: &wgpu::TextureView,
+        encoder: &mut FrameEncoder,
+        source: &Canvas,
         spare: bool,
         sigma: f32,
-        clip: Option<Bounds<ScaledPixels>>,
+        clip: Bounds<ScaledPixels>,
         reach: Bounds<ScaledPixels>,
         instance_offset: &mut u64,
-    ) -> Result<wgpu::TextureView> {
+    ) -> Result<Canvas> {
         match BlurPasses::for_sigma(sigma) {
             BlurPasses::Gaussian(sigma) => {
                 self.gaussian_blur(encoder, source, spare, sigma, clip, reach, instance_offset)
@@ -2159,14 +2172,14 @@ impl WgpuRendererCore {
     /// since the pass down reads that far above and below it.
     fn gaussian_blur(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        source: &wgpu::TextureView,
+        encoder: &mut FrameEncoder,
+        source: &Canvas,
         spare: bool,
         sigma: f32,
-        clip: Option<Bounds<ScaledPixels>>,
+        clip: Bounds<ScaledPixels>,
         reach: Bounds<ScaledPixels>,
         instance_offset: &mut u64,
-    ) -> Result<wgpu::TextureView> {
+    ) -> Result<Canvas> {
         let scratch = self.gaussian_across(encoder, source, sigma, clip, reach, instance_offset)?;
         let down = self.write_params(
             "gaussian_down_bind_group",
@@ -2180,10 +2193,10 @@ impl WgpuRendererCore {
         )?;
         let settled = match spare {
             true => source.clone(),
-            false => self.filter_view(FilterTarget::Level(0)),
+            false => self.blurred_part(clip, 1.),
         };
         let gaussian = self.resources().pipelines.gaussian.clone();
-        let within = clip.map(|clip| self.scissor(clip.dilate(ScaledPixels(1.)), 1));
+        let within = self.scissor(clip.dilate(ScaledPixels(1.)), 0);
         self.fullscreen_pass(
             encoder,
             "gaussian_down",
@@ -2191,7 +2204,7 @@ impl WgpuRendererCore {
             &scratch,
             &settled,
             &down,
-            within,
+            Some(within),
         );
         Ok(settled)
     }
@@ -2200,13 +2213,13 @@ impl WgpuRendererCore {
     /// grown by the kernel, since the pass down reads that far above and below it.
     fn gaussian_across(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        source: &wgpu::TextureView,
+        encoder: &mut FrameEncoder,
+        source: &Canvas,
         sigma: f32,
-        clip: Option<Bounds<ScaledPixels>>,
+        clip: Bounds<ScaledPixels>,
         reach: Bounds<ScaledPixels>,
         instance_offset: &mut u64,
-    ) -> Result<wgpu::TextureView> {
+    ) -> Result<Canvas> {
         let across = self.write_params(
             "gaussian_across_bind_group",
             instance_offset,
@@ -2217,10 +2230,12 @@ impl WgpuRendererCore {
                 reach: corners_of(reach),
             },
         )?;
-        let scratch = self.filter_view(FilterTarget::Scratch);
         let gaussian = self.resources().pipelines.gaussian.clone();
         let reach = (sigma * GAUSSIAN_REACH).ceil() + 1.;
-        let within = clip.map(|clip| self.scissor(clip.dilate(ScaledPixels(reach)), 1));
+        let within = self.scissor(clip.dilate(ScaledPixels(reach)), 0);
+        // The pass down reads a texel past what the pass across writes.
+        let part = self.scissor(clip.dilate(ScaledPixels(reach + 2.)), 0);
+        let scratch = self.filter_part(FilterTarget::Scratch, part);
         self.fullscreen_pass(
             encoder,
             "gaussian_across",
@@ -2228,9 +2243,28 @@ impl WgpuRendererCore {
             source,
             &scratch,
             &across,
-            within,
+            Some(within),
         );
         Ok(scratch)
+    }
+
+    /// The full-size target a backdrop's blur ends in, which holds what its last pass writes,
+    /// `margin` past `clip`, and what a kept copy takes of it.
+    fn blurred_part(&mut self, clip: Bounds<ScaledPixels>, margin: f32) -> Canvas {
+        let part = self.scissor(clip.dilate(ScaledPixels(margin.max(2.) + 1.)), 0);
+        self.filter_part(FilterTarget::Level(0), part)
+    }
+
+    /// The target of a blur level, which holds what its widest pass writes, `margin` past `clip`.
+    fn level_part(
+        &mut self,
+        target: FilterTarget,
+        clip: Bounds<ScaledPixels>,
+        margin: f32,
+    ) -> Canvas {
+        let margin = margin + texel(target.level());
+        let part = self.scissor(clip.dilate(ScaledPixels(margin)), target.level());
+        self.filter_part(target, part)
     }
 
     /// Blurs a source with a [`Pyramid`]: down to the deepest level, a gaussian across and down
@@ -2238,14 +2272,14 @@ impl WgpuRendererCore {
     /// `spare` source.
     fn pyramid_blur(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        source: &wgpu::TextureView,
+        encoder: &mut FrameEncoder,
+        source: &Canvas,
         spare: bool,
         pyramid: Pyramid,
-        clip: Option<Bounds<ScaledPixels>>,
+        clip: Bounds<ScaledPixels>,
         reach: Bounds<ScaledPixels>,
         instance_offset: &mut u64,
-    ) -> Result<wgpu::TextureView> {
+    ) -> Result<Canvas> {
         let deepest = pyramid.levels;
         let reach = corners_of(reach);
         // A pass reads a level of its own, so each gets its own parameters, which name it.
@@ -2266,13 +2300,14 @@ impl WgpuRendererCore {
             .collect::<Result<Vec<_>>>()?;
         let across = params("pyramid_across", deepest, [1., 0.], pyramid.sigma)?;
         let along = params("pyramid_along", deepest, [0., 1.], pyramid.sigma)?;
-        let levels: Vec<wgpu::TextureView> = (0..=deepest)
+        let levels: Vec<Canvas> = (0..=deepest)
             .map(|level| match (level, spare) {
                 (0, true) => source.clone(),
-                _ => self.filter_view(FilterTarget::Level(level)),
+                (0, false) => self.blurred_part(clip, pyramid.up_margin(0)),
+                _ => self.level_part(FilterTarget::Level(level), clip, pyramid.down_margin(level)),
             })
             .collect();
-        let spread = self.filter_view(FilterTarget::Spread(deepest));
+        let spread = self.level_part(FilterTarget::Spread(deepest), clip, pyramid.across_margin());
         let resources = self.resources();
         let down = resources.pipelines.pyramid_down.clone();
         let up = resources.pipelines.pyramid_up.clone();
@@ -2281,8 +2316,9 @@ impl WgpuRendererCore {
         // The targets are never cleared, so a pass reads stale texels past what the one before
         // it wrote. Each pass writes the clip grown by everything the passes after it read, which
         // keeps those stale texels out of the clip.
+        let frame = self.frame_size;
         let within = |level: usize, margin: f32| {
-            clip.map(|clip| self.scissor(clip.dilate(ScaledPixels(margin)), 1 << level))
+            Texels::covering(clip.dilate(ScaledPixels(margin)), frame, level)
         };
 
         for level in 1..=deepest {
@@ -2297,7 +2333,7 @@ impl WgpuRendererCore {
                 from,
                 &levels[level],
                 &reads[level - 1],
-                within(level, pyramid.down_margin(level)),
+                Some(within(level, pyramid.down_margin(level))),
             );
         }
         self.fullscreen_pass(
@@ -2307,7 +2343,7 @@ impl WgpuRendererCore {
             &levels[deepest],
             &spread,
             &across,
-            within(deepest, pyramid.across_margin()),
+            Some(within(deepest, pyramid.across_margin())),
         );
         self.fullscreen_pass(
             encoder,
@@ -2316,7 +2352,7 @@ impl WgpuRendererCore {
             &spread,
             &levels[deepest],
             &along,
-            within(deepest, pyramid.along_margin()),
+            Some(within(deepest, pyramid.along_margin())),
         );
         for level in (0..deepest).rev() {
             self.fullscreen_pass(
@@ -2326,7 +2362,7 @@ impl WgpuRendererCore {
                 &levels[level + 1],
                 &levels[level],
                 &reads[level + 1],
-                within(level, pyramid.up_margin(level)),
+                Some(within(level, pyramid.up_margin(level))),
             );
         }
         Ok(levels[0].clone())
@@ -2336,12 +2372,12 @@ impl WgpuRendererCore {
     /// backdrop pipeline samples.
     fn soft_blur(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        source: &wgpu::TextureView,
+        encoder: &mut FrameEncoder,
+        source: &Canvas,
         soft: SoftBlur,
-        clip: Option<Bounds<ScaledPixels>>,
+        clip: Bounds<ScaledPixels>,
         instance_offset: &mut u64,
-    ) -> Result<wgpu::TextureView> {
+    ) -> Result<Canvas> {
         let deepest = soft.levels;
         let reach = corners_of(self.whole_frame());
         let mut params = |label: &str, level: usize, direction: [f32; 2], radius: f32| {
@@ -2362,10 +2398,10 @@ impl WgpuRendererCore {
             .collect::<Result<Vec<_>>>()?;
         let across = params("soft_across", deepest, [1., 0.], soft.sigma)?;
         let along = params("soft_along", deepest, [0., 1.], soft.sigma)?;
-        let levels: Vec<wgpu::TextureView> = (1..=deepest)
-            .map(|level| self.filter_view(FilterTarget::Level(level)))
+        let levels: Vec<Canvas> = (1..=deepest)
+            .map(|level| self.level_part(FilterTarget::Level(level), clip, soft.down_margin(level)))
             .collect();
-        let spread = self.filter_view(FilterTarget::Spread(deepest));
+        let spread = self.level_part(FilterTarget::Spread(deepest), clip, soft.across_margin());
         let resources = self.resources();
         let down = resources.pipelines.pyramid_down.clone();
         let gaussian = resources.pipelines.gaussian.clone();
@@ -2373,8 +2409,9 @@ impl WgpuRendererCore {
 
         // As in a pyramid, the targets are never cleared, so each pass writes the clip grown by
         // everything the passes after it read.
+        let frame = self.frame_size;
         let within = |level: usize, margin: f32| {
-            clip.map(|clip| self.scissor(clip.dilate(ScaledPixels(margin)), 1 << level))
+            Texels::covering(clip.dilate(ScaledPixels(margin)), frame, level)
         };
         let mut from = source;
         for ((level, read), target) in (1..=deepest).zip(&reads).zip(&levels) {
@@ -2385,7 +2422,7 @@ impl WgpuRendererCore {
                 from,
                 target,
                 read,
-                within(level, soft.down_margin(level)),
+                Some(within(level, soft.down_margin(level))),
             );
             from = target;
         }
@@ -2396,7 +2433,7 @@ impl WgpuRendererCore {
             blurred,
             &spread,
             &across,
-            within(deepest, soft.across_margin()),
+            Some(within(deepest, soft.across_margin())),
         );
         self.fullscreen_pass(
             encoder,
@@ -2405,7 +2442,7 @@ impl WgpuRendererCore {
             &spread,
             blurred,
             &along,
-            within(deepest, soft.along_margin()),
+            Some(within(deepest, soft.along_margin())),
         );
         Ok(blurred.clone())
     }
@@ -2413,62 +2450,51 @@ impl WgpuRendererCore {
     /// Draws one full-screen pass from `source` into `target`, within `within` when it is given.
     /// The target is loaded rather than cleared, since the pass writes every texel it covers.
     fn fullscreen_pass(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
+        &mut self,
+        encoder: &mut FrameEncoder,
         label: &str,
         pipeline: &wgpu::RenderPipeline,
-        source: &wgpu::TextureView,
-        target: &wgpu::TextureView,
+        source: &Canvas,
+        target: &Canvas,
         instances: &InstanceBinding,
-        within: Option<[u32; 4]>,
+        within: Option<Texels>,
     ) {
         let texture = self.sampled_bind_group("backdrop_texture_bind_group", source);
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some(label),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            ..Default::default()
-        });
-
+        let window = target.sampling(source);
+        let mut pass = self.begin_pass(encoder, label, target, wgpu::LoadOp::Load, window);
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
         pass.set_bind_group(1, &instances.bind_group, &[]);
         pass.set_bind_group(2, &texture, &[]);
-        if let Some([left, top, width, height]) = within {
-            pass.set_scissor_rect(left, top, width, height);
+        if let Some(within) = within {
+            pass.scissor(within);
         }
         pass.draw(0..4, instances.first_instance..instances.first_instance + 1);
     }
 
     /// Draws a run of backdrops over what they cover with `blurred`: the blur at full size, or
-    /// with `soft` the level a [`SoftBlur`] stopped at.
+    /// the level a [`SoftBlur`] stopped at.
     fn draw_backdrops(
-        &self,
+        &mut self,
         binding: &InstanceBinding,
-        blurred: &wgpu::TextureView,
-        soft: bool,
+        blurred: &Canvas,
         range: Range<u32>,
-        pass: &mut wgpu::RenderPass<'_>,
+        pass: &mut CanvasPass<'_>,
     ) {
         if range.is_empty() {
             return;
         }
+        let globals = self.globals_for(pass.sampling(blurred));
         let texture = self.sampled_bind_group("backdrop_blurred_bind_group", blurred);
         let instances = binding.first_instance + range.start..binding.first_instance + range.end;
         let pipelines = &self.resources().pipelines;
-        let copy = match (soft, &pipelines.soft_backdrops) {
-            (true, Some(soft)) => soft,
-            _ => &pipelines.backdrops,
+        let copy = match blurred.level {
+            0 => &pipelines.backdrops,
+            _ => pipelines
+                .soft_backdrops
+                .as_ref()
+                .expect("a frame that draws filters has the pipeline"),
         };
-        pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+        pass.set_bind_group(0, &globals.renderer, &[]);
         pass.set_bind_group(1, &binding.bind_group, &[]);
         pass.set_bind_group(2, &texture, &[]);
         // Without dual-source blending the hole goes first and the blurred copy into it second,
@@ -2481,10 +2507,63 @@ impl WgpuRendererCore {
         pass.draw(0..4, instances);
     }
 
-    /// The view of one filter target, created at the surface's size (shrunk for a blur level) if
-    /// no frame has drawn through it since it was last released.
-    fn filter_view(&mut self, target: FilterTarget) -> wgpu::TextureView {
-        let format = self.target_format;
+    /// What one filter target holds for this frame: the part [`Self::filter_part`] was last asked
+    /// for, or the whole frame (shrunk for a blur level) in a target created for it if no frame
+    /// has drawn through it since it was last released.
+    fn filter_view(&mut self, target: FilterTarget) -> Canvas {
+        let frame = self.frame_at(target);
+        let now = self.frame_time;
+        if self.resources.filter_targets.slot(target).is_none() {
+            let created = self.create_target(target, frame);
+            *self.resources.filter_targets.slot(target) = Some(created);
+        }
+        let slot = self.resources.filter_targets.slot(target);
+        slot.as_mut()
+            .expect("the target was just created")
+            .touch(now, frame)
+    }
+
+    /// One filter target, made to hold `part` of the frame, given in texels of the target's
+    /// level. The target has room to spare, so a part that moves or grows a little does not
+    /// replace it. What the target held before is lost.
+    fn filter_part(&mut self, target: FilterTarget, part: Texels) -> Canvas {
+        let frame = self.frame_at(target);
+        #[cfg(test)]
+        let part = match self.test.whole {
+            true => Texels::new(0, 0, frame.0, frame.1),
+            false => part,
+        };
+        let now = self.frame_time;
+        let need = canvas::roomy((part.width, part.height), frame);
+        let replacement = match self.resources.filter_targets.slot(target) {
+            Some(held) if held.canvas.level == target.level() => held.resized(need, now),
+            _ => Some(need),
+        };
+        if let Some(size) = replacement {
+            let mut created = self.create_target(target, size);
+            created.peak = need;
+            *self.resources.filter_targets.slot(target) = Some(created);
+        }
+        let slot = self.resources.filter_targets.slot(target);
+        let held = slot.as_mut().expect("the target was just created");
+        // A target that reaches past the frame's edge starts earlier instead.
+        let size = held.canvas.size;
+        held.canvas.origin = [
+            part.left.min(frame.0.saturating_sub(size.0)) as i32,
+            part.top.min(frame.1.saturating_sub(size.1)) as i32,
+        ];
+        held.touch(now, frame)
+    }
+
+    /// The size of the frame in texels of a filter target's level.
+    fn frame_at(&self, target: FilterTarget) -> (u32, u32) {
+        shrunk(
+            (self.frame_size.0.max(1), self.frame_size.1.max(1)),
+            1 << target.level(),
+        )
+    }
+
+    fn create_target(&self, target: FilterTarget, size: (u32, u32)) -> Scratch {
         let usage = match (target, self.software) {
             // A software adapter copies the frame into the window; see `software`.
             (FilterTarget::Frame, true) => {
@@ -2492,7 +2571,7 @@ impl WgpuRendererCore {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC
             }
-            // The layer and backdrop caches copy blurred results out of these.
+            // Kept layers and backdrops are copied out of these.
             (
                 FilterTarget::Layer(_)
                 | FilterTarget::Scratch
@@ -2505,25 +2584,75 @@ impl WgpuRendererCore {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC
             }
-            (FilterTarget::Kept(_), _) => {
-                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
-            }
             _ => wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         };
-        let size = shrunk(
-            (self.frame_size.0.max(1), self.frame_size.1.max(1)),
-            target.shrink(),
+        let canvas = Canvas {
+            level: target.level(),
+            packed: matches!(target, FilterTarget::Lift(_) | FilterTarget::LiftAcross(_)),
+            ..self.create_canvas(&target.label(), size, usage)
+        };
+        Scratch::new(canvas, self.frame_time)
+    }
+
+    /// A canvas in the frame's format whose first texel is the frame's.
+    fn create_canvas(&self, label: &str, size: (u32, u32), usage: wgpu::TextureUsages) -> Canvas {
+        let size = (size.0.max(1), size.1.max(1));
+        let texture = self
+            .resources
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.target_format,
+                usage,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Canvas::whole(Backing::new(texture, view), size)
+    }
+
+    /// Copies `region` out of `source` into a texture of that size, `spare` when there is one, and
+    /// returns it where it stands in the frame.
+    fn copy_out(
+        &self,
+        encoder: &mut FrameEncoder,
+        source: &Canvas,
+        region: Texels,
+        spare: Option<Canvas>,
+    ) -> Canvas {
+        let size = (region.width, region.height);
+        let kept = spare.unwrap_or_else(|| {
+            let usage = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
+            self.create_canvas("kept_blur", size, usage)
+        });
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &source.backing.texture,
+                mip_level: 0,
+                origin: source.texel(region.left, region.top),
+                aspect: wgpu::TextureAspect::All,
+            },
+            kept.backing.texture.as_image_copy(),
+            wgpu::Extent3d {
+                width: region.width,
+                height: region.height,
+                depth_or_array_layers: 1,
+            },
         );
-        let now = self.frame_time;
-        let resources = self.resources_mut();
-        let device = &resources.device;
-        resources
-            .filter_targets
-            .slot(target)
-            .get_or_insert_with(|| {
-                Scratch::new(device, &target.label(), format, size, 1, usage, now)
-            })
-            .touch(now)
+        Canvas {
+            origin: [region.left as i32, region.top as i32],
+            frame: source.frame,
+            level: source.level,
+            ..kept
+        }
     }
 }
 
@@ -2578,8 +2707,7 @@ impl WgpuRenderer {
         if let Some(core) = self.core_mut() {
             // Kept layers hold text drawn for the old layout.
             if core.is_bgr != is_bgr {
-                core.resources.layer_cache.clear();
-                core.resources.backdrop_cache.clear();
+                core.resources.drop_kept();
             }
             core.is_bgr = is_bgr;
         }
@@ -2805,6 +2933,8 @@ impl WgpuRenderer {
                 .observe_error(&mut self.observed_error_generation)
         }) {
             self.failed_frame_count += 1;
+            // The GPU may have thrown the whole frame away, and with it what the frame kept.
+            core.resources.drop_kept();
             log::error!(
                 "GPU error during frame (failure {} of 10): {error}",
                 self.failed_frame_count
@@ -2908,19 +3038,6 @@ impl WgpuRendererCore {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let uniform_alignment = device.limits().min_uniform_buffer_offset_alignment as u64;
-        let globals_size = std::mem::size_of::<GlobalParams>() as u64;
-        let shader_globals_size = std::mem::size_of::<ShaderGlobals>() as u64;
-        let gamma_size = std::mem::size_of::<GammaParams>() as u64;
-        let shader_globals_offset = globals_size.next_multiple_of(uniform_alignment);
-        let gamma_offset =
-            (shader_globals_offset + shader_globals_size).next_multiple_of(uniform_alignment);
-        let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("globals_buffer"),
-            size: gamma_offset + gamma_size,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let (
             instance_data,
             instance_data_capacity,
@@ -2960,40 +3077,11 @@ impl WgpuRendererCore {
                 device.limits().min_storage_buffer_offset_alignment as u64,
             )
         };
-        let globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("globals_bind_group"),
-            layout: &bind_group_layouts.globals,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &globals_buffer,
-                        offset: 0,
-                        size: NonZeroU64::new(globals_size),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &globals_buffer,
-                        offset: gamma_offset,
-                        size: NonZeroU64::new(gamma_size),
-                    }),
-                },
-            ],
-        });
-        let shader_globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("shader_globals_bind_group"),
-            layout: &bind_group_layouts.shader_globals,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &globals_buffer,
-                    offset: shader_globals_offset,
-                    size: NonZeroU64::new(shader_globals_size),
-                }),
-            }],
-        });
+        let globals = FrameGlobals::new(
+            &device,
+            bind_group_layouts.globals.clone(),
+            bind_group_layouts.shader_globals.clone(),
+        );
         let max_texture_size = device.limits().max_texture_dimension_2d;
         let params =
             (!uses_texture_instance_data).then(|| ParamSlots::new(&device, INITIAL_PARAM_SLOTS));
@@ -3006,23 +3094,17 @@ impl WgpuRendererCore {
                 bind_group_layouts,
                 atlas_sampler,
                 atlas_texture_bind_groups: FxHashMap::default(),
-                globals_buffer,
-                globals_bind_group,
-                shader_globals_bind_group,
+                globals,
                 instance_data,
                 instance_bind_group: None,
                 // Offscreen targets are created by the first frame that draws through them,
                 // once the target is known to be healthy, and released again when they go unused.
                 filter_targets: FilterTargets::default(),
-                layer_cache: LayerCache::default(),
-                backdrop_cache: BackdropCache::default(),
+                kept_layers: KeptLayers::default(),
+                kept_backdrops: KeptBackdrops::default(),
                 params,
             },
             atlas,
-            shader_globals_offset,
-            gamma_offset,
-            globals: vec![0; (gamma_offset + gamma_size) as usize],
-            globals_uploaded: Vec::new(),
             instance_data_capacity,
             max_instance_data_size,
             instance_data_alignment,
@@ -3031,6 +3113,8 @@ impl WgpuRendererCore {
             instance_data_window: Instant::now(),
             uses_texture_instance_data,
             frame_time: Instant::now(),
+            #[cfg(test)]
+            test: TestSwitches::default(),
             frame_size: (0, 0),
             rendering_params,
             is_bgr: false,
@@ -3042,17 +3126,9 @@ impl WgpuRendererCore {
             target_format,
             max_texture_size,
             path_data: Default::default(),
-            layer_groups: Vec::new(),
-            layer_plans: Vec::new(),
-            layer_key: Vec::new(),
-            lifts: Vec::new(),
-            lifted: Vec::new(),
-            lift_of_effect: Vec::new(),
-            #[cfg(test)]
-            unlifted: false,
-            backdrop_plans: Vec::new(),
-            backdrop_key: Vec::new(),
-            backdrop_scratch: KeyScratch::default(),
+            layer_walk: LayerWalk::default(),
+            lifts: Lifts::default(),
+            layer_parts: Vec::new(),
             batches: Vec::new(),
         }
     }
@@ -3079,8 +3155,7 @@ impl WgpuRendererCore {
             self.uses_texture_instance_data,
         );
         // Kept layers and backdrops were drawn and blended by the old pipelines.
-        self.resources.layer_cache.clear();
-        self.resources.backdrop_cache.clear();
+        self.resources.drop_kept();
     }
 
     fn resources_mut(&mut self) -> &mut WgpuResources {
@@ -3129,24 +3204,6 @@ impl WgpuRendererCore {
         }
         self.frame_time = Instant::now();
 
-        let gamma_params = GammaParams {
-            gamma_ratios: self.rendering_params.gamma_ratios,
-            grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
-            subpixel_enhanced_contrast: self.rendering_params.subpixel_enhanced_contrast,
-            is_bgr: self.is_bgr as u32,
-            _pad: 0,
-        };
-        let shader_globals = ShaderGlobals {
-            viewport_size: [frame_size.0 as f32, frame_size.1 as f32],
-            premultiplied_alpha: self.resources.pipelines.premultiplied_alpha as u32,
-            pad: 0,
-        };
-        self.stage_globals(
-            self.shader_globals_offset,
-            bytemuck::bytes_of(&shader_globals),
-        );
-        self.stage_globals(self.gamma_offset, bytemuck::bytes_of(&gamma_params));
-
         let overscanned = overscan != (0, 0);
         self.record_frame(
             scene,
@@ -3157,6 +3214,8 @@ impl WgpuRendererCore {
             queries,
         )
         .inspect_err(|_| {
+            // The frame is never sent to the GPU, so what it meant to keep holds nothing.
+            self.resources.drop_kept();
             // Queue writes are staged before encoding; flush them even if the frame fails.
             self.upload_staged();
             self.resources.queue.submit(std::iter::empty());
@@ -3196,31 +3255,57 @@ impl WgpuRendererCore {
                 )
             })?;
         let depth_scale = quad_depth_scale(scene.quads.len());
-        let globals = GlobalParams {
-            viewport_size: [self.frame_size.0 as f32, self.frame_size.1 as f32],
-            path_paint_base: instance_bindings.path_tiles.paint_base,
-            path_curve_base: instance_bindings.path_tiles.curve_base,
-            depth_scale,
-            quad_count: scene.quads.len() as u32,
-            premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
-            pad: 0,
-        };
-        self.stage_globals(0, bytemuck::bytes_of(&globals));
-        self.upload_globals();
+        let viewport_size = [self.frame_size.0 as f32, self.frame_size.1 as f32];
+        let premultiplied_alpha = self.resources().pipelines.premultiplied_alpha as u32;
+        self.resources.globals.begin(
+            GlobalParams {
+                viewport_size,
+                path_paint_base: instance_bindings.path_tiles.paint_base,
+                path_curve_base: instance_bindings.path_tiles.curve_base,
+                depth_scale,
+                quad_count: scene.quads.len() as u32,
+                premultiplied_alpha,
+                ..GlobalParams::default()
+            },
+            ShaderGlobals {
+                viewport_size,
+                premultiplied_alpha,
+                ..ShaderGlobals::default()
+            },
+            GammaParams {
+                gamma_ratios: self.rendering_params.gamma_ratios,
+                grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
+                subpixel_enhanced_contrast: self.rendering_params.subpixel_enhanced_contrast,
+                is_bgr: self.is_bgr as u32,
+                _pad: 0,
+            },
+        );
         // Every step below walks the frame's batches, which are worked out once.
         let mut batches = std::mem::take(&mut self.batches);
         batches.clear();
         batches.extend(scene.batches());
         self.prepare_texture_bind_groups(&batches);
-        let mut groups = std::mem::take(&mut self.layer_groups);
-        let mut plans = std::mem::take(&mut self.layer_plans);
-        plans.clear();
-        groups.clear();
-        if filtered {
-            self.plan_layers(scene, &batches, &mut groups, &mut plans);
-        }
-        self.plan_lifts(scene, &groups, &plans);
-        self.plan_backdrops(scene, &batches, filtered);
+        // Without filters nothing is planned, so every step below finds nothing to do.
+        let planned: &[PrimitiveBatch] = match filtered {
+            true => &batches,
+            false => &[],
+        };
+        let mut walk = std::mem::take(&mut self.layer_walk);
+        let frame_size = self.frame_size;
+        walk.plan(scene, planned, LAYER_DEPTH, frame_size);
+        let frame_plan = FramePlan {
+            frame_size,
+            atlas: &self.atlas,
+            soft: self.soft_backdrops(scene),
+        };
+        let resources = &mut self.resources;
+        resources
+            .kept_layers
+            .plan(scene, &mut walk, &frame_plan, frame_size);
+        resources
+            .kept_backdrops
+            .plan(scene, planned, &frame_plan, frame_size);
+        self.plan_lifts(scene, &mut walk);
         // Without the depth pre-pass the frame takes no depth attachment, as no fork pass does.
         let depth_view = match DEPTH_PREPASS {
             true => {
@@ -3237,44 +3322,46 @@ impl WgpuRendererCore {
         // Quad depths rely on a quad's instance index being its index in `scene.quads`.
         debug_assert!(!DEPTH_PREPASS || instance_bindings.quads.first_instance == 0);
 
-        let mut encoder =
-            self.resources()
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("main_encoder"),
-                });
+        // Encoders of frames the GPU is done with come back on a poll, and this frame then takes
+        // those instead of opening new ones.
+        if let Err(error) = self.resources.device.poll(wgpu::PollType::Poll) {
+            warn!("polling the device before a frame failed: {error:?}");
+        }
+        let mut encoder = FrameEncoder::new(&self.resources.device);
 
-        // Layers composite into whatever they are drawn over, so only a backdrop that blurs the
-        // frame this time, rather than drawing from a blur kept from an earlier frame, is worth
-        // routing the whole frame through a texture for, and an overscan, which the window has no
-        // room for.
         self.draw_lifted(
             &mut encoder,
             scene,
             &batches,
+            &walk,
             &instance_bindings,
-            &mut plans,
             &mut instance_offset,
         )?;
 
-        let mirrored = self
-            .backdrop_plans
-            .iter()
-            .any(|planned| !matches!(planned.plan, backdrop_cache::Plan::Reuse))
-            || overscanned;
+        // Layers composite into whatever they are drawn over, so only a backdrop that blurs the
+        // frame this time, rather than drawing from a blur kept from an earlier frame, is worth
+        // routing the whole frame through a texture for.
+        let mirrored = self.resources.kept_backdrops.blurs() || (DEPTH_PREPASS && overscanned);
+        let window = Backing::new(frame.clone(), frame_view.clone());
         let main_view = match mirrored {
             true => self.filter_view(FilterTarget::Frame),
-            false => frame_view.clone(),
+            // Only a blur reads the overscan, so the window's part of the frame is all there is
+            // to draw.
+            false => Canvas {
+                size: (frame.width(), frame.height()),
+                ..Canvas::whole(window.clone(), self.frame_size)
+            },
         };
+        let main_globals = self.globals_for(main_view.window());
 
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
                 timestamp_writes: queries
                     .as_deref_mut()
                     .and_then(|queries| queries.timestamp_writes()),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &main_view,
+                    view: &main_view.backing.view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear_color),
@@ -3294,10 +3381,10 @@ impl WgpuRendererCore {
                 }),
                 ..Default::default()
             });
+            let mut pass = CanvasPass::new(pass, &main_view, main_globals);
             if let Some(queries) = queries.as_deref_mut() {
                 queries.pass_began(&mut pass);
             }
-            pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
 
             if DEPTH_PREPASS {
                 self.draw_instances(
@@ -3313,176 +3400,63 @@ impl WgpuRendererCore {
             // or its primitives land in the window while the rest of the frame is still being
             // assembled somewhere else.
             let mut target = main_view.clone();
-            let mut stack: Vec<usize> = Vec::new();
-            // What each open layer will be composited through: neighbours that ask for the same
-            // filter share one target, so a list of separately blurred rows costs one pass, not one
-            // per row.
-            let mut spans: Vec<Span> = Vec::new();
-            let extent = self.frame_extent();
-            // The layers the batch in hand is drawn inside, outermost first.
-            let mut wanted: SmallVec<[usize; 8]> = SmallVec::new();
-            // The group of layers each open entry of `stack` belongs to, as an index into `plans`.
-            let mut opened: Vec<usize> = Vec::new();
-            let mut next_group = 0;
-            // The depth of the open group that is composited from the copy an earlier frame kept.
-            // Nothing inside it is drawn.
-            let mut reused: Option<usize> = None;
-            let viewport_width = self.frame_size.0 as f32;
-            let viewport_height = self.frame_size.1 as f32;
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
-            for batch in batches.iter().cloned() {
-                wanted.clear();
-                if filtered && let Some(index) = scene.filtered(scene.batch_order(&batch)) {
-                    layer_cache::filter_chain(scene, index, &mut wanted);
-                }
-
-                let shared = stack
-                    .iter()
-                    .zip(wanted.iter())
-                    .take_while(|(open, next)| open == next)
-                    .count();
-
-                let mut merged = false;
-                while stack.len() > shared {
-                    if stack.len() == shared + 1
-                        && wanted.len() == stack.len()
-                        && let Some(open) = stack.last_mut()
-                        && let Some(span) = spans.last_mut()
-                    {
-                        let next = scene.effects[wanted[shared]];
-                        let held = scene.effects[*open];
-                        // A neighbour shares the target only when its blur reads as far as the
-                        // open layer's, since one blur runs for both.
-                        if held.can_merge_with(&next) && span.reach == next.blur_reach(extent) {
-                            *open = wanted[shared];
-                            *span = Span {
-                                clip: span.clip.union(&next.destination_clip()),
-                                ..*span
+            // One turn for every batch, and a last one to close what is still open.
+            for index in 0..=batches.len() {
+                for step in walk.steps(index) {
+                    match step {
+                        LayerStep::Open(group) => {
+                            drop(pass);
+                            let depth = walk.groups()[group].depth;
+                            let part = self.layer_parts[group];
+                            target = self.filter_part(FilterTarget::Layer(depth), part);
+                            let load = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+                            pass = self.resume_pass(&mut encoder, "layer_pass", &target, load);
+                        }
+                        LayerStep::Close(index) => {
+                            drop(pass);
+                            let group = &walk.groups()[index];
+                            let blurred =
+                                self.blur_group(&mut encoder, group, &mut instance_offset)?;
+                            self.keep_layer(&mut encoder, index, &blurred);
+                            target = match group.depth.checked_sub(1) {
+                                Some(outer) => self.filter_view(FilterTarget::Layer(outer)),
+                                None => main_view.clone(),
                             };
-                            merged = true;
-                            break;
+                            pass = self.resume_pass(
+                                &mut encoder,
+                                "layer_composite_pass",
+                                &target,
+                                wgpu::LoadOp::Load,
+                            );
+                            self.composite_group(group, &blurred, &mut pass, &mut instance_offset)?;
                         }
-                    }
-
-                    let index = stack.pop().expect("the stack is not empty");
-                    let group = opened.pop();
-                    let layer = scene.effects[index];
-                    let Span { clip, reach } = spans.pop().unwrap_or_else(|| Span {
-                        clip: layer.destination_clip(),
-                        reach: layer.blur_reach(extent),
-                    });
-                    if reused.is_some_and(|depth| stack.len() > depth) {
-                        continue;
-                    }
-                    if reused == Some(stack.len()) {
-                        reused = None;
-                        if let Some((lift, slot)) =
-                            group.and_then(|group| self.lifts.get(group).copied().flatten())
-                        {
-                            self.composite_lifted(
-                                lift,
-                                slot,
-                                layer,
-                                clip,
+                        LayerStep::Place(index) => {
+                            let source = self.ready_group(index)?;
+                            self.composite_group(
+                                &walk.groups()[index],
+                                &source,
                                 &mut pass,
                                 &mut instance_offset,
                             )?;
-                            continue;
-                        }
-                        if let Some(Plan::Reuse { hash, origin }) =
-                            group.and_then(|group| plans.get(group))
-                        {
-                            self.composite_kept(
-                                *hash,
-                                *origin,
-                                layer,
-                                clip,
-                                reach,
-                                &mut pass,
-                                &mut instance_offset,
-                            )?;
-                            continue;
                         }
                     }
-
-                    drop(pass);
-                    let (onto, blurred, params, composite) = self.finish_layer(
-                        &mut encoder,
-                        layer,
-                        clip,
-                        reach,
-                        stack.len(),
-                        &main_view,
-                        group.and_then(|group| plans.get_mut(group)),
-                        &mut instance_offset,
-                    )?;
-                    target = onto;
-                    pass = Self::resume_pass(
-                        &mut encoder,
-                        "layer_composite_pass",
-                        &target,
-                        wgpu::LoadOp::Load,
-                        &self.resources().globals_bind_group,
-                    );
-                    self.composite_layer(
-                        &blurred,
-                        layer.destination_scissor_bounds(clip),
-                        composite,
-                        &params,
-                        &mut pass,
-                    );
                 }
+                let Some(batch) = batches.get(index).cloned() else {
+                    break;
+                };
 
-                for index in wanted.iter().skip(shared + usize::from(merged)) {
-                    if stack.len() >= LAYER_DEPTH {
-                        break;
+                let tiles_start = path_tile_cursor;
+                let batch_depth = quad_cursor;
+                match &batch {
+                    PrimitiveBatch::Quads(range) => quad_cursor += range.len() as u32,
+                    PrimitiveBatch::Paths(range) => {
+                        path_tile_cursor += tile_count(&scene.paths[range.clone()]);
                     }
-                    let layer = scene.effects[*index];
-                    let depth = stack.len();
-                    let group = next_group;
-                    next_group += 1;
-                    stack.push(*index);
-                    spans.push(Span {
-                        clip: layer.destination_clip(),
-                        reach: layer.blur_reach(extent),
-                    });
-                    opened.push(group);
-                    if reused.is_some() {
-                        continue;
-                    }
-                    if let Some(Plan::Reuse { .. }) = plans.get(group) {
-                        reused = Some(depth);
-                        continue;
-                    }
-                    if self.lifts.get(group).is_some_and(Option::is_some) {
-                        reused = Some(depth);
-                        continue;
-                    }
-                    let load = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
-
-                    drop(pass);
-                    target = self.filter_view(FilterTarget::Layer(depth));
-                    pass = Self::resume_pass(
-                        &mut encoder,
-                        "layer_pass",
-                        &target,
-                        load,
-                        &self.resources().globals_bind_group,
-                    );
+                    _ => {}
                 }
-
-                if reused.is_some() {
-                    match &batch {
-                        PrimitiveBatch::Quads(range) => quad_cursor += range.len() as u32,
-                        PrimitiveBatch::Paths(range) => {
-                            path_tile_cursor += scene.paths[range.clone()]
-                                .iter()
-                                .map(PaintedPath::tile_count)
-                                .sum::<usize>()
-                        }
-                        _ => {}
-                    }
+                if walk.leaves_out(index) {
                     continue;
                 }
 
@@ -3493,204 +3467,55 @@ impl WgpuRendererCore {
                         if matches!(&batch, PrimitiveBatch::Quads(_)) {
                             (0.0, 1.0)
                         } else {
-                            let depth = quad_depth(quad_cursor, depth_scale);
+                            let depth = quad_depth(batch_depth, depth_scale);
                             (depth, depth)
                         };
-                    pass.set_viewport(
-                        0.0,
-                        0.0,
-                        viewport_width,
-                        viewport_height,
-                        minimum_depth,
-                        maximum_depth,
-                    );
+                    pass.depth_range(minimum_depth, maximum_depth);
                 }
 
                 match batch {
                     PrimitiveBatch::Backdrops(range) => {
-                        if !filtered {
-                            continue;
-                        }
-                        let BackdropBlur {
-                            sigma,
-                            clip,
-                            soft,
-                            margin,
-                        } = self
-                            .backdrop_blur(&scene.backdrops[range.clone()], scene.coarse_backdrops);
-                        let planned = self
-                            .backdrop_plans
-                            .iter_mut()
-                            .enumerate()
-                            .find(|(_, planned)| planned.first == range.start)
-                            .map(|(run, planned)| {
-                                let plan = std::mem::replace(
-                                    &mut planned.plan,
-                                    backdrop_cache::Plan::Draw,
+                        let kept = &mut self.resources.kept_backdrops;
+                        let blurred = match kept.turn(range.start, self.frame_time) {
+                            RunTurn::Skip => continue,
+                            RunTurn::Reuse(kept) => kept.texture,
+                            RunTurn::Blur => {
+                                drop(pass);
+                                let blurred = self.blur_backdrops(
+                                    &mut encoder,
+                                    scene,
+                                    range.clone(),
+                                    &main_view,
+                                    &walk,
+                                    walk.inside(index),
+                                    &mut instance_offset,
+                                )?;
+                                pass = self.resume_pass(
+                                    &mut encoder,
+                                    "main_pass_continued",
+                                    &target,
+                                    wgpu::LoadOp::Load,
                                 );
-                                (plan, run, planned.level, planned.region)
-                            });
-                        let (plan, run, level, region) =
-                            planned.unwrap_or((backdrop_cache::Plan::Draw, 0, 0, [0; 4]));
-                        if let backdrop_cache::Plan::Reuse = plan {
-                            let kept = self.filter_view(FilterTarget::Kept(level));
-                            self.draw_backdrops(
-                                &instance_bindings.backdrops,
-                                &kept,
-                                soft.is_some(),
-                                instance_range(range),
-                                &mut pass,
-                            );
-                            continue;
-                        }
-                        drop(pass);
-                        let root = stack
-                            .iter()
-                            .rposition(|index| scene.effects[*index].filter.dims());
-                        let source = self.backdrop_source(
-                            &mut encoder,
-                            &main_view,
-                            stack.len(),
-                            root,
-                            clip.map(|clip| clip.dilate(margin)),
-                            &mut instance_offset,
-                        )?;
-                        let blurred = match soft {
-                            Some(soft) => self.soft_blur(
-                                &mut encoder,
-                                &source,
-                                soft,
-                                clip,
-                                &mut instance_offset,
-                            )?,
-                            None => self.blur_source(
-                                &mut encoder,
-                                &source,
-                                false,
-                                sigma,
-                                clip,
-                                self.whole_frame(),
-                                &mut instance_offset,
-                            )?,
+                                blurred
+                            }
                         };
-                        if let backdrop_cache::Plan::Record { hash, key } = plan {
-                            self.keep_backdrop(
-                                &mut encoder,
-                                &blurred,
-                                run,
-                                hash,
-                                key,
-                                level,
-                                region,
-                            );
-                        }
-                        pass = Self::resume_pass(
-                            &mut encoder,
-                            "main_pass_continued",
-                            &target,
-                            wgpu::LoadOp::Load,
-                            &self.resources().globals_bind_group,
-                        );
-
                         self.draw_backdrops(
                             &instance_bindings.backdrops,
                             &blurred,
-                            soft.is_some(),
                             instance_range(range),
                             &mut pass,
                         );
                     }
-                    batch => {
-                        let tiles_start = path_tile_cursor;
-                        match &batch {
-                            PrimitiveBatch::Quads(range) => quad_cursor += range.len() as u32,
-                            PrimitiveBatch::Paths(range) => {
-                                path_tile_cursor += scene.paths[range.clone()]
-                                    .iter()
-                                    .map(PaintedPath::tile_count)
-                                    .sum::<usize>()
-                            }
-                            _ => {}
-                        }
-                        self.draw_batch(
-                            batch,
-                            &instance_bindings,
-                            !stack.is_empty(),
-                            tiles_start..path_tile_cursor,
-                            &mut pass,
-                        )?;
-                    }
+                    batch => self.draw_batch(
+                        batch,
+                        &instance_bindings,
+                        walk.inside(index).is_some(),
+                        tiles_start..path_tile_cursor,
+                        &mut pass,
+                    )?,
                 }
             }
 
-            while let Some(index) = stack.pop() {
-                let group = opened.pop();
-                let layer = scene.effects[index];
-                let Span { clip, reach } = spans.pop().unwrap_or_else(|| Span {
-                    clip: layer.destination_clip(),
-                    reach: layer.blur_reach(extent),
-                });
-                if reused.is_some_and(|depth| stack.len() > depth) {
-                    continue;
-                }
-                if reused == Some(stack.len()) {
-                    reused = None;
-                    if let Some((lift, slot)) =
-                        group.and_then(|group| self.lifts.get(group).copied().flatten())
-                    {
-                        self.composite_lifted(
-                            lift,
-                            slot,
-                            layer,
-                            clip,
-                            &mut pass,
-                            &mut instance_offset,
-                        )?;
-                        continue;
-                    }
-                    if let Some(Plan::Reuse { hash, origin }) =
-                        group.and_then(|group| plans.get(group))
-                    {
-                        self.composite_kept(
-                            *hash,
-                            *origin,
-                            layer,
-                            clip,
-                            reach,
-                            &mut pass,
-                            &mut instance_offset,
-                        )?;
-                        continue;
-                    }
-                }
-
-                drop(pass);
-                let (onto, blurred, params, composite) = self.finish_layer(
-                    &mut encoder,
-                    layer,
-                    clip,
-                    reach,
-                    stack.len(),
-                    &main_view,
-                    group.and_then(|group| plans.get_mut(group)),
-                    &mut instance_offset,
-                )?;
-                target = onto;
-                pass = Self::resume_pass(
-                    &mut encoder,
-                    "layer_composite_pass",
-                    &target,
-                    wgpu::LoadOp::Load,
-                    &self.resources().globals_bind_group,
-                );
-                self.composite_layer(
-                    &blurred,
-                    layer.destination_scissor_bounds(clip),
-                    composite,
-                    &params,
-                    &mut pass,
-                );
-            }
             if let Some(queries) = queries {
                 queries.pass_ending(&mut pass);
             }
@@ -3699,20 +3524,15 @@ impl WgpuRendererCore {
         // A software adapter shades a pass texel by texel on its threads, which over the whole
         // window cost it about as much as the blur that mirrored the frame, where a copy is a
         // plain memcpy. Only the window's part goes over, as with the blit.
-        let copied = match (
-            mirrored && self.software,
-            &self.resources.filter_targets.frame,
-        ) {
-            (true, Some(mirror)) if frame.usage().contains(wgpu::TextureUsages::COPY_DST) => {
-                encoder.copy_texture_to_texture(
-                    mirror.texture.as_image_copy(),
-                    frame.as_image_copy(),
-                    frame.size(),
-                );
-                true
-            }
-            _ => false,
-        };
+        let copied =
+            mirrored && self.software && frame.usage().contains(wgpu::TextureUsages::COPY_DST);
+        if copied {
+            encoder.copy_texture_to_texture(
+                main_view.backing.texture.as_image_copy(),
+                frame.as_image_copy(),
+                frame.size(),
+            );
+        }
         if mirrored && !copied {
             let plain = self.write_params(
                 "frame_blit_bind_group",
@@ -3720,410 +3540,171 @@ impl WgpuRendererCore {
                 &BlurParams::default(),
             )?;
             let blit = self.resources().pipelines.blit.clone();
+            let window = Canvas::whole(window, (frame.width(), frame.height()));
             self.fullscreen_pass(
                 &mut encoder,
                 "frame_blit",
                 &blit,
                 &main_view,
-                frame_view,
+                &window,
                 &plain,
                 None,
             );
         }
 
+        #[cfg(test)]
+        anyhow::ensure!(
+            !std::mem::take(&mut self.test.fail_frame),
+            "failed for a test"
+        );
         self.upload_staged();
-        self.resources()
-            .queue
-            .submit(std::iter::once(encoder.finish()));
+        self.resources.globals.upload(&self.resources.queue);
+        self.resources().queue.submit(encoder.finish());
 
         let now = self.frame_time;
         self.resources_mut().release_targets_idle_at(now);
-        self.resources.layer_cache.finish();
-        self.resources.backdrop_cache.finish();
-        self.layer_groups = groups;
-        self.layer_plans = plans;
+        self.resources.kept_layers.finish();
+        self.layer_walk = walk;
         self.batches = batches;
         self.settle_instance_data(instance_offset, now);
 
         Ok(())
     }
 
-    /// Blurs a filtered layer that has just closed, when its filter asks for a blur, and
-    /// returns the target it composites onto, the view it composites from and the parameters
-    /// of the composite. `depth` is the layer's own nesting depth.
-    fn close_layer(
+    /// Blurs what a group of layers drew into its target, if it blurs, and returns the canvas to
+    /// composite it from.
+    fn blur_group(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        layer: LayerEffect,
-        clip: Bounds<ScaledPixels>,
-        reach: Bounds<ScaledPixels>,
-        depth: usize,
-        main_view: &wgpu::TextureView,
+        encoder: &mut FrameEncoder,
+        group: &LayerGroup,
         instance_offset: &mut u64,
-    ) -> Result<(
-        wgpu::TextureView,
-        wgpu::TextureView,
-        InstanceBinding,
-        Composite,
-    )> {
-        let source = self.filter_view(FilterTarget::Layer(depth.min(LAYER_DEPTH - 1)));
-        let onto = match depth.checked_sub(1) {
-            Some(parent) => self.filter_view(FilterTarget::Layer(parent.min(LAYER_DEPTH - 1))),
-            None => main_view.clone(),
-        };
-        let mut mask = mask_params(layer, clip, self.frame_size);
-        let folded = folded_sigma(layer, reach, self.whole_frame());
-        let (blurred, composite) = match (folded, layer.filter.blurs()) {
-            (Some(sigma), _) => {
-                mask.pad = sigma;
-                let across = self.gaussian_across(
-                    encoder,
-                    &source,
-                    sigma,
-                    Some(layer.blur_bounds(clip)),
-                    reach,
-                    instance_offset,
-                )?;
-                (across, Composite::Blurred)
+    ) -> Result<Canvas> {
+        let source = self.filter_view(FilterTarget::Layer(group.depth));
+        let (filter, clip, reach) = (&group.layer.filter, group.blurred(), group.reach);
+        if !filter.blurs() {
+            return Ok(source);
+        }
+        match folded_sigma(&group.layer, reach, self.whole_frame()) {
+            Some(sigma) => {
+                self.gaussian_across(encoder, &source, sigma, clip, reach, instance_offset)
             }
-            (None, true) => (
-                self.blur_source(
-                    encoder,
-                    &source,
-                    true,
-                    layer.filter.blur,
-                    Some(layer.blur_bounds(clip)),
-                    reach,
-                    instance_offset,
-                )?,
-                Composite::of(layer),
+            None => self.blur_source(
+                encoder,
+                &source,
+                true,
+                filter.blur,
+                clip,
+                reach,
+                instance_offset,
             ),
-            (None, false) => (source, Composite::of(layer)),
-        };
-        let params = self.write_params("layer_composite_bind_group", instance_offset, &mask)?;
-        Ok((onto, blurred, params, composite))
+        }
     }
 
-    /// Closes a filtered layer, blurring it and keeping a copy of the result when its plan asks
-    /// for one. Returns what [`Self::close_layer`] returns.
-    fn finish_layer(
+    /// Keeps a copy of the result of the group `group` of the walk, which `blurred` holds, when the
+    /// frame is to record it.
+    fn keep_layer(&mut self, encoder: &mut FrameEncoder, group: usize, blurred: &Canvas) {
+        if let Some(record) = self.resources.kept_layers.record(group) {
+            let copy = self.copy_out(encoder, blurred, record.region, None);
+            self.resources.kept_layers.keep(record, copy);
+        }
+    }
+
+    /// The canvas that holds the result of a group the frame places without drawing it: what a
+    /// lift left, or the copy an earlier frame kept.
+    fn ready_group(&mut self, group: usize) -> Result<Canvas> {
+        if let Some(lifted) = self.lifts.of_group(group) {
+            let (target, origin) = (lifted.target(), lifted.origin);
+            return Ok(self.filter_view(target).at(origin));
+        }
+        let kept = self.resources.kept_layers.kept(group);
+        let kept = kept.context("a group that is placed was lifted or kept")?;
+        // The copy of a group that rose stands somewhere else than where it was made.
+        Ok(Canvas {
+            origin: [kept.region.left as i32, kept.region.top as i32],
+            ..kept.texture.clone()
+        })
+    }
+
+    /// Which backdrops of `scene` blur through a [`SoftBlur`]. See [`Scene::coarse_backdrops`].
+    fn soft_backdrops(&self, scene: &Scene) -> SoftBackdrops {
+        match (self.software, scene.coarse_backdrops) {
+            (true, _) => SoftBackdrops::Wide,
+            (false, true) => SoftBackdrops::Coarse,
+            (false, false) => SoftBackdrops::None,
+        }
+    }
+
+    /// Blurs what lies under the run of backdrops `range`, drawn inside the group `inside` of the
+    /// walk, and keeps the result when the frame is to record it. The passes cover only what the
+    /// run draws, grown by what each reads, since blurring the whole frame for a strip of it would
+    /// make every frame with a backdrop cost the full screen.
+    fn blur_backdrops(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        layer: LayerEffect,
-        clip: Bounds<ScaledPixels>,
-        reach: Bounds<ScaledPixels>,
-        depth: usize,
-        main_view: &wgpu::TextureView,
-        plan: Option<&mut Plan>,
+        encoder: &mut FrameEncoder,
+        scene: &Scene,
+        range: Range<usize>,
+        main_view: &Canvas,
+        walk: &LayerWalk,
+        inside: Option<usize>,
         instance_offset: &mut u64,
-    ) -> Result<(
-        wgpu::TextureView,
-        wgpu::TextureView,
-        InstanceBinding,
-        Composite,
-    )> {
-        let plan = plan.map_or(Plan::Draw, |plan| std::mem::replace(plan, Plan::Draw));
-        let closed = self.close_layer(
+    ) -> Result<Canvas> {
+        let first = range.start;
+        let (clip, sigma) =
+            blurred_area(&scene.backdrops[range]).context("a run that blurs covers something")?;
+        let soft = self.soft_backdrops(scene).blur(sigma);
+        let margin = match soft {
+            Some(soft) => ScaledPixels(soft.source_margin()),
+            None => BlurPasses::for_sigma(sigma).source_margin(),
+        };
+        let source = self.backdrop_source(
             encoder,
-            layer,
-            clip,
-            reach,
-            depth,
             main_view,
+            inside.map_or(0, |group| walk.groups()[group].depth + 1),
+            walk.dimmed_depth(inside),
+            clip.dilate(margin),
             instance_offset,
         )?;
-        if let Plan::Record { hash, key, region } = plan {
-            self.keep_layer(encoder, &closed.1, hash, key, region);
-        }
-        Ok(closed)
-    }
-
-    /// Copies `region` of a layer's blurred result into a texture of its own and keeps it in the
-    /// layer cache under `hash`.
-    fn keep_layer(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        blurred: &wgpu::TextureView,
-        hash: u64,
-        key: Vec<u8>,
-        region: [u32; 4],
-    ) {
-        let Some(source) = self
-            .resources
-            .filter_targets
-            .holding(blurred)
-            .map(|target| target.texture.clone())
-        else {
-            return;
+        let blurred = match soft {
+            Some(soft) => self.soft_blur(encoder, &source, soft, clip, instance_offset)?,
+            None => self.blur_source(
+                encoder,
+                &source,
+                false,
+                sigma,
+                clip,
+                self.whole_frame(),
+                instance_offset,
+            )?,
         };
-        let [left, top, width, height] = region;
-        let extent = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-        let texture = self
-            .resources
-            .device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("layer_cache"),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.target_format,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &source,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: left,
-                    y: top,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            texture.as_image_copy(),
-            extent,
-        );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.create_texture_bind_group("layer_cache_bind_group", &view);
-        self.resources
-            .layer_cache
-            .insert(hash, key, texture, bind_group, region);
-    }
-
-    /// Composites the copy of a layer's blurred result kept under `hash` into the pass in hand,
-    /// which draws into the layer's parent, in place of drawing, blurring and compositing the
-    /// layer. The copy holds only part of the frame, so the composite samples it offset by
-    /// `origin`, where that part starts in this frame.
-    fn composite_kept(
-        &mut self,
-        hash: u64,
-        origin: [u32; 2],
-        layer: LayerEffect,
-        clip: Bounds<ScaledPixels>,
-        reach: Bounds<ScaledPixels>,
-        pass: &mut wgpu::RenderPass<'_>,
-        instance_offset: &mut u64,
-    ) -> Result<()> {
-        let (texture, region) = self
-            .resources
-            .layer_cache
-            .entry(hash)
-            .context("a reused layer is in the cache")?;
-        let texture = texture.clone();
-        let [left, top] = origin;
-        let [width, height] = region;
-        let mut mask = mask_params(layer, clip, self.frame_size);
-        mask.texture_origin = [left as f32, top as f32];
-        mask.texture_size = [width as f32, height as f32];
-        let composite = match folded_sigma(layer, reach, self.whole_frame()) {
-            Some(sigma) => {
-                mask.pad = sigma;
-                Composite::Blurred
-            }
-            None => Composite::of(layer),
-        };
-        let params = self.write_params("layer_composite_bind_group", instance_offset, &mask)?;
-        self.composite_from(
-            &texture,
-            layer.destination_scissor_bounds(clip),
-            composite,
-            &params,
-            pass,
-        );
-        Ok(())
-    }
-
-    /// Decides for every group of filtered layers the frame opens whether it is drawn, drawn
-    /// and kept, or composited from the copy an earlier frame kept, into `plans` in the order
-    /// of `groups`.
-    fn plan_layers(
-        &mut self,
-        scene: &Scene,
-        batches: &[PrimitiveBatch],
-        groups: &mut Vec<Group>,
-        plans: &mut Vec<Plan>,
-    ) {
-        let extent = self.frame_extent();
-        layer_cache::plan_groups(scene, batches, LAYER_DEPTH, extent, groups);
-        self.resources.layer_cache.begin();
-        // The copies together hold at most a frame's worth of pixels.
-        let budget = self.frame_size.0 as u64 * self.frame_size.1 as u64;
-        let mut key = std::mem::take(&mut self.layer_key);
-        let mut textures = SmallVec::new();
-        for group in groups.iter() {
-            let (Some(first), Some(last)) = (group.first(), group.last()) else {
-                plans.push(Plan::Draw);
-                continue;
-            };
-            let layer = scene.effects[*last];
-            let blurred = layer.blur_bounds(layer_cache::group_clip(scene, group));
-            // Merged layers share the reach of the first, which decides how far the blur reads.
-            let reach = scene.effects[*first].blur_reach(extent);
-            let region = self.cache_region(layer, blurred, reach);
-            let grid = self
-                .rise_grid(layer, blurred, reach)
-                .filter(|_| layer_cache::rises(scene, group));
-            let rises = grid.is_some();
-            // The key holds vertical places from the grid line at or above the region, so two
-            // frames share a key only when the group moved by whole steps of the grid.
-            let rise = grid.map_or(0., |grid| (region[1] - region[1] % grid) as f32);
-            let lingers = grid.is_some_and(|grid| grid > 1);
-            if !layer_cache::write_key(scene, group, blurred, rise, &mut textures, &mut key) {
-                plans.push(Plan::Draw);
-                continue;
-            }
-            layer_cache::push(&mut key, &u32::from(rises));
-            // A group that rises on a grid reads nowhere near the top and bottom of its reach, so
-            // only the sides of its reach decide its result. One that follows every pixel blurs
-            // within the whole frame, so its reach never moves with it.
-            let sides = [reach.left().0, reach.right().0];
-            let reach = [
-                reach.left().0,
-                reach.top().0,
-                reach.right().0,
-                reach.bottom().0,
-            ];
-            match lingers {
-                true => layer_cache::push(&mut key, &sides),
-                false => layer_cache::push(&mut key, &reach),
-            }
-            let generations = textures
-                .iter()
-                .map(|id| self.atlas.get_texture_info(*id).map(|info| info.generation))
-                .collect::<Option<SmallVec<[u64; 4]>>>();
-            let Some(generations) = generations else {
-                plans.push(Plan::Draw);
-                continue;
-            };
-            for generation in &generations {
-                layer_cache::push(&mut key, generation);
-            }
-            let index = plans.len();
-            plans.push(
-                self.resources
-                    .layer_cache
-                    .plan(index, &key, region, rises, lingers, budget),
-            );
+        if let Some(mut record) = self.resources.kept_backdrops.record(first) {
+            let copy = self.copy_out(encoder, &blurred, record.region, record.spare.take());
+            let kept = &mut self.resources.kept_backdrops;
+            kept.keep(record, copy, self.frame_time);
         }
-        self.layer_key = key;
+        Ok(blurred)
     }
 
-    /// The steps, in device pixels, by which a layer's blurred result follows its contents when they
-    /// move up or down, or `None` when it does not. A gaussian the composite finishes follows every
-    /// whole pixel, since its pass across runs along the rows. A pyramid follows whole texels of
-    /// its deepest level, since its passes halve on a grid fixed to the frame, as long as none of
-    /// its passes reads as far up or down as the edges of its reach, where reads are clamped. A
-    /// move up or down leaves every clamp at the left and right edges as it was.
-    fn rise_grid(
-        &self,
-        layer: LayerEffect,
-        blurred: Bounds<ScaledPixels>,
-        reach: Bounds<ScaledPixels>,
-    ) -> Option<u32> {
-        let whole = self.whole_frame();
-        if folded_sigma(layer, reach, whole).is_some() {
-            return Some(1);
-        }
-        let BlurPasses::Pyramid(pyramid) = BlurPasses::for_sigma(layer.filter.blur) else {
-            return None;
-        };
-        if !layer.filter.blurs() {
-            return None;
-        }
-        let reads = blurred.dilate(ScaledPixels(
-            pyramid.source_margin() + 2. + 2. * texel(pyramid.levels),
-        ));
-        let inside = reads.top() >= reach.top() && reads.bottom() <= reach.bottom();
-        inside.then_some(1 << pyramid.levels)
-    }
-
-    /// Writes `bytes` at `offset` of the staged globals.
-    fn stage_globals(&mut self, offset: u64, bytes: &[u8]) {
-        let offset = offset as usize;
-        self.globals[offset..offset + bytes.len()].copy_from_slice(bytes);
-    }
-
-    /// Uploads the staged globals in one write, unless the buffer already holds them. wgpu makes
-    /// a staging buffer for every write, so three writes a frame cost three of them.
-    fn upload_globals(&mut self) {
-        if self.globals == self.globals_uploaded {
-            return;
-        }
-        self.resources
-            .queue
-            .write_buffer(&self.resources.globals_buffer, 0, &self.globals);
-        self.globals_uploaded.clone_from(&self.globals);
-    }
-
-    /// Decides which groups of layers the frame lifts, into `lifts` in the order of `groups`,
-    /// with the lifted ones in `lifted`. A group is lifted when it holds no other layer and no
-    /// backdrop, is drawn this frame rather than composited from a kept copy, and lies inside no
-    /// group that is, and when everything its passes read and write keeps clear of the groups
-    /// lifted before it.
-    fn plan_lifts(&mut self, scene: &Scene, groups: &[Group], plans: &[Plan]) {
+    /// Decides which groups of layers the frame lifts and has the walk leave them out. A group is
+    /// lifted when it holds no other group and no backdrop, is drawn this frame rather than
+    /// composited from a kept copy, and when everything its passes read and write keeps clear of
+    /// the groups lifted before it.
+    fn plan_lifts(&mut self, scene: &Scene, walk: &mut LayerWalk) {
         let mut lifts = std::mem::take(&mut self.lifts);
-        let mut lifted = std::mem::take(&mut self.lifted);
-        let mut lift_of = std::mem::take(&mut self.lift_of_effect);
-        lifts.clear();
-        lifted.clear();
-        lift_of.clear();
-        lift_of.resize(scene.effects.len(), NOT_LIFTED);
-        // The group each layer belongs to, borrowed from `lift_of` until the groups are known.
-        for (index, group) in groups.iter().enumerate() {
-            for member in group {
-                lift_of[*member] = index as u32;
-            }
-        }
-        let reused = |group: u32| matches!(plans.get(group as usize), Some(Plan::Reuse { .. }));
-        let extent = self.frame_extent();
+        lifts.lifted.clear();
+        lifts.by_group.clear();
         let whole = self.whole_frame();
         // Parts of each slot's lift target taken by lifted groups.
-        let mut contents: [SmallVec<[[u32; 4]; 16]>; LIFT_SLOTS] = Default::default();
+        let mut contents: [SmallVec<[Texels; 16]>; LIFT_SLOTS] = Default::default();
         // Parts of each slot's lift across target and of the blur levels taken by its lifted
-        // groups, by the target's level. Groups of pyramids with different depths take the levels
-        // one after the other, so this is stricter than it needs to be for them.
-        let mut shared: [SmallVec<[(usize, [u32; 4]); 16]>; LIFT_SLOTS] = Default::default();
-        for (index, group) in groups.iter().enumerate() {
-            lifts.push(None);
-            let (Some(&first), Some(&last)) = (group.first(), group.last()) else {
-                continue;
-            };
-            if reused(index as u32) {
-                continue;
-            }
-            let mut parent = scene.effects[first].parent;
-            let mut under_reused = false;
-            while let Some(layer) = parent {
-                under_reused |= lift_of.get(layer).is_some_and(|group| reused(*group));
-                parent = scene.effects[layer].parent;
-            }
-            let layer = scene.effects[last];
-            let (start, end) = (scene.effects[first].start, layer.end);
-            let after = scene.effects.partition_point(|layer| layer.start < start);
-            let holds_layer = scene.effects[after..]
-                .iter()
-                .enumerate()
-                .take_while(|(_, layer)| layer.start < end)
-                .any(|(offset, _)| !group.contains(&(after + offset)));
-            let first_backdrop = scene.backdrops.partition_point(|item| item.order < start);
-            let holds_backdrop = scene
-                .backdrops
-                .get(first_backdrop)
-                .is_some_and(|item| item.order < end);
-            if under_reused || holds_layer || holds_backdrop {
-                continue;
-            }
-            // Merged layers share the reach of the first, as `record_frame` blurs them.
-            let reach = scene.effects[first].blur_reach(extent);
+        // groups, by the target's level. Groups of pyramids with different depths share the passes
+        // over a level, so they have to keep clear of each other on it too.
+        let mut shared: [SmallVec<[(usize, Texels); 16]>; LIFT_SLOTS] = Default::default();
+        self.layer_parts.clear();
+        for (index, group) in walk.groups().iter().enumerate() {
+            lifts.by_group.push(None);
+            let layer = &group.layer;
             let lift = match (
-                folded_sigma(layer, reach, whole),
+                folded_sigma(layer, group.reach, whole),
                 BlurPasses::for_sigma(layer.filter.blur),
             ) {
                 (Some(sigma), _) => Lift::Folded(sigma),
@@ -4131,51 +3712,68 @@ impl WgpuRendererCore {
                 (None, BlurPasses::Pyramid(pyramid)) => Lift::Pyramid(pyramid),
                 (None, BlurPasses::Gaussian(sigma)) => Lift::Gaussian(sigma),
             };
-            let blurred = layer.blur_bounds(layer_cache::group_clip(scene, group));
+            let blurred = group.blurred();
             // What the group's passes write and read in the targets it shares with the other
             // lifted groups, by the target's level: 0 for the lift and lift across targets.
             let (content, across, claims) = match lift {
                 Lift::Plain => (
-                    self.scissor(blurred.dilate(ScaledPixels(2.)), 1),
-                    [0; 4],
-                    SmallVec::<[(usize, [u32; 4]); 8]>::new(),
+                    self.scissor(blurred.dilate(ScaledPixels(2.)), 0),
+                    Texels::default(),
+                    SmallVec::<[(usize, Texels); 8]>::new(),
                 ),
                 Lift::Folded(sigma) | Lift::Gaussian(sigma) => {
                     // As in `gaussian_across`: the pass covers what the pass down in the
                     // composite reads, and reads its kernel's reach along its rows.
                     let reach = (sigma * GAUSSIAN_REACH).ceil() + 1.;
-                    let across = self.scissor(blurred.dilate(ScaledPixels(reach)), 1);
+                    let across = self.scissor(blurred.dilate(ScaledPixels(reach)), 0);
                     (
-                        self.grown(across, reach as u32 + 2, 1, 0),
+                        self.grown(across, reach as u32 + 2, 1),
                         across,
-                        [(0, self.grown(across, 1, 1, 0))].into_iter().collect(),
+                        [(0, self.grown(across, 1, 1))].into_iter().collect(),
                     )
                 }
                 Lift::Pyramid(pyramid) => {
                     let margin = pyramid.source_margin() + 2.;
                     (
-                        self.scissor(blurred.dilate(ScaledPixels(margin)), 1),
-                        [0; 4],
+                        self.scissor(blurred.dilate(ScaledPixels(margin)), 0),
+                        Texels::default(),
                         (1..=pyramid.levels)
                             .map(|level| {
                                 let reach = margin + 2. * texel(level);
                                 (
                                     level,
-                                    self.scissor(blurred.dilate(ScaledPixels(reach)), 1 << level),
+                                    self.scissor(blurred.dilate(ScaledPixels(reach)), level),
                                 )
                             })
                             .collect(),
                     )
                 }
             };
+            let start = scene.effects[group.layers[0]].start;
+            let first_backdrop = scene.backdrops.partition_point(|item| item.order < start);
+            let holds_backdrop = scene
+                .backdrops
+                .get(first_backdrop)
+                .is_some_and(|item| item.order < layer.end);
+            // A backdrop inside a layer blurs whatever the layer drew around it, so its target
+            // holds everything.
+            self.layer_parts.push(match holds_backdrop {
+                true => Texels::new(0, 0, self.frame_size.0, self.frame_size.1),
+                false => content,
+            });
+            if !walk.is_drawn(index) || walk.holds_group(index) || holds_backdrop {
+                continue;
+            }
+            #[cfg(test)]
+            if self.test.unlifted {
+                continue;
+            }
             let clashes = |slot: usize| {
-                contents[slot]
-                    .iter()
-                    .any(|other| backdrop_cache::overlaps(*other, content))
+                contents[slot].iter().any(|other| other.overlaps(content))
                     || claims.iter().any(|(level, claim)| {
-                        shared[slot].iter().any(|(other, taken)| {
-                            other == level && backdrop_cache::overlaps(*taken, *claim)
-                        })
+                        shared[slot]
+                            .iter()
+                            .any(|(other, taken)| other == level && taken.overlaps(*claim))
                     })
             };
             let Some(slot) = (0..LIFT_SLOTS).find(|slot| !clashes(*slot)) else {
@@ -4183,64 +3781,55 @@ impl WgpuRendererCore {
             };
             contents[slot].push(content);
             shared[slot].extend(claims);
-            lifts[index] = Some((lift, slot));
-            lifted.push(Lifted {
+            lifts.by_group[index] = Some(lifts.lifted.len());
+            lifts.lifted.push(Lifted {
                 group: index,
                 lift,
                 slot,
-                blurred,
-                reach,
                 content,
                 across,
+                origin: [0, 0],
             });
         }
-        #[cfg(test)]
-        if self.unlifted {
-            lifted.clear();
-            lifts.iter_mut().for_each(|lift| *lift = None);
-        }
-        lift_of.fill(NOT_LIFTED);
-        for (index, lifted) in lifted.iter().enumerate() {
-            for member in &groups[lifted.group] {
-                lift_of[*member] = index as u32;
+        for (slot, contents) in contents.iter().enumerate() {
+            let (size, origins) = canvas::pack(contents, self.frame_size);
+            lifts.sizes[slot] = size;
+            let of_slot = lifts.lifted.iter_mut().filter(|lifted| lifted.slot == slot);
+            for (lifted, origin) in of_slot.zip(origins) {
+                lifted.origin = origin;
             }
         }
+        walk.place(|group| lifts.of_group(group).is_some());
         self.lifts = lifts;
-        self.lifted = lifted;
-        self.lift_of_effect = lift_of;
     }
 
     /// Draws the contents of every lifted group into its slot's lift target and runs their blurs,
-    /// before the frame's own passes. Keeps the blurred result of a group whose plan records it,
-    /// and leaves its plan drawn.
+    /// before the frame's own passes.
     fn draw_lifted(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         scene: &Scene,
         batches: &[PrimitiveBatch],
+        walk: &LayerWalk,
         bindings: &InstanceBindings,
-        plans: &mut [Plan],
         instance_offset: &mut u64,
     ) -> Result<()> {
-        if self.lifted.is_empty() {
-            return Ok(());
-        }
-        let lifted = std::mem::take(&mut self.lifted);
+        let lifts = std::mem::take(&mut self.lifts);
         for slot in 0..LIFT_SLOTS {
-            if lifted.iter().any(|lifted| lifted.slot == slot) {
+            if lifts.in_slot(slot).next().is_some() {
                 self.draw_lift_slot(
                     encoder,
                     scene,
                     batches,
+                    walk,
                     bindings,
-                    plans,
-                    &lifted,
+                    &lifts,
                     slot,
                     instance_offset,
                 )?;
             }
         }
-        self.lifted = lifted;
+        self.lifts = lifts;
         Ok(())
     }
 
@@ -4248,50 +3837,51 @@ impl WgpuRendererCore {
     /// blurs.
     fn draw_lift_slot(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut FrameEncoder,
         scene: &Scene,
         batches: &[PrimitiveBatch],
+        walk: &LayerWalk,
         bindings: &InstanceBindings,
-        plans: &mut [Plan],
-        lifted: &[Lifted],
+        lifts: &Lifts,
         slot: usize,
         instance_offset: &mut u64,
     ) -> Result<()> {
-        let target = self.filter_view(FilterTarget::Lift(slot));
-        let mut pass = Self::resume_pass(
+        let (width, height) = lifts.sizes[slot];
+        let room = Texels::new(0, 0, width, height);
+        let target = self.filter_part(FilterTarget::Lift(slot), room);
+        let mut pass = self.resume_pass(
             encoder,
             "lift_pass",
             &target,
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-            &self.resources().globals_bind_group,
         );
         let mut path_tile_cursor = 0;
         let mut scissor = None;
-        let mut innermost = layer_cache::Innermost::default();
-        for batch in batches.iter().cloned() {
+        let mut origin = None;
+        for (index, batch) in batches.iter().cloned().enumerate() {
             let tiles_start = path_tile_cursor;
             if let PrimitiveBatch::Paths(range) = &batch {
-                path_tile_cursor += scene.paths[range.clone()]
-                    .iter()
-                    .map(PaintedPath::tile_count)
-                    .sum::<usize>();
+                path_tile_cursor += tile_count(&scene.paths[range.clone()]);
             }
-            let Some(lifted) = innermost
-                .at(scene, scene.batch_order(&batch))
-                .and_then(|layer| self.lift_of_effect.get(layer).copied())
-                .filter(|lift| *lift != NOT_LIFTED)
-                .map(|lift| &lifted[lift as usize])
+            let Some(lifted) = walk
+                .inside(index)
+                .and_then(|group| lifts.of_group(group))
                 .filter(|lifted| lifted.slot == slot)
             else {
                 continue;
             };
             let content = lifted.content;
-            if content[2] == 0 || content[3] == 0 {
+            if content.is_empty() {
                 continue;
             }
+            if origin != Some(lifted.origin) {
+                let globals = self.globals_for(target.at(lifted.origin).window());
+                pass.place(lifted.origin, globals);
+                origin = Some(lifted.origin);
+                scissor = None;
+            }
             if scissor != Some(content) {
-                let [left, top, width, height] = content;
-                pass.set_scissor_rect(left, top, width, height);
+                pass.scissor(content);
                 scissor = Some(content);
             }
             self.draw_batch(
@@ -4304,11 +3894,12 @@ impl WgpuRendererCore {
         }
         drop(pass);
 
-        let mut acrosses: SmallVec<[(InstanceBinding, [u32; 4]); 8]> = SmallVec::new();
-        let mut downs: SmallVec<[(InstanceBinding, [u32; 4]); 8]> = SmallVec::new();
-        for lifted in lifted.iter().filter(|lifted| lifted.slot == slot) {
+        let mut acrosses: SmallVec<[LiftDraw; 8]> = SmallVec::new();
+        let mut downs: SmallVec<[LiftDraw; 8]> = SmallVec::new();
+        for lifted in lifts.in_slot(slot) {
+            let group = &walk.groups()[lifted.group];
             if let Lift::Folded(sigma) | Lift::Gaussian(sigma) = lifted.lift {
-                let reach = corners_of(lifted.reach);
+                let reach = corners_of(group.reach);
                 let params = self.write_params(
                     "gaussian_across_bind_group",
                     instance_offset,
@@ -4319,7 +3910,11 @@ impl WgpuRendererCore {
                         reach,
                     },
                 )?;
-                acrosses.push((params, lifted.across));
+                acrosses.push(LiftDraw {
+                    params,
+                    scissor: lifted.across,
+                    origin: lifted.origin,
+                });
                 if let Lift::Gaussian(_) = lifted.lift {
                     // As in `gaussian_blur`: the pass down covers the blurred area and a pixel.
                     let params = self.write_params(
@@ -4332,16 +3927,17 @@ impl WgpuRendererCore {
                             reach,
                         },
                     )?;
-                    downs.push((
+                    downs.push(LiftDraw {
                         params,
-                        self.scissor(lifted.blurred.dilate(ScaledPixels(1.)), 1),
-                    ));
+                        scissor: self.scissor(group.blurred().dilate(ScaledPixels(1.)), 0),
+                        origin: lifted.origin,
+                    });
                 }
             }
         }
         let across = match acrosses.is_empty() {
             true => None,
-            false => Some(self.filter_view(FilterTarget::LiftAcross(slot))),
+            false => Some(self.filter_part(FilterTarget::LiftAcross(slot), room)),
         };
         if let Some(across) = &across {
             let gaussian = self.resources().pipelines.gaussian.clone();
@@ -4358,36 +3954,11 @@ impl WgpuRendererCore {
             }
         }
 
-        let mut depths: SmallVec<[usize; 4]> = lifted
-            .iter()
-            .filter(|lifted| lifted.slot == slot)
-            .filter_map(|lifted| match lifted.lift {
-                Lift::Pyramid(pyramid) => Some(pyramid.levels),
-                _ => None,
-            })
-            .collect();
-        depths.sort_unstable();
-        depths.dedup();
-        for deepest in depths {
-            self.lift_pyramids(encoder, lifted, slot, deepest, &target, instance_offset)?;
-        }
+        self.lift_pyramids(encoder, walk, lifts, slot, &target, instance_offset)?;
 
-        for lifted in lifted.iter().filter(|lifted| lifted.slot == slot) {
-            let plan = plans
-                .get_mut(lifted.group)
-                .map(|plan| std::mem::replace(plan, Plan::Draw));
-            let Some(Plan::Record { hash, key, region }) = plan else {
-                continue;
-            };
-            match (lifted.lift, &across) {
-                (Lift::Folded(_), Some(across)) => {
-                    self.keep_layer(encoder, across, hash, key, region)
-                }
-                (Lift::Gaussian(_) | Lift::Pyramid(_), _) => {
-                    self.keep_layer(encoder, &target, hash, key, region)
-                }
-                _ => {}
-            }
+        for lifted in lifts.in_slot(slot) {
+            let blurred = self.filter_view(lifted.target()).at(lifted.origin);
+            self.keep_layer(encoder, lifted.group, &blurred);
         }
         Ok(())
     }
@@ -4395,58 +3966,69 @@ impl WgpuRendererCore {
     /// Runs one step of the lifted groups' blurs: a pass over `target` that draws `pipeline` from
     /// `source` once for each of `draws`, with its parameters and within its scissor.
     fn lift_pass(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
+        &mut self,
+        encoder: &mut FrameEncoder,
         label: &str,
         pipeline: &wgpu::RenderPipeline,
-        source: &wgpu::TextureView,
-        target: &wgpu::TextureView,
-        draws: &[(InstanceBinding, [u32; 4])],
+        source: &Canvas,
+        target: &Canvas,
+        draws: &[LiftDraw],
     ) {
         let texture = self.sampled_bind_group("lift_bind_group", source);
-        let mut pass = Self::resume_pass(
-            encoder,
-            label,
-            target,
-            wgpu::LoadOp::Load,
-            &self.resources().globals_bind_group,
-        );
+        let mut pass = self.resume_pass(encoder, label, target, wgpu::LoadOp::Load);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(2, &texture, &[]);
-        for (params, [left, top, width, height]) in draws {
-            if *width == 0 || *height == 0 {
+        let mut origin = None;
+        for draw in draws {
+            if draw.scissor.is_empty() {
                 continue;
             }
-            pass.set_bind_group(1, &params.bind_group, &[]);
-            pass.set_scissor_rect(*left, *top, *width, *height);
-            pass.draw(0..4, params.first_instance..params.first_instance + 1);
+            if origin != Some(draw.origin) {
+                let target = target.at(draw.origin);
+                let globals = self.globals_for(target.sampling(&source.at(draw.origin)));
+                pass.place(target.origin, globals);
+                origin = Some(draw.origin);
+            }
+            let first = draw.params.first_instance;
+            pass.set_bind_group(1, &draw.params.bind_group, &[]);
+            pass.scissor(draw.scissor);
+            pass.draw(0..4, first..first + 1);
         }
     }
 
-    /// Runs the pyramids of the lifted groups in `slot` that halve `deepest` times, as
-    /// [`Self::pyramid_blur`] runs each over a spare source: down to the deepest level, a
-    /// gaussian across and along there, and back up into the lift target, each step one pass
-    /// with a draw for each group.
+    /// Runs the pyramids of the lifted groups in `slot`, as [`Self::pyramid_blur`] runs each over a
+    /// spare source: down to its deepest level, a gaussian across and along there, and back up into
+    /// the lift target. Each step is one pass with a draw for every group that takes it, whatever
+    /// depth its pyramid has, which `plan_lifts` allows by keeping the groups apart on every level.
     fn lift_pyramids(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        lifted: &[Lifted],
+        encoder: &mut FrameEncoder,
+        walk: &LayerWalk,
+        lifts: &Lifts,
         slot: usize,
-        deepest: usize,
-        lift: &wgpu::TextureView,
+        lift: &Canvas,
         instance_offset: &mut u64,
     ) -> Result<()> {
-        let pyramids: SmallVec<[(Pyramid, Bounds<ScaledPixels>, [f32; 4]); 4]> = lifted
-            .iter()
-            .filter_map(|lifted| match lifted.lift {
-                Lift::Pyramid(pyramid) if lifted.slot == slot && pyramid.levels == deepest => {
-                    Some((pyramid, lifted.blurred, corners_of(lifted.reach)))
-                }
-                _ => None,
-            })
-            .collect();
-        let mut params =
-            |label: &str, level: usize, direction: [f32; 2], radius: f32, reach: [f32; 4]| {
+        struct Lifting {
+            pyramid: Pyramid,
+            blurred: Bounds<ScaledPixels>,
+            origin: [i32; 2],
+            /// The parameters each level is read with, on the way down and back up.
+            reads: SmallVec<[InstanceBinding; 8]>,
+            across: InstanceBinding,
+            along: InstanceBinding,
+        }
+
+        let mut pyramids: SmallVec<[Lifting; 4]> = SmallVec::new();
+        for lifted in lifts.in_slot(slot) {
+            let Lift::Pyramid(pyramid) = lifted.lift else {
+                continue;
+            };
+            let group = &walk.groups()[lifted.group];
+            // Each group's passes stop at its own reach, so each reads the levels with parameters
+            // of its own.
+            let reach = corners_of(group.reach);
+            let mut params = |label: &str, level: usize, direction: [f32; 2], radius: f32| {
                 self.write_params(
                     label,
                     instance_offset,
@@ -4458,341 +4040,139 @@ impl WgpuRendererCore {
                     },
                 )
             };
-        // Each group's passes stop at its own reach, so each reads the levels with parameters
-        // of its own.
-        let mut reads: SmallVec<[SmallVec<[InstanceBinding; 8]>; 4]> = SmallVec::new();
-        let mut spreads: SmallVec<[(InstanceBinding, InstanceBinding); 4]> = SmallVec::new();
-        for (pyramid, _, reach) in &pyramids {
-            reads.push(
-                (0..=deepest)
-                    .map(|level| params("pyramid_bind_group", level, [0., 0.], 0., *reach))
+            let deepest = pyramid.levels;
+            pyramids.push(Lifting {
+                pyramid,
+                blurred: group.blurred(),
+                origin: lifted.origin,
+                reads: (0..=deepest)
+                    .map(|level| params("pyramid_bind_group", level, [0., 0.], 0.))
                     .collect::<Result<_>>()?,
-            );
-            spreads.push((
-                params("pyramid_across", deepest, [1., 0.], pyramid.sigma, *reach)?,
-                params("pyramid_along", deepest, [0., 1.], pyramid.sigma, *reach)?,
-            ));
+                across: params("pyramid_across", deepest, [1., 0.], pyramid.sigma)?,
+                along: params("pyramid_along", deepest, [0., 1.], pyramid.sigma)?,
+            });
         }
-        let levels: SmallVec<[wgpu::TextureView; 8]> = (0..=deepest)
+        let Some(deepest) = pyramids.iter().map(|lifting| lifting.pyramid.levels).max() else {
+            return Ok(());
+        };
+
+        // A level holds every group that reaches it where the frame has it.
+        let span = |reaches: &dyn Fn(&Pyramid) -> bool, margin: &dyn Fn(&Pyramid) -> f32| {
+            let those = || pyramids.iter().filter(|lifting| reaches(&lifting.pyramid));
+            let span = those()
+                .map(|lifting| lifting.blurred)
+                .reduce(|span, blurred| span.union(&blurred))
+                .unwrap_or_default();
+            let widest = those().map(|lifting| margin(&lifting.pyramid));
+            (span, widest.fold(0., f32::max))
+        };
+        let levels: SmallVec<[Canvas; 8]> = (0..=deepest)
             .map(|level| match level {
                 0 => lift.clone(),
-                _ => self.filter_view(FilterTarget::Level(level)),
+                _ => {
+                    let (span, margin) = span(&|pyramid| pyramid.levels >= level, &|pyramid| {
+                        pyramid.down_margin(level)
+                    });
+                    self.level_part(FilterTarget::Level(level), span, margin)
+                }
             })
             .collect();
-        let spread = self.filter_view(FilterTarget::Spread(deepest));
-        let resources = self.resources();
-        let down = resources.pipelines.pyramid_down.clone();
-        let up = resources.pipelines.pyramid_up.clone();
-        let gaussian = resources.pipelines.gaussian.clone();
-        // The scissors `pyramid_blur` gives each pass, for every group.
-        let within = |level: usize, margin: &dyn Fn(&Pyramid) -> f32| {
+        // A level is spread only when a pyramid ends there.
+        let spreads: SmallVec<[Option<Canvas>; 8]> = (0..=deepest)
+            .map(|level| {
+                let ends = |pyramid: &Pyramid| pyramid.levels == level;
+                let any = pyramids.iter().any(|lifting| ends(&lifting.pyramid));
+                let (span, margin) = span(&ends, &Pyramid::across_margin);
+                any.then(|| self.level_part(FilterTarget::Spread(level), span, margin))
+            })
+            .collect();
+        let pipelines = &self.resources().pipelines;
+        let down = pipelines.pyramid_down.clone();
+        let up = pipelines.pyramid_up.clone();
+        let gaussian = pipelines.gaussian.clone();
+        // The scissor `pyramid_blur` gives a pass over `level`, for every group that takes it.
+        let frame = self.frame_size;
+        let draws = |level: usize,
+                     takes: &dyn Fn(&Pyramid) -> bool,
+                     margin: &dyn Fn(&Pyramid) -> f32,
+                     params: &dyn Fn(&Lifting) -> InstanceBinding| {
             pyramids
                 .iter()
-                .map(|(pyramid, blurred, _)| {
-                    self.scissor(blurred.dilate(ScaledPixels(margin(pyramid))), 1 << level)
+                .filter(|lifting| takes(&lifting.pyramid))
+                .map(|lifting| {
+                    let grown = lifting
+                        .blurred
+                        .dilate(ScaledPixels(margin(&lifting.pyramid)));
+                    LiftDraw {
+                        params: params(lifting),
+                        scissor: Texels::covering(grown, frame, level),
+                        origin: lifting.origin,
+                    }
                 })
-                .collect::<SmallVec<[[u32; 4]; 4]>>()
-        };
-        let draws = |params: &dyn Fn(usize) -> InstanceBinding,
-                     scissors: SmallVec<[[u32; 4]; 4]>| {
-            scissors
-                .into_iter()
-                .enumerate()
-                .map(|(index, scissor)| (params(index), scissor))
-                .collect::<SmallVec<[(InstanceBinding, [u32; 4]); 4]>>()
+                .collect::<SmallVec<[LiftDraw; 4]>>()
         };
         for level in 1..=deepest {
-            let scissors = within(level, &|pyramid| pyramid.down_margin(level));
-            let draws = draws(&|index| reads[index][level - 1].clone(), scissors);
             self.lift_pass(
                 encoder,
                 "lift_pyramid_down",
                 &down,
                 &levels[level - 1],
                 &levels[level],
-                &draws,
+                &draws(
+                    level,
+                    &|pyramid| pyramid.levels >= level,
+                    &|pyramid| pyramid.down_margin(level),
+                    &|lifting| lifting.reads[level - 1].clone(),
+                ),
             );
         }
-        let scissors = within(deepest, &|pyramid| pyramid.across_margin());
-        let draws_across = draws(&|index| spreads[index].0.clone(), scissors);
-        self.lift_pass(
-            encoder,
-            "lift_pyramid_across",
-            &gaussian,
-            &levels[deepest],
-            &spread,
-            &draws_across,
-        );
-        let scissors = within(deepest, &|pyramid| pyramid.along_margin());
-        let draws_along = draws(&|index| spreads[index].1.clone(), scissors);
-        self.lift_pass(
-            encoder,
-            "lift_pyramid_along",
-            &gaussian,
-            &spread,
-            &levels[deepest],
-            &draws_along,
-        );
+        for (level, spread) in spreads.iter().enumerate() {
+            let Some(spread) = spread else {
+                continue;
+            };
+            self.lift_pass(
+                encoder,
+                "lift_pyramid_across",
+                &gaussian,
+                &levels[level],
+                spread,
+                &draws(
+                    level,
+                    &|pyramid| pyramid.levels == level,
+                    &Pyramid::across_margin,
+                    &|lifting| lifting.across.clone(),
+                ),
+            );
+            self.lift_pass(
+                encoder,
+                "lift_pyramid_along",
+                &gaussian,
+                spread,
+                &levels[level],
+                &draws(
+                    level,
+                    &|pyramid| pyramid.levels == level,
+                    &Pyramid::along_margin,
+                    &|lifting| lifting.along.clone(),
+                ),
+            );
+        }
         for level in (0..deepest).rev() {
-            let scissors = within(level, &|pyramid| pyramid.up_margin(level));
-            let draws = draws(&|index| reads[index][level + 1].clone(), scissors);
             self.lift_pass(
                 encoder,
                 "lift_pyramid_up",
                 &up,
                 &levels[level + 1],
                 &levels[level],
-                &draws,
+                &draws(
+                    level,
+                    &|pyramid| pyramid.levels > level,
+                    &|pyramid| pyramid.up_margin(level),
+                    &|lifting| lifting.reads[level + 1].clone(),
+                ),
             );
         }
         Ok(())
-    }
-
-    /// Composites a lifted group from what [`Self::draw_lifted`] left for it, into the pass in
-    /// hand, as [`Self::close_layer`] and [`Self::composite_layer`] would have from its own
-    /// target.
-    fn composite_lifted(
-        &mut self,
-        lift: Lift,
-        slot: usize,
-        layer: LayerEffect,
-        clip: Bounds<ScaledPixels>,
-        pass: &mut wgpu::RenderPass<'_>,
-        instance_offset: &mut u64,
-    ) -> Result<()> {
-        let mut mask = mask_params(layer, clip, self.frame_size);
-        let (target, composite) = match lift {
-            Lift::Plain | Lift::Gaussian(_) | Lift::Pyramid(_) => {
-                (FilterTarget::Lift(slot), Composite::of(layer))
-            }
-            Lift::Folded(sigma) => {
-                mask.pad = sigma;
-                (FilterTarget::LiftAcross(slot), Composite::Blurred)
-            }
-        };
-        let view = self.filter_view(target);
-        let params = self.write_params("layer_composite_bind_group", instance_offset, &mask)?;
-        self.composite_layer(
-            &view,
-            layer.destination_scissor_bounds(clip),
-            composite,
-            &params,
-            pass,
-        );
-        Ok(())
-    }
-
-    /// How a run of backdrops blurs what lies under it. A `coarse` frame blurs a level
-    /// shallower where the adapter can, see [`Scene::coarse_backdrops`].
-    fn backdrop_blur(&self, backdrops: &[Backdrop], coarse: bool) -> BackdropBlur {
-        let sigma = backdrops
-            .iter()
-            .fold(0., |widest: f32, backdrop| widest.max(backdrop.blur));
-        // A backdrop samples the blur only within its own bounds, so the passes are scissored to
-        // the union of the run's, grown by the kernel inside `blur_source`. Blurring the whole
-        // frame for a strip of it made every frame with a backdrop on it cost the full screen.
-        let clip = backdrops
-            .iter()
-            .map(|backdrop| backdrop.bounds)
-            .reduce(|union, bounds| union.union(&bounds));
-        let soft = match (self.software, coarse) {
-            (true, _) => SoftBlur::for_sigma(sigma),
-            (false, true) if self.resources().pipelines.soft_backdrops.is_some() => {
-                SoftBlur::coarse(sigma)
-            }
-            (false, _) => None,
-        };
-        let margin = match soft {
-            Some(soft) => ScaledPixels(soft.source_margin()),
-            None => BlurPasses::for_sigma(sigma).source_margin(),
-        };
-        BackdropBlur {
-            sigma,
-            clip,
-            soft,
-            margin,
-        }
-    }
-
-    /// Decides for every run of backdrops whether it blurs what lies under it, blurs it and keeps
-    /// the result, or samples the blur an earlier frame kept of the same content, into
-    /// `backdrop_plans`. A run that samples a kept blur leaves the frame's pass unbroken, and a
-    /// frame whose every run does so is drawn straight into the window unless it is overscanned.
-    fn plan_backdrops(&mut self, scene: &Scene, batches: &[PrimitiveBatch], filtered: bool) {
-        let mut plans = std::mem::take(&mut self.backdrop_plans);
-        plans.clear();
-        self.resources.backdrop_cache.begin();
-        if !filtered || scene.backdrops.is_empty() {
-            self.backdrop_plans = plans;
-            return;
-        }
-        let mut key = std::mem::take(&mut self.backdrop_key);
-        let mut scratch = std::mem::take(&mut self.backdrop_scratch);
-        let mut earlier: SmallVec<[(DrawOrder, Option<u64>); 4]> = SmallVec::new();
-        for batch in batches {
-            let PrimitiveBatch::Backdrops(range) = batch else {
-                continue;
-            };
-            let range = range.clone();
-            let blur = self.backdrop_blur(&scene.backdrops[range.clone()], scene.coarse_backdrops);
-            let (level, region) = match blur.soft {
-                // The B-spline reads two texels of the deepest level past the one a pixel falls
-                // in, as far as the blur's last pass writes.
-                Some(soft) => (
-                    soft.levels,
-                    self.scissor(
-                        blur.clip
-                            .unwrap_or_default()
-                            .dilate(ScaledPixels(soft.along_margin())),
-                        1 << soft.levels,
-                    ),
-                ),
-                None => (
-                    0,
-                    self.scissor(blur.clip.unwrap_or_default().dilate(ScaledPixels(2.)), 1),
-                ),
-            };
-            let order = scene.backdrops[range.start].order;
-            let run = plans.len();
-            if !self.resources.backdrop_cache.keys(run) {
-                self.resources.backdrop_cache.skip(run);
-                earlier.push((order, None));
-                plans.push(BackdropPlan {
-                    first: range.start,
-                    plan: backdrop_cache::Plan::Draw,
-                    level,
-                    region,
-                });
-                continue;
-            }
-            let keyed = blur.clip.is_some_and(|clip| {
-                backdrop_cache::write_key(
-                    scene,
-                    order,
-                    clip.dilate(ScaledPixels(blur.margin.0 + 2.)),
-                    &earlier,
-                    &mut scratch,
-                    &mut key,
-                )
-            }) && scratch.textures.iter().all(|id| {
-                self.atlas
-                    .get_texture_info(*id)
-                    .map(|info| layer_cache::push(&mut key, &info.generation))
-                    .is_some()
-            });
-            let plan = match keyed {
-                true => {
-                    layer_cache::push(&mut key, &blur.sigma.to_bits());
-                    layer_cache::push(&mut key, &blur.soft.map_or(0, |soft| soft.sigma.to_bits()));
-                    layer_cache::push(&mut key, &(level as u32));
-                    layer_cache::push(&mut key, &region);
-                    let (plan, hash) = self.resources.backdrop_cache.plan(run, &key, level, region);
-                    earlier.push((order, Some(hash)));
-                    plan
-                }
-                false => {
-                    self.resources.backdrop_cache.skip(run);
-                    earlier.push((order, None));
-                    backdrop_cache::Plan::Draw
-                }
-            };
-            plans.push(BackdropPlan {
-                first: range.start,
-                plan,
-                level,
-                region,
-            });
-        }
-        // A copy must not land where another run of the frame samples a kept blur.
-        for index in 0..plans.len() {
-            let clashes = matches!(plans[index].plan, backdrop_cache::Plan::Record { .. })
-                && plans.iter().enumerate().any(|(other, planned)| {
-                    other != index
-                        && !matches!(planned.plan, backdrop_cache::Plan::Draw)
-                        && planned.level == plans[index].level
-                        && backdrop_cache::overlaps(planned.region, plans[index].region)
-                });
-            if clashes {
-                plans[index].plan = backdrop_cache::Plan::Draw;
-            }
-        }
-        self.backdrop_key = key;
-        self.backdrop_scratch = scratch;
-        self.backdrop_plans = plans;
-    }
-
-    /// Copies `region` of the `run`th run's blur into its `Kept` target and keeps it under
-    /// `hash`.
-    fn keep_backdrop(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        blurred: &wgpu::TextureView,
-        run: usize,
-        hash: u64,
-        key: Vec<u8>,
-        level: usize,
-        region: [u32; 4],
-    ) {
-        let Some(source) = self
-            .resources
-            .filter_targets
-            .holding(blurred)
-            .map(|target| target.texture.clone())
-        else {
-            return;
-        };
-        let kept = self.filter_view(FilterTarget::Kept(level));
-        let Some(target) = self
-            .resources
-            .filter_targets
-            .holding(&kept)
-            .map(|target| target.texture.clone())
-        else {
-            return;
-        };
-        let [left, top, width, height] = region;
-        let origin = wgpu::Origin3d {
-            x: left,
-            y: top,
-            z: 0,
-        };
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &source,
-                mip_level: 0,
-                origin,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &target,
-                mip_level: 0,
-                origin,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.resources
-            .backdrop_cache
-            .insert(run, hash, key, level, region);
-    }
-
-    /// The part of the frame a layer's composite reads of its blurred result, which lies within
-    /// `blurred`, the area its blur covers, with a texel to spare on every side. `reach` is the
-    /// part of the frame its blur reads.
-    fn cache_region(
-        &self,
-        layer: LayerEffect,
-        blurred: Bounds<ScaledPixels>,
-        reach: Bounds<ScaledPixels>,
-    ) -> [u32; 4] {
-        // The composite of a narrow blur runs its pass down, which reads that far up and down.
-        let down = folded_sigma(layer, reach, self.whole_frame())
-            .map_or(0., |sigma| (sigma * GAUSSIAN_REACH).ceil());
-        self.scissor(blurred.dilate(ScaledPixels(down + 2.)), 1)
     }
 
     fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
@@ -4881,16 +4261,13 @@ impl WgpuRendererCore {
         })
     }
 
-    /// The bind group a pass samples `view` through: the one an offscreen target keeps, or a
-    /// new one for any other view.
-    fn sampled_bind_group(&self, label: &str, view: &wgpu::TextureView) -> wgpu::BindGroup {
-        match self.resources().filter_targets.holding(view) {
-            Some(target) => target
-                .bind_group
-                .get_or_init(|| self.create_texture_bind_group(label, view))
-                .clone(),
-            None => self.create_texture_bind_group(label, view),
-        }
+    /// The bind group a pass samples `canvas` through.
+    fn sampled_bind_group(&self, label: &str, canvas: &Canvas) -> wgpu::BindGroup {
+        let backing = &canvas.backing;
+        backing
+            .bind_group
+            .get_or_init(|| self.create_texture_bind_group(label, &backing.view))
+            .clone()
     }
 
     fn create_texture_bind_group(
@@ -4972,7 +4349,7 @@ impl WgpuRendererCore {
         bindings: &InstanceBindings,
         layered: bool,
         tiles: Range<usize>,
-        pass: &mut wgpu::RenderPass<'_>,
+        pass: &mut CanvasPass<'_>,
     ) -> Result<()> {
         match batch {
             PrimitiveBatch::Quads(range) => self.draw_instances(
@@ -4985,10 +4362,9 @@ impl WgpuRendererCore {
                 if let Some(pipeline) = self.custom_pipeline(shader) {
                     // A custom shader reads globals of its own, so the renderer's go back once
                     // it has drawn.
-                    let resources = self.resources();
-                    pass.set_bind_group(0, &resources.shader_globals_bind_group, &[]);
+                    pass.shader_globals();
                     self.draw_instances(&bindings.shaders, &pipeline, instance_range(range), pass);
-                    pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+                    pass.renderer_globals();
                 }
             }
             PrimitiveBatch::Shadows(range) => self.draw_instances(
@@ -5059,7 +4435,7 @@ impl WgpuRendererCore {
         instances: &InstanceBinding,
         pipeline: &wgpu::RenderPipeline,
         range: Range<u32>,
-        pass: &mut wgpu::RenderPass<'_>,
+        pass: &mut CanvasPass<'_>,
     ) {
         if range.is_empty() {
             return;
@@ -5155,7 +4531,7 @@ impl WgpuRendererCore {
         texture_id: AtlasTextureId,
         pipeline: &wgpu::RenderPipeline,
         range: Range<u32>,
-        pass: &mut wgpu::RenderPass<'_>,
+        pass: &mut CanvasPass<'_>,
     ) -> Result<()> {
         if range.is_empty() {
             return Ok(());
@@ -5256,11 +4632,7 @@ impl WgpuRendererCore {
             match &self.resources.instance_data {
                 InstanceData::Storage(_) => {
                     let start = offset as usize;
-                    let end = start + data.len();
-                    if self.staged.len() < end {
-                        self.staged.resize(end, 0);
-                    }
-                    self.staged[start..end].copy_from_slice(data);
+                    write_at(&mut self.staged, start, data);
                 }
                 InstanceData::Texture { .. } => {
                     Self::write_instance_texture(self.resources(), offset, data)
@@ -5708,8 +5080,7 @@ impl WgpuRenderer {
         };
         let resources = &mut core.resources;
         resources.release_targets_idle_at(Instant::now());
-        resources.layer_cache.clear();
-        resources.backdrop_cache.clear();
+        resources.drop_kept();
         // A dropped texture is only freed when the device is next maintained, which a frame
         // does on submit. With no frame coming, the device is polled here instead, which also
         // frees whatever the last frame released.
@@ -6389,17 +5760,8 @@ enum Composite {
     Plain,
     /// The layer fades towards its edges.
     Masked,
-    /// The layer has been blurred across only, and the composite blurs it down.
+    /// The layer has been blurred across only, and the composite blurs it down and fades it.
     Blurred,
-}
-
-impl Composite {
-    fn of(layer: LayerEffect) -> Self {
-        match layer.filter.masks() {
-            true => Self::Masked,
-            false => Self::Plain,
-        }
-    }
 }
 
 /// The standard deviation of a blur narrow enough that the composite runs its pass down, which
@@ -6407,7 +5769,7 @@ impl Composite {
 /// composite reads the whole frame, so a blur a clip cuts, whose `reach` is less than the
 /// `whole` frame, runs its pass down itself.
 fn folded_sigma(
-    layer: LayerEffect,
+    layer: &LayerEffect,
     reach: Bounds<ScaledPixels>,
     whole: Bounds<ScaledPixels>,
 ) -> Option<f32> {
@@ -6417,13 +5779,9 @@ fn folded_sigma(
     }
 }
 
-/// The parameters of a layer's composite through `destination_span`, sampling a target that
-/// covers the whole frame of `frame_size`.
-fn mask_params(
-    layer: LayerEffect,
-    destination_span: Bounds<ScaledPixels>,
-    frame_size: (u32, u32),
-) -> MaskParams {
+/// The parameters of a layer's composite through `destination_span`, all but the target it
+/// samples.
+fn mask_params(layer: &LayerEffect, destination_span: Bounds<ScaledPixels>) -> MaskParams {
     // An untransformed layer masks every pixel it crosses, as its scissor does.
     let source_bounds = if layer.filter.transforms() {
         layer.source_bounds
@@ -6451,7 +5809,6 @@ fn mask_params(
         fade_bottom: layer.filter.fade_bottom,
         fade_left: layer.filter.fade_left,
         fade_right: layer.filter.fade_right,
-        pad: 0.0,
         clip: [
             layer.filter.clip.origin.x.0,
             layer.filter.clip.origin.y.0,
@@ -6466,17 +5823,36 @@ fn mask_params(
         ],
         corner_smoothing: layer.filter.corner_smoothing,
         dim: 1. - layer.filter.opacity,
-        texture_origin: [0., 0.],
-        texture_size: [frame_size.0 as f32, frame_size.1 as f32],
+        ..MaskParams::default()
     }
 }
 
-/// A frame size divided by `shrink` and rounded up, so a blur level covers the whole frame.
+/// The whole of a frame of `size` pixels.
+fn whole(size: (u32, u32)) -> Bounds<ScaledPixels> {
+    let (width, height) = (ScaledPixels(size.0 as f32), ScaledPixels(size.1 as f32));
+    Bounds::new(Default::default(), gpui::size(width, height))
+}
+
+/// How many tiles `paths` are drawn as.
+fn tile_count(paths: &[PaintedPath]) -> usize {
+    paths.iter().map(PaintedPath::tile_count).sum()
+}
+
 /// The side of a texel of a blur level, in pixels of the frame.
 fn texel(level: usize) -> f32 {
     (1u32 << level) as f32
 }
 
+/// Writes `data` at `start` of what is staged for upload, with zeros in any gap before it.
+fn write_at(staged: &mut Vec<u8>, start: usize, data: &[u8]) {
+    let over = staged.len().saturating_sub(start).min(data.len());
+    staged.resize(staged.len().max(start), 0);
+    let (written, rest) = data.split_at(over);
+    staged[start..start + over].copy_from_slice(written);
+    staged.extend_from_slice(rest);
+}
+
+/// A frame size divided by `shrink` and rounded up, so a blur level covers the whole frame.
 fn shrunk(size: (u32, u32), shrink: u32) -> (u32, u32) {
     (size.0.div_ceil(shrink), size.1.div_ceil(shrink))
 }

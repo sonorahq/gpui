@@ -1,0 +1,204 @@
+//! What the renderers share to keep what they filtered between frames. [`LayerWalk`] works out which
+//! layers a frame opens and closes, [`KeptLayers`] and [`KeptBackdrops`] which of their results an
+//! earlier frame left to draw from. Nothing here draws or knows a graphics API: a renderer answers
+//! for its own through [`Backend`] and makes the copies.
+
+use crate::{
+    AtlasTextureId, BlurPasses, Bounds, DrawOrder, LayerEffect, ScaledPixels, Scene, Size, size,
+};
+use smallvec::SmallVec;
+
+mod backdrop_key;
+mod items;
+mod kept_backdrops;
+mod kept_layers;
+mod keys;
+mod layer_clips;
+mod layer_walk;
+
+pub(crate) use items::ListVisitor;
+pub use kept_backdrops::{BackdropRecord, KeptBackdrops, KeptBlur, RunTurn, blurred_area};
+pub use kept_layers::{KeptLayer, KeptLayers, LayerRecord};
+pub use layer_walk::{LayerGroup, LayerStep, LayerWalk};
+
+/// What the shared plan asks of the renderer that follows it, for the frame it is about to draw.
+pub trait Backend {
+    /// Tells apart the textures that had the id `texture` one after the other. `None` for one that
+    /// is gone.
+    fn generation(&self, texture: AtlasTextureId) -> Option<u64>;
+
+    /// How far up and down a composite reads the kept result of `layer`, when it runs the blur's
+    /// pass down itself, or `None` when the result is finished. `reach` is the part of the frame
+    /// the blur reads.
+    fn unfinished(
+        &self,
+        _layer: &LayerEffect,
+        _reach: Bounds<ScaledPixels>,
+    ) -> Option<ScaledPixels> {
+        None
+    }
+
+    /// How a run of backdrops blurs whose widest blur is `sigma`.
+    fn run_blur(&self, sigma: f32) -> RunBlur {
+        RunBlur {
+            level: 0,
+            sampled: ScaledPixels(0.),
+            read: BlurPasses::for_sigma(sigma).source_margin(),
+            kind: 0,
+        }
+    }
+}
+
+/// How a run of backdrops blurs, as far as keeping the result goes.
+#[derive(Clone, Copy, Debug)]
+pub struct RunBlur {
+    /// The blur level the run samples, zero for a finished blur at full size.
+    pub level: usize,
+    /// How far around the area it covers the run samples that level.
+    pub sampled: ScaledPixels,
+    /// How far around the area it covers the blur reads the frame.
+    pub read: ScaledPixels,
+    /// Tells this blur from others of the same width a renderer draws differently.
+    pub kind: u32,
+}
+
+/// A rectangle of texels of the frame, or of the frame halved a number of times.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(missing_docs)]
+pub struct Texels {
+    pub left: u32,
+    pub top: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[expect(missing_docs)]
+impl Texels {
+    pub const fn new(left: u32, top: u32, width: u32, height: u32) -> Self {
+        Self {
+            left,
+            top,
+            width,
+            height,
+        }
+    }
+
+    /// The texels `area` touches of a frame of `frame` pixels halved `level` times. A level rounds
+    /// its size up, so its last texel can hang past the frame's edge.
+    pub fn covering(area: Bounds<ScaledPixels>, frame: (u32, u32), level: usize) -> Self {
+        let shrink = 1u32 << level;
+        let edges = |low: ScaledPixels, high: ScaledPixels, frame: u32| {
+            let most = frame.div_ceil(shrink) as f32;
+            let start = (low.0 / shrink as f32).floor().clamp(0., most);
+            let end = (high.0 / shrink as f32).ceil().clamp(start, most);
+            (start as u32, (end - start) as u32)
+        };
+        let (left, width) = edges(area.left(), area.right(), frame.0);
+        let (top, height) = edges(area.top(), area.bottom(), frame.1);
+        Self {
+            left,
+            top,
+            width,
+            height,
+        }
+    }
+
+    pub fn right(self) -> u32 {
+        self.left + self.width
+    }
+
+    pub fn bottom(self) -> u32 {
+        self.top + self.height
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    pub fn area(self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+
+    /// Whether the two share a texel.
+    pub fn overlaps(self, other: Self) -> bool {
+        self.left < other.right()
+            && other.left < self.right()
+            && self.top < other.bottom()
+            && other.top < self.bottom()
+    }
+
+    /// The smallest rectangle that holds both.
+    pub fn union(self, other: Self) -> Self {
+        let (left, top) = (self.left.min(other.left), self.top.min(other.top));
+        Self {
+            left,
+            top,
+            width: self.right().max(other.right()) - left,
+            height: self.bottom().max(other.bottom()) - top,
+        }
+    }
+
+    /// Whether all of `other` lies in this one.
+    pub fn holds(self, other: Self) -> bool {
+        self.union(other) == self
+    }
+}
+
+/// The whole of a frame of `frame` pixels.
+fn extent(frame: (u32, u32)) -> Size<ScaledPixels> {
+    size(ScaledPixels(frame.0 as f32), ScaledPixels(frame.1 as f32))
+}
+
+/// Finds the innermost layer that holds each of a run of draw orders that only grow, in one sweep
+/// over the scene's layers, which are sorted by where they open. `Scene::filtered` answers the
+/// same for one order by walking back over every layer before it.
+#[derive(Default)]
+pub(crate) struct Innermost {
+    /// The layers open at the last order asked about, outermost first.
+    open: SmallVec<[usize; 8]>,
+    /// The first layer not opened yet.
+    next: usize,
+}
+
+impl Innermost {
+    /// The innermost layer holding `order`, which is at least the order asked about last.
+    pub(crate) fn at(&mut self, scene: &Scene, order: DrawOrder) -> Option<usize> {
+        while let Some(layer) = scene.effects.get(self.next)
+            && layer.start <= order
+        {
+            while self
+                .open
+                .last()
+                .is_some_and(|open| scene.effects[*open].end <= layer.start)
+            {
+                self.open.pop();
+            }
+            self.open.push(self.next);
+            self.next += 1;
+        }
+        while self
+            .open
+            .last()
+            .is_some_and(|open| scene.effects[*open].end <= order)
+        {
+            self.open.pop();
+        }
+        self.open.last().copied()
+    }
+
+    /// The first order past the one asked about last that another layer may hold.
+    pub(crate) fn until(&self, scene: &Scene) -> DrawOrder {
+        let opens = scene
+            .effects
+            .get(self.next)
+            .map_or(DrawOrder::MAX, |layer| layer.start);
+        let closes = self
+            .open
+            .last()
+            .map_or(DrawOrder::MAX, |open| scene.effects[*open].end);
+        opens.min(closes)
+    }
+}
+
+#[cfg(test)]
+mod tests;
