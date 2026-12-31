@@ -62,7 +62,8 @@ impl Window {
     /// Lets the frames drawn over the next `hold` blur backdrops a level shallower, which costs
     /// fewer passes and cannot be seen while the content under them moves. Call it on every
     /// frame that moves such content. Once the hold ends the window draws again, so it comes to
-    /// rest with the full blur. Only the wgpu renderer has the shallower blur.
+    /// rest with the full blur, and cached views that did not change are not rendered for it.
+    /// Only the wgpu renderer has the shallower blur.
     pub fn coarsen_backdrops(&mut self, hold: Duration, cx: &mut App) {
         let settling = self.backdrops.coarse_until.is_some();
         self.backdrops.coarse_until = Some(Instant::now() + hold);
@@ -83,7 +84,7 @@ impl Window {
                         });
                     if left.is_zero() {
                         window.backdrops.coarse_until = None;
-                        window.refresh();
+                        window.dirty_window();
                     }
                     left
                 }) else {
@@ -651,6 +652,73 @@ impl Frame {
 mod tests {
     use super::*;
     use crate::{Context, IntoElement, Render, TestAppContext, div, hsla};
+
+    #[crate::test]
+    fn coming_to_rest_with_the_full_blur_renders_no_cached_view(cx: &mut TestAppContext) {
+        const HOLD: Duration = Duration::from_millis(1);
+
+        struct Child {
+            renders: usize,
+        }
+
+        impl Render for Child {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div()
+            }
+        }
+
+        struct Root {
+            child: crate::Entity<Child>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.child
+                    .clone()
+                    .cached(crate::StyleRefinement::default().size(px(10.)))
+            }
+        }
+
+        let child = cx.new(|_| Child { renders: 0 });
+        let window = cx.add_window(|_, _| Root {
+            child: child.clone(),
+        });
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.rendered_frame.scene.coarse_backdrops
+            })
+            .unwrap()
+        };
+        window
+            .update(cx, |_, window, cx| {
+                window.backdrops.coarse_until = Some(Instant::now() + Duration::from_secs(60));
+                window.refresh();
+                cx.notify();
+            })
+            .unwrap();
+        assert!(draw(cx), "a moving page blurs coarsely");
+        let renders = child.read_with(cx, |child, _| child.renders);
+
+        window
+            .update(cx, |_, window, cx| {
+                window.backdrops.coarse_until = None;
+                window.coarsen_backdrops(HOLD, cx);
+            })
+            .unwrap();
+        std::thread::sleep(HOLD * 2);
+        cx.executor().advance_clock(HOLD);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, _| {
+                assert!(window.backdrops.coarse_until.is_none());
+                assert!(window.invalidator.is_dirty(), "the window draws once more");
+            })
+            .unwrap();
+        assert!(!draw(cx), "a page at rest has the full blur");
+        assert_eq!(child.read_with(cx, |child, _| child.renders), renders);
+    }
 
     #[crate::test]
     fn layer_scale_does_not_change_layout_bounds(cx: &mut TestAppContext) {
