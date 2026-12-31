@@ -16,16 +16,16 @@ use crate::{
     FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla,
     InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
     Keystroke, LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
-    MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams,
-    RenderImage, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimationId,
-    StrikethroughStyle, Style, SubpixelSprite, Subscription, Task, TextInputConfiguration,
-    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
-    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility,
+    MouseDownEvent, MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, PaintedPath, Path,
+    Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render,
+    RenderGlyphParams, RenderImage, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, ScrollEvent, Shadow,
+    SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    Task, TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowInsets,
+    WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
     app::Effect,
     arena::Arena,
     element::PathHash,
@@ -84,6 +84,7 @@ mod dispatch;
 mod effects;
 mod focus;
 mod frame_records;
+mod heard;
 mod image_atlas;
 mod island;
 mod movable;
@@ -93,6 +94,8 @@ mod pacing;
 mod pointer;
 mod prompts;
 mod replay;
+mod root;
+mod scrolled;
 mod snapping;
 mod style;
 mod tab_stop;
@@ -106,10 +109,12 @@ use frame_records::{
     CheckoutSlot, DeferredDrawId, ElementStateId, FrameRecordId, FrameRecords,
     FrameRecordsCheckpoint, FreedRecords,
 };
+use heard::Heard;
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 pub use native_view::NativeView;
 use native_view::NativeViewState;
 pub(crate) use replay::{CachedViewOptions, Stand};
+use root::RootReplay;
 #[cfg(debug_assertions)]
 pub use style::DebugBelow;
 use tab_stop::TabStopMap;
@@ -175,6 +180,8 @@ struct WindowInvalidatorInner {
     dirty: bool,
     draw_phase: DrawPhase,
     dirty_views: FxHashSet<EntityId>,
+    /// The `dirty_views` that were notified for more than a scroll.
+    asked_views: FxHashSet<EntityId>,
     update_count: usize,
     #[cfg(feature = "profiler")]
     frame_dirty: FrameDirtyAccumulator,
@@ -207,6 +214,7 @@ impl WindowInvalidator {
                 dirty: true,
                 draw_phase: DrawPhase::None,
                 dirty_views: FxHashSet::default(),
+                asked_views: FxHashSet::default(),
                 update_count: 0,
                 #[cfg(feature = "profiler")]
                 frame_dirty: FrameDirtyAccumulator::default(),
@@ -219,6 +227,7 @@ impl WindowInvalidator {
         let mut inner = self.inner.borrow_mut();
         inner.update_count += 1;
         inner.dirty_views.insert(entity);
+        inner.asked_views.insert(entity);
         if inner.draw_phase == DrawPhase::None {
             #[cfg(feature = "profiler")]
             let dirty_at = Self::record_frame_dirty(&mut inner, || cx.background_executor().now());
@@ -319,6 +328,11 @@ impl WindowInvalidator {
 
     pub(crate) fn take_views(&self) -> FxHashSet<EntityId> {
         mem::take(&mut self.inner.borrow_mut().dirty_views)
+    }
+
+    /// Has `view` draw on the next frame. The caller marks the window dirty.
+    pub(crate) fn insert_view(&self, view: EntityId) {
+        self.inner.borrow_mut().dirty_views.insert(view);
     }
 
     pub(crate) fn replace_views(&self, views: FxHashSet<EntityId>) {
@@ -543,6 +557,8 @@ pub(crate) struct ElementMouseListener<
     F: ?Sized = dyn Fn(&dyn Any, DispatchPhase, &Hitbox, &mut Window, &mut App),
 > {
     hitbox: Option<Hitbox>,
+    /// The type of the event the callback hears.
+    event: TypeId,
     callback: F,
 }
 
@@ -552,6 +568,7 @@ impl ElementMouseListener {
     ) -> Box<Self> {
         Box::new(ElementMouseListener {
             hitbox: None,
+            event: TypeId::of::<E>(),
             callback: move |event: &dyn Any,
                             phase,
                             hitbox: &Hitbox,
@@ -1312,6 +1329,7 @@ pub struct Window {
     layout_engine: Option<TaffyLayoutEngine>,
     prepaint_layout_id: Option<LayoutId>,
     pub(crate) root: Option<AnyView>,
+    root_replay: RootReplay,
     pub(crate) element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
     rendered_entity_stack: Vec<EntityId>,
@@ -1335,6 +1353,7 @@ pub struct Window {
     tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     dirty_views: FxHashSet<EntityId>,
+    asked: scrolled::Asked,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -1343,6 +1362,7 @@ pub struct Window {
     mouse_hit_test: HitTest,
     /// Whether the pointer has left the window since `mouse_position` was last set.
     pointer_left: bool,
+    scroll_under_way: movable::ScrollUnderWay,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -2530,6 +2550,7 @@ impl Window {
             layout_engine: Some(TaffyLayoutEngine::new()),
             prepaint_layout_id: None,
             root: None,
+            root_replay: RootReplay::default(),
             element_id_stack: ElementIdStack::default(),
             text_style_stack: Vec::new(),
             rendered_entity_stack: Vec::new(),
@@ -2549,6 +2570,7 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
+            asked: scrolled::Asked::default(),
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -2556,6 +2578,7 @@ impl Window {
             mouse_position,
             mouse_hit_test: HitTest::default(),
             pointer_left: false,
+            scroll_under_way: movable::ScrollUnderWay::default(),
             modifiers,
             capslock,
             scale_factor,
@@ -4101,6 +4124,7 @@ impl Window {
         } else if self.sprite_atlas.take_glyphs_invalidated() {
             self.glyph_cache.clear();
         }
+        self.asked.begin_draw(self.refreshing);
         self.draw_roots(cx);
         self.settle_motion();
 
@@ -4257,6 +4281,13 @@ impl Window {
 
     fn invalidate_entities(&mut self) {
         let mut views = self.invalidator.take_views();
+        let tree = &self.rendered_frame.dispatch_tree;
+        if self.root_replay.has_to_render(&views, tree, &self.islands) {
+            self.dirty_views
+                .extend(self.root.as_ref().map(|root| root.entity_id()));
+        }
+        let models_changed = views.iter().any(|&view| tree.view_nodes(view).is_empty());
+        self.asked.take(&self.invalidator, models_changed);
         for entity in views.drain() {
             self.mark_view_dirty(entity);
         }
@@ -4375,7 +4406,7 @@ impl Window {
         #[cfg(feature = "profiler")]
         let request_layout_start = self.window_profiler.now();
         let frame_stats_render = crate::frame_stats::start();
-        let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
+        let mut root_element = self.root_element();
         let root_layout_id = root_element.request_layout(self, cx);
         crate::frame_stats::record(crate::frame_stats::Phase::Render, frame_stats_render);
         let frame_stats_prepaint = crate::frame_stats::start();
@@ -6676,17 +6707,16 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
-        self.rendered_frame
-            .records
-            .current()
-            .mouse_listeners
-            .push(AnyMouseListener::Window(Box::new(
+        self.rendered_frame.records.push_mouse_listener(
+            TypeId::of::<Event>(),
+            AnyMouseListener::Window(Box::new(
                 move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
                     if let Some(event) = event.downcast_ref() {
                         listener(event, phase, window, cx)
                     }
                 },
-            )));
+            )),
+        );
     }
 
     pub(crate) fn on_element_mouse_event(
@@ -6698,9 +6728,7 @@ impl Window {
         listener.hitbox = Some(hitbox.clone());
         self.rendered_frame
             .records
-            .current()
-            .mouse_listeners
-            .push(AnyMouseListener::Element(listener));
+            .push_mouse_listener(listener.event, AnyMouseListener::Element(listener));
     }
 
     /// Register a key event listener on this node for the next frame. The type of event
@@ -7186,8 +7214,14 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
+        if event.is::<MouseDownEvent>() || event.is::<MouseUpEvent>() {
+            self.settle_moved_views(cx);
+        }
         self.mouse_hit_test = self.hit_test_pointer();
-        self.notify_moved_views(cx);
+        match event.is::<ScrollEvent>() {
+            true => self.notify_moved_views_at_rest(cx),
+            false => self.notify_moved_views(cx),
+        }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -7201,11 +7235,12 @@ impl Window {
 
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
         // special purposes, such as detecting events outside of a given Bounds.
-        self.dispatch_mouse_listeners_capture(root, event, cx);
+        let kind = Heard::event(event.type_id());
+        self.dispatch_mouse_listeners_capture(root, event, kind, cx);
 
         // Bubble phase, where most normal handlers do their work.
         if cx.is_propagating() {
-            self.dispatch_mouse_listeners_bubble(root, event, cx);
+            self.dispatch_mouse_listeners_bubble(root, event, kind, cx);
         }
 
         if event.is::<MouseUpEvent>() {
@@ -7228,10 +7263,13 @@ impl Window {
         &mut self,
         record_id: FrameRecordId,
         event: &dyn Any,
+        kind: Heard,
         cx: &mut App,
     ) {
-        let Some((mut listeners, child_count)) =
-            self.rendered_frame.records.take_mouse_listeners(record_id)
+        let Some((mut listeners, child_count)) = self
+            .rendered_frame
+            .records
+            .take_mouse_listeners(record_id, kind)
         else {
             return;
         };
@@ -7250,7 +7288,7 @@ impl Window {
                     }
                 }
                 start = end;
-                self.dispatch_mouse_listeners_capture(child.record, event, cx);
+                self.dispatch_mouse_listeners_capture(child.record, event, kind, cx);
                 if !cx.is_propagating() {
                     break 'dispatch;
                 }
@@ -7271,10 +7309,13 @@ impl Window {
         &mut self,
         record_id: FrameRecordId,
         event: &dyn Any,
+        kind: Heard,
         cx: &mut App,
     ) {
-        let Some((mut listeners, child_count)) =
-            self.rendered_frame.records.take_mouse_listeners(record_id)
+        let Some((mut listeners, child_count)) = self
+            .rendered_frame
+            .records
+            .take_mouse_listeners(record_id, kind)
         else {
             return;
         };
@@ -7293,7 +7334,7 @@ impl Window {
                     }
                 }
                 end = start;
-                self.dispatch_mouse_listeners_bubble(child.record, event, cx);
+                self.dispatch_mouse_listeners_bubble(child.record, event, kind, cx);
                 if !cx.is_propagating() {
                     break 'dispatch;
                 }

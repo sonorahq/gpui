@@ -2626,7 +2626,7 @@ impl Interactivity {
             window.on_element_mouse_event(hitbox, listener);
         }
 
-        if self.hover_style.is_some()
+        if let Some(hover_style) = self.hover_style.as_ref()
             && let Some(hover_state) = element_state
                 .as_ref()
                 .and_then(|state| state.hover_state.clone())
@@ -2640,7 +2640,9 @@ impl Interactivity {
             // hover style moves the hitbox off the pointer.
             if hover_state.borrow().element && !hitbox.is_hovered(window) {
                 hover_state.borrow_mut().element = false;
-                window.defer(cx, move |_, cx| cx.notify(current_view));
+                if !hover_style.only_paints() {
+                    window.defer(cx, move |_, cx| cx.notify(current_view));
+                }
             }
 
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
@@ -2680,7 +2682,9 @@ impl Interactivity {
                     {
                         state.group = group_hovered;
                         state.group_entered_at_rest |= group_hovered;
-                        window.defer(cx, move |_, cx| cx.notify(current_view));
+                        if !group_hover.style.only_paints() {
+                            window.defer(cx, move |_, cx| cx.notify(current_view));
+                        }
                     }
                 }
 
@@ -3242,7 +3246,7 @@ impl Interactivity {
                             .clamp(-scroll_max.x, PrecisePixels::ZERO);
                     }
                     if *scroll_offset != old_scroll_offset {
-                        cx.notify(current_view);
+                        window.notify_scrolled(current_view, cx);
                     }
                 }
             });
@@ -6738,6 +6742,67 @@ mod tests {
             .unwrap();
         draw_until_settled(cx, any_window);
         assert_eq!(target_width.get(), px(10.));
+    }
+
+    /// A group that moves under a resting pointer and shows its child only while hovered.
+    struct GroupHoverShowTestView {
+        group_left: Pixels,
+        renders: usize,
+        painted: Rc<Cell<bool>>,
+    }
+
+    impl Render for GroupHoverShowTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let painted = self.painted.clone();
+            let group = div().ml(self.group_left).size(px(20.)).group("shown-group");
+            div().size_full().child(
+                group.child(
+                    div()
+                        .id("group-hover-shown")
+                        .size(px(10.))
+                        .invisible()
+                        .group_hover("shown-group", |style| style.visible())
+                        .child(canvas(|_, _, _| {}, move |_, _, _, _| painted.set(true))),
+                ),
+            )
+        }
+    }
+
+    #[crate::test]
+    fn a_group_hover_that_only_paints_draws_once(cx: &mut TestAppContext) {
+        let painted = Rc::new(Cell::new(false));
+        let window = cx.add_window({
+            let painted = painted.clone();
+            move |_, _| GroupHoverShowTestView {
+                group_left: px(40.),
+                renders: 0,
+                painted,
+            }
+        });
+        let any_window = AnyWindowHandle::from(window);
+        cx.update_window(any_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_mouse_move(point(px(5.), px(5.)), cx);
+        })
+        .unwrap();
+        draw_until_settled(cx, any_window);
+
+        for (left, shown) in [(px(0.), true), (px(40.), false)] {
+            let before = window
+                .update(cx, |view, _, cx| {
+                    view.group_left = left;
+                    cx.notify();
+                    view.renders
+                })
+                .unwrap();
+            painted.set(false);
+            draw_until_settled(cx, any_window);
+            assert_eq!(painted.get(), shown);
+            window
+                .update(cx, |view, _, _| assert_eq!(view.renders, before + 1))
+                .unwrap();
+        }
     }
 
     #[crate::test]

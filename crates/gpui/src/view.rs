@@ -519,9 +519,12 @@ fn request_layout_view(
                 (layout_id, None)
             }
             _ => {
-                let mut element = render(window, cx);
-                let layout_id = element.request_layout(window, cx);
-                (layout_id, Some(element))
+                let changed = !window.only_scrolled();
+                window.drawing_asked(entity_id, changed, |window| {
+                    let mut element = render(window, cx);
+                    let layout_id = element.request_layout(window, cx);
+                    (layout_id, Some(element))
+                })
             }
         }
     })
@@ -1877,19 +1880,31 @@ mod tests {
     fn a_movable_cached_view_replays_moved_across_the_edge_of_the_overscan(
         cx: &mut TestAppContext,
     ) {
-        scroll_past_the_edge(30., true, cx);
+        let replays = [-4., -10., -6., 0.].map(|offset| (offset, true));
+        scroll_past_the_edge(30., &replays, cx);
     }
 
     #[crate::test]
-    fn a_movable_cached_view_as_tall_as_the_overscan_renders_at_the_edge(cx: &mut TestAppContext) {
-        scroll_past_the_edge(70., false, cx);
+    fn a_movable_cached_view_as_tall_as_the_overscan_renders_where_it_ends_at_the_edge(
+        cx: &mut TestAppContext,
+    ) {
+        // The row ends 30 px past the edge at rest.
+        let steps = [
+            (-4., true),
+            (-29., true),
+            (-30., false),
+            (-34., false),
+            (-38., true),
+            (-10., true),
+        ];
+        scroll_past_the_edge(70., &steps, cx);
     }
 
     /// Scrolls an [`EdgeList`] so the row standing on the bottom edge moves off it and back,
-    /// checking every frame against a render. A solid row shallower than the overscan gets no
-    /// strips past the edge and replays, and one as tall as it renders where a strip could
-    /// come or go.
-    fn scroll_past_the_edge(height: f32, replays: bool, cx: &mut TestAppContext) {
+    /// checking every frame against a render, and whether the row replays at each of the offsets
+    /// in `steps`. A solid row shallower than the overscan gets no strips past the edge and always
+    /// replays, and one as tall as it renders where a strip comes or goes.
+    fn scroll_past_the_edge(height: f32, steps: &[(f32, bool)], cx: &mut TestAppContext) {
         let window = cx.open_window(size(px(200.), px(200.)), |_, cx| EdgeList {
             rows: [
                 red(),
@@ -1960,7 +1975,7 @@ mod tests {
 
         // The row standing on the edge leaves it and comes back to it.
         let edge = ((200. - 20.) / height).ceil() as usize - 1;
-        for offset in [-4., -10., -6., 0.] {
+        for &(offset, replays) in steps {
             let before = renders(cx);
             scroll(offset, cx);
             let moved = drawn(cx);
