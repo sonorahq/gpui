@@ -80,6 +80,7 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) mod a11y;
+mod compact;
 mod dispatch;
 mod effects;
 mod focus;
@@ -2870,6 +2871,11 @@ impl Window {
     #[cfg(test)]
     pub(crate) fn retired_queue_len(&self) -> usize {
         self.layout_engine.as_ref().unwrap().retired_queue_len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn layout_slots(&self) -> usize {
+        self.layout_engine.as_ref().unwrap().layout_slots()
     }
 
     /// Marks the window dirty without forcing cached views to render again.

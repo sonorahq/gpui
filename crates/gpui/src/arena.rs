@@ -180,6 +180,16 @@ impl Arena {
         }
     }
 
+    /// Gives back every chunk and starts over with one no page of which was written yet. Does
+    /// nothing while anything in the arena may still be in use.
+    pub(crate) fn compact(&mut self) {
+        if self.scope_depth == 0 && self.elements.is_empty() {
+            self.chunks.clear();
+            self.chunks.push(Chunk::new(self.chunk_size));
+            self.peak_chunks = 1;
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn alloc<T>(&mut self, f: impl FnOnce() -> T) -> ArenaBox<T> {
         #[inline(always)]
@@ -445,5 +455,22 @@ mod tests {
         arena.begin_scope();
         arena.end_scope();
         arena.end_scope();
+    }
+
+    #[test]
+    fn compacting_waits_for_what_is_in_use() {
+        let mut arena = Arena::new(256);
+        arena.begin_scope();
+        let kept = arena.alloc(|| [7u8; 200]);
+        arena.alloc(|| [8u8; 200]);
+        arena.compact();
+        assert_eq!(kept[0], 7);
+        assert_eq!(arena.capacity(), 512);
+
+        arena.end_scope();
+        arena.clear();
+        arena.compact();
+        assert_eq!(arena.capacity(), 256);
+        assert_eq!(*arena.alloc(|| 9u8), 9);
     }
 }

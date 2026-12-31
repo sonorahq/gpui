@@ -62,6 +62,7 @@ mod platform_scheduler;
 mod scene;
 mod shader;
 mod shared_uri;
+mod spares;
 mod spring;
 mod style;
 mod styled;

@@ -8,7 +8,7 @@ use crate::{
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
-use std::{any::Any, collections::hash_map::Entry, fmt::Debug, ops::Range, time::Duration};
+use std::{any::Any, collections::hash_map::Entry, fmt::Debug, mem, ops::Range, time::Duration};
 use taffy::{
     ResolveOrZero as _, TaffyTree, TraversePartialTree as _,
     geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
@@ -239,6 +239,8 @@ struct CachedNode {
     placed: Option<Placed>,
     /// Where it was placed in the frame before that, which tells whether its edges move.
     before: Option<Placed>,
+    /// How each edge moved into where it is `placed`.
+    carry: [Carry; 4],
     /// For how long the authored lengths an animation changed keep their fractions.
     springing: Duration,
     /// Which authored lengths keep their fractions while `springing` lasts, as `Loose` bits.
@@ -264,13 +266,30 @@ struct Placed {
     gliding: [bool; 4],
     /// For how long each edge holds where it was drawn before it eases onto the grid, counted
     /// from when an animation last moved it.
-    hold: [Duration; 4],
+    hold: [Hold; 4],
     /// How far each edge was drawn from where layout put it, in device pixels.
     offset: [f32; 4],
-    /// How far each edge moved since the frame before, in device pixels.
-    step: [f32; 4],
-    /// How much of `step` an animation asked for by the lengths of the node or a box around it.
-    driven: [f32; 4],
+}
+
+/// A time of at most [`SETTLE_HOLD`] in a quarter of the bytes of a `Duration`, since every node of
+/// every tree keeps eight of them.
+#[derive(Clone, Copy, Default)]
+struct Hold {
+    nanos: u32,
+}
+
+impl From<Duration> for Hold {
+    fn from(time: Duration) -> Self {
+        Self {
+            nanos: u32::try_from(time.as_nanos()).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+impl From<Hold> for Duration {
+    fn from(hold: Hold) -> Self {
+        Self::from_nanos(hold.nanos.into())
+    }
 }
 
 struct LayoutCache {
@@ -328,6 +347,8 @@ const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by constructio
 /// How many layout nodes the scopes no element requested lately may hold before the oldest of
 /// them are freed.
 const RETIRED_NODES: usize = 2048;
+/// How many slots a tree may hold before [`TaffyLayoutEngine::compact`] looks at how many it uses.
+const COMPACT_NODES: usize = 512;
 /// How far apart the distances of a box's two edges to the device pixel grid may sit and still
 /// count as one, which covers the error layout arithmetic leaves in them.
 const WHOLE_SLACK: f32 = 1e-3;
@@ -414,6 +435,70 @@ impl TaffyLayoutEngine {
         self.unsettled.clear();
     }
 
+    /// Moves the nodes of the last frame into a tree of their own size and frees the old one,
+    /// whose slots never shrink, along with the nodes kept for elements that left. Call it
+    /// between frames. Every element finds its node where it left it, but Taffy computes the
+    /// next layout anew.
+    pub(crate) fn compact(&mut self) {
+        let LayoutCache {
+            scopes,
+            retired,
+            retired_order,
+            retired_nodes,
+            retired_clock: _,
+            requested_scopes,
+            nodes: cached,
+            free_nodes,
+            frame: _,
+            #[cfg(test)]
+                fresh: _,
+            scale_factor: _,
+        } = &mut self.cache;
+        let live: usize = scopes.values().map(|scope| scope.nodes.len()).sum();
+        // A slotmap doubles as it grows, so a tree under twice its nodes would grow right back.
+        if cached.capacity() <= (2 * live).max(COMPACT_NODES) {
+            return;
+        }
+        let mut taffy = TaffyTree::with_capacity(live);
+        taffy.disable_rounding();
+        let mut contexts = SecondaryMap::new();
+        let mut nodes = SecondaryMap::new();
+        let mut moved = FxHashMap::default();
+        for id in scopes.values_mut().flat_map(|scope| &mut scope.nodes) {
+            let style = self.taffy.style(*id).expect(EXPECT_MESSAGE).clone();
+            let was = mem::replace(id, taffy.new_leaf(style).expect(EXPECT_MESSAGE));
+            if let Some(context) = self.contexts.remove(node_key(was)) {
+                contexts.insert(node_key(*id), context);
+            }
+            if let Some(node) = cached.remove(node_key(was)) {
+                nodes.insert(node_key(*id), node);
+            }
+            moved.insert(was, *id);
+        }
+        let mut children = Vec::new();
+        for (&was, &id) in &moved {
+            children.clear();
+            children.extend(
+                self.taffy
+                    .child_ids(was)
+                    .filter_map(|child| moved.get(&child).copied()),
+            );
+            if !children.is_empty() {
+                taffy.set_children(id, &children).expect(EXPECT_MESSAGE);
+            }
+        }
+        self.taffy = taffy;
+        self.contexts = contexts;
+        self.phantoms.clear();
+        *cached = nodes;
+        scopes.shrink_to_fit();
+        *retired = FxHashMap::default();
+        *retired_order = std::collections::VecDeque::new();
+        *retired_nodes = 0;
+        requested_scopes.shrink_to_fit();
+        *free_nodes = Vec::new();
+    }
+
     /// Clears the layout cache when the window's scale factor changes. Taffy stores styles
     /// and measured leaf sizes in device pixels, so none of the cached layouts apply at a
     /// different scale factor.
@@ -437,6 +522,12 @@ impl TaffyLayoutEngine {
     #[cfg(test)]
     pub(crate) fn retired_queue_len(&self) -> usize {
         self.cache.retired_order.len()
+    }
+
+    /// The layout nodes there is room for, used or free.
+    #[cfg(test)]
+    pub(crate) fn layout_slots(&self) -> usize {
+        self.cache.nodes.capacity()
     }
 
     /// How many layout requests so far found no node kept for them.
@@ -667,6 +758,7 @@ impl TaffyLayoutEngine {
                     stretched: false,
                     placed: None,
                     before: None,
+                    carry: Default::default(),
                     springing: Duration::ZERO,
                     loose: 0,
                     slid: Point::default(),
@@ -1162,8 +1254,9 @@ impl TaffyLayoutEngine {
         let (motion, landing, elapsed) = (self.motion, self.landing, self.elapsed);
         let now = [near.x, near.y, far.x, far.y];
         let around = parent
-            .and_then(|parent| self.cache.nodes.get(node_key(parent.0))?.placed)
-            .filter(|placed| placed.frame == frame);
+            .and_then(|parent| self.cache.nodes.get(node_key(parent.0)))
+            .filter(|parent| parent.placed.is_some_and(|placed| placed.frame == frame))
+            .map(|parent| parent.carry);
         let Some(node) = self.cache.nodes.get_mut(node_key(id.0)) else {
             return Moved {
                 anchor: now,
@@ -1195,12 +1288,7 @@ impl TaffyLayoutEngine {
             let [near, far] = [axis, axis + 2];
             [moved.driven[near], moved.driven[far]] = driven_steps(
                 [moved.step[near], moved.step[far]],
-                around.map(|around| {
-                    [near, far].map(|edge| Carry {
-                        step: around.step[edge],
-                        driven: around.driven[edge],
-                    })
-                }),
+                around.map(|around| [near, far].map(|edge| around[edge])),
                 slid,
                 resized,
             );
@@ -1209,7 +1297,7 @@ impl TaffyLayoutEngine {
             let step = moved.step[edge];
             let drift = now[edge] - before.anchor[edge];
             let rest_now = round_half_toward_zero(now[edge]) - now[edge];
-            let (gliding, hold) = (before.gliding[edge], before.hold[edge]);
+            let (gliding, hold) = (before.gliding[edge], Duration::from(before.hold[edge]));
             // A resting edge carried by whole device pixels, as a list scroll moves on a frame
             // something else animates, stays on the grid so its view remains free to replay.
             let whole_from_rest = !gliding
@@ -1284,10 +1372,12 @@ impl TaffyLayoutEngine {
                 edges,
                 anchor,
                 gliding,
-                hold: moved.hold,
+                hold: moved.hold.map(Hold::from),
                 offset,
-                step: moved.step,
-                driven: moved.driven,
+            });
+            node.carry = std::array::from_fn(|edge| Carry {
+                step: moved.step[edge],
+                driven: moved.driven[edge],
             });
         }
     }
@@ -2435,7 +2525,7 @@ mod tests {
     fn assert_frames_match_uncached_with<T>(
         cx: &mut TestAppContext,
         frames: Vec<Frame>,
-        mut before_cached: impl FnMut(&Window),
+        mut before_cached: impl FnMut(&mut Window),
         mut after_draw: impl FnMut(&Window) -> T,
     ) -> Vec<[T; 2]> {
         let frames = Rc::new(frames);
@@ -2601,6 +2691,44 @@ mod tests {
             |window| window.fresh_layout_nodes(),
         );
         assert_eq!(fresh[3][0], fresh[2][0], "the element back finds its nodes");
+    }
+
+    /// A page with many elements leaves its slots behind. Compacting frees them without a
+    /// difference in the next frame, whose elements still find their nodes.
+    #[crate::test]
+    fn compacting_after_a_large_page_keeps_the_nodes_still_drawn(cx: &mut TestAppContext) {
+        let page = |rows: usize| {
+            frame(move |_| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .children((0..rows).map(|row| {
+                        div()
+                            .id(row)
+                            .flex()
+                            .p(px(3.))
+                            .debug_selector(move || format!("row-{row}"))
+                            .child(MeasuredLeaf::new(size(px(7. + row as f32), px(9.))))
+                            .child(div().flex_1().h(px(4.)))
+                    }))
+                    .into_any_element()
+            })
+        };
+        let mut drawn = 0;
+        let counts = assert_frames_match_uncached_with(
+            cx,
+            vec![page(1500), page(20), page(20), page(21), page(400)],
+            |window| {
+                if drawn == 3 {
+                    window.compact();
+                }
+                drawn += 1;
+            },
+            |window| (window.fresh_layout_nodes(), window.layout_slots()),
+        );
+        let [(fresh, slots), (fresh_after, slots_after)] = [counts[2][0], counts[3][0]];
+        assert_eq!(fresh_after, fresh + 3, "only the new row takes new nodes");
+        assert!(slots >= 4500 && slots_after < 256, "{slots} {slots_after}");
     }
 
     #[crate::test]
