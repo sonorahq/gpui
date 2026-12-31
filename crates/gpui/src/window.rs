@@ -7139,7 +7139,10 @@ impl Window {
                 self.dispatch_mouse_event(&long_press, cx);
                 if started {
                     let claimed = self.default_prevented;
-                    self.touch_gestures.resolve_long_press(claimed);
+                    // The fallback below consumes the gesture the way a claim would:
+                    // left unresolved, the touch would still stand Pending at lift and
+                    // be judged a tap on top of the right click it already produced.
+                    self.touch_gestures.resolve_long_press(true);
                     if !claimed {
                         self.long_press_capture = None;
                         // No element claimed the press, so it lands as the context-menu

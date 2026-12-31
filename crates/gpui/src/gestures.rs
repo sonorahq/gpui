@@ -701,7 +701,23 @@ impl TouchGestureRecognizer {
                         return self.handle_event_at(event, now);
                     }
                 }
-                TouchGestureState::Panning { mut touch, axis } if touch.id == event.id => {
+                TouchGestureState::Panning { mut touch, mut axis } if touch.id == event.id => {
+                    // The axis was decided by the first slop's worth of travel, where
+                    // touchdown jitter can dominate; let a later, clearly sideways (or
+                    // clearly vertical) accumulation overrule it, as scroll filtering
+                    // downstream does, or a horizontal slide that started diagonally
+                    // would lock vertical and never move its rail at all.
+                    let accumulated = event.position - touch.start_position;
+                    let (along, across) = match axis {
+                        Axis::Vertical => (accumulated.y.abs(), accumulated.x.abs()),
+                        Axis::Horizontal => (accumulated.x.abs(), accumulated.y.abs()),
+                    };
+                    if across >= px(6.) && f32::from(across) > f32::from(along) * 1.9 {
+                        axis = match axis {
+                            Axis::Vertical => Axis::Horizontal,
+                            Axis::Horizontal => Axis::Vertical,
+                        };
+                    }
                     let mut raw_delta = event.position - touch.last_position;
                     lock_delta_to_axis(&mut raw_delta, axis);
                     if raw_delta != Point::default() {
