@@ -6,9 +6,9 @@ use gpui::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, ForegroundExecutor, GpuSpecs,
     Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
     PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
-    ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
-    px,
+    ScaledPixels, Scene, ShaderId, ShaderPreparation, Size, Tiling, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowParams,
+    WindowVisibility, popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
 
@@ -1966,6 +1966,11 @@ impl PlatformWindow for X11Window {
         if let Some(renderer) = self.0.state.borrow_mut().renderer.as_mut() {
             renderer.release_idle_targets();
         }
+    }
+
+    fn prepare_shader(&self, shader: ShaderId) -> Option<ShaderPreparation> {
+        let mut state = self.0.state.borrow_mut();
+        state.renderer.as_mut()?.prepare_shader(shader)
     }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {

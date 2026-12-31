@@ -10,6 +10,8 @@
 //! The same WGSL runs on every backend. The wgpu renderer compiles it directly, while Metal and
 //! DirectX translate it with naga, which is also what validates it at registration.
 
+mod pipelines;
+
 use crate::{Hsla, Rgba, SharedString};
 use gpui_util::collections::FxHashMap;
 use parking_lot::RwLock;
@@ -17,6 +19,8 @@ use std::{
     hash::{Hash, Hasher},
     sync::{Arc, LazyLock},
 };
+
+pub use pipelines::{ShaderPipelines, ShaderPreparation};
 
 /// The WGSL every custom shader is appended to. It declares the bindings, the vertex and
 /// fragment entry points, `ShaderInput` and the helpers a shader may call.

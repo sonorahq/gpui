@@ -30,7 +30,6 @@ block2.workspace = true
 dispatch2 = { workspace = true, features = ["block2"] }
 etagere.workspace = true
 gpui.workspace = true
-gpui_util.workspace = true
 log.workspace = true
 objc2.workspace = true
 objc2-core-foundation = { workspace = true, features = ["std", "CFCGTypes"] }

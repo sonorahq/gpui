@@ -15,9 +15,9 @@ use gpui::{
     KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowParams, WindowVisibility, point,
-    px, size,
+    PromptLevel, RequestFrameOptions, ShaderId, ShaderPreparation, SharedString, Size,
+    SystemWindowTab, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowParams, WindowVisibility, point, px, size,
 };
 
 use core_foundation::base::{CFRelease, CFTypeRef};
@@ -2426,6 +2426,10 @@ impl PlatformWindow for MacWindow {
 
     fn release_idle_gpu_memory(&self) {
         self.0.lock().renderer.release_idle_targets();
+    }
+
+    fn prepare_shader(&self, shader: ShaderId) -> Option<ShaderPreparation> {
+        self.0.lock().renderer.prepare_shader(shader)
     }
 
     // GPUI calls this without waking the frame waker when a window only needs

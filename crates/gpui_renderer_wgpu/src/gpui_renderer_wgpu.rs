@@ -3,6 +3,7 @@
 mod canvas;
 mod colr;
 mod cosmic_text_system;
+mod custom_pipelines;
 mod frame_encoder;
 mod globals;
 #[cfg(not(target_family = "wasm"))]
