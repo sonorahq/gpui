@@ -379,7 +379,10 @@ pub(crate) struct WaylandClientState {
     wl_touch: Option<wl_touch::WlTouch>,
     /// Touch contacts in flight, by compositor id: the window each landed on and where it
     /// last stood, since motion and release events carry no surface to route by.
-    touch_contacts: FxHashMap<i32, (WaylandWindowStatePtr, Point<Pixels>)>,
+    touch_contacts: FxHashMap<i32, (WaylandWindowStatePtr, Point<Pixels>, TouchId)>,
+    /// Next GPUI touch identifier to allocate. Compositor ids are recycled after a contact
+    /// ends, so each contact lifetime gets its own.
+    next_touch_id: u64,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     data_device: Option<wl_data_device::WlDataDevice>,
@@ -1128,6 +1131,7 @@ impl WaylandConnection {
             wl_pointer: None,
             wl_touch: None,
             touch_contacts: FxHashMap::default(),
+            next_touch_id: 0,
             wl_keyboard: None,
             pinch_gesture: None,
             pinch_scale: 1.0,
@@ -2172,13 +2176,27 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 state.wl_pointer = Some(pointer);
             }
+            let mut cancelled_contacts = Vec::new();
             if capabilities.contains(wl_seat::Capability::Touch) {
-                let touch = seat.get_touch(qh, ());
-                if let Some(wl_touch) = &state.wl_touch {
-                    wl_touch.release();
+                if state.wl_touch.is_none() {
+                    state.wl_touch = Some(seat.get_touch(qh, ()));
                 }
-                state.wl_touch = Some(touch);
-                state.touch_contacts.clear();
+            } else if let Some(wl_touch) = state.wl_touch.take() {
+                wl_touch.release();
+                cancelled_contacts = std::mem::take(&mut state.touch_contacts)
+                    .into_iter()
+                    .collect();
+            }
+            drop(state);
+            for (_, (window, stood, touch_id)) in cancelled_contacts {
+                window.handle_input(PlatformInput::Touch(TouchEvent {
+                    id: touch_id,
+                    phase: TouchPhase::Cancelled,
+                    position: stood,
+                    predicted_position: None,
+                    force: None,
+                    timestamp: None,
+                }));
             }
         }
     }
@@ -3010,16 +3028,30 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
         let mut state = client.borrow_mut();
         match event {
             wl_touch::Event::Down {
-                surface, id, x, y, ..
+                serial,
+                surface,
+                id,
+                x,
+                y,
+                ..
             } => {
                 let Some(window) = get_window(&mut state, &surface.id()) else {
                     return;
                 };
+                state.serial_tracker.update_with_focused_surface(
+                    SerialKind::TouchPress,
+                    serial,
+                    Some(surface.clone()),
+                );
+                state.next_touch_id = state.next_touch_id.wrapping_add(1);
+                let touch_id = TouchId(state.next_touch_id);
                 let position = point(px(x as f32), px(y as f32));
-                state.touch_contacts.insert(id, (window.clone(), position));
+                state
+                    .touch_contacts
+                    .insert(id, (window.clone(), position, touch_id));
                 drop(state);
                 window.handle_input(PlatformInput::Touch(TouchEvent {
-                    id: TouchId(id as u32 as u64),
+                    id: touch_id,
                     phase: TouchPhase::Started,
                     position,
                     predicted_position: None,
@@ -3027,16 +3059,17 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
                     timestamp: None,
                 }));
             }
-            wl_touch::Event::Motion { id, x, y } => {
+            wl_touch::Event::Motion { id, x, y, .. } => {
                 let position = point(px(x as f32), px(y as f32));
-                let Some((window, stood)) = state.touch_contacts.get_mut(&id) else {
+                let Some((window, stood, touch_id)) = state.touch_contacts.get_mut(&id) else {
                     return;
                 };
                 *stood = position;
                 let window = window.clone();
+                let touch_id = *touch_id;
                 drop(state);
                 window.handle_input(PlatformInput::Touch(TouchEvent {
-                    id: TouchId(id as u32 as u64),
+                    id: touch_id,
                     phase: TouchPhase::Moved,
                     position,
                     predicted_position: None,
@@ -3045,12 +3078,12 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
                 }));
             }
             wl_touch::Event::Up { id, .. } => {
-                let Some((window, stood)) = state.touch_contacts.remove(&id) else {
+                let Some((window, stood, touch_id)) = state.touch_contacts.remove(&id) else {
                     return;
                 };
                 drop(state);
                 window.handle_input(PlatformInput::Touch(TouchEvent {
-                    id: TouchId(id as u32 as u64),
+                    id: touch_id,
                     phase: TouchPhase::Ended,
                     position: stood,
                     predicted_position: None,
@@ -3061,9 +3094,9 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
             wl_touch::Event::Cancel => {
                 let contacts = std::mem::take(&mut state.touch_contacts);
                 drop(state);
-                for (id, (window, stood)) in contacts {
+                for (_, (window, stood, touch_id)) in contacts {
                     window.handle_input(PlatformInput::Touch(TouchEvent {
-                        id: TouchId(id as u32 as u64),
+                        id: touch_id,
                         phase: TouchPhase::Cancelled,
                         position: stood,
                         predicted_position: None,

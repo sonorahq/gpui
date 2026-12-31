@@ -7,6 +7,7 @@ pub(crate) enum SerialKind {
     InputMethod,
     MouseEnter,
     MousePress,
+    TouchPress,
     KeyPress,
 }
 
@@ -70,7 +71,10 @@ impl SerialTracker {
     ) {
         let serial = Serial(value);
 
-        if matches!(&kind, SerialKind::KeyPress | SerialKind::MousePress) {
+        if matches!(
+            &kind,
+            SerialKind::KeyPress | SerialKind::MousePress | SerialKind::TouchPress
+        ) {
             self.latest_press = Some(Press {
                 serial,
                 focused_surface,
