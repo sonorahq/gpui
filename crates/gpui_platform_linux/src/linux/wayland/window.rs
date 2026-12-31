@@ -39,9 +39,9 @@ use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
     FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
-    WindowParams, WindowVisibility,
+    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, ShaderId, ShaderPreparation, Size, Tiling,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -2275,6 +2275,10 @@ impl PlatformWindow for WaylandWindow {
         if let Some(renderer) = self.borrow_mut().renderer.as_mut() {
             renderer.release_idle_targets();
         }
+    }
+
+    fn prepare_shader(&self, shader: ShaderId) -> Option<ShaderPreparation> {
+        self.borrow_mut().renderer.as_mut()?.prepare_shader(shader)
     }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {

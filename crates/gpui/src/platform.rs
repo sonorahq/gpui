@@ -73,7 +73,8 @@ use crate::{
     Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId,
     GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
     PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene,
-    ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window, point, px, size,
+    ShaderId, ShaderPreparation, ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window,
+    point, px, size,
 };
 #[cfg(test)]
 use anyhow::Context as _;
@@ -1504,6 +1505,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// targets. The window calls this once it has gone a while without presenting, since a
     /// renderer only notices idle targets in the middle of a frame.
     fn release_idle_gpu_memory(&self) {}
+    /// The work that compiles `shader` for this window's renderer ahead of the first frame that
+    /// draws it, to be run on a background thread. `None` when the renderer has it already or can
+    /// only compile while it draws.
+    fn prepare_shader(&self, _shader: ShaderId) -> Option<ShaderPreparation> {
+        None
+    }
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
     fn gpu_specs(&self) -> Option<GpuSpecs>;

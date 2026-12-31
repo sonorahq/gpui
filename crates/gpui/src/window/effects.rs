@@ -468,6 +468,18 @@ impl Window {
         });
     }
 
+    /// Compiles `shaders` for this window in the background. Without this the first frame that
+    /// paints a shader compiles it, which can hold the window up for a tenth of a second.
+    pub fn prepare_shaders(&self, shaders: &[Shader], cx: &App) {
+        for shader in shaders {
+            if let Some(work) = self.platform_window.prepare_shader(shader.id()) {
+                cx.background_executor()
+                    .spawn(async move { work() })
+                    .detach();
+            }
+        }
+    }
+
     /// Paints a custom shader over a rounded rectangle at the current stacking context. The
     /// shader's colour is clipped to the corners, antialiased at the edge and faded by the
     /// element's opacity. Radii larger than half the shorter side are clamped to it.

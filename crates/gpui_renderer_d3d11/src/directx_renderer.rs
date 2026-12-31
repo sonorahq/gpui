@@ -1714,6 +1714,15 @@ impl D3D11Renderer {
         Ok(())
     }
 
+    /// The work that compiles a custom shader before a frame needs it, on any thread. `None`
+    /// when it was already asked for.
+    pub fn prepare_shader(&mut self, shader: ShaderId) -> Option<ShaderPreparation> {
+        self.pipelines
+            .custom_shaders
+            .compiled
+            .prepare(shader, move || compile_custom_shader(shader))
+    }
+
     /// Frees offscreen targets that no frame has drawn through for `IDLE_RELEASE`. Every frame
     /// checks this itself, so a caller only needs it for a window that has stopped drawing.
     pub fn release_idle_targets(&mut self) {
@@ -2782,7 +2791,14 @@ struct NagaConstants {
     pad: u32,
 }
 
-/// The stages of one custom shader, compiled from its HLSL translation.
+/// The bytecode of one custom shader's stages, which any thread may compile.
+#[derive(Clone)]
+struct CompiledShader {
+    vertex: Arc<[u8]>,
+    fragment: Arc<[u8]>,
+}
+
+/// The stages of one custom shader, created on the device from their bytecode.
 struct CustomPipeline {
     vertex: ID3D11VertexShader,
     fragment: ID3D11PixelShader,
@@ -2790,7 +2806,8 @@ struct CustomPipeline {
 
 /// Everything custom shaders draw with: a raw buffer of the frame's instances, since naga reads
 /// storage buffers as `ByteAddressBuffer`, the two constant buffers the prelude reads, and a
-/// pipeline per shader, compiled the first time a frame draws it.
+/// pipeline per shader, created the first time a frame draws it from bytecode that may have been
+/// compiled ahead.
 struct CustomShaders {
     buffer: Option<ID3D11Buffer>,
     view: Option<ID3D11ShaderResourceView>,
@@ -2799,7 +2816,8 @@ struct CustomShaders {
     globals: Option<ID3D11Buffer>,
     constants: Option<ID3D11Buffer>,
     blend_state: ID3D11BlendState,
-    /// A shader that failed to compile is kept as `None`, so it is not compiled again every
+    compiled: ShaderPipelines<CompiledShader>,
+    /// A shader that failed to compile is kept as `None`, so it is not created again every
     /// frame.
     pipelines: FxHashMap<ShaderId, Option<CustomPipeline>>,
 }
@@ -2813,6 +2831,7 @@ impl CustomShaders {
             globals: create_constant_buffer::<CustomShaderGlobals>(device)?,
             constants: create_constant_buffer::<NagaConstants>(device)?,
             blend_state: create_blend_state(device)?,
+            compiled: ShaderPipelines::default(),
             pipelines: FxHashMap::default(),
         })
     }
@@ -2863,7 +2882,10 @@ impl CustomShaders {
             "DirectX instance range exceeds the custom shader buffer"
         );
         let pipeline = self.pipelines.entry(shader).or_insert_with(|| {
-            compile_custom_pipeline(device, shader)
+            let compiled = self
+                .compiled
+                .get(shader, || compile_custom_shader(shader))?;
+            create_custom_pipeline(device, &compiled)
                 .inspect_err(|error| log::error!("{error:#}"))
                 .ok()
         });
@@ -2979,22 +3001,31 @@ impl OpaqueQuadPipeline {
     }
 }
 
-/// Translates a custom shader to HLSL and compiles both of its stages for shader model 5.0,
-/// which needs a device of feature level 11 or above.
-fn compile_custom_pipeline(device: &ID3D11Device, shader: ShaderId) -> Result<CustomPipeline> {
+/// Translates a custom shader to HLSL and compiles both of its stages for shader model 5.0.
+fn compile_custom_shader(shader: ShaderId) -> Result<CompiledShader> {
     let program = gpui::shader_program(shader)
         .with_context(|| format!("custom shader {} was never registered", shader.0))?;
-    anyhow::ensure!(
-        unsafe { device.GetFeatureLevel() }.0 >= D3D_FEATURE_LEVEL_11_0.0,
-        "custom shader `{}` needs Direct3D feature level 11",
-        program.label
-    );
     let hlsl = program.to_hlsl()?;
     let vertex = compile_hlsl(&hlsl.source, &hlsl.vertex_entry, "vs_5_0", &program.label)?;
     let fragment = compile_hlsl(&hlsl.source, &hlsl.fragment_entry, "ps_5_0", &program.label)?;
+    Ok(CompiledShader {
+        vertex: blob_bytes(&vertex).into(),
+        fragment: blob_bytes(&fragment).into(),
+    })
+}
+
+/// Creates the stages of a custom shader, which needs a device of feature level 11 or above.
+fn create_custom_pipeline(
+    device: &ID3D11Device,
+    compiled: &CompiledShader,
+) -> Result<CustomPipeline> {
+    anyhow::ensure!(
+        unsafe { device.GetFeatureLevel() }.0 >= D3D_FEATURE_LEVEL_11_0.0,
+        "custom shaders need Direct3D feature level 11"
+    );
     Ok(CustomPipeline {
-        vertex: create_vertex_shader(device, blob_bytes(&vertex))?,
-        fragment: create_fragment_shader(device, blob_bytes(&fragment))?,
+        vertex: create_vertex_shader(device, &compiled.vertex)?,
+        fragment: create_fragment_shader(device, &compiled.fragment)?,
     })
 }
 

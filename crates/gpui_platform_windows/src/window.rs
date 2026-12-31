@@ -1540,6 +1540,13 @@ impl PlatformWindow for WindowsWindow {
         }
     }
 
+    fn prepare_shader(&self, shader: ShaderId) -> Option<ShaderPreparation> {
+        // A nested message pump can run this while a draw holds the renderer. The shader is then
+        // compiled by the first frame that draws it.
+        let mut renderer = self.state.renderer.try_borrow_mut().ok()?;
+        renderer.prepare_shader(shader)
+    }
+
     #[cfg(feature = "test-support")]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
         self.state

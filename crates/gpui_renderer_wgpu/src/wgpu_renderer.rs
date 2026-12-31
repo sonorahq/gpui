@@ -1,4 +1,5 @@
 use crate::canvas::{self, Backing, Canvas, CanvasPass};
+use crate::custom_pipelines::CustomPipelines;
 use crate::frame_encoder::FrameEncoder;
 use crate::globals::{FrameGlobals, GammaParams, GlobalParams, Globals, ShaderGlobals, Window};
 #[cfg(not(target_family = "wasm"))]
@@ -13,8 +14,8 @@ use gpui::frame_cache::{
 use gpui::{
     AtlasTextureId, BLUR_LEVELS, BlurPasses, Bounds, DEPTH_PREPASS, DOWN_VARIANCE, DevicePixels,
     GAUSSIAN_REACH, GpuSpecs, LayerEffect, PaintedPath, PathCurve, PathPaint, PathTile,
-    PrimitiveBatch, Pyramid, ScaledPixels, Scene, ShaderId, Size, get_gamma_correction_ratios,
-    quad_depth, quad_depth_scale, size,
+    PrimitiveBatch, Pyramid, ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth,
+    quad_depth_scale, size,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -71,9 +72,6 @@ const SUBPIXEL_STORAGE_BUFFER_SHADERS: &str = concat!(
     include_str!("shaders_subpixel.wgsl"),
     include_str!("shaders_backdrop_mix.wgsl"),
 );
-
-/// How custom shaders read their instances on WebGL2, in place of the storage buffer transport.
-const CUSTOM_SHADER_WEBGL_TRANSPORT: &str = include_str!("custom_shader_webgl.wgsl");
 
 const SUBPIXEL_WEBGL_SHADERS: &str = concat!(
     "enable dual_source_blending;\n",
@@ -170,11 +168,7 @@ struct WgpuPipelines {
     poly_sprites: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
-    /// The colour target custom shader pipelines are created against, the same as quads draw to.
-    custom_target: wgpu::ColorTargetState,
-    /// A pipeline per custom shader, created the first time a frame draws it. A shader that
-    /// failed to compile is kept as `None`, so it is not compiled again every frame.
-    custom: FxHashMap<ShaderId, Option<wgpu::RenderPipeline>>,
+    custom: CustomPipelines,
     premultiplied_alpha: bool,
 }
 
@@ -1990,8 +1984,12 @@ impl WgpuRendererCore {
             subpixel_sprites_layered,
             poly_sprites,
             surfaces,
-            custom_target: color_target,
-            custom: FxHashMap::default(),
+            custom: CustomPipelines::new(
+                device,
+                [&layouts.shader_globals, &layouts.instances],
+                color_target,
+                uses_texture_instance_data,
+            ),
             premultiplied_alpha,
         }
     }
@@ -4604,7 +4602,7 @@ impl WgpuRendererCore {
                 pass,
             ),
             PrimitiveBatch::Shaders { shader, range } => {
-                if let Some(pipeline) = self.custom_pipeline(shader) {
+                if let Some(pipeline) = self.resources.pipelines.custom.get(shader) {
                     // A custom shader reads globals of its own, so the renderer's go back once
                     // it has drawn.
                     pass.shader_globals();
@@ -4728,83 +4726,6 @@ impl WgpuRendererCore {
             instance_range(from..range.end),
             pass,
         );
-    }
-
-    /// The pipeline of a custom shader, compiled the first time a frame draws it. `None` means
-    /// it failed to compile, which is logged once and leaves its instances undrawn.
-    fn custom_pipeline(&mut self, shader: ShaderId) -> Option<wgpu::RenderPipeline> {
-        if let Some(pipeline) = self.resources.pipelines.custom.get(&shader) {
-            return pipeline.clone();
-        }
-        let pipeline = self.create_custom_pipeline(shader);
-        self.resources
-            .pipelines
-            .custom
-            .insert(shader, pipeline.clone());
-        pipeline
-    }
-
-    fn create_custom_pipeline(&self, shader: ShaderId) -> Option<wgpu::RenderPipeline> {
-        let Some(program) = gpui::shader_program(shader) else {
-            log::error!("custom shader {} was never registered", shader.0);
-            return None;
-        };
-        let transport = match self.uses_texture_instance_data {
-            true => CUSTOM_SHADER_WEBGL_TRANSPORT,
-            false => gpui::SHADER_STORAGE_TRANSPORT,
-        };
-        let resources = self.resources();
-        let device = &resources.device;
-
-        // The source was validated when it was registered, by the naga wgpu runs, so this
-        // only catches what the device itself rejects.
-        #[cfg(not(target_family = "wasm"))]
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(&program.label),
-            source: wgpu::ShaderSource::Wgsl(program.compose(transport).into()),
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(&program.label),
-            bind_group_layouts: &[
-                Some(&resources.bind_group_layouts.shader_globals),
-                Some(&resources.bind_group_layouts.instances),
-            ],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(&program.label),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some(gpui::SHADER_VERTEX_ENTRY),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some(gpui::SHADER_FRAGMENT_ENTRY),
-                targets: &[Some(resources.pipelines.custom_target.clone())],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(error) = gpui::block_on(scope.pop()) {
-            log::error!(
-                "custom shader `{}` failed to compile: {error}",
-                program.label
-            );
-            return None;
-        }
-        Some(pipeline)
     }
 
     fn draw_sprites(
@@ -5351,6 +5272,13 @@ impl WgpuRenderer {
         self.state = RendererState::Ready { surface, core };
 
         Ok(())
+    }
+
+    /// The work that compiles a custom shader before a frame needs it, on any thread. `None`
+    /// when it was already asked for or the GPU resources have been released.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn prepare_shader(&mut self, shader: gpui::ShaderId) -> Option<gpui::ShaderPreparation> {
+        self.core_mut()?.resources.pipelines.custom.prepare(shader)
     }
 
     /// Frees offscreen targets that no frame has drawn through for `IDLE_RELEASE`. Every frame

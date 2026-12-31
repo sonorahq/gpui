@@ -1,7 +1,10 @@
 use std::rc::Rc;
 
 use anyhow::Result;
-use gpui::{DevicePixels, GpuSpecs, PlatformAtlas, Scene, Size, WindowBackgroundAppearance};
+use gpui::{
+    DevicePixels, GpuSpecs, PlatformAtlas, Scene, ShaderId, ShaderPreparation, Size,
+    WindowBackgroundAppearance,
+};
 use windows::Win32::Foundation::HWND;
 
 pub(crate) const WINDOWING_REQUIRES_D3D11: &str = "Windows windowing requires the `d3d11` feature";
@@ -142,6 +145,15 @@ impl GraphicsRenderer {
             Self::D3D11(ref mut renderer) => renderer.release_idle_targets(),
             #[cfg(test)]
             Self::Unrendered => {}
+        }
+    }
+
+    pub(crate) fn prepare_shader(&mut self, shader: ShaderId) -> Option<ShaderPreparation> {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.prepare_shader(shader),
+            #[cfg(test)]
+            Self::Unrendered => None,
         }
     }
 

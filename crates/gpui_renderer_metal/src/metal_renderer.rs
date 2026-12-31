@@ -10,9 +10,9 @@ use gpui::frame_cache::{
 use gpui::{
     AtlasTextureId, BLUR_LEVELS, BlurPasses, Bounds, ContentMask, Corners, DEPTH_PREPASS,
     DevicePixels, GAUSSIAN_REACH, PaintSurface, PaintedPath, PrimitiveBatch, Pyramid, ScaledPixels,
-    Scene, ShaderId, Size, point, quad_depth, quad_depth_scale, size,
+    Scene, ShaderId, ShaderPipelines, ShaderPreparation, Size, point, quad_depth, quad_depth_scale,
+    size,
 };
-use gpui_util::collections::FxHashMap;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
@@ -220,10 +220,7 @@ pub struct MetalRenderer {
     /// Blurs every run of backdrops on its own, so tests can compare stacked ones.
     #[cfg(test)]
     unstacked: bool,
-    /// A pipeline per custom shader, built from its MSL translation the first time a frame draws
-    /// it. A shader that failed to build is kept as `None`, so it is not built again every frame.
-    custom_pipeline_states:
-        FxHashMap<ShaderId, Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>>,
+    custom_pipeline_states: ShaderPipelines<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
@@ -593,7 +590,7 @@ impl MetalRenderer {
             masks_all: false,
             #[cfg(test)]
             unstacked: false,
-            custom_pipeline_states: FxHashMap::default(),
+            custom_pipeline_states: ShaderPipelines::default(),
             depth_write_state,
             depth_test_state,
             depth_texture: None,
@@ -2181,15 +2178,18 @@ impl MetalRenderer {
         &mut self,
         shader: ShaderId,
     ) -> Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
-        if let Some(pipeline) = self.custom_pipeline_states.get(&shader) {
-            return pipeline.clone();
-        }
-        let pipeline =
+        self.custom_pipeline_states.get(shader, || {
             build_custom_pipeline_state(&self.device, shader, MTLPixelFormat::BGRA8Unorm)
-                .inspect_err(|error| log::error!("{error:#}"))
-                .ok();
-        self.custom_pipeline_states.insert(shader, pipeline.clone());
-        pipeline
+        })
+    }
+
+    /// The work that builds the pipeline of a custom shader before a frame needs it, on any
+    /// thread. `None` when it was already asked for.
+    pub fn prepare_shader(&mut self, shader: ShaderId) -> Option<ShaderPreparation> {
+        let device = self.device.clone();
+        self.custom_pipeline_states.prepare(shader, move || {
+            build_custom_pipeline_state(&device, shader, MTLPixelFormat::BGRA8Unorm)
+        })
     }
 
     fn draw_custom_shaders(

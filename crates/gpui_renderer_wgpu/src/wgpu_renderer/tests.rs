@@ -170,6 +170,12 @@ fn headless_renderer_draws_custom_shaders_between_quads() -> anyhow::Result<()> 
     };
 
     let mut renderer = WgpuHeadlessRenderer::new()?;
+    // Compiled on another thread, the way a window prepares its shaders.
+    let custom = &mut renderer.core.resources.pipelines.custom;
+    let work = custom.prepare(shader.id()).context("the shader is new")?;
+    std::thread::spawn(work)
+        .join()
+        .map_err(|_| anyhow::anyhow!("preparing the shader panicked"))?;
     let mut scene = Scene::default();
     scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 32.0, gpui::red()));
     scene.insert_primitive(instance(shader.id()));
@@ -1257,7 +1263,7 @@ fn custom_shader_webgl_transport_is_valid_wgsl() {
     let source = format!(
         "{}\n{}\nfn shade(input: ShaderInput) -> vec4<f32> {{ return input.colors[0]; }}",
         gpui::SHADER_PRELUDE,
-        CUSTOM_SHADER_WEBGL_TRANSPORT,
+        include_str!("../custom_shader_webgl.wgsl"),
     );
     assert!(!source.contains("var<storage"));
     validate_wgsl(&source, naga::valid::Capabilities::empty());
