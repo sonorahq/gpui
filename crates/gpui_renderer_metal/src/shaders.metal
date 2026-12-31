@@ -1497,18 +1497,7 @@ struct BackdropFragmentOutput {
   float4 amount [[color(0), index(1)]];
 };
 
-fragment BackdropFragmentOutput backdrop_fragment(
-    BackdropFragmentInput input [[stage_in]],
-    constant Backdrop *backdrops [[buffer(FilterInputIndex_Backdrops)]],
-    constant BlurPlace *place [[buffer(FilterInputIndex_Params)]],
-    texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
-  constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
-                                   address::clamp_to_edge);
-  Backdrop backdrop = backdrops[input.backdrop_id];
-  float2 position = input.position.xy;
-  float2 at = position - float2(place->origin[0], place->origin[1]);
-  float2 extent = float2(source.get_width(), source.get_height());
-  float4 sampled = source.sample(source_sampler, at / extent);
+BackdropFragmentOutput backdrop_mix(Backdrop backdrop, float2 position, float4 sampled) {
   float distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
   float coverage = saturate(0.5 - distance);
   float luma = dot(sampled.rgb, float3(0.2126, 0.7152, 0.0722));
@@ -1518,6 +1507,62 @@ fragment BackdropFragmentOutput backdrop_fragment(
   float amount = saturate(coverage * backdrop.opacity);
 
   return BackdropFragmentOutput{tinted * amount, float4(amount)};
+}
+
+fragment BackdropFragmentOutput backdrop_fragment(
+    BackdropFragmentInput input [[stage_in]],
+    constant Backdrop *backdrops [[buffer(FilterInputIndex_Backdrops)]],
+    constant BlurPlace *place [[buffer(FilterInputIndex_Params)]],
+    texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
+  constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
+                                   address::clamp_to_edge);
+  float2 position = input.position.xy;
+  float2 at = position - float2(place->origin[0], place->origin[1]);
+  float2 extent = float2(source.get_width(), source.get_height());
+  float4 sampled = source.sample(source_sampler, at / extent);
+  return backdrop_mix(backdrops[input.backdrop_id], position, sampled);
+}
+
+// Samples `source` at `at`, in its texels, through a cubic B-spline: four bilinear taps placed so
+// their weights add up to the spline's sixteen. A bilinear tap alone draws a tent between texel
+// centres, whose kinks show a shallow level's texels as a grid of soft squares. The spline runs
+// smoothly through them. `held` is how many of the texture's texels hold the blur, and a tap past
+// them reads the last one. `shaders.wgsl` and `shaders.hlsl` hold the same function.
+float4 sample_bspline(texture2d<float> source, float2 at, float2 held) {
+  constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
+                                   address::clamp_to_edge);
+  float2 size = float2(source.get_width(), source.get_height());
+  float2 shifted = at - 0.5;
+  float2 base = floor(shifted);
+  float2 f = shifted - base;
+  float2 f2 = f * f;
+  float2 f3 = f2 * f;
+  float2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+  float2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+  float2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+  float2 w3 = f3 / 6.0;
+  float2 low = w0 + w1;
+  float2 high = w2 + w3;
+  float2 last = held - 0.5;
+  float2 low_at = clamp(base - 0.5 + w1 / low, float2(0.5), last) / size;
+  float2 high_at = clamp(base + 1.5 + w3 / high, float2(0.5), last) / size;
+  return low.x * low.y * source.sample(source_sampler, low_at) +
+         high.x * low.y * source.sample(source_sampler, float2(high_at.x, low_at.y)) +
+         low.x * high.y * source.sample(source_sampler, float2(low_at.x, high_at.y)) +
+         high.x * high.y * source.sample(source_sampler, high_at);
+}
+
+// `backdrop_fragment` over a level of a blur that never grew back to full size, sampled through
+// the B-spline.
+fragment BackdropFragmentOutput backdrop_soft_fragment(
+    BackdropFragmentInput input [[stage_in]],
+    constant Backdrop *backdrops [[buffer(FilterInputIndex_Backdrops)]],
+    constant BlurPlace *place [[buffer(FilterInputIndex_Params)]],
+    texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
+  float2 position = input.position.xy;
+  float2 at = position / place->shrink - float2(place->origin[0], place->origin[1]);
+  float4 sampled = sample_bspline(source, at, float2(place->size[0], place->size[1]));
+  return backdrop_mix(backdrops[input.backdrop_id], position, sampled);
 }
 
 // How much of a texel wide footprint centred at `at`, in texels, lies within `start..end` on

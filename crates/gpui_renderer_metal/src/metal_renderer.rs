@@ -4,8 +4,8 @@ use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
 use gpui::BgraImage;
 use gpui::frame_cache::{
-    KeptBackdrops, KeptLayers, LayerGroup, LayerStep, LayerWalk, RunTurn, Texels, blurred_area,
-    flat_part,
+    Backend, KeptBackdrops, KeptLayers, LayerGroup, LayerStep, LayerWalk, RunTurn, Shown, Stack,
+    StackedBlur, Texels, blurred_area, flat_part, texel,
 };
 use gpui::{
     AtlasTextureId, BLUR_LEVELS, BlurPasses, Bounds, ContentMask, Corners, DEPTH_PREPASS,
@@ -40,6 +40,7 @@ use objc2_metal::{
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
+use smallvec::{SmallVec, smallvec};
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
@@ -201,6 +202,8 @@ pub struct MetalRenderer {
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     backdrops_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// Draws backdrops from a level of a [`StackedBlur`].
+    soft_backdrops_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     gaussian_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     pyramid_down_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     pyramid_up_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -214,6 +217,9 @@ pub struct MetalRenderer {
     /// Draws every pixel of a composite through the mask, so tests can compare flat ones.
     #[cfg(test)]
     masks_all: bool,
+    /// Blurs every run of backdrops on its own, so tests can compare stacked ones.
+    #[cfg(test)]
+    unstacked: bool,
     /// A pipeline per custom shader, built from its MSL translation the first time a frame draws
     /// it. A shader that failed to build is kept as `None`, so it is not built again every frame.
     custom_pipeline_states:
@@ -454,6 +460,15 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
             FilterBlend::Mix,
         )?;
+        let soft_backdrops_pipeline_state = build_filter_pipeline_state(
+            &device,
+            &library,
+            "soft_backdrops",
+            "backdrop_vertex",
+            "backdrop_soft_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            FilterBlend::Mix,
+        )?;
         let gaussian_pipeline_state = build_filter_pipeline_state(
             &device,
             &library,
@@ -565,6 +580,7 @@ impl MetalRenderer {
             surfaces_pipeline_state,
             native_views_pipeline_state,
             backdrops_pipeline_state,
+            soft_backdrops_pipeline_state,
             gaussian_pipeline_state,
             pyramid_down_pipeline_state,
             pyramid_up_pipeline_state,
@@ -575,6 +591,8 @@ impl MetalRenderer {
             flat_pipeline_state,
             #[cfg(test)]
             masks_all: false,
+            #[cfg(test)]
+            unstacked: false,
             custom_pipeline_states: FxHashMap::default(),
             depth_write_state,
             depth_test_state,
@@ -663,7 +681,8 @@ impl MetalRenderer {
             [region.width, region.height].map(|side| (side as usize).next_multiple_of(BLUR_STEP));
         Ok(Canvas {
             texture: self.filter_texture_holding(target, viewport_size, least)?,
-            origin: [region.left, region.top],
+            region,
+            level: target.level(),
         })
     }
 
@@ -682,7 +701,7 @@ impl MetalRenderer {
                 ..FilterTargets::default()
             };
         }
-        let shrink = target.shrink() as usize;
+        let shrink = 1 << target.level();
         // A level rounds up, so it covers the whole frame and its last texel can hang past it.
         let width = (i32::from(viewport_size.width).max(1) as usize).div_ceil(shrink);
         let height = (i32::from(viewport_size.height).max(1) as usize).div_ceil(shrink);
@@ -1060,7 +1079,12 @@ impl MetalRenderer {
         walk.plan(scene, planned, LAYER_DEPTH, texels);
         self.kept.fit(viewport_size);
         self.kept.layers.plan(scene, &mut walk, atlas, texels);
-        self.kept.backdrops.plan(scene, planned, atlas, texels);
+        let plan = FramePlan {
+            atlas,
+            #[cfg(test)]
+            unstacked: self.unstacked,
+        };
+        self.kept.backdrops.plan(scene, planned, &plan, texels);
         // Backdrops that blur read what the frame has drawn so far, which a drawable cannot be
         // sampled from, so a frame carrying them is drawn offscreen and blitted back at the end,
         // which leaves the overscan behind. Blurs kept from an earlier frame read nothing of this
@@ -1202,29 +1226,46 @@ impl MetalRenderer {
                     ),
                 PrimitiveBatch::Backdrops(range) => {
                     let now = self.frame_time;
-                    let blurred = match self.kept.backdrops.turn(range.start, now) {
+                    let inside = walk.inside(index);
+                    let under = Under {
+                        scene,
+                        walk: &walk,
+                        inside,
+                    };
+                    let open = walk.around(inside).count();
+                    let turn = self.kept.backdrops.turn(range.start, now);
+                    let blurs: SmallVec<[(Canvas, Shown); 4]> = match turn {
                         RunTurn::Skip => continue,
-                        RunTurn::Reuse(kept) => Canvas {
-                            texture: kept.texture,
-                            origin: [kept.region.left, kept.region.top],
-                        },
+                        RunTurn::Reuse(kept) => {
+                            let canvas = Canvas {
+                                texture: kept.texture,
+                                region: kept.region,
+                                level: kept.level,
+                            };
+                            smallvec![(canvas, kept.shown)]
+                        }
                         RunTurn::Blur => {
                             command_encoder.endEncoding();
-                            let inside = walk.inside(index);
-                            let blurred =
-                                self.blur_backdrops(&frame, scene, range.clone(), &walk, inside)?;
-                            command_encoder = self.resume(&frame, walk.around(inside).count())?;
-                            blurred
+                            let blurred = self.blur_backdrops(&frame, &under, range.clone())?;
+                            command_encoder = self.resume(&frame, open)?;
+                            smallvec![(blurred, smallvec![range])]
                         }
-                        RunTurn::BlurStack(_) => anyhow::bail!("this renderer blurs no stacks"),
+                        RunTurn::BlurStack(stack) => {
+                            command_encoder.endEncoding();
+                            let blurs = self.blur_stack(&frame, &under, stack)?;
+                            command_encoder = self.resume(&frame, open)?;
+                            blurs
+                        }
                     };
-                    self.draw_backdrops(
-                        range,
-                        instance_bindings,
-                        &blurred,
-                        viewport_size,
-                        &command_encoder,
-                    );
+                    for (blurred, shown) in blurs {
+                        self.draw_backdrops(
+                            shown,
+                            instance_bindings,
+                            &blurred,
+                            viewport_size,
+                            &command_encoder,
+                        );
+                    }
                 }
                 PrimitiveBatch::Surfaces(range) => {
                     if let Err(error) = self.draw_surfaces(
@@ -1349,24 +1390,49 @@ impl MetalRenderer {
         Ok(encoder)
     }
 
-    /// Blurs what lies under the run of backdrops `range`, drawn inside the group `inside` of the
-    /// walk, and keeps the result when the frame is to record it. A backdrop samples only where it
-    /// is drawn, so only what the run covers is blurred. No other encoder may be open.
+    /// Blurs what lies `under` the run of backdrops `range` and keeps the result when the frame is to
+    /// record it. A backdrop samples only where it is drawn, so only what the run covers is blurred.
+    /// No other encoder may be open.
     fn blur_backdrops(
         &mut self,
         frame: &Frame,
-        scene: &Scene,
+        under: &Under,
         range: Range<usize>,
-        walk: &LayerWalk,
-        inside: Option<usize>,
     ) -> Result<Canvas> {
         let first = range.start;
-        let (clip, sigma) =
-            blurred_area(&scene.backdrops[range]).context("a run that blurs covers something")?;
+        let (clip, sigma) = blurred_area(&under.scene.backdrops[range])
+            .context("a run that blurs covers something")?;
         let reach = clip.dilate(BlurPasses::for_sigma(sigma).source_margin());
-        let source = Canvas::whole(self.backdrop_source(frame, scene, walk, inside, reach)?);
+        let source = Canvas::whole(self.backdrop_source(frame, under, reach)?);
         let whole = whole_frame(frame.size);
         let blurred = self.blur_source(frame, &source, false, sigma, clip, whole)?;
+        self.keep_backdrops(frame, first, &blurred)?;
+        Ok(blurred)
+    }
+
+    /// Blurs what lies `under` a stack of backdrops and keeps the levels the frame is to record.
+    /// Returns the level each run samples with the backdrops of the run that show. No other encoder
+    /// may be open.
+    fn blur_stack(
+        &mut self,
+        frame: &Frame,
+        under: &Under,
+        stack: Stack,
+    ) -> Result<SmallVec<[(Canvas, Shown); 4]>> {
+        let reach = stack.clip.dilate(ScaledPixels(stack.blur.source_margin()));
+        let source = Canvas::whole(self.backdrop_source(frame, under, reach)?);
+        let levels = self.stacked_blur(frame, &source, &stack.blur, stack.clip)?;
+        let mut blurs = SmallVec::new();
+        for (run, blurred) in stack.runs.into_iter().zip(levels) {
+            self.keep_backdrops(frame, run.range.start, &blurred)?;
+            blurs.push((blurred, run.shown));
+        }
+        Ok(blurs)
+    }
+
+    /// Keeps a copy of the blur the run of backdrops from `first` on samples, when the frame is to
+    /// record it.
+    fn keep_backdrops(&mut self, frame: &Frame, first: usize, blurred: &Canvas) -> Result<()> {
         if let Some(mut record) = self.kept.backdrops.record(first) {
             let copy = copy_part(
                 &self.device,
@@ -1377,7 +1443,7 @@ impl MetalRenderer {
             )?;
             self.kept.backdrops.keep(record, copy, self.frame_time);
         }
-        Ok(blurred)
+        Ok(())
     }
 
     /// Writes transparent black over `bounds` of the encoder's target and lifts the scissor
@@ -1619,6 +1685,50 @@ impl MetalRenderer {
         Ok(levels[0].clone())
     }
 
+    /// Halves a backdrop's source level by level for a [`StackedBlur`], blurs the levels its runs
+    /// sample and returns those, from the bottom run up.
+    fn stacked_blur(
+        &mut self,
+        frame: &Frame,
+        source: &Canvas,
+        stacked: &StackedBlur,
+        clip: Bounds<ScaledPixels>,
+    ) -> Result<SmallVec<[Canvas; 4]>> {
+        let reach = whole_frame(frame.size);
+        let params = |level: usize, direction: [f32; 2], radius: f32| {
+            BlurParams::new(direction, radius, reach, level, frame.size)
+        };
+        // As in a pyramid, a pass leaves what lies past its scissor undefined, so each writes the
+        // clip grown by everything the passes after it read.
+        let within =
+            |level: usize, margin: f32| frame.scissor(clip.dilate(ScaledPixels(margin)), level);
+        let commands = frame.command_buffer;
+        let mut from = source.clone();
+        let mut sampled = SmallVec::new();
+        for level in 1..=stacked.deepest() {
+            let region = within(level, stacked.down_margin(level));
+            let target = self.blur_canvas(FilterTarget::Level(level), frame.size, region)?;
+            let halved = params(level - 1, [0., 0.], 0.);
+            self.filter_pass(commands, Pass::Down, &from, &target, halved, region)?;
+            let sigma = stacked.gaussian(level);
+            if sigma > 0. {
+                let done = stacked.done_margin(level);
+                let wide = within(level, done + stacked.spread(level));
+                let spread = self.blur_canvas(FilterTarget::Spread(level), frame.size, wide)?;
+                let across = params(level, [1., 0.], sigma);
+                self.filter_pass(commands, Pass::Gaussian, &target, &spread, across, wide)?;
+                let along = params(level, [0., 1.], sigma);
+                let near = within(level, done);
+                self.filter_pass(commands, Pass::Gaussian, &spread, &target, along, near)?;
+            }
+            if stacked.runs.iter().any(|run| run.level == level) {
+                sampled.push(target.clone());
+            }
+            from = target;
+        }
+        Ok(sampled)
+    }
+
     /// Composites a group of layers from `source`, which stands for the pixels `place` of the frame,
     /// through the encoder of what is around the group, and leaves that encoder open with the
     /// scissor lifted.
@@ -1696,16 +1806,19 @@ impl MetalRenderer {
     }
 
     /// Flattens open layers in source coordinates without changing their eventual composites.
-    /// The flattening starts at the innermost layer around `inside` that dims, a backdrop root,
-    /// instead of at the frame, so nothing under that layer reaches the blur.
+    /// The innermost open layer that dims is a backdrop root. The flattening starts there instead of
+    /// at the frame, so nothing under that layer reaches the blur.
     fn backdrop_source(
         &mut self,
         frame: &Frame,
-        scene: &Scene,
-        walk: &LayerWalk,
-        inside: Option<usize>,
+        under: &Under,
         clip: Bounds<ScaledPixels>,
     ) -> Result<Texture> {
+        let Under {
+            scene,
+            walk,
+            inside,
+        } = *under;
         if inside.is_none() {
             return Ok(frame.main.clone());
         }
@@ -1783,25 +1896,30 @@ impl MetalRenderer {
         Ok(target)
     }
 
+    /// Mixes the `shown` backdrops of a run into the encoder's target with a finished blur, at full
+    /// size or at the level of a [`StackedBlur`].
     fn draw_backdrops(
         &self,
-        backdrops: Range<usize>,
+        shown: Shown,
         instance_bindings: &InstanceBindings,
         blurred: &Canvas,
         viewport_size: Size<DevicePixels>,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
-        if backdrops.is_empty() {
-            return;
-        }
-
+        let region = blurred.region;
         let place = BlurPlace {
-            origin: blurred.origin.map(|at| at as f32),
+            origin: [region.left as f32, region.top as f32],
+            size: [region.width as f32, region.height as f32],
+            shrink: texel(blurred.level),
+            pad: 0.,
         };
-        command_encoder.setRenderPipelineState(&self.backdrops_pipeline_state);
-        // SAFETY: The scene's backdrop range matches the uploaded shader layouts and slots. Metal
-        // retains the buffers and texture, writer.finish publishes their writes, and the viewport
-        // and the blur's place are copied.
+        command_encoder.setRenderPipelineState(match blurred.level {
+            0 => &self.backdrops_pipeline_state,
+            _ => &self.soft_backdrops_pipeline_state,
+        });
+        // SAFETY: The bindings match the uploaded shader layouts and slots. Metal retains the
+        // buffers and texture, writer.finish publishes their writes, and the viewport and the
+        // blur's place are copied.
         unsafe {
             command_encoder.setVertexBuffer_offset_atIndex(
                 Some(&instance_bindings.backdrops.buffer),
@@ -1827,13 +1945,18 @@ impl MetalRenderer {
                 Some(&blurred.texture),
                 FilterInputIndex::Source as usize,
             );
-            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                MTLPrimitiveType::TriangleStrip,
-                0,
-                4,
-                backdrops.len(),
-                backdrops.start,
-            );
+        }
+        for range in shown {
+            // SAFETY: The range lies within the scene's backdrops, all of which were uploaded.
+            unsafe {
+                command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                    range.len(),
+                    range.start,
+                );
+            }
         }
     }
 
@@ -2652,25 +2775,28 @@ struct Scratch {
 #[derive(Clone)]
 struct Canvas {
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
-    /// Where the texture starts, in texels of its level.
-    origin: [u32; 2],
+    /// The texels of its level the texture holds, which starts with the first of them.
+    region: Texels,
+    /// How many times the frame is halved to the level.
+    level: usize,
 }
 
 impl Canvas {
     /// A texture that starts where the frame does.
     fn whole(texture: Retained<ProtocolObject<dyn MTLTexture>>) -> Self {
+        let [width, height] = [texture.width(), texture.height()].map(|side| side as u32);
         Self {
             texture,
-            origin: [0; 2],
+            region: Texels::new(0, 0, width, height),
+            level: 0,
         }
     }
 
     /// Where the texels `region` of the canvas's level lie in its texture.
     fn place(&self, region: Texels) -> Texels {
-        let [left, top] = self.origin;
         Texels {
-            left: region.left - left,
-            top: region.top - top,
+            left: region.left - self.region.left,
+            top: region.top - self.region.top,
             ..region
         }
     }
@@ -2699,6 +2825,35 @@ impl Kept {
             self.clear();
             self.size = size;
         }
+    }
+}
+
+/// Where a run of backdrops stands, which says what lies under it.
+struct Under<'a> {
+    scene: &'a Scene,
+    walk: &'a LayerWalk,
+    /// The group of the walk the run is drawn in.
+    inside: Option<usize>,
+}
+
+/// What the shared plan of kept blurs has to know of the frame being drawn.
+struct FramePlan<'a> {
+    atlas: &'a MetalAtlas,
+    #[cfg(test)]
+    unstacked: bool,
+}
+
+impl Backend for FramePlan<'_> {
+    fn generation(&self, id: AtlasTextureId) -> Option<u64> {
+        self.atlas.generation(id)
+    }
+
+    fn stacks(&self) -> bool {
+        #[cfg(test)]
+        let stacks = !self.unstacked;
+        #[cfg(not(test))]
+        let stacks = true;
+        stacks
     }
 }
 
@@ -2752,11 +2907,11 @@ enum FilterTarget {
 }
 
 impl FilterTarget {
-    /// How many times smaller than the frame the target is on each side.
-    fn shrink(self) -> u32 {
+    /// How many times the frame is halved to the size of the target.
+    fn level(self) -> usize {
         match self {
-            Self::Level(level) | Self::Spread(level) => 1 << level,
-            Self::Frame | Self::Layer(_) | Self::Scratch | Self::Backdrop => 1,
+            Self::Level(level) | Self::Spread(level) => level,
+            Self::Frame | Self::Layer(_) | Self::Scratch | Self::Backdrop => 0,
         }
     }
 }
@@ -2868,11 +3023,9 @@ impl BlurParams {
             Pass::Down => 2.,
             Pass::Up => 0.5,
         };
-        let place = |axis: usize| {
-            let from = source.origin[axis] as f32;
-            (from, target.origin[axis] as f32 * scale - from)
-        };
-        let ((x, across), (y, down)) = (place(0), place(1));
+        let place = |from: u32, onto: u32| (from as f32, onto as f32 * scale - from as f32);
+        let (x, across) = place(source.region.left, target.region.left);
+        let (y, down) = place(source.region.top, target.region.top);
         Self {
             start: [self.start[0] - x, self.start[1] - y],
             end: [self.end[0] - x, self.end[1] - y],
@@ -2882,12 +3035,17 @@ impl BlurParams {
     }
 }
 
-/// Where in the frame the texture a backdrop samples its blur from lies.
+/// Where the texture a backdrop samples its blur from lies, in the texels of its blur level.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct BlurPlace {
-    /// The pixel of the frame the texture starts at.
+    /// The texel the texture starts at.
     pub origin: [f32; 2],
+    /// How many texels from there on hold the blur.
+    pub size: [f32; 2],
+    /// How many pixels of the frame a texel is wide.
+    pub shrink: f32,
+    pub pad: f32,
 }
 
 #[repr(C)]
@@ -3683,6 +3841,10 @@ mod tests {
 #[cfg(test)]
 #[path = "../../gpui/src/backdrop_test_fixture.rs"]
 mod render_fixture;
+
+#[cfg(test)]
+#[path = "../../gpui/src/frame_cache/stacks_test_fixture.rs"]
+mod stack_fixture;
 
 #[cfg(test)]
 #[path = "filter_tests.rs"]

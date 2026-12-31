@@ -1968,7 +1968,8 @@ fn fs_pyramid_up(input: BlurVarying) -> @location(0) vec4<f32> {
 // Samples the texture at `at`, in texels of its level of the frame, through a cubic B-spline:
 // four bilinear taps placed so their weights add up to the spline's sixteen. A bilinear tap alone
 // draws a tent between texel centres, whose kinks show a shallow level's texels as a grid of soft
-// squares. The spline runs smoothly through them.
+// squares. The spline runs smoothly through them. `shaders.hlsl` and `shaders.metal` hold the
+// same function.
 fn sample_bspline(at: vec2<f32>) -> vec4<f32> {
     let shifted = at - 0.5;
     let base = floor(shifted);

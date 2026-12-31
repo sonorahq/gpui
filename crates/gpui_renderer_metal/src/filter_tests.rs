@@ -1,9 +1,10 @@
-//! Tests of the blurs and layers that are kept or drawn in part. All of them need a Metal
+//! Tests of the blurs and layers that are kept, stacked or drawn in part. All of them need a Metal
 //! device.
 
 use super::{
     MetalHeadlessRenderer, MetalRenderer,
     render_fixture::rgba,
+    stack_fixture,
     tests::{video_frame, video_frame_in},
 };
 use anyhow::Result;
@@ -124,6 +125,20 @@ fn kept_blurs_draw_what_a_fresh_blur_would() -> Result<()> {
         assert_eq!(differs, 0, "a kept blur differs at shift {shift}");
     }
     Ok(())
+}
+
+#[test]
+fn stacked_backdrops_look_like_runs_blurred_apart() -> Result<()> {
+    stack_fixture::check(|scene, size, stacked, frames| {
+        let mut headless = MetalHeadlessRenderer::new()?;
+        let renderer = &mut headless.renderer;
+        renderer.unstacked = !stacked;
+        let frames = (0..frames)
+            .map(|_| Ok(rgba(renderer.render_scene_to_image(scene, size)?)))
+            .collect::<Result<_>>()?;
+        let reused = renderer.kept.backdrops.reused();
+        Ok(stack_fixture::Drawn { frames, reused })
+    })
 }
 
 /// The pixels of a layer that skip the mask come out as the mask would draw them, up to its faded
@@ -348,6 +363,7 @@ fn gpu_times() -> Result<()> {
         for index in 0..FRAMES + 10 {
             if index == 1 {
                 renderer.masks_all = plain;
+                renderer.unstacked = plain;
             }
             let shift = match moves {
                 true => index as f32,
