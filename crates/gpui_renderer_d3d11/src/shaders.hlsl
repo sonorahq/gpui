@@ -1624,7 +1624,7 @@ BackdropFragmentOutput backdrop_fragment(BackdropFragmentInput input) {
 // Samples the texture at `at`, in its texels, through a cubic B-spline: four bilinear taps placed
 // so their weights add up to the spline's sixteen. A bilinear tap alone draws a tent between
 // texel centres, whose kinks show a shallow level's texels as a grid of soft squares. The spline
-// runs smoothly through them. `shaders.wgsl` holds the same function.
+// runs smoothly through them. `shaders.wgsl` and `shaders.metal` hold the same function.
 float4 sample_bspline(float2 at) {
     float width;
     float height;
