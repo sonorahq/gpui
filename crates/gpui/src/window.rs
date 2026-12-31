@@ -16,7 +16,8 @@ use crate::{
     FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla,
     InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
     Keystroke, LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
-    MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels,
+    MouseDownEvent, MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, PaintedPath, Path,
+    Pixels,
     PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
     PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams,
     RenderImage, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
@@ -7141,6 +7142,30 @@ impl Window {
                     self.touch_gestures.resolve_long_press(claimed);
                     if !claimed {
                         self.long_press_capture = None;
+                        // No element claimed the press, so it lands as the context-menu
+                        // press a held finger means everywhere else, at the touch point.
+                        let position = long_press.position;
+                        cx.propagate();
+                        self.dispatch_mouse_event(
+                            &MouseDownEvent {
+                                button: MouseButton::Right,
+                                position,
+                                modifiers: self.modifiers,
+                                click_count: 1,
+                                first_mouse: false,
+                            },
+                            cx,
+                        );
+                        cx.propagate();
+                        self.dispatch_mouse_event(
+                            &MouseUpEvent {
+                                button: MouseButton::Right,
+                                position,
+                                modifiers: self.modifiers,
+                                click_count: 1,
+                            },
+                            cx,
+                        );
                     }
                 }
                 if ended {
