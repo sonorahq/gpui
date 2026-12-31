@@ -11,8 +11,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::frame_cache::{
-    KeptBackdrops, KeptLayers, LayerGroup, LayerStep, LayerWalk, RunTurn, Texels, blurred_area,
-    flat_part,
+    Backend, KeptBackdrops, KeptLayers, LayerGroup, LayerStep, LayerWalk, RunTurn, StackedBlur,
+    Texels, blurred_area, flat_part, texel,
 };
 use gpui::*;
 use gpui_util::ResultExt;
@@ -141,6 +141,27 @@ struct DirectXResources {
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
+}
+
+/// What the shared plan of kept blurs has to know of the frame being drawn.
+struct FramePlan<'a> {
+    atlas: &'a DirectXAtlas,
+    #[cfg(test)]
+    unstacked: bool,
+}
+
+impl Backend for FramePlan<'_> {
+    fn generation(&self, id: AtlasTextureId) -> Option<u64> {
+        self.atlas.generation(id)
+    }
+
+    fn stacks(&self) -> bool {
+        #[cfg(test)]
+        let stacks = !self.unstacked;
+        #[cfg(not(test))]
+        let stacks = true;
+        stacks
+    }
 }
 
 /// A texture the renderer can both draw into and sample from.
@@ -343,6 +364,8 @@ enum Pass {
 
 struct DirectXRenderPipelines {
     backdrop_pipeline: PipelineState<Backdrop>,
+    /// Draws the instances of `backdrop_pipeline` over a level of a [`StackedBlur`].
+    soft_backdrops: Shading,
     gaussian_pipeline: PipelineState<FilterParams>,
     pyramid_down_pipeline: PipelineState<FilterParams>,
     pyramid_up_pipeline: PipelineState<FilterParams>,
@@ -354,6 +377,9 @@ struct DirectXRenderPipelines {
     /// Draws every pixel of a composite through the mask, so tests can compare flat ones.
     #[cfg(test)]
     masked: bool,
+    /// Blurs every run of backdrops on its own, so tests can compare stacked ones.
+    #[cfg(test)]
+    unstacked: bool,
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
     opaque_quad_pipeline: OpaqueQuadPipeline,
@@ -612,6 +638,10 @@ impl D3D11Renderer {
                 .VSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params_buffer)));
             device_context
                 .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
+            // The fragment stages of filters and soft backdrops read the batch's constants too.
+            // Custom shaders bind theirs to other slots, so these stay for the whole frame.
+            device_context
+                .PSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params_buffer)));
         }
         // The rasterizer clips to the scissor rect, which starts every frame empty.
         self.reset_scissor();
@@ -773,6 +803,7 @@ impl D3D11Renderer {
             false => (group.clip.covered_pixels(), group.fade),
         };
         let (device, device_context, sampler, batch_params) = self.pipeline_handles()?;
+        let sampler = Some(sampler);
         let params = [FilterParams {
             source_bounds,
             fade_bounds,
@@ -810,11 +841,9 @@ impl D3D11Renderer {
             pipeline.draw_range_with_texture(
                 &device_context,
                 shading,
-                slice::from_ref(&result),
+                Source::new(&result, &sampler),
                 &batch_params,
-                slice::from_ref(&Some(sampler.clone())),
-                0,
-                1,
+                0..1,
             )?;
         }
         self.reset_scissor();
@@ -1004,7 +1033,7 @@ impl D3D11Renderer {
         // A pass reads a level of its own, so each gets its own parameters, which carry how
         // much of that level it may read.
         let params = |level: usize, direction: [f32; 2], radius: f32| {
-            let (start, end) = Self::blur_texels(start, end, (1u32 << level) as f32);
+            let (start, end) = Self::blur_texels(start, end, texel(level));
             FilterParams {
                 direction,
                 radius,
@@ -1064,6 +1093,51 @@ impl D3D11Renderer {
         Ok(from)
     }
 
+    /// Halves a backdrop's source level by level for a [`StackedBlur`] and blurs the levels its
+    /// runs sample, which stay in the level targets.
+    fn stacked_blur(
+        &mut self,
+        source: Option<ID3D11ShaderResourceView>,
+        stacked: &StackedBlur,
+        clip: Bounds<ScaledPixels>,
+    ) -> Result<()> {
+        let (start, end) = self.blur_span(None)?;
+        let params = |level: usize, direction: [f32; 2], radius: f32| {
+            let (start, end) = Self::blur_texels(start, end, texel(level));
+            Some(FilterParams {
+                direction,
+                radius,
+                start,
+                end,
+                ..Default::default()
+            })
+        };
+        // As in a pyramid, the targets are never cleared, so each pass writes the clip grown by
+        // everything the passes after it read.
+        let region = |renderer: &Self, level: usize, margin: f32| {
+            renderer.scissor(clip.dilate(ScaledPixels(margin)), level)
+        };
+        let mut from = source;
+        for level in 1..=stacked.deepest() {
+            let within = region(self, level, stacked.down_margin(level));
+            let halved = params(level - 1, [0., 0.], 0.);
+            let target = FilterTarget::Level(level);
+            from = self.filter_pass(Pass::PyramidDown, from, target, halved, within)?;
+            let sigma = stacked.gaussian(level);
+            if sigma > 0. {
+                let done = stacked.done_margin(level);
+                let across = params(level, [1., 0.], sigma);
+                let along = params(level, [0., 1.], sigma);
+                let within = region(self, level, done + stacked.spread(level));
+                let spread = FilterTarget::Spread(level);
+                from = self.filter_pass(Pass::Gaussian, from, spread, across, within)?;
+                let within = region(self, level, done);
+                from = self.filter_pass(Pass::Gaussian, from, target, along, within)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Draws one full-screen pass of a filter into a blur target, returning what it wrote. The
     /// target is not cleared first, since the pass writes every texel it covers.
     fn filter_pass(
@@ -1085,6 +1159,7 @@ impl D3D11Renderer {
             MaxDepth: 1.,
         };
         let (device, device_context, sampler, batch_params) = self.pipeline_handles()?;
+        let sampler = Some(sampler);
 
         unsafe {
             device_context.OMSetRenderTargets(Some(slice::from_ref(&target.view)), None);
@@ -1101,11 +1176,9 @@ impl D3D11Renderer {
         pipeline.draw_range_with_texture(
             &device_context,
             None,
-            slice::from_ref(&source),
+            Source::new(&source, &sampler),
             &batch_params,
-            slice::from_ref(&Some(sampler)),
-            0,
-            1,
+            0..1,
         )?;
 
         Ok(target.source)
@@ -1134,6 +1207,7 @@ impl D3D11Renderer {
             sources.push(self.filter_target(FilterTarget::Layer(level))?.source);
         }
         let (device, context, sampler, batch_params) = self.pipeline_handles()?;
+        let sampler = Some(sampler);
         let viewport = self
             .resources
             .as_ref()
@@ -1162,11 +1236,9 @@ impl D3D11Renderer {
             self.pipelines.composite_pipeline.draw_range_with_texture(
                 &context,
                 None,
-                slice::from_ref(&source),
+                Source::new(&source, &sampler),
                 &batch_params,
-                slice::from_ref(&Some(sampler.clone())),
-                0,
-                1,
+                0..1,
             )?;
         }
         Ok(target.source)
@@ -1185,33 +1257,64 @@ impl D3D11Renderer {
     ) -> Result<()> {
         let now = self.frame_time;
         let resources = self.resources.as_mut().context("resources missing")?;
-        let blurred = match resources.backdrops.turn(range.start, now) {
-            RunTurn::Skip => return Ok(()),
+        let turn = resources.backdrops.turn(range.start, now);
+        let open = inside.map_or(0, |group| walk.groups()[group].depth + 1);
+        let root = walk.dimmed_depth(inside);
+        match turn {
+            RunTurn::Skip => Ok(()),
             RunTurn::Reuse(kept) => {
-                let target = self.filter_target(FilterTarget::Level(0))?;
+                let target = self.filter_target(FilterTarget::Level(kept.level))?;
                 self.copy_in(&kept.texture, kept.region, &target.texture)?;
-                target.source
+                self.draw_blurred(target.source, kept.level, kept.shown)
             }
             RunTurn::Blur => {
-                let open = inside.map_or(0, |group| walk.groups()[group].depth + 1);
-                let root = walk.dimmed_depth(inside);
                 let blurred = self.blur_backdrops(scene, range.clone(), open, root)?;
                 self.resume_target(open, mirrored)?;
-                blurred
+                self.draw_blurred(blurred, 0, [range])
             }
-            RunTurn::BlurStack(_) => anyhow::bail!("this renderer blurs no stacks"),
-        };
+            RunTurn::BlurStack(stack) => {
+                let reach = stack.clip.dilate(ScaledPixels(stack.blur.source_margin()));
+                let source = self.backdrop_source(open, root, reach)?;
+                self.stacked_blur(source, &stack.blur, stack.clip)?;
+                let runs = || stack.runs.iter().zip(&stack.blur.runs);
+                for (run, sampled) in runs() {
+                    self.keep_backdrops(run.range.start, sampled.level)?;
+                }
+                self.resume_target(open, mirrored)?;
+                for (run, sampled) in runs() {
+                    let blurred = self.filter_target(FilterTarget::Level(sampled.level))?;
+                    self.draw_blurred(blurred.source, sampled.level, run.shown.iter().cloned())?;
+                }
+                Ok(())
+            }
+        }
+    }
 
+    /// Mixes `ranges` of the scene's backdrops into the target in hand with a finished blur: the
+    /// one at full size for level zero, or a level of a [`StackedBlur`].
+    fn draw_blurred(
+        &self,
+        blurred: Option<ID3D11ShaderResourceView>,
+        level: usize,
+        ranges: impl IntoIterator<Item = Range<usize>>,
+    ) -> Result<()> {
         let (_, device_context, sampler, batch_params) = self.pipeline_handles()?;
-        self.pipelines.backdrop_pipeline.draw_range_with_texture(
-            &device_context,
-            None,
-            slice::from_ref(&blurred),
-            &batch_params,
-            slice::from_ref(&Some(sampler)),
-            range.start as u32,
-            range.len() as u32,
-        )
+        let sampler = Some(sampler);
+        let source = Source {
+            shrink: texel(level),
+            ..Source::new(&blurred, &sampler)
+        };
+        let shading = (level > 0).then_some(&self.pipelines.soft_backdrops);
+        for range in ranges {
+            self.pipelines.backdrop_pipeline.draw_range_with_texture(
+                &device_context,
+                shading,
+                source,
+                &batch_params,
+                range,
+            )?;
+        }
+        Ok(())
     }
 
     /// Blurs what lies under the run of backdrops `range`, drawn inside `open` layers, and keeps
@@ -1230,15 +1333,23 @@ impl D3D11Renderer {
         let reach = clip.dilate(BlurPasses::for_sigma(sigma).source_margin());
         let source = self.backdrop_source(open, root, reach)?;
         let blurred = self.blur_source(source, None, sigma, clip, None)?;
-        let resources = self.resources.as_mut().context("resources missing")?;
-        if let Some(mut record) = resources.backdrops.record(first) {
-            let from = resources.filters.get(FilterTarget::Level(0))?;
-            let from = from.texture.clone();
-            let copy = self.copy_out(&from, record.region, record.spare.take())?;
-            let resources = self.resources.as_mut().context("resources missing")?;
-            resources.backdrops.keep(record, copy, self.frame_time);
-        }
+        self.keep_backdrops(first, 0)?;
         Ok(blurred)
+    }
+
+    /// Keeps a copy of the blur the run of backdrops from `first` on samples, which stands in the
+    /// target of `level`, when the frame is to record it.
+    fn keep_backdrops(&mut self, first: usize, level: usize) -> Result<()> {
+        let resources = self.resources.as_mut().context("resources missing")?;
+        let Some(mut record) = resources.backdrops.record(first) else {
+            return Ok(());
+        };
+        let from = resources.filters.get(FilterTarget::Level(level))?;
+        let from = from.texture.clone();
+        let copy = self.copy_out(&from, record.region, record.spare.take())?;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        resources.backdrops.keep(record, copy, self.frame_time);
+        Ok(())
     }
 
     /// Points the pipeline back at what the frame is drawn into, offscreen or not.
@@ -1271,6 +1382,7 @@ impl D3D11Renderer {
         self.restore_frame(false)?;
 
         let (device, device_context, sampler, batch_params) = self.pipeline_handles()?;
+        let sampler = Some(sampler);
 
         self.pipelines.blit_pipeline.update_buffer(
             &device,
@@ -1280,11 +1392,9 @@ impl D3D11Renderer {
         self.pipelines.blit_pipeline.draw_range_with_texture(
             &device_context,
             None,
-            slice::from_ref(&source),
+            Source::new(&source, &sampler),
             &batch_params,
-            slice::from_ref(&Some(sampler)),
-            0,
-            1,
+            0..1,
         )
     }
 
@@ -1473,7 +1583,12 @@ impl D3D11Renderer {
         let atlas = self.atlas.as_ref();
         let resources = self.resources.as_mut().context("resources missing")?;
         resources.layers.plan(scene, &mut walk, atlas, frame_size);
-        resources.backdrops.plan(scene, &batches, atlas, frame_size);
+        let plan = FramePlan {
+            atlas,
+            #[cfg(test)]
+            unstacked: self.pipelines.unstacked,
+        };
+        resources.backdrops.plan(scene, &batches, &plan, frame_size);
 
         // Backdrops read what the frame has drawn so far, which the swap chain cannot be sampled
         // from, so a frame carrying them is drawn offscreen and blitted back at the end.
@@ -1909,8 +2024,7 @@ impl D3D11Renderer {
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            start as u32,
-            len as u32,
+            start..start + len,
         )
     }
 
@@ -1925,8 +2039,7 @@ impl D3D11Renderer {
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            start as u32,
-            len as u32,
+            start..start + len,
         )
     }
 
@@ -1976,8 +2089,7 @@ impl D3D11Renderer {
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            tile_range.start as u32,
-            tile_range.len() as u32,
+            tile_range,
         )
     }
 
@@ -1992,8 +2104,7 @@ impl D3D11Renderer {
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            start as u32,
-            len as u32,
+            start..start + len,
         )
     }
 
@@ -2013,14 +2124,12 @@ impl D3D11Renderer {
         self.pipelines.mono_sprites.draw_range_with_texture(
             &devices.device_context,
             None,
-            &texture_view,
+            Source::new(&texture_view[0], &self.globals.sampler),
             self.globals
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
+            start..start + len,
         )
     }
 
@@ -2051,11 +2160,9 @@ impl D3D11Renderer {
         self.pipelines.subpixel_sprites.draw_range_with_texture(
             &devices.device_context,
             shading,
-            &texture_view,
+            Source::new(&texture_view[0], &self.globals.sampler),
             batch_params,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
+            start..start + len,
         )
     }
 
@@ -2075,14 +2182,12 @@ impl D3D11Renderer {
         self.pipelines.poly_sprites.draw_range_with_texture(
             &devices.device_context,
             None,
-            &texture_view,
+            Source::new(&texture_view[0], &self.globals.sampler),
             self.globals
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
+            start..start + len,
         )
     }
 
@@ -2225,6 +2330,11 @@ impl DirectXRenderPipelines {
             16,
             create_blend_state_backdrop(device)?,
         )?;
+        let soft_backdrops = Shading::new(
+            device,
+            ShaderModule::BackdropSoft,
+            create_blend_state_backdrop(device)?,
+        )?;
         let gaussian_pipeline = PipelineState::new(
             device,
             "gaussian_pipeline",
@@ -2334,6 +2444,7 @@ impl DirectXRenderPipelines {
 
         Ok(Self {
             backdrop_pipeline,
+            soft_backdrops,
             gaussian_pipeline,
             pyramid_down_pipeline,
             pyramid_up_pipeline,
@@ -2343,6 +2454,8 @@ impl DirectXRenderPipelines {
             flat_layers,
             #[cfg(test)]
             masked: false,
+            #[cfg(test)]
+            unstacked: false,
             shadow_pipeline,
             quad_pipeline,
             opaque_quad_pipeline,
@@ -2416,7 +2529,9 @@ struct GlobalParams {
 #[repr(C, align(16))]
 struct BatchParams {
     start_index: u32,
-    _padding: [u32; 3],
+    /// How many frame pixels a texel of the texture is wide.
+    shrink: f32,
+    _padding: [u32; 2],
 }
 
 struct StructuredBuffer<T> {
@@ -2502,6 +2617,29 @@ impl<T> StructuredBuffer<T> {
     }
 }
 
+/// What a draw samples.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    texture: &'a Option<ID3D11ShaderResourceView>,
+    sampler: &'a Option<ID3D11SamplerState>,
+    /// How many frame pixels a texel of the texture is wide, which only the shader of a blur level
+    /// asks for.
+    shrink: f32,
+}
+
+impl<'a> Source<'a> {
+    fn new(
+        texture: &'a Option<ID3D11ShaderResourceView>,
+        sampler: &'a Option<ID3D11SamplerState>,
+    ) -> Self {
+        Self {
+            texture,
+            sampler,
+            shrink: 1.,
+        }
+    }
+}
+
 struct PipelineState<T> {
     vertex: ID3D11VertexShader,
     fragment: ID3D11PixelShader,
@@ -2541,49 +2679,67 @@ impl<T> PipelineState<T> {
         self.instances.write(device, device_context, data)
     }
 
+    /// Draws `instances` of this pipeline's buffer.
     fn draw_range(
         &self,
         device_context: &ID3D11DeviceContext,
         batch_params_buffer: &ID3D11Buffer,
-        first_instance: u32,
-        instance_count: u32,
+        instances: Range<usize>,
     ) -> Result<()> {
-        self.ensure_range(first_instance, instance_count)?;
-        update_batch_start(device_context, batch_params_buffer, first_instance)?;
-        set_pipeline_state(
-            device_context,
-            slice::from_ref(&self.instances.view),
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-            &self.vertex,
-            &self.fragment,
-            &self.blend_state,
-            &self.depth_stencil_state,
-        );
+        self.bind(device_context, None, batch_params_buffer, &instances, 1.)?;
         unsafe {
-            device_context.DrawInstanced(4, instance_count, 0, 0);
+            device_context.DrawInstanced(4, instances.len() as u32, 0, 0);
         }
         Ok(())
     }
 
-    /// Draws a range of this pipeline's instances. `shading` replaces the fragment stage and
-    /// the blend for this draw alone, which is how one batch of instances is drawn two ways
-    /// without a second copy of it on the GPU.
+    /// Draws `instances` of this pipeline's buffer with what they sample. `shading` replaces the
+    /// fragment stage and the blend for this draw alone, which is how one batch of instances is
+    /// drawn two ways without a second copy of it on the GPU.
     fn draw_range_with_texture(
         &self,
         device_context: &ID3D11DeviceContext,
         shading: Option<&Shading>,
-        texture: &[Option<ID3D11ShaderResourceView>],
+        source: Source<'_>,
         batch_params_buffer: &ID3D11Buffer,
-        sampler: &[Option<ID3D11SamplerState>],
-        first_instance: u32,
-        instance_count: u32,
+        instances: Range<usize>,
     ) -> Result<()> {
-        self.ensure_range(first_instance, instance_count)?;
+        self.bind(
+            device_context,
+            shading,
+            batch_params_buffer,
+            &instances,
+            source.shrink,
+        )?;
+        let texture = slice::from_ref(source.texture);
+        unsafe {
+            device_context.PSSetSamplers(0, Some(slice::from_ref(source.sampler)));
+            device_context.VSSetShaderResources(0, Some(texture));
+            device_context.PSSetShaderResources(0, Some(texture));
+            device_context.DrawInstanced(4, instances.len() as u32, 0, 0);
+            let unbound = [None];
+            device_context.VSSetShaderResources(0, Some(&unbound));
+            device_context.PSSetShaderResources(0, Some(&unbound));
+        }
+        Ok(())
+    }
+
+    /// Points the context at this pipeline and at `instances` of its buffer.
+    fn bind(
+        &self,
+        device_context: &ID3D11DeviceContext,
+        shading: Option<&Shading>,
+        batch_params_buffer: &ID3D11Buffer,
+        instances: &Range<usize>,
+        shrink: f32,
+    ) -> Result<()> {
+        self.ensure_range(instances)?;
         let (fragment, blend_state) = match shading {
             Some(shading) => (&shading.fragment, &shading.blend_state),
             None => (&self.fragment, &self.blend_state),
         };
-        update_batch_start(device_context, batch_params_buffer, first_instance)?;
+        let start = instances.start as u32;
+        update_batch_params(device_context, batch_params_buffer, start, shrink)?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&self.instances.view),
@@ -2593,21 +2749,12 @@ impl<T> PipelineState<T> {
             blend_state,
             &self.depth_stencil_state,
         );
-        unsafe {
-            device_context.PSSetSamplers(0, Some(sampler));
-            device_context.VSSetShaderResources(0, Some(texture));
-            device_context.PSSetShaderResources(0, Some(texture));
-            device_context.DrawInstanced(4, instance_count, 0, 0);
-            let unbound = [None];
-            device_context.VSSetShaderResources(0, Some(&unbound));
-            device_context.PSSetShaderResources(0, Some(&unbound));
-        }
         Ok(())
     }
 
-    fn ensure_range(&self, first_instance: u32, instance_count: u32) -> Result<()> {
+    fn ensure_range(&self, instances: &Range<usize>) -> Result<()> {
         anyhow::ensure!(
-            first_instance as usize + instance_count as usize <= self.instances.capacity,
+            instances.end <= self.instances.capacity,
             "DirectX instance range exceeds the {} buffer",
             self.instances.label
         );
@@ -2814,10 +2961,10 @@ impl OpaqueQuadPipeline {
         if quad_count == 0 {
             return Ok(());
         }
-        quad_pipeline.ensure_range(0, quad_count)?;
+        quad_pipeline.ensure_range(&(0..quad_count as usize))?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
-        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
+        update_batch_params(device_context, batch_params_buffer, quad_count - 1, 1.)?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&quad_pipeline.instances.view),
@@ -3470,17 +3617,20 @@ fn update_buffer<T>(
 }
 
 #[inline]
-fn update_batch_start(
+/// Hands a draw its first instance and how many frame pixels a texel of what it samples is wide.
+fn update_batch_params(
     device_context: &ID3D11DeviceContext,
     buffer: &ID3D11Buffer,
     first_instance: u32,
+    shrink: f32,
 ) -> Result<()> {
     update_buffer(
         device_context,
         buffer,
         &[BatchParams {
             start_index: first_instance,
-            _padding: [0; 3],
+            shrink,
+            _padding: [0; 2],
         }],
     )
 }
@@ -3523,6 +3673,8 @@ pub(crate) mod shader_resources {
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
     pub(crate) enum ShaderModule {
         Backdrop,
+        /// Fragment only. `vertex_source` sends it to `Backdrop` for a vertex stage.
+        BackdropSoft,
         Gaussian,
         PyramidDown,
         /// Fragment only. `vertex_source` sends it to `PyramidDown` for a vertex stage.
@@ -3554,6 +3706,7 @@ pub(crate) mod shader_resources {
         /// another's, so asking it for a vertex shader answers with that one.
         fn vertex_source(self) -> ShaderModule {
             match self {
+                ShaderModule::BackdropSoft => ShaderModule::Backdrop,
                 ShaderModule::Layer => ShaderModule::Mask,
                 ShaderModule::PyramidUp => ShaderModule::PyramidDown,
                 ShaderModule::SubpixelSpriteLayered => ShaderModule::SubpixelSprite,
@@ -3576,6 +3729,9 @@ pub(crate) mod shader_resources {
         let bytes: &'static [u8] = match (module, stage) {
             (ShaderModule::Backdrop, ShaderStage::Vertex) => compiled_shader!("backdrop_vs"),
             (ShaderModule::Backdrop, ShaderStage::Fragment) => compiled_shader!("backdrop_ps"),
+            (ShaderModule::BackdropSoft, ShaderStage::Fragment) => {
+                compiled_shader!("backdrop_soft_ps")
+            }
             (ShaderModule::Gaussian, ShaderStage::Vertex) => compiled_shader!("gaussian_vs"),
             (ShaderModule::Gaussian, ShaderStage::Fragment) => compiled_shader!("gaussian_ps"),
             (ShaderModule::PyramidDown, ShaderStage::Vertex) => compiled_shader!("pyramid_down_vs"),
@@ -3620,7 +3776,10 @@ pub(crate) mod shader_resources {
                 compiled_shader!("polychrome_sprite_ps")
             }
             (
-                ShaderModule::Layer | ShaderModule::PyramidUp | ShaderModule::SubpixelSpriteLayered,
+                ShaderModule::BackdropSoft
+                | ShaderModule::Layer
+                | ShaderModule::PyramidUp
+                | ShaderModule::SubpixelSpriteLayered,
                 ShaderStage::Vertex,
             ) => unreachable!("vertex_source sends a fragment-only module to its vertex stage"),
         };
@@ -3665,6 +3824,10 @@ fn level_size(frame: (u32, u32), level: usize) -> (u32, u32) {
 #[cfg(test)]
 #[path = "../../gpui/src/backdrop_test_fixture.rs"]
 mod render_fixture;
+
+#[cfg(test)]
+#[path = "../../gpui/src/frame_cache/stacks_test_fixture.rs"]
+mod stack_fixture;
 
 #[cfg(test)]
 fn with_test_renderer<T>(f: impl FnOnce(&mut D3D11Renderer) -> Result<T>) -> Result<T> {
@@ -3996,6 +4159,26 @@ mod backdrop_mix {
             assert!(*image == fresh[0], "a kept blur differs at shift {shift}");
         }
         Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn stacked_backdrops_look_like_runs_blurred_apart() -> Result<()> {
+        super::stack_fixture::check(|scene, frame, stacked, frames| {
+            with_test_renderer(|renderer| {
+                renderer.resize(frame);
+                renderer.pipelines.unstacked = !stacked;
+                let opaque = WindowBackgroundAppearance::Opaque;
+                let frames = (0..frames)
+                    .map(|_| {
+                        let image = renderer.render_to_image(scene, opaque)?;
+                        Ok(super::render_fixture::rgba(image))
+                    })
+                    .collect::<Result<_>>()?;
+                let resources = renderer.resources.as_ref().context("resources missing")?;
+                let reused = resources.backdrops.reused();
+                Ok(super::stack_fixture::Drawn { frames, reused })
+            })
+        })
     }
 
     /// The pixels of a layer that skip the mask come out as the mask would draw them, up to its
