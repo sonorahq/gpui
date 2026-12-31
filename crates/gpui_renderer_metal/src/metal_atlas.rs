@@ -430,7 +430,7 @@ impl MetalAtlasTexture {
                 origin: point_from_etagere(allocation.rectangle.min),
                 size,
             },
-            padding: 0,
+            stamp: 0,
         };
         self.live_atlas_keys += 1;
         self.allocated_tiles += 1;

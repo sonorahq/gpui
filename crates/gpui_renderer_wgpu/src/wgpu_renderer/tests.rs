@@ -1591,3 +1591,89 @@ fn collapsed_inset_shadow_hole_fills_element() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// A kept layer or blur that shows an image is drawn again once the image is gone and another
+/// one took its place in the atlas.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_image_in_the_place_of_a_removed_one_is_drawn_anew() -> anyhow::Result<()> {
+    use gpui::{AtlasKey, AtlasTile, ImageId, RenderImageParams};
+    use std::borrow::Cow;
+
+    const SIDE: i32 = 32;
+    let size = device_size(96, 96);
+    let area = |start: f32, side: f32| Bounds {
+        origin: point(ScaledPixels(start), ScaledPixels(start)),
+        size: gpui::size(ScaledPixels(side), ScaledPixels(side)),
+    };
+    let key = |id: usize| {
+        AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(id),
+            frame_index: 0,
+        })
+    };
+    for layered in [false, true] {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let atlas = renderer.sprite_atlas();
+        let insert = |id: usize, texel: [u8; 4]| -> anyhow::Result<AtlasTile> {
+            let bytes = texel.repeat((SIDE * SIDE) as usize);
+            atlas
+                .get_or_insert_with(key(id), &mut || {
+                    Ok(Some((device_size(SIDE, SIDE), Cow::Owned(bytes.clone()))))
+                })?
+                .context("the image gets a tile")
+        };
+        let scene = |tile: AtlasTile| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 96.0, 96.0, gpui::white()));
+            let image = PolychromeSprite {
+                order: 0,
+                corner_smoothing: 0.,
+                tile,
+                grayscale: false.into(),
+                opacity: 1.,
+                bounds: area(16., 64.),
+                content_mask: ContentMask {
+                    bounds: area(16., 64.),
+                },
+                corner_radii: Corners::default(),
+            };
+            if layered {
+                let filter = gpui::Filter {
+                    blur: 2.,
+                    ..Default::default()
+                };
+                let layer = area(8., 80.);
+                scene.push_filter(layer, layer.center(), area(0., 96.), filter);
+                scene.insert_primitive(image);
+                scene.pop_filter();
+            } else {
+                scene.insert_primitive(image);
+                scene.insert_primitive(gpui::Backdrop {
+                    blur: 2.,
+                    opacity: 1.,
+                    bounds: area(16., 64.),
+                    content_mask: ContentMask {
+                        bounds: area(0., 96.),
+                    },
+                    saturation: 1.,
+                    ..Default::default()
+                });
+            }
+            scene.finish();
+            scene
+        };
+        // Another image keeps the texture alive once the first one is gone.
+        insert(1, [0, 0, 0, 255])?;
+        let red = scene(insert(2, [0, 0, 255, 255])?);
+        for _ in 0..3 {
+            let image = rgba(renderer.render_scene_to_image(&red, size)?);
+            assert_pixel(&image, 48, 48, RED);
+        }
+        atlas.remove(&key(2));
+        let blue = scene(insert(3, [255, 0, 0, 255])?);
+        let image = rgba(renderer.render_scene_to_image(&blue, size)?);
+        assert_pixel(&image, 48, 48, BLUE);
+    }
+    Ok(())
+}

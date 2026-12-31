@@ -87,7 +87,7 @@ struct AtlasBounds {
 struct AtlasTile {
     AtlasTextureId texture_id;
     uint tile_id;
-    uint padding;
+    uint stamp;
     AtlasBounds bounds;
 };
 

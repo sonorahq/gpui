@@ -1458,7 +1458,7 @@ mod tests {
                     kind: crate::AtlasTextureKind::Polychrome,
                 },
                 tile_id: crate::TileId(texture_index + 1),
-                padding: 0,
+                stamp: 0,
                 bounds: Bounds {
                     origin: Point::default(),
                     size: size(DevicePixels(8), DevicePixels(8)),

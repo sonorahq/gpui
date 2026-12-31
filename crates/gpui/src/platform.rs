@@ -2250,6 +2250,8 @@ impl AtlasInvalidationFlag {
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasEntry>,
     glyphs_invalidated: AtlasInvalidationFlag,
+    /// The stamp of the tile inserted last.
+    last_stamp: u32,
     pub backend: Backend,
 }
 
@@ -2258,6 +2260,7 @@ impl<Backend> AtlasState<Backend> {
         Self {
             tiles_by_key: FxHashMap::default(),
             glyphs_invalidated: AtlasInvalidationFlag::default(),
+            last_stamp: 0,
             backend,
         }
     }
@@ -2320,9 +2323,11 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                     return Ok(None);
                 };
                 let is_image = matches!(entry.key(), AtlasKey::Image(_));
-                let tile =
+                let mut tile =
                     self.backend
                         .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
+                self.last_stamp = self.last_stamp.wrapping_add(1);
+                tile.stamp = self.last_stamp;
                 Ok(Some(*entry.insert(AtlasEntry { tile, svg_size })))
             }
         }
@@ -2411,7 +2416,7 @@ impl AtlasBackend for HeadlessAtlasBackend {
         Ok(AtlasTile {
             texture_id,
             tile_id: TileId(tile_id),
-            padding: 0,
+            stamp: 0,
             bounds: Bounds {
                 origin: Point::default(),
                 size,
@@ -3933,7 +3938,7 @@ mod atlas_tests {
             Ok(AtlasTile {
                 texture_id: AtlasTextureId { index: 0, kind },
                 tile_id: TileId(self.insert_calls),
-                padding: 0,
+                stamp: 0,
                 bounds: Bounds {
                     origin: Point::default(),
                     size,
