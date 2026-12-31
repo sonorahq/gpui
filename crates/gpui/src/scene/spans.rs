@@ -82,12 +82,13 @@ impl PaintSpan {
                 PaintOperation::Primitive(primitive) => {
                     PaintOperation::Primitive(primitive.clone().faded(fade))
                 }
-                PaintOperation::AnimatedSprite(sprite, animation) => {
+                PaintOperation::AnimatedSprite(animated) => {
+                    let (sprite, animation) = &**animated;
                     let sprite = MonochromeSprite {
                         color: sprite.color.opacity(fade),
                         ..*sprite
                     };
-                    PaintOperation::AnimatedSprite(sprite, *animation)
+                    PaintOperation::AnimatedSprite(Box::new((sprite, *animation)))
                 }
                 PaintOperation::StartLayer | PaintOperation::StartFilter(_) => {
                     open.push(match operation {

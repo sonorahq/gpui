@@ -185,6 +185,12 @@ impl Window {
                     layout_start..window.text_system.layout_index(),
                 );
 
+                if let Some(was) = slot.as_ref() {
+                    window
+                        .rendered_frame
+                        .records
+                        .expect_like(record, was.record);
+                }
                 window.note_island(global_id.unwrap(), record, bounds, &options);
                 *slot = Some(ViewRecording {
                     a11y: window.a11y.record_prepaint(a11y_mark),
