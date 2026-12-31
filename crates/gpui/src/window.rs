@@ -3128,6 +3128,13 @@ impl Window {
         self.invalidator.wake_platform();
     }
 
+    /// Lets one frame of the display go by without drawing. Called from an [`Self::on_next_frame`]
+    /// callback that schedules another one, it keeps that one in step with the display, which on
+    /// Wayland otherwise only follows a frame that was drawn. A tick that draws ignores it.
+    pub fn skip_frame(&self) {
+        self.platform_window.skip_frame();
+    }
+
     /// Schedule a frame to be drawn on the next animation frame.
     ///
     /// This is useful for elements that need to animate continuously, such as a video player or an animated GIF.
