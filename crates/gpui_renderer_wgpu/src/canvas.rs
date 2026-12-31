@@ -3,7 +3,7 @@
 //! places the frame around the target and the globals say where the target starts.
 
 use crate::globals::{Globals, Window};
-use gpui::frame_cache::Texels;
+use gpui::{Bounds, ScaledPixels, frame_cache::Texels, point, size};
 use smallvec::SmallVec;
 use std::cell::OnceCell;
 use std::ops::{Deref, DerefMut};
@@ -80,6 +80,17 @@ impl Canvas {
             },
             false => self.clone(),
         }
+    }
+
+    /// The part of the frame the texture holds. Only for a canvas at full size.
+    pub(crate) fn part(&self) -> Bounds<ScaledPixels> {
+        debug_assert_eq!(self.level, 0);
+        let [left, top] = self.origin.map(|at| ScaledPixels(at as f32));
+        let (width, height) = self.size;
+        Bounds::new(
+            point(left, top),
+            size(ScaledPixels(width as f32), ScaledPixels(height as f32)),
+        )
     }
 
     /// The window of a draw into this canvas that samples `source`.
