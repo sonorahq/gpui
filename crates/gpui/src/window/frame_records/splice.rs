@@ -72,7 +72,7 @@ impl FrameRecords {
     pub(in crate::window) fn splice_paint(&mut self, old: FrameRecordId) {
         let record = self.current();
         Self::splice(&mut record.paint_children, old);
-        let operations = &mut record.paint_operations;
+        let operations = record.painted_operations.edit();
         let new = operations.pop();
         let place = operations
             .iter_mut()

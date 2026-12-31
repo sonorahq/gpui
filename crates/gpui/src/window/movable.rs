@@ -10,6 +10,29 @@ use super::{
 };
 use crate::{Primitive, scene::shift::Shift};
 
+/// When the last event of the scroll under way arrived, which the moved views under the pointer
+/// wait for the end of.
+#[derive(Default)]
+pub(super) struct ScrollUnderWay(Option<Instant>);
+
+impl ScrollUnderWay {
+    /// Notes a scroll event at `now` and answers whether it is the first of its scroll.
+    fn note(&mut self, now: Instant) -> bool {
+        self.0.replace(now).is_none()
+    }
+
+    /// How long the scroll still has to rest at `now` before it is over.
+    fn left(&self, now: Instant) -> Duration {
+        self.0.map_or(Duration::ZERO, |at| {
+            SCROLL_REST.saturating_sub(now.saturating_duration_since(at))
+        })
+    }
+
+    fn is_open(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
 /// Where a record inside a movable view stands.
 pub(super) struct Placed {
     /// The movable view that owns the record, with where it stands, or `None` for a cached view
@@ -24,30 +47,46 @@ pub(super) struct Placed {
 }
 
 /// What a move has to know of what a record drew, worked out by the first move.
-#[derive(Clone, Copy)]
 struct Carried {
     /// Whether the record holds something no move can carry. What the platform draws or types
     /// into, and what floats outside the view, is placed as it is recorded.
     fixed: bool,
-    /// How far right and down, in device pixels where the record was drawn, it holds something
-    /// that is drawn on past an edge of the window it reaches.
+    /// How far right and down, in device pixels where the record was drawn, it holds a filtered
+    /// layer, which is drawn on past an edge of the window it reaches.
     reach: [f32; 2],
+    /// Where along each axis the solid quads in it end, which are drawn on past an edge of the
+    /// window only while they end at it. See [`Window::strips_past_edges`].
+    ends: SmallVec<[(usize, f32); 2]>,
 }
 
 impl Carried {
-    /// Notes something solid drawn at `bounds`, which goes on past an edge it ends at when it is
+    /// Notes a filtered layer drawn at `bounds`, which goes on past any edge it reaches when it is
     /// at least as large as the overscan there.
-    fn note(&mut self, bounds: Bounds<ScaledPixels>, overscan: [f32; 2]) {
-        let ends = [
-            (bounds.right(), bounds.size.width),
-            (bounds.bottom(), bounds.size.height),
-        ];
-        for (axis, (end, size)) in ends.into_iter().enumerate() {
-            if size.0 >= overscan[axis] {
-                self.reach[axis] = self.reach[axis].max(end.0);
+    fn note_layer(&mut self, bounds: Bounds<ScaledPixels>, overscan: [f32; 2]) {
+        for (axis, end, size) in ends(bounds) {
+            if size >= overscan[axis] {
+                self.reach[axis] = self.reach[axis].max(end);
             }
         }
     }
+
+    /// Notes a solid quad drawn at `bounds`, which goes on past an edge it ends at when it is at
+    /// least as large as the overscan there.
+    fn note_quad(&mut self, bounds: Bounds<ScaledPixels>, overscan: [f32; 2]) {
+        for (axis, end, size) in ends(bounds) {
+            if size >= overscan[axis] && !self.ends.contains(&(axis, end)) {
+                self.ends.push((axis, end));
+            }
+        }
+    }
+}
+
+/// Where `bounds` ends along each axis and how large it is there, by the index of the axis.
+fn ends(bounds: Bounds<ScaledPixels>) -> [(usize, f32, f32); 2] {
+    [
+        (0, bounds.right().0, bounds.size.width.0),
+        (1, bounds.bottom().0, bounds.size.height.0),
+    ]
 }
 
 /// The right and bottom edges of the window, and how far the frame is drawn past them.
@@ -65,16 +104,22 @@ impl WindowEdges {
         from: Point<ScaledPixels>,
         to: Point<ScaledPixels>,
     ) -> bool {
-        [(from.x.0, to.x.0), (from.y.0, to.y.0)]
-            .into_iter()
-            .enumerate()
-            .all(|(axis, (from, to))| {
-                from == to
-                    || self.overscan[axis] == 0.
-                    || carried.reach[axis] + from.max(to) < self.ends[axis] - 0.5
+        let moves = [(from.x.0, to.x.0), (from.y.0, to.y.0)];
+        let still = |axis: usize| moves[axis].0 == moves[axis].1 || self.overscan[axis] == 0.;
+        let layers = moves.into_iter().enumerate().all(|(axis, (from, to))| {
+            still(axis) || carried.reach[axis] + from.max(to) < self.ends[axis] - 0.5
+        });
+        layers
+            && carried.ends.iter().all(|&(axis, end)| {
+                let (from, to) = moves[axis];
+                let at_edge = |moved: f32| (end + moved - self.ends[axis]).abs() <= 0.5;
+                still(axis) || !(at_edge(from) || at_edge(to))
             })
     }
 }
+
+/// How long no scroll event may arrive before a scroll counts as at rest.
+const SCROLL_REST: Duration = Duration::from_millis(100);
 
 /// The mask a movable view draws under, which cuts nothing.
 const UNCLIPPED: ContentMask<Pixels> = ContentMask {
@@ -104,20 +149,25 @@ impl FrameRecords {
         let mut records = SmallVec::<[FrameRecordId; 8]>::new();
         self.subtree(id, &mut |id| records.push(id));
         records.into_iter().all(|id| {
-            let carried = match self.placed.get(id).and_then(|placed| placed.carried) {
-                Some(carried) => carried,
-                None => {
-                    let carried = self.carried(id, edges.overscan);
-                    if let Some(placed) = self.placed.get_mut(id) {
-                        placed.carried = Some(carried);
-                    }
-                    carried
-                }
-            };
             let from = self
                 .shift(id)
                 .map_or(Point::default(), |shift| shift.device);
-            !carried.fixed && edges.look_alike(&carried, from, from + offset)
+            let movable = |carried: &Carried| {
+                !carried.fixed && edges.look_alike(carried, from, from + offset)
+            };
+            if let Some(carried) = self
+                .placed
+                .get(id)
+                .and_then(|placed| placed.carried.as_ref())
+            {
+                return movable(carried);
+            }
+            let carried = self.carried(id, edges.overscan);
+            let movable = movable(&carried);
+            if let Some(placed) = self.placed.get_mut(id) {
+                placed.carried = Some(carried);
+            }
+            movable
         })
     }
 
@@ -128,6 +178,7 @@ impl FrameRecords {
                 || self.input_handlers.contains_key(id)
                 || self.native_view_hitboxes.contains_key(id),
             reach: [f32::MIN; 2],
+            ends: SmallVec::new(),
         };
         let Some(record) = self.records.get(id) else {
             return Carried {
@@ -135,18 +186,18 @@ impl FrameRecords {
                 ..carried
             };
         };
-        for operation in &record.paint_operations {
+        for operation in record.painted_operations.iter() {
             match operation {
                 PaintOperation::Primitive(primitive) => {
                     carried.fixed |= primitive.is_fixed();
                     if let Primitive::Quad(quad) = primitive
                         && quad.background.as_solid().is_some()
                     {
-                        carried.note(quad.bounds, overscan);
+                        carried.note_quad(quad.bounds, overscan);
                     }
                 }
                 PaintOperation::StartFilter(filter) => {
-                    carried.note(filter.source_bounds, overscan);
+                    carried.note_layer(filter.source_bounds, overscan);
                 }
                 _ => {}
             }
@@ -471,6 +522,47 @@ impl Window {
             .moved_views_at(self.mouse_position);
         for view in views {
             cx.notify(view);
+        }
+    }
+
+    /// [`Self::notify_moved_views`] once the scroll under way has rested for [`SCROLL_REST`]. The
+    /// frame a scroll event asks for moves the views on again, so rendering them for each event
+    /// would only be undone.
+    pub(super) fn notify_moved_views_at_rest(&mut self, cx: &mut App) {
+        if !self.scroll_under_way.note(cx.background_executor().now()) {
+            return;
+        }
+        let handle = self.handle;
+        cx.spawn(async move |cx| {
+            let mut wait = SCROLL_REST;
+            while !wait.is_zero() {
+                cx.background_executor().timer(wait).await;
+                let Ok(left) = handle.update(cx, |_, window, cx| {
+                    let now = cx.background_executor().now();
+                    let left = window.scroll_under_way.left(now);
+                    if left.is_zero() {
+                        window.scroll_under_way = ScrollUnderWay::default();
+                        window.notify_moved_views(cx);
+                    }
+                    left
+                }) else {
+                    return;
+                };
+                wait = left;
+            }
+        })
+        .detach();
+    }
+
+    /// Renders the moved views under the pointer that still wait for a scroll to rest, so a press
+    /// or a release in the middle of one reaches listeners that know where they stand.
+    pub(super) fn settle_moved_views(&mut self, cx: &mut App) {
+        if !self.scroll_under_way.is_open() {
+            return;
+        }
+        self.notify_moved_views(cx);
+        if self.invalidator.is_dirty() {
+            self.draw(cx).clear(cx);
         }
     }
 

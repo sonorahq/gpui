@@ -69,6 +69,18 @@ impl LayerRanges {
         end
     }
 
+    /// [`Self::lifted`] for the lowest of `depth` orderings in a row, none of which may land in a
+    /// closed layer's range.
+    pub(super) fn lifted_run(&self, ordering: u32, depth: u32) -> u32 {
+        let mut lowest = self.lifted(ordering);
+        for (start, end) in &self.reserved {
+            if *start < lowest + depth && lowest <= *end {
+                lowest = end + 1;
+            }
+        }
+        lowest
+    }
+
     /// Moves an ordering that landed in a closed layer's range just past it, since nothing
     /// outside a layer may be drawn among its contents.
     pub(super) fn lifted(&self, mut ordering: u32) -> u32 {
