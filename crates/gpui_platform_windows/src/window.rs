@@ -1,5 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod cover;
 mod direct_manipulation;
 mod events;
 mod registry;
@@ -168,6 +169,8 @@ struct WindowsWindowState {
     /// Set when GPUI wants a frame. The vsync worker clears it when it
     /// invalidates the window.
     frame_requested: Arc<AtomicBool>,
+    /// Whether opaque windows hide all of this one, as the vsync worker last saw it.
+    covered: Arc<AtomicBool>,
     input_handler: Cell<Option<PlatformInputHandler>>,
     ime_enabled: Cell<bool>,
     pending_surrogate: Cell<Option<u16>>,
@@ -269,6 +272,7 @@ impl WindowsWindowState {
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
             frame_requested: Arc::new(AtomicBool::new(false)),
+            covered: Arc::new(AtomicBool::new(false)),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
@@ -550,11 +554,11 @@ impl WindowsWindowInner {
         self.resources.registry.remove(self.hwnd);
     }
 
-    /// Whether the window is being presented: shown and not minimized. Windows
-    /// has no notification for a window fully covered by other windows, so
-    /// that case reports `Visible`.
+    /// Whether the window is being presented: shown, not minimized and not
+    /// fully covered by other windows. Windows has no notification for the
+    /// last, so it is as the vsync worker last saw it.
     fn visibility(&self) -> WindowVisibility {
-        if is_window_presentable(self.hwnd) {
+        if is_window_presentable(self.hwnd) && !self.state.covered.load(Ordering::Relaxed) {
             WindowVisibility::Visible
         } else {
             WindowVisibility::Hidden
@@ -1122,6 +1126,7 @@ impl PlatformWindow for WindowsWindow {
             "restore": restore,
             "last_visibility": state.last_visibility.get().map(|value| format!("{value:?}")),
             "frame_requested": state.frame_requested.load(Ordering::Relaxed),
+            "covered": state.covered.load(Ordering::Relaxed),
             "force_render_pending": state.force_render_pending.get(),
         });
         let hwnd = self.hwnd;
@@ -2647,7 +2652,7 @@ mod tests {
 
     #[test]
     fn a_hidden_window_does_not_require_vsync() -> anyhow::Result<()> {
-        use crate::vsync_worker::VsyncWorker;
+        use crate::vsync_worker::{Pace, VsyncWorker};
         use gpui::{FrameRequestSource, WindowBounds};
         use std::rc::Rc;
 
@@ -2661,9 +2666,8 @@ mod tests {
                 let vsync = window.resources.registry.vsync_windows().upgrade().unwrap();
                 let worker = VsyncWorker::default();
                 anyhow::ensure!(vsync.contains(hwnd));
-                let needs_vsync =
-                    vsync.request_frames(&worker, None, FrameRequestSource::LocalSchedule);
-                anyhow::ensure!(!needs_vsync);
+                let pace = vsync.request_frames(&worker, None, FrameRequestSource::LocalSchedule);
+                anyhow::ensure!(pace == Pace::Idle);
                 Ok(())
             },
         )?
@@ -2782,7 +2786,7 @@ mod tests {
                 let (handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
                 handle.update(cx, |_, window, _| window.refresh())?;
                 let mut attempted = None;
-                let active = vsync.request_frames_with(
+                let pace = vsync.request_frames_with(
                     &worker,
                     None,
                     FrameRequestSource::LocalSchedule,
@@ -2791,12 +2795,87 @@ mod tests {
                         Err(E_FAIL.into())
                     },
                 );
-                anyhow::ensure!(active && attempted == Some(hwnd) && !is_invalidated(hwnd));
+                anyhow::ensure!(
+                    pace == crate::vsync_worker::Pace::Vsync
+                        && attempted == Some(hwnd)
+                        && !is_invalidated(hwnd)
+                );
                 anyhow::ensure!(
                     request_frames(&vsync, &worker) && is_invalidated(hwnd),
                     "a failed invalidation consumed the frame request"
                 );
                 serve_vsync_until_idle(&vsync, &worker, hwnd)
+            },
+        )?
+    }
+
+    /// A window that looks opaque to other processes may still let the one below through, so a
+    /// covered window has to go on drawing, only seldom.
+    #[test]
+    fn a_covered_window_draws_seldom_until_it_is_uncovered() -> anyhow::Result<()> {
+        use crate::vsync_worker::Pace;
+        use gpui::{FrameRequestSource, WindowBounds};
+        use std::{rc::Rc, sync::atomic::Ordering, time::Instant};
+        use windows::Win32::{
+            Foundation::RECT,
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, GetWindowRect, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
+                WS_POPUP, WS_VISIBLE,
+            },
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let scan =
+                    || vsync.request_frames(&worker, None, FrameRequestSource::LocalSchedule);
+                // Wider than the window, so rounded corners leave nothing of it to see.
+                const MARGIN: i32 = 100;
+                let mut frame = RECT::default();
+                // SAFETY: The test owns both windows on the calling thread, and the rectangle is
+                // valid for the call.
+                let cover = unsafe {
+                    GetWindowRect(hwnd, &raw mut frame)?;
+                    CreateWindowExW(
+                        WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                        windows::core::w!("STATIC"),
+                        None,
+                        WS_POPUP | WS_VISIBLE,
+                        frame.left - MARGIN,
+                        frame.top - MARGIN,
+                        frame.right - frame.left + 2 * MARGIN,
+                        frame.bottom - frame.top + 2 * MARGIN,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )?
+                };
+                vsync.find_covered.store(true, Ordering::Relaxed);
+
+                handle.update(cx, |_, window, _| window.refresh())?;
+                let covered_at = Instant::now();
+                anyhow::ensure!(scan() == Pace::Unseen && !is_invalidated(hwnd));
+                while !is_invalidated(hwnd) {
+                    anyhow::ensure!(scan() == Pace::Unseen);
+                    anyhow::ensure!(covered_at.elapsed() < Duration::from_secs(5), "never drew");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                anyhow::ensure!(covered_at.elapsed() >= Duration::from_millis(900));
+                paint(hwnd)?;
+
+                handle.update(cx, |_, window, _| window.refresh())?;
+                anyhow::ensure!(scan() == Pace::Unseen && !is_invalidated(hwnd));
+                // SAFETY: The test created this window on the calling thread.
+                unsafe { DestroyWindow(cover)? };
+                std::thread::sleep(Duration::from_millis(20));
+                anyhow::ensure!(scan() == Pace::Vsync && is_invalidated(hwnd));
+                paint(hwnd)
             },
         )?
     }
@@ -5203,6 +5282,7 @@ mod tests {
         worker: &crate::vsync_worker::VsyncWorker,
     ) -> bool {
         vsync.request_frames(worker, None, gpui::FrameRequestSource::LocalSchedule)
+            == crate::vsync_worker::Pace::Vsync
     }
 
     /// Delivers `WM_PAINT` now if the window is invalid.

@@ -9,6 +9,20 @@ use parking_lot::{Condvar, Mutex, WaitTimeoutResult};
 // Keep checking for device loss and missed native notifications while idle.
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
+/// How long a window that is uncovered or uncloaked can go on showing its last frame.
+const UNCOVER_POLL: Duration = Duration::from_millis(50);
+
+/// When the worker has to look at the windows again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pace {
+    /// With the display, since a window draws.
+    Vsync,
+    /// Soon, since a window is on the desktop but cannot be seen and nothing tells when it can.
+    Unseen,
+    /// When it is woken.
+    Idle,
+}
+
 #[derive(Default)]
 pub(crate) struct VsyncWorker {
     stopped: AtomicBool,
@@ -71,7 +85,7 @@ impl VsyncWorker {
         mut request_frames: impl FnMut(
             Option<gpui_scheduler::Instant>,
             gpui::FrameRequestSource,
-        ) -> Option<bool>,
+        ) -> Option<Pace>,
     ) {
         let mut active = false;
         while !self.is_stopped() {
@@ -84,12 +98,19 @@ impl VsyncWorker {
             let Some(generation) = self.check_device(&mut check_device) else {
                 break;
             };
-            let Some(needs_vsync) = request_frames(at, source) else {
+            let Some(pace) = request_frames(at, source) else {
                 break;
             };
-            active = needs_vsync;
-            if !active {
-                self.wait_while_idle(generation, IDLE_CHECK_INTERVAL);
+            active = pace == Pace::Vsync;
+            // Both waits end at once when the worker was woken since before the scan.
+            match pace {
+                Pace::Vsync => {}
+                Pace::Unseen => {
+                    self.wait_while_idle(generation, UNCOVER_POLL);
+                }
+                Pace::Idle => {
+                    self.wait_while_idle(generation, IDLE_CHECK_INTERVAL);
+                }
             }
         }
     }
@@ -105,9 +126,9 @@ mod tests {
 
         let worker = VsyncWorker::default();
         let mut scans = [
-            (LocalSchedule, Some(true)),
-            (NativeCallback, Some(false)),
-            (LocalSchedule, Some(true)),
+            (LocalSchedule, Some(Pace::Vsync)),
+            (NativeCallback, Some(Pace::Idle)),
+            (LocalSchedule, Some(Pace::Vsync)),
             (NativeCallback, None),
         ]
         .into_iter();
@@ -115,16 +136,44 @@ mod tests {
             || NativeCallback,
             || Ok(()),
             |_, source| {
-                let (expected, needs_vsync) = scans.next().unwrap();
+                let (expected, pace) = scans.next().unwrap();
                 assert_eq!(source, expected);
-                if needs_vsync == Some(false) {
+                if pace == Some(Pace::Idle) {
                     // A restore arrived after the scan found the last window minimized.
                     worker.wake();
                 }
-                needs_vsync
+                pace
             },
         );
         assert!(scans.next().is_none());
+    }
+
+    /// While a window is covered the worker looks for it without the clock of the display, soon when
+    /// nothing happens and at once when something asks for a frame during the scan.
+    #[test]
+    fn a_window_nobody_sees_is_looked_at_without_vsync() {
+        for woken in [false, true] {
+            let worker = VsyncWorker::default();
+            let mut scans = 0;
+            let started = std::time::Instant::now();
+            worker.run(
+                || unreachable!("nothing draws"),
+                || Ok(()),
+                |_, _| {
+                    scans += 1;
+                    if woken {
+                        worker.wake();
+                    }
+                    (scans < 3).then_some(Pace::Unseen)
+                },
+            );
+            let waited = started.elapsed();
+            match woken {
+                true => assert!(waited < UNCOVER_POLL, "{waited:?}"),
+                false => assert!(waited >= UNCOVER_POLL * 2, "{waited:?}"),
+            }
+            assert!(waited < IDLE_CHECK_INTERVAL, "{waited:?}");
+        }
     }
 
     #[test]
@@ -163,7 +212,7 @@ mod tests {
             || Ok(()),
             |_, _| {
                 scans += 1;
-                Some(true)
+                Some(Pace::Vsync)
             },
         );
         assert_eq!(scans, 1);
