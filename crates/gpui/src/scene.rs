@@ -15,6 +15,7 @@ use bounds_tree::BoundsTree;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::frame_cache::ListVisitor;
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, Corners, DevicePixels, Edges, Hsla, Path,
     PathCurve, PathTile, Pixels, Point, ScaledPixels, ShaderId, Size, TimedTransformation,
@@ -126,6 +127,47 @@ pub struct Scene {
 
 #[expect(missing_docs)]
 impl Scene {
+    /// Hands every list of primitives to `visitor`. The scene is taken apart field by field, so a
+    /// list added to it has to be named here.
+    pub(crate) fn each_list(&self, visitor: &mut impl ListVisitor) {
+        let Self {
+            layer_primitives: _,
+            primitive_bounds: _,
+            layer_stack: _,
+            layers: _,
+            native_view_paint_order: _,
+            shadows,
+            backdrops,
+            effects: _,
+            effect_stack: _,
+            quads,
+            shaders,
+            paths,
+            underlines,
+            monochrome_sprites,
+            subpixel_sprites,
+            polychrome_sprites,
+            surfaces,
+            native_views,
+            overscan: _,
+            coarse_backdrops: _,
+            animations: _,
+            spans: _,
+            sort_keys: _,
+        } = self;
+        visitor.list(shadows);
+        visitor.list(quads);
+        visitor.list(shaders);
+        visitor.list(paths);
+        visitor.list(underlines);
+        visitor.list(monochrome_sprites);
+        visitor.list(subpixel_sprites);
+        visitor.list(polychrome_sprites);
+        visitor.list(backdrops);
+        visitor.list(surfaces);
+        visitor.list(native_views);
+    }
+
     pub fn clear(&mut self) {
         self.layer_primitives.clear();
         self.native_view_paint_order.clear();

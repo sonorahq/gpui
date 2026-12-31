@@ -1,9 +1,10 @@
 #![doc = include_str!("../README.md")]
 
-mod backdrop_cache;
+mod canvas;
 mod colr;
 mod cosmic_text_system;
-mod layer_cache;
+mod frame_encoder;
+mod globals;
 #[cfg(not(target_family = "wasm"))]
 mod present_thread;
 mod system_fonts;

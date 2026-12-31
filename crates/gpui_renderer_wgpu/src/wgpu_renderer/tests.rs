@@ -5,7 +5,7 @@ use gpui::{
     linear_color_stop, linear_gradient,
 };
 #[cfg(target_os = "linux")]
-use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
+use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene, point};
 #[cfg(target_os = "linux")]
 use render_fixture::rgba;
 
@@ -184,6 +184,71 @@ fn headless_renderer_draws_custom_shaders_between_quads() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// A scaled layer that holds a custom shader is kept while the shader's time stands still,
+/// drawn again once it moves, and looks the same either way.
+#[cfg(target_os = "linux")]
+#[test]
+fn headless_renderer_keeps_layers_of_still_shaders() -> anyhow::Result<()> {
+    let shader = gpui::Shader::new(gpui::ShaderSource::new(
+        "still",
+        "fn shade(input: ShaderInput) -> vec4<f32> {
+             return vec4<f32>(input.uv, fract(input.time), 1.0);
+         }",
+    ))?;
+    let area = |x: f32, y: f32, width: f32, height: f32| Bounds {
+        origin: point(ScaledPixels(x), ScaledPixels(y)),
+        size: gpui::size(ScaledPixels(width), ScaledPixels(height)),
+    };
+    let frame = area(0., 0., 240., 200.);
+    let scene = |time: f32| {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 240., 200., gpui::white()));
+        for (bounds, scale) in [
+            (area(20., 10., 40., 30.), 3.),
+            (area(180., 150., 30., 30.), 1.),
+        ] {
+            let filter = gpui::Filter {
+                scale,
+                fade_top: 4.,
+                ..Default::default()
+            };
+            scene.push_filter(bounds, bounds.center(), frame, filter);
+            scene.insert_primitive(gpui::ShaderQuad {
+                order: 0,
+                shader: shader.id(),
+                opacity: 1.,
+                time,
+                bounds,
+                content_mask: ContentMask { bounds },
+                corner_radii: Corners::all(ScaledPixels(6.)),
+                scale_factor: 1.,
+                pad: [0; 3],
+                params: [0.; 16],
+                colors: [[0.; 4]; 4],
+            });
+            scene.pop_filter();
+        }
+        scene.finish();
+        scene
+    };
+    let size = device_size(240, 200);
+    for unlifted in [false, true] {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        renderer.core.test.unlifted = unlifted;
+        for (time, kept) in [(0.2, 0), (0.2, 0), (0.2, 2), (0.6, 0)] {
+            let image = renderer.render_scene_to_image(&scene(time), size)?;
+            let fresh = WgpuHeadlessRenderer::new()?.render_scene_to_image(&scene(time), size)?;
+            let reused = renderer.core.resources.kept_layers.reused();
+            assert_eq!(reused, kept, "unlifted {unlifted}, time {time}");
+            assert!(
+                image == fresh,
+                "unlifted {unlifted}, time {time}: looks the same"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A custom shader reads its own globals, so a translucent one blends the same in either
 /// alpha mode with a path in the frame moving the renderer's own globals.
 #[cfg(target_os = "linux")]
@@ -294,7 +359,7 @@ fn headless_renderer_reuses_unchanged_blurred_layers() -> anyhow::Result<()> {
     let still = blurred_squares(point(12., 20.), Point::default(), point(52., 20.));
     let drawn = renderer.render_scene_to_image(&still, size)?;
     let kept = renderer.render_scene_to_image(&still, size)?;
-    assert_eq!(renderer.core.resources.layer_cache.len(), 2);
+    assert_eq!(renderer.core.resources.kept_layers.len(), 2);
     let reused = renderer.render_scene_to_image(&still, size)?;
     assert!(
         kept == drawn,
@@ -312,7 +377,7 @@ fn headless_renderer_reuses_unchanged_blurred_layers() -> anyhow::Result<()> {
         drawn == fresh,
         "a moved layer is drawn again beside a reused one"
     );
-    assert_eq!(renderer.core.resources.layer_cache.len(), 1);
+    assert_eq!(renderer.core.resources.kept_layers.len(), 1);
     Ok(())
 }
 
@@ -351,7 +416,7 @@ fn headless_renderer_reuses_a_blurred_layer_a_clip_cuts() -> anyhow::Result<()> 
             "frame {frame} draws the cut blur as a fresh one"
         );
     }
-    assert_eq!(renderer.core.resources.layer_cache.len(), 1);
+    assert_eq!(renderer.core.resources.kept_layers.len(), 1);
     Ok(())
 }
 
@@ -370,7 +435,7 @@ fn headless_renderer_reuses_blurred_layers_that_rise() -> anyhow::Result<()> {
     ] {
         renderer.render_scene_to_image(&scene, size)?;
     }
-    assert_eq!(renderer.core.resources.layer_cache.len(), 2);
+    assert_eq!(renderer.core.resources.kept_layers.len(), 2);
     for (red, drift) in [
         (point(12., 20.), point(0., -0.3)),
         (point(12., 23.), point(0., 0.25)),
@@ -379,7 +444,7 @@ fn headless_renderer_reuses_blurred_layers_that_rise() -> anyhow::Result<()> {
         let scene = blurred_squares(red, drift, blue);
         let reused = renderer.render_scene_to_image(&scene, size)?;
         let fresh = WgpuHeadlessRenderer::new()?.render_scene_to_image(&scene, size)?;
-        assert_eq!(renderer.core.resources.layer_cache.len(), 2);
+        assert_eq!(renderer.core.resources.kept_layers.len(), 2);
         assert!(
             reused == fresh,
             "a layer at {red:?} translated by {drift:?} is composited from the kept copy as drawn"
@@ -422,20 +487,14 @@ fn pyramid_square(top: f32, left: f32) -> Scene {
 #[test]
 fn headless_renderer_reuses_pyramid_blurred_layers_moved_by_whole_texels() -> anyhow::Result<()> {
     let size = device_size(320, 320);
-    let reused = |renderer: &WgpuHeadlessRenderer| {
-        renderer
-            .core
-            .layer_plans
-            .iter()
-            .any(|plan| matches!(plan, Plan::Reuse { .. }))
-    };
+    let reused = |renderer: &WgpuHeadlessRenderer| renderer.core.resources.kept_layers.reused() > 0;
     for left in [0., 150.] {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         // Two places half a texel of the deepest level apart, visited in turn.
         for top in [148., 150., 152., 154.] {
             renderer.render_scene_to_image(&pyramid_square(top, left), size)?;
         }
-        assert_eq!(renderer.core.resources.layer_cache.len(), 2);
+        assert_eq!(renderer.core.resources.kept_layers.len(), 2);
         for (top, kept) in [(156., true), (162., true), (165., false), (140., true)] {
             let scene = pyramid_square(top, left);
             let drawn = renderer.render_scene_to_image(&scene, size)?;
@@ -554,24 +613,22 @@ fn coarse_backdrops_blur_a_level_shallower_and_look_alike() -> anyhow::Result<()
         scene.finish();
         scene
     };
-    let draw = |coarse: bool| -> anyhow::Result<(image::RgbaImage, usize)> {
+    let draw = |coarse: bool| -> anyhow::Result<(image::RgbaImage, bool)> {
         let mut renderer =
             WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, false)?;
         let image = rgba(renderer.render_scene_to_image(&scene(coarse), size)?);
-        let level = renderer
-            .core
-            .backdrop_plans
-            .first()
-            .map_or(0, |plan| plan.level);
-        Ok((image, level))
+        let blurred = &renderer.core.resources.filter_targets.levels[0];
+        Ok((image, blurred.is_some()))
     };
-    let (exact, exact_level) = draw(false)?;
-    let (coarse, coarse_level) = draw(true)?;
-    let shallower = SoftBlur::coarse(SIGMA).context("a wide blur has a coarse form")?;
-    assert_eq!(exact_level, 0, "the full blur passes back up to the frame");
-    assert_eq!(
-        coarse_level, shallower.levels,
-        "the coarse blur samples its deepest level"
+    let (exact, exact_goes_up) = draw(false)?;
+    let (coarse, coarse_goes_up) = draw(true)?;
+    let (full, shallow) = (SoftBlur::for_sigma(SIGMA), SoftBlur::coarse(SIGMA));
+    let levels = |blur: Option<SoftBlur>| blur.map_or(0, |blur| blur.levels);
+    assert_eq!(levels(shallow) + 1, levels(full));
+    assert!(exact_goes_up, "the full blur passes back up to full size");
+    assert!(
+        !coarse_goes_up,
+        "the coarse blur stops at its deepest level"
     );
     let widest = (0..240)
         .flat_map(|x| (124..196).map(move |y| (x, y)))
@@ -589,6 +646,86 @@ fn coarse_backdrops_blur_a_level_shallower_and_look_alike() -> anyhow::Result<()
         widest <= 10,
         "coarse glass differs from the full blur by {widest}/255"
     );
+    Ok(())
+}
+
+/// Targets that hold only the part of the frame their filters need draw what targets of the
+/// whole frame draw, for layers that are lifted, drawn in place or scaled, and for backdrops
+/// blurred alone, coarsely and over one another.
+#[cfg(target_os = "linux")]
+#[test]
+fn small_targets_draw_what_whole_ones_do() -> anyhow::Result<()> {
+    let veiled = |coarse: bool, scale: f32| {
+        let mut scene = Scene::default();
+        let area = |x: f32, y: f32, width: f32, height: f32| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: gpui::size(ScaledPixels(width), ScaledPixels(height)),
+        };
+        let frame = area(0., 0., 520., 400.);
+        scene.insert_primitive(solid_quad(0., 0., 520., 400., gpui::white()));
+        for x in (0..520).step_by(40) {
+            scene.insert_primitive(solid_quad(x as f32, 30., 17., 360., gpui::blue()));
+        }
+        let layer = area(301., 211., 120., 90.);
+        let filter = gpui::Filter {
+            scale,
+            blur: 2.,
+            ..Default::default()
+        };
+        scene.push_filter(layer, layer.center(), frame, filter);
+        scene.insert_primitive(solid_quad(311., 221., 60., 50., gpui::red()));
+        scene.pop_filter();
+        for (bounds, blur) in [
+            (area(200., 100., 260., 120.), 5.),
+            (area(230., 110., 200., 60.), 15.),
+            (area(20., 300., 90., 70.), 24.),
+            (area(130., 300., 90., 70.), 3.),
+        ] {
+            scene.insert_primitive(gpui::Backdrop {
+                blur,
+                opacity: 0.9,
+                bounds,
+                content_mask: ContentMask { bounds },
+                saturation: 1.2,
+                ..Default::default()
+            });
+        }
+        scene.coarse_backdrops = coarse;
+        scene.finish();
+        scene
+    };
+    let size = device_size(520, 400);
+    let scenes = [
+        liftable(),
+        veiled(false, 1.),
+        veiled(false, 1.3),
+        veiled(true, 0.8),
+        frosted(point(200., 8.), 48., false),
+    ];
+    for software in [false, true] {
+        for unlifted in [false, true] {
+            let renderer =
+                || WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, software);
+            let (mut whole, mut small) = (renderer()?, renderer()?);
+            whole.core.test.whole = true;
+            whole.core.test.unlifted = true;
+            small.core.test.unlifted = unlifted;
+            for (index, scene) in scenes.iter().enumerate() {
+                // The third time a scene is drawn, its layers and backdrops are kept ones.
+                for frame in 0..3 {
+                    let expected = rgba(whole.render_scene_to_image(scene, size)?);
+                    let actual = rgba(small.render_scene_to_image(scene, size)?);
+                    let apart = expected.iter().zip(actual.iter());
+                    let widest = apart.map(|(a, b)| a.abs_diff(*b)).max();
+                    assert!(
+                        widest == Some(0),
+                        "software {software}, unlifted {unlifted}, scene {index}, \
+                         frame {frame}: {widest:?}/255 apart"
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -650,6 +787,22 @@ fn a_moving_image_never_samples_its_neighbour() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A frame that fails is never sent to the GPU, so the next one draws from nothing it meant
+/// to keep.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_frame_keeps_no_blur() -> anyhow::Result<()> {
+    let size = device_size(240, 200);
+    let mut renderer =
+        WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, false)?;
+    let page = frosted(point(200., 8.), 48., false);
+    let first = renderer.render_scene_to_image(&page, size)?;
+    renderer.core.test.fail_frame = true;
+    assert!(renderer.render_scene_to_image(&page, size).is_err());
+    assert!(renderer.render_scene_to_image(&page, size)? == first);
+    Ok(())
+}
+
 /// Backdrops over content that did not change sample the blur an earlier frame kept, and
 /// match a renderer that blurs it, on the software adapter's blur and the pyramid alike. A
 /// change elsewhere keeps the kept blurs, and a change under a backdrop blurs again.
@@ -667,23 +820,15 @@ fn headless_renderer_reuses_backdrop_blurs() -> anyhow::Result<()> {
         let still = frosted(point(200., 8.), 48., false);
         let drawn = renderer.render_scene_to_image(&still, size)?;
         let kept = renderer.render_scene_to_image(&still, size)?;
-        assert_eq!(renderer.core.resources.backdrop_cache.len(), 2);
         let reused = renderer.render_scene_to_image(&still, size)?;
-        assert!(
-            renderer
-                .core
-                .backdrop_plans
-                .iter()
-                .all(|planned| matches!(planned.plan, backdrop_cache::Plan::Draw)),
-            "the plans of a frame are used up as it draws"
-        );
+        assert_eq!(renderer.core.resources.kept_backdrops.reused(), 2);
         assert!(drawn == fresh(&still)?, "software {software}: drawn");
         assert!(kept == drawn, "software {software}: kept");
         assert!(reused == drawn, "software {software}: reused");
 
         let elsewhere = frosted(point(204., 10.), 48., true);
         let reused = renderer.render_scene_to_image(&elsewhere, size)?;
-        assert_eq!(renderer.core.resources.backdrop_cache.len(), 2);
+        assert_eq!(renderer.core.resources.kept_backdrops.reused(), 2);
         assert!(
             reused == fresh(&elsewhere)?,
             "software {software}: a change away from the backdrops keeps their blurs"
@@ -692,7 +837,7 @@ fn headless_renderer_reuses_backdrop_blurs() -> anyhow::Result<()> {
         let under = frosted(point(204., 10.), 52., true);
         let drawn = renderer.render_scene_to_image(&under, size)?;
         assert_eq!(
-            renderer.core.resources.backdrop_cache.len(),
+            renderer.core.resources.kept_backdrops.reused(),
             1,
             "software {software}: only the panel away from the change keeps its blur"
         );
@@ -780,7 +925,7 @@ fn headless_renderer_lifts_layers_exactly() -> anyhow::Result<()> {
     for software in [false, true] {
         let mut drawn =
             WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, software)?;
-        drawn.core.unlifted = true;
+        drawn.core.test.unlifted = true;
         let mut lifted =
             WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, software)?;
         for frame in 0..3 {
@@ -788,15 +933,10 @@ fn headless_renderer_lifts_layers_exactly() -> anyhow::Result<()> {
             let actual = lifted.render_scene_to_image(&scene, size)?;
             // Once the layer cache keeps the blurred groups, only the plain ones are lifted.
             // The blur over the faded square in the second row goes into the second slot.
-            let count = lifted.core.lifts.iter().flatten().count();
-            let second = lifted
-                .core
-                .lifts
-                .iter()
-                .flatten()
-                .filter(|(_, slot)| *slot == 1);
+            let lifts = &lifted.core.lifts;
+            let count = lifts.lifted.len();
             assert!(
-                frame > 0 || (count == 8 && second.count() == 1),
+                frame > 0 || (count == 8 && lifts.in_slot(1).count() == 1),
                 "software {software}: the leaf layers are lifted, {count} of them"
             );
             assert!(
@@ -843,15 +983,73 @@ fn headless_renderer_lifts_blurs_a_clip_cuts() -> anyhow::Result<()> {
     for software in [false, true] {
         let mut drawn =
             WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, software)?;
-        drawn.core.unlifted = true;
+        drawn.core.test.unlifted = true;
         let mut lifted =
             WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, software)?;
         let expected = drawn.render_scene_to_image(&scene, size)?;
         let actual = lifted.render_scene_to_image(&scene, size)?;
-        assert_eq!(lifted.core.lifts.iter().flatten().count(), 3);
+        assert_eq!(lifted.core.lifts.lifted.len(), 3);
         assert!(
             actual == expected,
             "software {software}: lifted blurs stop where drawn ones do"
+        );
+    }
+    Ok(())
+}
+
+/// Wide blurs of different depths share their passes over the blur levels and still draw as
+/// each does alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn headless_renderer_lifts_blurs_of_every_depth() -> anyhow::Result<()> {
+    let size = device_size(1600, 400);
+    let frame = Bounds {
+        origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+        size: gpui::size(ScaledPixels(1600.), ScaledPixels(400.)),
+    };
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0.0, 0.0, 1600.0, 400.0, gpui::white()));
+    for (x, blur) in [(80.0, 5.0), (400.0, 10.0), (1000.0, 17.0)] {
+        let square = Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(180.)),
+            size: gpui::size(ScaledPixels(40.), ScaledPixels(40.)),
+        };
+        let source = square.dilate(ScaledPixels(blur * 3.));
+        let filter = gpui::Filter {
+            blur,
+            ..Default::default()
+        };
+        scene.push_filter(source, source.center(), frame, filter);
+        scene.insert_primitive(solid_quad(x, 180.0, 40.0, 40.0, gpui::blue()));
+        scene.pop_filter();
+    }
+    scene.finish();
+    for software in [false, true] {
+        let mut drawn =
+            WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, software)?;
+        drawn.core.test.unlifted = true;
+        let mut lifted =
+            WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, software)?;
+        let expected = drawn.render_scene_to_image(&scene, size)?;
+        let actual = lifted.render_scene_to_image(&scene, size)?;
+        let mut depths: Vec<usize> = lifted
+            .core
+            .lifts
+            .in_slot(0)
+            .filter_map(|lifted| match lifted.lift {
+                Lift::Pyramid(pyramid) => Some(pyramid.levels),
+                _ => None,
+            })
+            .collect();
+        depths.sort_unstable();
+        depths.dedup();
+        assert!(
+            depths.len() > 1,
+            "software {software}: blurs of different depths share a slot, {depths:?}"
+        );
+        assert!(
+            actual == expected,
+            "software {software}: lifted blurs draw as drawn ones"
         );
     }
     Ok(())
@@ -949,7 +1147,7 @@ fn webgl_record_sizes_match_shader_word_strides() {
     assert_eq!(std::mem::offset_of!(MaskParams, fade_bottom), 56);
     assert_eq!(std::mem::offset_of!(MaskParams, fade_left), 60);
     assert_eq!(std::mem::offset_of!(MaskParams, fade_right), 64);
-    assert_eq!(std::mem::offset_of!(MaskParams, pad), 68);
+    assert_eq!(std::mem::offset_of!(MaskParams, fold_sigma), 68);
     assert_eq!(std::mem::offset_of!(MaskParams, clip), 72);
     assert_eq!(std::mem::offset_of!(MaskParams, corners), 88);
     assert_eq!(std::mem::offset_of!(MaskParams, corner_smoothing), 104);
