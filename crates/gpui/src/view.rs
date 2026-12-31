@@ -2516,6 +2516,114 @@ mod tests {
         );
     }
 
+    /// An island holding a movable one, which it places `shift` further along.
+    struct Atoll {
+        isle: Entity<Isle>,
+        shift: Pixels,
+        renders: usize,
+    }
+
+    impl Render for Atoll {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            div()
+                .size_full()
+                .flex()
+                .pl(px(10.) + self.shift)
+                .child(self.isle.clone().cached(cached_box(30.)).movable().island())
+                .child(div().w(px(7.)).h(px(9.)).bg(red()))
+        }
+    }
+
+    struct Lagoon {
+        atoll: Entity<Atoll>,
+    }
+
+    impl Render for Lagoon {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(self.atoll.clone().cached(cached_box(120.)).island())
+        }
+    }
+
+    #[crate::test]
+    fn a_movable_island_in_an_island_draws_alone_and_still_replays_moved(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(300.), px(50.)), |_, cx| {
+            let isle = Isle {
+                step: 0,
+                renders: Rc::default(),
+                clicked: Rc::default(),
+            };
+            let atoll = Atoll {
+                isle: cx.new(|_| isle),
+                shift: px(0.),
+                renders: 0,
+            };
+            Lagoon {
+                atoll: cx.new(|_| atoll),
+            }
+        });
+        set_scale_factor(window.into(), 1.25, cx);
+        let lagoon = window.root(cx).expect("the window has a root");
+        let atoll = lagoon.read_with(cx, |lagoon, _| lagoon.atoll.clone());
+        let isle = atoll.read_with(cx, |atoll, _| atoll.isle.clone());
+        let renders = |cx: &mut TestAppContext| {
+            (
+                atoll.read_with(cx, |atoll, _| atoll.renders),
+                isle.read_with(cx, |isle, _| isle.renders.get()),
+            )
+        };
+        let shown = |refresh: bool, cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                if refresh {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                }
+                window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .map(|quad| format!("{:?} {:?}", quad.bounds, quad.background))
+                    .collect::<Vec<_>>()
+            })
+            .expect("the window is open")
+        };
+        for step in 0..4 {
+            let before = renders(cx);
+            isle.update(cx, |isle, cx| {
+                isle.step += 1;
+                cx.notify();
+            });
+            cx.run_frame();
+            cx.run_until_parked();
+            assert_eq!(
+                renders(cx),
+                (before.0, before.1 + 1),
+                "step {step}: only the island inside renders"
+            );
+
+            atoll.update(cx, |atoll, cx| {
+                atoll.shift += px(4.);
+                cx.notify();
+            });
+            cx.run_frame();
+            cx.run_until_parked();
+            assert_eq!(
+                renders(cx),
+                (before.0 + 1, before.1 + 1),
+                "step {step}: the island inside replays moved"
+            );
+            let frame = shown(false, cx);
+            assert_eq!(
+                frame,
+                shown(true, cx),
+                "step {step}: as a full render paints"
+            );
+        }
+    }
+
     #[crate::test]
     fn the_views_around_a_notified_island_render_when_one_of_them_is_notified(
         cx: &mut TestAppContext,

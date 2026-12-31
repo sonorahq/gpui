@@ -25,6 +25,8 @@ struct Island {
     view: AnyView,
     record: FrameRecordId,
     bounds: Bounds<Pixels>,
+    /// Whether what it draws can be replayed moved, which takes recording it for that.
+    movable: bool,
     stand: Stand,
     prepaint: Rc<DrawContext>,
     /// `None` until the island has painted.
@@ -209,6 +211,7 @@ impl Window {
             view: view.clone(),
             record,
             bounds,
+            movable: options.movable,
             stand: Stand::Place(place),
             prepaint: Rc::new(DrawContext::capture(self)),
             paint: None,
@@ -291,6 +294,7 @@ impl Window {
             let options = CachedViewOptions {
                 stand: island.stand.clone(),
                 island: Some(view.clone()),
+                movable: island.movable,
                 ..CachedViewOptions::default()
             };
             let had_focus = self.focus.filter(|&focus| {
@@ -352,7 +356,7 @@ impl Window {
                 self.islands.pending.push(Pending { id, old, element });
                 continue;
             }
-            let view = island.view.entity_id();
+            let (view, movable) = (island.view.entity_id(), island.movable);
             let (Some(context), Some(parent)) = (
                 island.paint.clone(),
                 self.rendered_frame.records.parent(new),
@@ -361,7 +365,7 @@ impl Window {
             };
             let saved = context.enter(parent, self);
             let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                self.paint_view(view, true, false, Some(&id), &mut Some(element), cx)
+                self.paint_view(view, true, movable, Some(&id), &mut Some(element), cx)
             });
             self.rendered_frame.records.splice_paint(old);
             saved.restore(self);
