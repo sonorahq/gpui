@@ -6,6 +6,7 @@ mod effects;
 mod layer_ranges;
 pub(crate) mod run;
 pub(crate) mod shift;
+pub(crate) mod slots;
 mod spans;
 
 pub use effects::*;
@@ -121,6 +122,10 @@ pub struct Scene {
     pub coarse_backdrops: bool,
     animations: Vec<SpriteAnimation>,
     spans: spans::Spans,
+    /// The parts of the scene that can be painted again on their own, in paint order.
+    slots: Vec<slots::Slot>,
+    /// Where such a part is painted before it goes in, kept for its buffers.
+    patch: Option<Box<Scene>>,
     /// Reusable scratch buffer for index-keyed sorting in [`Self::finish`].
     sort_keys: Vec<(u64, u32)>,
 }
@@ -153,6 +158,8 @@ impl Scene {
             coarse_backdrops: _,
             animations: _,
             spans: _,
+            slots: _,
+            patch: _,
             sort_keys: _,
         } = self;
         visitor.list(shadows);
@@ -190,6 +197,7 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        self.slots.clear();
         self.spans.begin_frame();
     }
 
@@ -807,7 +815,7 @@ impl OpenLayer {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 #[expect(missing_docs)]
 pub enum Primitive {
     Shadow(Shadow),
