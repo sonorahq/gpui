@@ -91,6 +91,16 @@ pub(super) fn rgba(image: gpui::BgraImage) -> image::RgbaImage {
     image::RgbaImage::from_raw(width, height, bytes).expect("four bytes for every pixel")
 }
 
+/// Writes `image` as `<name>.png` to the folder `GPUI_RENDER_FIXTURE_OUT` names, if it is set.
+pub(super) fn save(name: &str, image: &image::RgbaImage) -> anyhow::Result<()> {
+    if let Some(out) = std::env::var_os("GPUI_RENDER_FIXTURE_OUT") {
+        let out = std::path::PathBuf::from(out);
+        std::fs::create_dir_all(&out)?;
+        image.save(out.join(format!("{name}.png")))?;
+    }
+    Ok(())
+}
+
 /// Draws every case with `render`, writes its PNG when `GPUI_RENDER_FIXTURE_OUT` is set and
 /// checks it. `suffix` is appended to each PNG's name so a backend can write several variants.
 /// `known_failures` names the cases the backend is known to draw wrong. Those must still fail
@@ -101,10 +111,6 @@ pub(super) fn run(
     known_failures: &[&str],
     mut render: impl FnMut(&Scene, Size<DevicePixels>) -> anyhow::Result<gpui::BgraImage>,
 ) -> anyhow::Result<()> {
-    let out = std::env::var_os("GPUI_RENDER_FIXTURE_OUT").map(std::path::PathBuf::from);
-    if let Some(out) = &out {
-        std::fs::create_dir_all(out)?;
-    }
     let mut failures = Vec::new();
     for case in cases() {
         let image = match render(&case.scene, case.size) {
@@ -114,9 +120,7 @@ pub(super) fn run(
                 continue;
             }
         };
-        if let Some(out) = &out {
-            image.save(out.join(format!("{}{suffix}.png", case.name)))?;
-        }
+        save(&format!("{}{suffix}", case.name), &image)?;
         let known = known_failures.contains(&case.name.as_str());
         match ((case.check)(&image), known) {
             (Ok(()), false) => {}

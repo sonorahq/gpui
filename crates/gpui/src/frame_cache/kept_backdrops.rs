@@ -5,8 +5,10 @@ use super::{
     Backend, RunBlur, Texels,
     backdrop_key::{Earlier, Scratch, write_key},
     keys::{KeyWriter, hash},
+    stacks::{RunLevel, Shown, ShownRuns, Stack},
 };
 use crate::{Backdrop, Bounds, PrimitiveBatch, ScaledPixels, Scene};
+use smallvec::{SmallVec, smallvec};
 use std::{
     ops::Range,
     time::{Duration, Instant},
@@ -35,8 +37,24 @@ struct Planned {
     /// The first backdrop of the run in the scene.
     first: usize,
     plan: Plan,
-    /// The texels the run samples of the blur level it draws from.
+    /// The blur level the run draws from.
+    level: usize,
+    /// The texels the run samples of that level.
     region: Texels,
+    /// The backdrops of the run that show.
+    shown: Shown,
+    /// Whether the run is drawn along with the stack it lies in, before its own turn.
+    drawn: bool,
+}
+
+/// How a run blurs, alone or in a stack.
+struct Sampled {
+    blur: RunBlur,
+    /// The backdrops of the run that show.
+    shown: Shown,
+    /// The levels of the runs of its stack up to its own. Its blur starts from theirs, so they
+    /// decide it too.
+    under: SmallVec<[RunLevel; 4]>,
 }
 
 /// What is known of a run from the frames before, by its place among the runs of a frame.
@@ -62,18 +80,25 @@ struct Kept<T> {
 pub struct KeptBlur<T> {
     /// The copy, as large as `region`.
     pub texture: T,
-    /// The texels the copy holds of the blur level the run samples.
+    /// The blur level the run samples. Zero is a finished blur at full size, and any other is
+    /// sampled through the B-spline.
+    pub level: usize,
+    /// The texels the copy holds of that level.
     pub region: Texels,
+    /// The backdrops of the run that show.
+    pub shown: Shown,
 }
 
 /// What a renderer does when it comes to a run of backdrops.
 pub enum RunTurn<T> {
-    /// Draws nothing, since nothing of the run is on screen.
+    /// Draws nothing, since nothing of the run is on screen or it was drawn with its stack.
     Skip,
     /// Draws the run from a kept blur.
     Reuse(KeptBlur<T>),
     /// Blurs what lies under the run.
     Blur,
+    /// Blurs what lies under the runs of a stack, whose bottom one this is, and draws them all.
+    BlurStack(Stack),
 }
 
 /// The blur of a run a frame has to keep, handed back with its copy to [`KeptBackdrops::keep`].
@@ -90,6 +115,10 @@ pub struct BackdropRecord<T> {
 pub struct KeptBackdrops<T> {
     runs: Vec<Run<T>>,
     planned: Vec<Planned>,
+    /// The runs the frame may blur together, in the order it draws them.
+    stacks: Vec<Stack>,
+    /// What showed of each stack last, by its place in the frame.
+    shown: Vec<ShownRuns>,
     /// Counts frames, to key runs that keep changing only now and then.
     frame: u32,
     earlier: Earlier,
@@ -102,6 +131,8 @@ impl<T> Default for KeptBackdrops<T> {
         Self {
             runs: Vec::new(),
             planned: Vec::new(),
+            stacks: Vec::new(),
+            shown: Vec::new(),
             frame: 0,
             earlier: Vec::new(),
             key: KeyWriter::default(),
@@ -123,12 +154,20 @@ impl<T> KeptBackdrops<T> {
         frame_size: (u32, u32),
     ) {
         self.planned.clear();
+        self.stacks.clear();
         self.earlier.clear();
         self.frame = self.frame.wrapping_add(1);
-        for batch in batches {
+        for (index, batch) in batches.iter().enumerate() {
             let PrimitiveBatch::Backdrops(range) = batch else {
                 continue;
             };
+            let covered = self
+                .stacks
+                .last()
+                .is_some_and(|stack| stack.place(range.start).is_some());
+            if !covered && backend.stacks() {
+                self.find_stack(scene, batches, index);
+            }
             let planned = self.plan_run(scene, range.clone(), backend, frame_size);
             // What a run draws follows from its key. One that draws nothing changes nothing, and
             // of one without a key nothing is known.
@@ -141,6 +180,16 @@ impl<T> KeptBackdrops<T> {
                 .push((scene.backdrops[range.start].order, hash));
             self.planned.push(planned);
         }
+    }
+
+    /// Adds the stack whose bottom run is the batch at `index`, if there is one.
+    fn find_stack(&mut self, scene: &Scene, batches: &[PrimitiveBatch], index: usize) {
+        let place = self.stacks.len();
+        if self.shown.len() <= place {
+            self.shown.push(ShownRuns::default());
+        }
+        let stack = Stack::at(scene, batches, index, &mut self.shown[place]);
+        self.stacks.extend(stack);
     }
 
     fn plan_run(
@@ -160,26 +209,37 @@ impl<T> KeptBackdrops<T> {
                 kept: None,
             });
         }
-        let area = blurred_area(&scene.backdrops[range])
+        let area = blurred_area(&scene.backdrops[range.clone()])
             .filter(|(area, _)| !Texels::covering(*area, frame_size, 0).is_empty());
         let Some((area, sigma)) = area else {
             return Planned {
                 first,
                 plan: Plan::Hidden,
+                level: 0,
                 region: Texels::default(),
+                shown: Shown::new(),
+                drawn: false,
             };
         };
-        let RunBlur {
-            level,
-            sampled,
-            read,
-            kind,
-        } = backend.run_blur(sigma);
+        let Sampled {
+            blur:
+                RunBlur {
+                    level,
+                    sampled,
+                    read,
+                    kind,
+                },
+            shown,
+            under,
+        } = self.sampled(range, sigma, backend);
         let region = Texels::covering(area.dilate(sampled), frame_size, level);
         let planned = |plan| Planned {
             first,
             plan,
+            level,
             region,
+            shown,
+            drawn: false,
         };
         let run = &mut self.runs[index];
         let due = run.changes < SETTLING || self.frame.is_multiple_of(RESAMPLE);
@@ -203,6 +263,10 @@ impl<T> KeptBackdrops<T> {
         for side in [region.left, region.top, region.width, region.height] {
             self.key.push(&side);
         }
+        for run in under {
+            self.key.push(&(run.level as u32));
+            self.key.float(run.sigma);
+        }
 
         let key = self.key.as_bytes();
         let held = run.key == key;
@@ -224,6 +288,27 @@ impl<T> KeptBackdrops<T> {
         })
     }
 
+    /// How the run of backdrops `range` blurs, whose widest blur is `sigma`: as its place in a stack
+    /// says, or on its own.
+    fn sampled(&self, range: Range<usize>, sigma: f32, backend: &impl Backend) -> Sampled {
+        let stacked = self
+            .stacks
+            .last()
+            .and_then(|stack| Some((stack, stack.place(range.start)?)));
+        match stacked {
+            Some((stack, place)) => Sampled {
+                blur: stack.blur.run_blur(place),
+                shown: stack.runs[place].shown.clone(),
+                under: stack.blur.runs[..=place].iter().copied().collect(),
+            },
+            None => Sampled {
+                blur: backend.run_blur(sigma),
+                shown: smallvec![range],
+                under: SmallVec::new(),
+            },
+        }
+    }
+
     /// What to do for the run starting at the backdrop `first`. A kept blur counts as used at
     /// `now`.
     pub fn turn(&mut self, first: usize, now: Instant) -> RunTurn<T>
@@ -233,18 +318,45 @@ impl<T> KeptBackdrops<T> {
         let Some(index) = self.index(first) else {
             return RunTurn::Skip;
         };
-        let Planned { plan, region, .. } = self.planned[index];
-        match (plan, self.runs[index].kept.as_mut()) {
+        if self.planned[index].drawn {
+            return RunTurn::Skip;
+        }
+        if let Some(stack) = self.take_stack(first) {
+            return RunTurn::BlurStack(stack);
+        }
+        let planned = &self.planned[index];
+        match (planned.plan, self.runs[index].kept.as_mut()) {
             (Plan::Hidden, _) => RunTurn::Skip,
             (Plan::Reuse, Some(kept)) => {
                 kept.used = now;
                 RunTurn::Reuse(KeptBlur {
                     texture: kept.texture.clone(),
-                    region,
+                    level: planned.level,
+                    region: planned.region,
+                    shown: planned.shown.clone(),
                 })
             }
             (Plan::Draw | Plan::Record | Plan::Reuse, _) => RunTurn::Blur,
         }
+    }
+
+    /// Takes the stack whose bottom run starts at the backdrop `first` if any of its runs has to
+    /// blur. All of them do then, since each starts from the one under it.
+    fn take_stack(&mut self, first: usize) -> Option<Stack> {
+        let bottom = |stack: &Stack| stack.place(first) == Some(0);
+        let at = self.stacks.iter().position(bottom)?;
+        let mut runs: SmallVec<[usize; 4]> = SmallVec::new();
+        for run in &self.stacks[at].runs {
+            runs.extend(self.index(run.range.start));
+        }
+        let blurs = |run: &usize| matches!(self.planned[*run].plan, Plan::Draw | Plan::Record);
+        if !runs.iter().any(blurs) {
+            return None;
+        }
+        for run in runs {
+            self.planned[run].drawn = true;
+        }
+        Some(self.stacks.swap_remove(at))
     }
 
     /// Whether any run of the frame has to blur what lies under it.
@@ -258,8 +370,9 @@ impl<T> KeptBackdrops<T> {
     /// hand to [`Self::keep`], if any. Whatever was kept for the run before is gone with this.
     pub fn record(&mut self, first: usize) -> Option<BackdropRecord<T>> {
         let run = self.index(first)?;
-        let Planned { plan, region, .. } = self.planned[run];
-        if plan != Plan::Record {
+        let Planned { plan, region, .. } = &self.planned[run];
+        let region = *region;
+        if *plan != Plan::Record {
             return None;
         }
         let kept = self.runs[run].kept.take();
@@ -287,6 +400,7 @@ impl<T> KeptBackdrops<T> {
     pub fn clear(&mut self) {
         self.runs.clear();
         self.planned.clear();
+        self.stacks.clear();
     }
 
     /// Frees the copies no frame has used within `rest` of `now`.

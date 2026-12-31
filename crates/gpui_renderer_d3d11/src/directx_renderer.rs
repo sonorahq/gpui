@@ -1199,6 +1199,7 @@ impl D3D11Renderer {
                 self.resume_target(open, mirrored)?;
                 blurred
             }
+            RunTurn::BlurStack(_) => anyhow::bail!("this renderer blurs no stacks"),
         };
 
         let (_, device_context, sampler, batch_params) = self.pipeline_handles()?;

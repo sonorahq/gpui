@@ -14,6 +14,10 @@ use render_fixture::rgba;
 mod render_fixture;
 
 #[cfg(target_os = "linux")]
+#[path = "../../../gpui/src/frame_cache/stacks_test_fixture.rs"]
+mod stack_fixture;
+
+#[cfg(target_os = "linux")]
 fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
     Size {
         width: DevicePixels(width),
@@ -686,6 +690,58 @@ fn hidden_parts_of_quads_leave_no_trace() -> anyhow::Result<()> {
             actual == expected,
             "backdrop {backdrop}: a hidden part showed"
         );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stacked_backdrops_look_like_runs_blurred_apart() -> anyhow::Result<()> {
+    stack_fixture::check(|scene, size, stacked, frames| {
+        let mut renderer =
+            WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, false)?;
+        renderer.core.test.unstacked = !stacked;
+        let frames = (0..frames)
+            .map(|_| Ok(rgba(renderer.render_scene_to_image(scene, size)?)))
+            .collect::<anyhow::Result<_>>()?;
+        let reused = renderer.core.resources.kept_backdrops.reused();
+        Ok(stack_fixture::Drawn { frames, reused })
+    })
+}
+
+/// A scrollbar's thumb that touches only the lightest strips of a band is drawn between its
+/// runs, and is whole on top of the band although the band is blurred and drawn as one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_quad_between_the_runs_of_a_stack_stays_whole() -> anyhow::Result<()> {
+    let area = |x: f32, y: f32, width: f32, height: f32| Bounds {
+        origin: point(ScaledPixels(x), ScaledPixels(y)),
+        size: gpui::size(ScaledPixels(width), ScaledPixels(height)),
+    };
+    // One is beside every run but the lightest, the other lies over all of them.
+    for thumb in [100., 40.] {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 240., 200., gpui::white()));
+        scene.insert_primitive(solid_quad(0., 0., 120., 200., gpui::blue()));
+        for (height, blur) in [(120., 3.125), (80., 6.25), (60., 12.5)] {
+            let bounds = area(0., 0., 240., height);
+            scene.insert_primitive(gpui::Backdrop {
+                blur,
+                opacity: 1.,
+                bounds,
+                content_mask: ContentMask { bounds },
+                saturation: 1.,
+                ..Default::default()
+            });
+        }
+        scene.insert_primitive(solid_quad(220., thumb, 8., 60., gpui::red()));
+        scene.finish();
+        let mut renderer =
+            WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, false)?;
+        let image = rgba(renderer.render_scene_to_image(&scene, device_size(240, 200))?);
+        for y in [thumb as u32 + 1, thumb as u32 + 58] {
+            assert_pixel(&image, 224, y, RED);
+        }
     }
     Ok(())
 }
