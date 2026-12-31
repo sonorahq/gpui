@@ -31,6 +31,10 @@ const COVER_CHECK_WHILE_DRAWING: Duration = Duration::from_millis(250);
 /// pace of the display.
 const UNCOVER_CHECK_AT_VSYNC: Duration = Duration::from_millis(10);
 
+/// How old the picture of a covered window that wants to draw can get. Windows does not tell that a
+/// window above it blends with what is below, so a covered window may still be seen.
+const COVERED_FRAME_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Keeps UI and vsync entries in registration order. Only the UI thread
 /// can resolve a registered HWND to its Rust window.
 pub(crate) struct WindowRegistry {
@@ -45,7 +49,7 @@ impl WindowRegistry {
             vsync: Arc::new(VsyncWindows {
                 windows: RwLock::default(),
                 validation_number,
-                find_covered: !cfg!(test),
+                find_covered: AtomicBool::new(!cfg!(test)),
             }),
         })
     }
@@ -66,6 +70,7 @@ impl WindowRegistry {
             presentable: AtomicBool::new(false),
             covered: window.state.covered.clone(),
             cover_checked: Mutex::new(None),
+            covered_frame: Mutex::new(Instant::now()),
         });
         Ok(())
     }
@@ -182,8 +187,8 @@ pub(crate) struct VsyncWindows {
     windows: RwLock<SmallVec<[VsyncWindow; 4]>>,
     validation_number: usize,
     /// Off in tests, which show windows without raising them above the windows of the desktop
-    /// they run on.
-    find_covered: bool,
+    /// they run on, unless they are about covered windows.
+    pub(super) find_covered: AtomicBool,
 }
 
 /// What there is to see of a window.
@@ -206,6 +211,8 @@ struct VsyncWindow {
     covered: Arc<AtomicBool>,
     /// When the window was last checked for being covered.
     cover_checked: Mutex<Option<Instant>>,
+    /// When the window was last seen or last drew while covered.
+    covered_frame: Mutex<Instant>,
 }
 
 impl VsyncWindow {
@@ -242,6 +249,18 @@ impl VsyncWindow {
         *checked = Some(Instant::now());
         cover::is_covered(self.handle.as_raw())
     }
+
+    /// Takes the frame a covered window asked for, once its picture is old enough.
+    fn take_covered_frame(&self) -> bool {
+        let mut last = self.covered_frame.lock();
+        if last.elapsed() < COVERED_FRAME_INTERVAL
+            || !self.frame_requested.swap(false, Ordering::AcqRel)
+        {
+            return false;
+        }
+        *last = Instant::now();
+        true
+    }
 }
 
 impl VsyncWindows {
@@ -257,7 +276,7 @@ impl VsyncWindows {
     /// became presentable. Return when to scan again: with the display after an
     /// invalidated window, which may request another frame, and soon while a
     /// window is cloaked or covered, since either can end without a window
-    /// message.
+    /// message. A covered window still draws now and then.
     pub(crate) fn request_frames(
         &self,
         worker: &VsyncWorker,
@@ -284,12 +303,14 @@ impl VsyncWindows {
         }
         let mut needs_vsync = false;
         let mut unseen = false;
+        let find_covered = self.find_covered.load(Ordering::Relaxed);
         for window in windows.iter() {
             let hwnd = window.handle.as_raw();
-            let seen = window.look(self.find_covered);
+            let seen = window.look(find_covered);
             let presentable = seen == Seen::Visible;
             let was_presentable = window.presentable.swap(presentable, Ordering::Relaxed);
             if was_presentable != presentable {
+                *window.covered_frame.lock() = Instant::now();
                 // SAFETY: The read lock keeps the HWND registered. The message carries no pointers.
                 unsafe {
                     PostMessageW(
@@ -306,6 +327,12 @@ impl VsyncWindows {
                 // its window cannot be seen may stop asking for any.
                 unseen |= matches!(seen, Seen::Cloaked | Seen::Covered);
                 window.frame_signal.take();
+                if seen == Seen::Covered
+                    && window.take_covered_frame()
+                    && invalidate(hwnd).log_err().is_none()
+                {
+                    window.frame_requested.store(true, Ordering::Release);
+                }
                 continue;
             }
             // Requests made while the window couldn't be presented are kept

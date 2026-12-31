@@ -2809,6 +2809,77 @@ mod tests {
         )?
     }
 
+    /// A window that looks opaque to other processes may still let the one below through, so a
+    /// covered window has to go on drawing, only seldom.
+    #[test]
+    fn a_covered_window_draws_seldom_until_it_is_uncovered() -> anyhow::Result<()> {
+        use crate::vsync_worker::Pace;
+        use gpui::{FrameRequestSource, WindowBounds};
+        use std::{rc::Rc, sync::atomic::Ordering, time::Instant};
+        use windows::Win32::{
+            Foundation::RECT,
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, GetWindowRect, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
+                WS_POPUP, WS_VISIBLE,
+            },
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let scan =
+                    || vsync.request_frames(&worker, None, FrameRequestSource::LocalSchedule);
+                // Wider than the window, so rounded corners leave nothing of it to see.
+                const MARGIN: i32 = 100;
+                let mut frame = RECT::default();
+                // SAFETY: The test owns both windows on the calling thread, and the rectangle is
+                // valid for the call.
+                let cover = unsafe {
+                    GetWindowRect(hwnd, &raw mut frame)?;
+                    CreateWindowExW(
+                        WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                        windows::core::w!("STATIC"),
+                        None,
+                        WS_POPUP | WS_VISIBLE,
+                        frame.left - MARGIN,
+                        frame.top - MARGIN,
+                        frame.right - frame.left + 2 * MARGIN,
+                        frame.bottom - frame.top + 2 * MARGIN,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )?
+                };
+                vsync.find_covered.store(true, Ordering::Relaxed);
+
+                handle.update(cx, |_, window, _| window.refresh())?;
+                let covered_at = Instant::now();
+                anyhow::ensure!(scan() == Pace::Unseen && !is_invalidated(hwnd));
+                while !is_invalidated(hwnd) {
+                    anyhow::ensure!(scan() == Pace::Unseen);
+                    anyhow::ensure!(covered_at.elapsed() < Duration::from_secs(5), "never drew");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                anyhow::ensure!(covered_at.elapsed() >= Duration::from_millis(900));
+                paint(hwnd)?;
+
+                handle.update(cx, |_, window, _| window.refresh())?;
+                anyhow::ensure!(scan() == Pace::Unseen && !is_invalidated(hwnd));
+                // SAFETY: The test created this window on the calling thread.
+                unsafe { DestroyWindow(cover)? };
+                std::thread::sleep(Duration::from_millis(20));
+                anyhow::ensure!(scan() == Pace::Vsync && is_invalidated(hwnd));
+                paint(hwnd)
+            },
+        )?
+    }
+
     struct DuringRender(std::rc::Rc<Cell<Option<Box<dyn FnOnce(&mut gpui::Window)>>>>);
 
     impl gpui::Render for DuringRender {

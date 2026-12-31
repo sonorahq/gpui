@@ -39,8 +39,9 @@ struct Search {
     found: bool,
 }
 
-/// Whether opaque windows above `hwnd` hide every part of it that lies on a monitor. A window that
-/// may let something through counts as if it were not there, so a doubtful answer is `false`.
+/// Whether opaque windows above `hwnd` hide every part of it that lies on a monitor. A window whose
+/// styles say that it may let something through counts as if it were not there. One that blends
+/// through the compositor, as with `DwmEnableBlurBehindWindow`, looks opaque here.
 pub(super) fn is_covered(hwnd: HWND) -> bool {
     let Some(frame) = frame_bounds(hwnd) else {
         return false;
