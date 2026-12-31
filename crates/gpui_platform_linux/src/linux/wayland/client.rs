@@ -39,7 +39,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_surface, wl_touch,
     },
 };
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -109,8 +109,8 @@ use gpui::{
     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
-    WindowParams, point, px, size,
+    ScrollEvent, ScrollSource, SharedString, Size, TouchEvent, TouchId, TouchPhase,
+    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -376,6 +376,10 @@ pub(crate) struct WaylandClientState {
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
     hold_gesture: Option<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1>,
+    wl_touch: Option<wl_touch::WlTouch>,
+    /// Touch contacts in flight, by compositor id: the window each landed on and where it
+    /// last stood, since motion and release events carry no surface to route by.
+    touch_contacts: FxHashMap<i32, (WaylandWindowStatePtr, Point<Pixels>)>,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     data_device: Option<wl_data_device::WlDataDevice>,
@@ -1122,6 +1126,8 @@ impl WaylandConnection {
             compositor_gpu,
             wl_seat: seat,
             wl_pointer: None,
+            wl_touch: None,
+            touch_contacts: FxHashMap::default(),
             wl_keyboard: None,
             pinch_gesture: None,
             pinch_scale: 1.0,
@@ -2166,6 +2172,14 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 state.wl_pointer = Some(pointer);
             }
+            if capabilities.contains(wl_seat::Capability::Touch) {
+                let touch = seat.get_touch(qh, ());
+                if let Some(wl_touch) = &state.wl_touch {
+                    wl_touch.release();
+                }
+                state.wl_touch = Some(touch);
+                state.touch_contacts.clear();
+            }
         }
     }
 }
@@ -2976,6 +2990,93 @@ impl Dispatch<zwp_pointer_gestures_v1::ZwpPointerGesturesV1, ()> for WaylandClie
         _: &QueueHandle<Self>,
     ) {
         // The gesture manager doesn't generate events
+    }
+}
+
+/// Touchscreen contacts, handed to gpui core's recognizer as raw touches: it tells a tap from
+/// a slide and synthesizes the clicks and scrolls from there, as it does for touch pans
+/// elsewhere. Contacts carry no timestamp — gpui core timestamps them at dispatch, which is
+/// prompt enough for its velocity estimates next to the compositor's own clock.
+impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        match event {
+            wl_touch::Event::Down {
+                surface, id, x, y, ..
+            } => {
+                let Some(window) = get_window(&mut state, &surface.id()) else {
+                    return;
+                };
+                let position = point(px(x as f32), px(y as f32));
+                state.touch_contacts.insert(id, (window.clone(), position));
+                drop(state);
+                window.handle_input(PlatformInput::Touch(TouchEvent {
+                    id: TouchId(id as u32 as u64),
+                    phase: TouchPhase::Started,
+                    position,
+                    predicted_position: None,
+                    force: None,
+                    timestamp: None,
+                }));
+            }
+            wl_touch::Event::Motion { id, x, y } => {
+                let position = point(px(x as f32), px(y as f32));
+                let Some((window, stood)) = state.touch_contacts.get_mut(&id) else {
+                    return;
+                };
+                *stood = position;
+                let window = window.clone();
+                drop(state);
+                window.handle_input(PlatformInput::Touch(TouchEvent {
+                    id: TouchId(id as u32 as u64),
+                    phase: TouchPhase::Moved,
+                    position,
+                    predicted_position: None,
+                    force: None,
+                    timestamp: None,
+                }));
+            }
+            wl_touch::Event::Up { id, .. } => {
+                let Some((window, stood)) = state.touch_contacts.remove(&id) else {
+                    return;
+                };
+                drop(state);
+                window.handle_input(PlatformInput::Touch(TouchEvent {
+                    id: TouchId(id as u32 as u64),
+                    phase: TouchPhase::Ended,
+                    position: stood,
+                    predicted_position: None,
+                    force: None,
+                    timestamp: None,
+                }));
+            }
+            wl_touch::Event::Cancel => {
+                let contacts = std::mem::take(&mut state.touch_contacts);
+                drop(state);
+                for (id, (window, stood)) in contacts {
+                    window.handle_input(PlatformInput::Touch(TouchEvent {
+                        id: TouchId(id as u32 as u64),
+                        phase: TouchPhase::Cancelled,
+                        position: stood,
+                        predicted_position: None,
+                        force: None,
+                        timestamp: None,
+                    }));
+                }
+            }
+            // A frame batches the events above; each arrives on its own here and is
+            // dispatched as it comes, so there is nothing to gather. Shapes and
+            // orientations describe the contact's ellipse, which touches do not use.
+            _ => {}
+        }
     }
 }
 
