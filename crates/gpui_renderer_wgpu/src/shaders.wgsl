@@ -1962,12 +1962,13 @@ fn fs_pyramid_up(input: BlurVarying) -> @location(0) vec4<f32> {
 // A software rasteriser blurs a wide backdrop without a pyramid's passes back up: it runs the
 // passes down and the gaussian, and `fs_backdrop_soft` samples the deepest level with a cubic
 // B-spline. The passes up write the most texels of the blur into the frame's largest targets,
-// and the B-spline at the composite reads that level only under the backdrop itself.
+// and the B-spline at the composite reads that level only under the backdrop itself. On a GPU the
+// runs of a stack of backdrops sample their levels of one blur the same way.
 
-// Samples the texture at `at`, in texels of its level of the frame, through a cubic B-spline: four bilinear taps placed
-// so their weights add up to the spline's sixteen. A bilinear tap alone draws a tent between
-// texel centres, whose kinks show a shallow level's texels as a grid of soft squares; the spline
-// runs smoothly through them.
+// Samples the texture at `at`, in texels of its level of the frame, through a cubic B-spline:
+// four bilinear taps placed so their weights add up to the spline's sixteen. A bilinear tap alone
+// draws a tent between texel centres, whose kinks show a shallow level's texels as a grid of soft
+// squares. The spline runs smoothly through them.
 fn sample_bspline(at: vec2<f32>) -> vec4<f32> {
     let shifted = at - 0.5;
     let base = floor(shifted);

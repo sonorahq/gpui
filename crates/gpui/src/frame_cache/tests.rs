@@ -20,6 +20,10 @@ impl Backend for NoGpu {
     fn generation(&self, _: AtlasTextureId) -> Option<u64> {
         None
     }
+
+    fn stacks(&self) -> bool {
+        true
+    }
 }
 
 fn quad(bounds: Bounds<ScaledPixels>, color: Hsla) -> Quad {
@@ -77,6 +81,8 @@ struct Frames {
 #[derive(Debug, PartialEq)]
 enum Did {
     Drew,
+    /// Blurred this many runs of backdrops as one.
+    Stacked(usize),
     Kept(u32),
     Reused(u32),
     Nothing,
@@ -130,6 +136,7 @@ impl Frames {
                 RunTurn::Skip => Did::Nothing,
                 RunTurn::Reuse(kept) => Did::Reused(kept.texture),
                 RunTurn::Blur => Did::Drew,
+                RunTurn::BlurStack(stack) => Did::Stacked(stack.runs.len()),
             };
             did.push(match self.backdrops.record(range.start) {
                 Some(record) if copies => {
@@ -237,6 +244,51 @@ fn glass_that_shows_nothing_blurs_nothing() {
     let mut frames = Frames::default();
     assert_eq!(frames.backdrops(&scene, true), [Did::Nothing]);
     assert!(!frames.backdrops.blurs());
+}
+
+/// A band of three runs of backdrops over one another at the top of a page, over a square that
+/// starts at `under`, with a scrollbar's thumb beside it whose top edge lies at `thumb`.
+fn band(under: f32, thumb: f32) -> Scene {
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad(bounds(0., 0., 640., 480.), white()));
+    scene.insert_primitive(quad(bounds(under, 20., 20., 20.), red()));
+    for (height, sigma) in [(120., 3.125), (80., 6.25), (60., 12.5)] {
+        scene.insert_primitive(Backdrop {
+            blur: sigma,
+            ..glass(bounds(0., 0., 640., height))
+        });
+    }
+    scene.insert_primitive(quad(bounds(620., thumb, 8., 60.), black()));
+    scene.finish();
+    scene
+}
+
+/// The thumb touches only the lightest run, or all of them, and is drawn after them either way.
+#[test]
+fn runs_over_one_another_blur_as_a_stack() {
+    for thumb in [100., 40.] {
+        let mut frames = Frames::default();
+        assert_eq!(
+            frames.backdrops(&band(100., thumb), false),
+            [Did::Stacked(3), Did::Nothing, Did::Nothing],
+            "the thumb at {thumb}"
+        );
+    }
+}
+
+#[test]
+fn a_still_stack_is_kept_run_by_run() {
+    let mut frames = Frames::default();
+    frames.backdrops(&band(100., 100.), true);
+    let kept = [2, 2, 2].map(Did::Kept);
+    assert_eq!(frames.backdrops(&band(100., 100.), true), kept);
+    let reused = [2, 2, 2].map(Did::Reused);
+    assert_eq!(frames.backdrops(&band(100., 100.), true), reused);
+    assert_eq!(
+        frames.backdrops(&band(101., 100.), true),
+        [Did::Stacked(3), Did::Nothing, Did::Nothing],
+        "one change under the band blurs all of it again"
+    );
 }
 
 /// The steps of a whole frame, in order.

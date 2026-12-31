@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::frame_cache::{
     Backend, CoveredQuad, KeptBackdrops, KeptLayers, LayerGroup, LayerStep, LayerWalk, RunBlur,
-    RunTurn, Texels, blurred_area, find_covered_quads, flat_part,
+    RunTurn, Shown, Stack, StackedBlur, Texels, blurred_area, find_covered_quads, flat_part, texel,
 };
 use gpui::{
     AtlasTextureId, BLUR_LEVELS, BlurPasses, Bounds, DEPTH_PREPASS, DOWN_VARIANCE, DevicePixels,
@@ -20,7 +20,7 @@ use gpui_util::collections::FxHashMap;
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::ops::Range;
@@ -561,11 +561,23 @@ impl SoftBackdrops {
     }
 }
 
+/// Where a run of backdrops stands, which says what lies under it.
+struct Under<'a> {
+    scene: &'a Scene,
+    /// What the frame is drawn into.
+    frame: &'a Canvas,
+    walk: &'a LayerWalk,
+    /// The group of the walk the run is drawn in.
+    inside: Option<usize>,
+}
+
 /// What the shared plan of kept blurs and layers has to know of the frame being recorded.
 struct FramePlan<'a> {
     frame_size: (u32, u32),
     atlas: &'a WgpuAtlas,
     soft: SoftBackdrops,
+    /// Whether runs of backdrops can share the levels of one blur.
+    stacks: bool,
 }
 
 impl Backend for FramePlan<'_> {
@@ -576,6 +588,10 @@ impl Backend for FramePlan<'_> {
     fn unfinished(&self, layer: &LayerEffect, reach: Bounds<ScaledPixels>) -> Option<ScaledPixels> {
         let sigma = folded_sigma(layer, reach, whole(self.frame_size))?;
         Some(ScaledPixels((sigma * GAUSSIAN_REACH).ceil()))
+    }
+
+    fn stacks(&self) -> bool {
+        self.stacks
     }
 
     fn run_blur(&self, sigma: f32) -> RunBlur {
@@ -833,6 +849,8 @@ struct TestSwitches {
     whole: bool,
     /// Draws every quad whole, to compare frames that leave hidden parts out with.
     uncut: bool,
+    /// Blurs every run of backdrops on its own, to compare stacked ones with.
+    unstacked: bool,
 }
 
 struct WgpuRendererCore {
@@ -2154,18 +2172,21 @@ impl WgpuRendererCore {
     }
 
     /// Flattens open layers in source coordinates so nested backdrops can sample their ancestors.
-    /// The original targets stay unchanged for their eventual filtered composites. `root` is the
-    /// depth of the innermost open layer that dims, a backdrop root, and the flattening starts
-    /// there instead of at the frame, so nothing under that layer reaches the blur.
+    /// The original targets stay unchanged for their eventual filtered composites. The innermost
+    /// open layer that dims is a backdrop root. The flattening starts there instead of at the
+    /// frame, so nothing under that layer reaches the blur.
     fn backdrop_source(
         &mut self,
         encoder: &mut FrameEncoder,
-        frame: &Canvas,
-        depth: usize,
-        root: Option<usize>,
+        under: &Under<'_>,
         clip: Bounds<ScaledPixels>,
         instance_offset: &mut u64,
     ) -> Result<Canvas> {
+        let Under { frame, walk, .. } = *under;
+        let depth = under
+            .inside
+            .map_or(0, |group| walk.groups()[group].depth + 1);
+        let root = walk.dimmed_depth(under.inside);
         if depth == 0 {
             return Ok(frame.clone());
         }
@@ -2442,6 +2463,95 @@ impl WgpuRendererCore {
         Ok(levels[0].clone())
     }
 
+    /// Halves a backdrop's source level by level for a [`StackedBlur`], blurs the levels its runs
+    /// sample and returns those, from the bottom run up.
+    fn stacked_blur(
+        &mut self,
+        encoder: &mut FrameEncoder,
+        source: &Canvas,
+        stacked: &StackedBlur,
+        clip: Bounds<ScaledPixels>,
+        instance_offset: &mut u64,
+    ) -> Result<SmallVec<[Canvas; 4]>> {
+        let reach = corners_of(self.whole_frame());
+        let pipelines = &self.resources().pipelines;
+        let (halve, gaussian) = (pipelines.pyramid_down.clone(), pipelines.gaussian.clone());
+        let mut from = source.clone();
+        let mut sampled = SmallVec::new();
+        for level in 1..=stacked.deepest() {
+            let mut params = |label: &str, level: usize, direction: [f32; 2], radius: f32| {
+                self.write_params(
+                    label,
+                    instance_offset,
+                    &BlurParams {
+                        direction,
+                        radius,
+                        level: level as u32,
+                        reach,
+                    },
+                )
+            };
+            let sigma = stacked.gaussian(level);
+            // A pass down names the level it reads.
+            let read = params("stacked_down", level - 1, [0., 0.], 0.)?;
+            let axes = match sigma > 0. {
+                true => Some((
+                    params("stacked_across", level, [1., 0.], sigma)?,
+                    params("stacked_along", level, [0., 1.], sigma)?,
+                )),
+                false => None,
+            };
+            // As in a pyramid, the targets are never cleared, so each pass writes the clip grown by
+            // everything the passes after it read.
+            let frame = self.frame_size;
+            let within = |margin: f32| {
+                Some(Texels::covering(
+                    clip.dilate(ScaledPixels(margin)),
+                    frame,
+                    level,
+                ))
+            };
+            let (done, down) = (stacked.done_margin(level), stacked.down_margin(level));
+            let target = self.level_part(FilterTarget::Level(level), clip, down);
+            self.fullscreen_pass(
+                encoder,
+                "stacked_down",
+                &halve,
+                &from,
+                &target,
+                &read,
+                within(down),
+            );
+            if let Some((across, along)) = axes {
+                let wide = done + stacked.spread(level);
+                let spread = self.level_part(FilterTarget::Spread(level), clip, wide);
+                self.fullscreen_pass(
+                    encoder,
+                    "stacked_across",
+                    &gaussian,
+                    &target,
+                    &spread,
+                    &across,
+                    within(wide),
+                );
+                self.fullscreen_pass(
+                    encoder,
+                    "stacked_along",
+                    &gaussian,
+                    &spread,
+                    &target,
+                    &along,
+                    within(done),
+                );
+            }
+            if stacked.runs.iter().any(|run| run.level == level) {
+                sampled.push(target.clone());
+            }
+            from = target;
+        }
+        Ok(sampled)
+    }
+
     /// Blurs a backdrop's source with a [`SoftBlur`] and returns its deepest level, which the soft
     /// backdrop pipeline samples.
     fn soft_blur(
@@ -2546,20 +2656,16 @@ impl WgpuRendererCore {
     }
 
     /// Draws a run of backdrops over what they cover with `blurred`: the blur at full size, or
-    /// the level a [`SoftBlur`] stopped at.
+    /// the level a [`SoftBlur`] or a [`StackedBlur`] left it at.
     fn draw_backdrops(
         &mut self,
         binding: &InstanceBinding,
         blurred: &Canvas,
-        range: Range<u32>,
+        shown: Shown,
         pass: &mut CanvasPass<'_>,
     ) {
-        if range.is_empty() {
-            return;
-        }
         let globals = self.globals_for(pass.sampling(blurred));
         let texture = self.sampled_bind_group("backdrop_blurred_bind_group", blurred);
-        let instances = binding.first_instance + range.start..binding.first_instance + range.end;
         let pipelines = &self.resources().pipelines;
         let copy = match blurred.level {
             0 => &pipelines.backdrops,
@@ -2571,14 +2677,18 @@ impl WgpuRendererCore {
         pass.set_bind_group(0, &globals.renderer, &[]);
         pass.set_bind_group(1, &binding.bind_group, &[]);
         pass.set_bind_group(2, &texture, &[]);
-        // Without dual-source blending the hole goes first and the blurred copy into it second,
-        // together `dst = mix(dst, blurred, k)`.
-        if let Some(punch) = &pipelines.backdrop_punch {
-            pass.set_pipeline(punch);
-            pass.draw(0..4, instances.clone());
+        for range in shown.into_iter().map(instance_range) {
+            let first = binding.first_instance;
+            let instances = first + range.start..first + range.end;
+            // Without dual-source blending the hole goes first and the blurred copy into it second,
+            // together `dst = mix(dst, blurred, k)`.
+            if let Some(punch) = &pipelines.backdrop_punch {
+                pass.set_pipeline(punch);
+                pass.draw(0..4, instances.clone());
+            }
+            pass.set_pipeline(copy);
+            pass.draw(0..4, instances);
         }
-        pass.set_pipeline(copy);
-        pass.draw(0..4, instances);
     }
 
     /// What one filter target holds for this frame: the part [`Self::filter_part`] was last asked
@@ -3378,6 +3488,7 @@ impl WgpuRendererCore {
             frame_size,
             atlas: &self.atlas,
             soft: self.soft_backdrops(scene),
+            stacks: self.stacks_backdrops(),
         };
         let resources = &mut self.resources;
         resources
@@ -3556,19 +3667,40 @@ impl WgpuRendererCore {
 
                 match batch {
                     PrimitiveBatch::Backdrops(range) => {
+                        let under = Under {
+                            scene,
+                            frame: &main_view,
+                            walk: &walk,
+                            inside: walk.inside(index),
+                        };
                         let kept = &mut self.resources.kept_backdrops;
-                        let blurred = match kept.turn(range.start, self.frame_time) {
+                        let turn = kept.turn(range.start, self.frame_time);
+                        let blurs: SmallVec<[(Canvas, Shown); 4]> = match turn {
                             RunTurn::Skip => continue,
-                            RunTurn::Reuse(kept) => kept.texture,
+                            RunTurn::Reuse(kept) => smallvec![(kept.texture, kept.shown)],
                             RunTurn::Blur => {
                                 drop(pass);
                                 let blurred = self.blur_backdrops(
                                     &mut encoder,
-                                    scene,
+                                    &under,
                                     range.clone(),
-                                    &main_view,
-                                    &walk,
-                                    walk.inside(index),
+                                    &mut instance_offset,
+                                )?;
+                                let blurs = smallvec![(blurred, smallvec![range])];
+                                pass = self.resume_pass(
+                                    &mut encoder,
+                                    "main_pass_continued",
+                                    &target,
+                                    wgpu::LoadOp::Load,
+                                );
+                                blurs
+                            }
+                            RunTurn::BlurStack(stack) => {
+                                drop(pass);
+                                let blurs = self.blur_stack(
+                                    &mut encoder,
+                                    &under,
+                                    stack,
                                     &mut instance_offset,
                                 )?;
                                 pass = self.resume_pass(
@@ -3577,15 +3709,17 @@ impl WgpuRendererCore {
                                     &target,
                                     wgpu::LoadOp::Load,
                                 );
-                                blurred
+                                blurs
                             }
                         };
-                        self.draw_backdrops(
-                            &instance_bindings.backdrops,
-                            &blurred,
-                            instance_range(range),
-                            &mut pass,
-                        );
+                        for (blurred, shown) in blurs {
+                            self.draw_backdrops(
+                                &instance_bindings.backdrops,
+                                &blurred,
+                                shown,
+                                &mut pass,
+                            );
+                        }
                     }
                     PrimitiveBatch::Quads(range) if walk.inside(index).is_none() => {
                         self.draw_uncovered(&instance_bindings.quads, range, &covered, &mut pass);
@@ -3710,6 +3844,16 @@ impl WgpuRendererCore {
         })
     }
 
+    /// Whether the adapter blurs runs of backdrops drawn over one another as one. A software one
+    /// blurs through a [`SoftBlur`] instead.
+    fn stacks_backdrops(&self) -> bool {
+        #[cfg(test)]
+        if self.test.unstacked {
+            return false;
+        }
+        !self.software && self.resources().pipelines.soft_backdrops.is_some()
+    }
+
     /// Which backdrops of `scene` blur through a [`SoftBlur`]. See [`Scene::coarse_backdrops`].
     fn soft_backdrops(&self, scene: &Scene) -> SoftBackdrops {
         match (self.software, scene.coarse_backdrops) {
@@ -3719,36 +3863,25 @@ impl WgpuRendererCore {
         }
     }
 
-    /// Blurs what lies under the run of backdrops `range`, drawn inside the group `inside` of the
-    /// walk, and keeps the result when the frame is to record it. The passes cover only what the
-    /// run draws, grown by what each reads, since blurring the whole frame for a strip of it would
-    /// make every frame with a backdrop cost the full screen.
+    /// Blurs what lies `under` the run of backdrops `range` and keeps the result when the frame is to
+    /// record it. The passes cover only what the run draws, grown by what each reads, since blurring
+    /// the whole frame for a strip of it would make every frame with a backdrop cost the full screen.
     fn blur_backdrops(
         &mut self,
         encoder: &mut FrameEncoder,
-        scene: &Scene,
+        under: &Under<'_>,
         range: Range<usize>,
-        main_view: &Canvas,
-        walk: &LayerWalk,
-        inside: Option<usize>,
         instance_offset: &mut u64,
     ) -> Result<Canvas> {
         let first = range.start;
-        let (clip, sigma) =
-            blurred_area(&scene.backdrops[range]).context("a run that blurs covers something")?;
-        let soft = self.soft_backdrops(scene).blur(sigma);
+        let (clip, sigma) = blurred_area(&under.scene.backdrops[range])
+            .context("a run that blurs covers something")?;
+        let soft = self.soft_backdrops(under.scene).blur(sigma);
         let margin = match soft {
             Some(soft) => ScaledPixels(soft.source_margin()),
             None => BlurPasses::for_sigma(sigma).source_margin(),
         };
-        let source = self.backdrop_source(
-            encoder,
-            main_view,
-            inside.map_or(0, |group| walk.groups()[group].depth + 1),
-            walk.dimmed_depth(inside),
-            clip.dilate(margin),
-            instance_offset,
-        )?;
+        let source = self.backdrop_source(encoder, under, clip.dilate(margin), instance_offset)?;
         let blurred = match soft {
             Some(soft) => self.soft_blur(encoder, &source, soft, clip, instance_offset)?,
             None => self.blur_source(
@@ -3761,12 +3894,39 @@ impl WgpuRendererCore {
                 instance_offset,
             )?,
         };
+        self.keep_backdrops(encoder, first, &blurred);
+        Ok(blurred)
+    }
+
+    /// Blurs what lies `under` a stack of backdrops and keeps the levels the frame is to record.
+    /// Returns the level each run samples with the backdrops of the run that show.
+    fn blur_stack(
+        &mut self,
+        encoder: &mut FrameEncoder,
+        under: &Under<'_>,
+        stack: Stack,
+        instance_offset: &mut u64,
+    ) -> Result<SmallVec<[(Canvas, Shown); 4]>> {
+        let reach = stack.clip.dilate(ScaledPixels(stack.blur.source_margin()));
+        let source = self.backdrop_source(encoder, under, reach, instance_offset)?;
+        let levels =
+            self.stacked_blur(encoder, &source, &stack.blur, stack.clip, instance_offset)?;
+        let mut blurs = SmallVec::new();
+        for (run, blurred) in stack.runs.into_iter().zip(levels) {
+            self.keep_backdrops(encoder, run.range.start, &blurred);
+            blurs.push((blurred, run.shown));
+        }
+        Ok(blurs)
+    }
+
+    /// Keeps a copy of the blur the run of backdrops from `first` on samples, when the frame is to
+    /// record it.
+    fn keep_backdrops(&mut self, encoder: &mut FrameEncoder, first: usize, blurred: &Canvas) {
         if let Some(mut record) = self.resources.kept_backdrops.record(first) {
-            let copy = self.copy_out(encoder, &blurred, record.region, record.spare.take());
+            let copy = self.copy_out(encoder, blurred, record.region, record.spare.take());
             let kept = &mut self.resources.kept_backdrops;
             kept.keep(record, copy, self.frame_time);
         }
-        Ok(blurred)
     }
 
     /// Decides which groups of layers the frame lifts and has the walk leave them out. A group is
@@ -5965,11 +6125,6 @@ fn whole(size: (u32, u32)) -> Bounds<ScaledPixels> {
 /// How many tiles `paths` are drawn as.
 fn tile_count(paths: &[PaintedPath]) -> usize {
     paths.iter().map(PaintedPath::tile_count).sum()
-}
-
-/// The side of a texel of a blur level, in pixels of the frame.
-fn texel(level: usize) -> f32 {
-    (1u32 << level) as f32
 }
 
 /// Writes `data` at `start` of what is staged for upload, with zeros in any gap before it.

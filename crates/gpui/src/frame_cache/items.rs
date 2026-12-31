@@ -36,6 +36,11 @@ pub(crate) trait SceneItem {
 
     fn mask(&self) -> Bounds<ScaledPixels>;
 
+    /// The part of its bounds its mask leaves.
+    fn drawn(&self) -> Bounds<ScaledPixels> {
+        self.bounds().intersect(&self.mask())
+    }
+
     /// Whether a matrix puts it somewhere else than its bounds say.
     fn turned(&self) -> bool {
         false

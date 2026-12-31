@@ -1,6 +1,6 @@
 //! What the renderers share to draw less. [`LayerWalk`] works out which layers a frame opens and
-//! closes, and [`KeptLayers`] and [`KeptBackdrops`] which of their results an earlier frame left to
-//! draw from. [`flat_part`] and [`find_covered_quads`] find the pixels that need less shading or
+//! closes, [`KeptLayers`] and [`KeptBackdrops`] which of their results an earlier frame left to draw
+//! from, and [`Stack`] which runs of backdrops one blur serves. [`flat_part`] and [`find_covered_quads`] find the pixels that need less shading or
 //! none. Nothing here draws or knows a graphics API: a renderer answers for its own through
 //! [`Backend`] and makes the copies.
 
@@ -19,6 +19,7 @@ mod kept_layers;
 mod keys;
 mod layer_clips;
 mod layer_walk;
+mod stacks;
 
 pub use flat::flat_part;
 pub use hidden::{CoveredQuad, find_covered_quads};
@@ -26,6 +27,7 @@ pub(crate) use items::ListVisitor;
 pub use kept_backdrops::{BackdropRecord, KeptBackdrops, KeptBlur, RunTurn, blurred_area};
 pub use kept_layers::{KeptLayer, KeptLayers, LayerRecord};
 pub use layer_walk::{LayerGroup, LayerStep, LayerWalk};
+pub use stacks::{RunLevel, Shown, Stack, StackedBlur, StackedRun, texel};
 
 /// What the shared plan asks of the renderer that follows it, for the frame it is about to draw.
 pub trait Backend {
@@ -44,7 +46,12 @@ pub trait Backend {
         None
     }
 
-    /// How a run of backdrops blurs whose widest blur is `sigma`.
+    /// Whether the renderer can draw runs of backdrops from the levels of a [`StackedBlur`].
+    fn stacks(&self) -> bool {
+        false
+    }
+
+    /// How a run of backdrops blurs on its own whose widest blur is `sigma`.
     fn run_blur(&self, sigma: f32) -> RunBlur {
         RunBlur {
             level: 0,

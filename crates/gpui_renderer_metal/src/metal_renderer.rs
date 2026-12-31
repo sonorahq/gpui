@@ -1216,6 +1216,7 @@ impl MetalRenderer {
                             command_encoder = self.resume(&frame, walk.around(inside).count())?;
                             blurred
                         }
+                        RunTurn::BlurStack(_) => anyhow::bail!("this renderer blurs no stacks"),
                     };
                     self.draw_backdrops(
                         range,
