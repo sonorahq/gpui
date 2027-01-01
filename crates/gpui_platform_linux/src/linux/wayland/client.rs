@@ -39,7 +39,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_surface, wl_touch,
     },
 };
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -109,8 +109,8 @@ use gpui::{
     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
-    WindowParams, point, px, size,
+    ScrollEvent, ScrollSource, SharedString, Size, TouchEvent, TouchId, TouchPhase,
+    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -373,6 +373,7 @@ pub(crate) struct WaylandClientState {
     pub(super) compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     wl_pointer: Option<wl_pointer::WlPointer>,
+    wl_touch: Option<wl_touch::WlTouch>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
     hold_gesture: Option<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1>,
@@ -409,6 +410,8 @@ pub(crate) struct WaylandClientState {
     pub(super) capslock: Capslock,
     axis_source: AxisSource,
     pub(super) mouse_location: Option<Point<Pixels>>,
+    active_touches: FxHashMap<i32, ActiveTouch>,
+    next_touch_id: u64,
     continuous_scroll_delta: Option<Point<Pixels>>,
     discrete_scroll_delta: Option<Point<f32>>,
     vertical_modifier: f32,
@@ -953,6 +956,9 @@ impl Drop for WaylandConnection {
         if let Some(wl_pointer) = &state.wl_pointer {
             wl_pointer.release();
         }
+        if let Some(wl_touch) = &state.wl_touch {
+            wl_touch.release();
+        }
         if let Some(cursor_shape_device) = &state.cursor_shape_device {
             cursor_shape_device.destroy();
         }
@@ -1122,6 +1128,7 @@ impl WaylandConnection {
             compositor_gpu,
             wl_seat: seat,
             wl_pointer: None,
+            wl_touch: None,
             wl_keyboard: None,
             pinch_gesture: None,
             pinch_scale: 1.0,
@@ -1179,6 +1186,8 @@ impl WaylandConnection {
             scroll_inverted: false,
             axis_source: AxisSource::Wheel,
             mouse_location: None,
+            active_touches: FxHashMap::default(),
+            next_touch_id: 1,
             continuous_scroll_delta: None,
             discrete_scroll_delta: None,
             vertical_modifier: -1.0,
@@ -1716,6 +1725,10 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     if let Some(wl_pointer) = state.wl_pointer.take() {
                         wl_pointer.release();
                     }
+                    if let Some(wl_touch) = state.wl_touch.take() {
+                        wl_touch.release();
+                    }
+                    state.active_touches.clear();
                     if let Some(wl_keyboard) = state.wl_keyboard.take() {
                         wl_keyboard.release();
                     }
@@ -2166,6 +2179,96 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 state.wl_pointer = Some(pointer);
             }
+            if capabilities.contains(wl_seat::Capability::Touch) {
+                if let Some(wl_touch) = state.wl_touch.take() {
+                    wl_touch.release();
+                }
+                state.active_touches.clear();
+                state.wl_touch = Some(seat.get_touch(qh, ()));
+            } else if let Some(wl_touch) = state.wl_touch.take() {
+                wl_touch.release();
+                state.active_touches.clear();
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ActiveTouch {
+    window: WaylandWindowStatePtr,
+    id: TouchId,
+    position: Point<Pixels>,
+}
+
+fn dispatch_touch_event(active: &ActiveTouch, phase: TouchPhase, position: Point<Pixels>) {
+    active.window.handle_input(PlatformInput::Touch(TouchEvent {
+        id: active.id,
+        phase,
+        position,
+        ..Default::default()
+    }));
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+
+        match event {
+            wl_touch::Event::Down {
+                surface, id, x, y, ..
+            } => {
+                let Some(window) = get_window(&mut state, &surface.id()) else {
+                    return;
+                };
+                let touch_id = TouchId(state.next_touch_id);
+                state.next_touch_id += 1;
+                let active = ActiveTouch {
+                    window,
+                    id: touch_id,
+                    position: point(px(x as f32), px(y as f32)),
+                };
+                state.active_touches.insert(id, active.clone());
+                drop(state);
+                dispatch_touch_event(&active, TouchPhase::Started, active.position);
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                let Some(active) = state.active_touches.get_mut(&id) else {
+                    return;
+                };
+                active.position = point(px(x as f32), px(y as f32));
+                let active = active.clone();
+                drop(state);
+                dispatch_touch_event(&active, TouchPhase::Moved, active.position);
+            }
+            wl_touch::Event::Up { id, .. } => {
+                let Some(active) = state.active_touches.remove(&id) else {
+                    return;
+                };
+                drop(state);
+                dispatch_touch_event(&active, TouchPhase::Ended, active.position);
+            }
+            wl_touch::Event::Cancel => {
+                let active: Vec<_> = state
+                    .active_touches
+                    .drain()
+                    .map(|(_, touch)| touch)
+                    .collect();
+                drop(state);
+                for touch in active {
+                    dispatch_touch_event(&touch, TouchPhase::Cancelled, touch.position);
+                }
+            }
+            wl_touch::Event::Frame => {}
+            wl_touch::Event::Shape { .. } | wl_touch::Event::Orientation { .. } => {}
+            _ => {}
         }
     }
 }
