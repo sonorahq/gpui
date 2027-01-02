@@ -4472,6 +4472,47 @@ mod tests {
         assert_eq!(*hover_transitions.borrow(), [true, false]);
     }
 
+    /// A hover that the pointer brought back after a key press has to outlast the key's repeats,
+    /// or a control that only shows on hover is gone before its click ends.
+    #[gpui::test]
+    fn default_hover_listener_outlasts_the_repeats_of_a_held_key(cx: &mut TestAppContext) {
+        let hover_transitions = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let hover_transitions = hover_transitions.clone();
+            move |_, _| HoverListenerLayoutTestView {
+                target_left: px(0.),
+                hover_transitions,
+            }
+        });
+        let any_window = AnyWindowHandle::from(window);
+
+        key_down(cx, any_window, "a");
+        cx.update_window(any_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_mouse_move(point(px(10.), px(10.)), cx);
+        })
+        .unwrap();
+        assert_eq!(hover_transitions.borrow().last(), Some(&true));
+        hover_transitions.borrow_mut().clear();
+
+        for _ in 0..3 {
+            cx.update_window(any_window, |_, window, cx| {
+                window.dispatch_event(
+                    KeyDownEvent {
+                        keystroke: Keystroke::parse("a").expect("valid keystroke"),
+                        is_held: true,
+                        prefer_character_input: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        }
+        assert!(hover_transitions.borrow().is_empty());
+    }
+
     struct HoverListenerModeLayoutTestView {
         target_left: Pixels,
         hover_transitions: Rc<RefCell<Vec<bool>>>,
